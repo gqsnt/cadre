@@ -281,7 +281,7 @@ POST refund(id: OrderId, input: RefundForm) "/orders/{id}/refund" => orders::ref
 
 ## C3 — complete, one-to-one parameter binding
 
-**Phase:** expansion. Rust checks extractor and encoder bounds. Concrete values are checked at request time. **Verification:** C3-01–C3-11 and C3-14–C3-17 `trybuild/expansion`; C3-12 `trybuild/rustc`; C3-13 dispatch tests; C3-17 whole-query DTO case builder test. **Contract:** K03.
+**Phase:** expansion. Rust checks extractor and encoder bounds. Concrete values are checked at request time. **Verification:** C3-01–C3-11 and C3-14–C3-17 (explicit `query { … }` maps) `trybuild/expansion`; C3-12 `trybuild/rustc`; C3-13 dispatch tests; C3-17 whole-query DTO signed-path cases at outbound `signed()` and inbound `SignedUrl` dispatch tests. **Contract:** K03.
 
 ### C3-01 Path capture not declared
 
@@ -524,7 +524,7 @@ GET download(file: FileId, kid?: String) "/files/{file}" => files::download {
 
 - **Span:** the ident or string literal naming `kid`, `exp` or `sig`.
 - **Text:** ``cadre[C3]: query name `{wire}` on `{leaf}` is reserved for signed URLs (`kid`, `exp`, `sig`); choose another wire name``
-- **Phase:** expansion for field-mapped `query { … }` on **every** managed leaf (`trybuild/expansion`). For whole-query DTOs (`query(filter)`), Serde provides no exhaustive field-name metadata at macro or startup time (for example under `#[serde(flatten)]` or custom `Deserialize`), so the reservation is enforced at outbound signing (`signed()` fails if serialized query output includes `kid`, `exp` or `sig`) and at inbound `SignedUrl` verification (`dispatch` test: duplicate reserved keys reject with 400/403 before DTO decoding).
+- **Phase:** expansion for field-mapped `query { … }` on **every** managed leaf (`trybuild/expansion`). For whole-query DTOs (`query(filter)`), Serde provides no exhaustive field-name metadata at macro or startup time (for example under `#[serde(flatten)]` or custom `Deserialize`), so the reservation applies to **signed paths** and is enforced in two M1 test cases: outbound `signed()` collision rejection (when serialized query output contains `kid`, `exp` or `sig`) and inbound `SignedUrl` dispatch rejection (duplicate reserved keys rejected with 400/403 before DTO decoding).
 - **Fix:** remove the input, or rename the wire name (`"key_id" = kid;`).
 
 ---

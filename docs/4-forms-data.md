@@ -176,7 +176,7 @@ request identity initialization and endpoint/method matching
   1. `Decision::Deny` → 403; `Decision::Hide` → 404.
   2. Concrete `cadre::core::Problem` → its own 4xx status (`Problem::bad_request(..)` → 400, `Problem::conflict(code, title, detail)` → 409, `Problem::unprocessable(..)` → 422), plus `ValidationError` → 422 with the collected `errors` map.
   3. Registered application `ErrorMapper` (`AppServices::with_error_mapper(...)`) → mapped concrete 4xx `Problem` (door down).
-  4. Topcoat's concrete request/protocol errors (`BadRequestError` → 400, `UnauthorizedError` → 401, `ForbiddenError` → 403, `NotFoundError` → 404, `MethodNotAllowedError` → 405 preserving `Allow`, `ContentTooLargeError` → 413, `TooManyRequestsError` → 429 preserving `Retry-After`, `SeeOther` / `RedirectError` → 303/307/308 preserving `Location`).
+  4. Topcoat's concrete request/protocol errors (`BadRequestError` → 400, `UnauthorizedError` → 401, `ForbiddenError` → 403, `NotFoundError` → 404, `MethodNotAllowedError` → 405 preserving `Allow`, `ContentTooLargeError` → 413, `TooManyRequestsError` → 429 preserving `Retry-After`, `ServiceUnavailableError` → 503 preserving `Retry-After`, `SeeOther` / `RedirectError` → 303/307/308 preserving `Location`).
   5. Toasty errors → 404 **only** when Toasty classifies the error as record-not-found (`is_record_not_found`).
   6. Every other Toasty error, and every unmapped error → **500** (redacted in production, K20).
 

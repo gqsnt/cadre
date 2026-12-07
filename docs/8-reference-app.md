@@ -6,7 +6,7 @@ Backroom is a small multi-tenant back office. Staff of an organization browse or
 
 > **Status.** Cadre has no implementation yet. Everything below is **normative design**: it says what the code *will* look like and what the tests *must* prove. Signatures marked *frozen* come from the Canonical Specification Ledger and match [tour.md](tour.md), [2-dsl.md](2-dsl.md), [3-auth.md](3-auth.md), [4-forms-data.md](4-forms-data.md) and [6-contracts.md](6-contracts.md). Upstream calls (`toasty::*`, `topcoat::*`) come from the pinned `topcoat 0.12.1` / `toasty 0.11.0` source.
 >
-> **Provisional names.** The ledger does not freeze a few helper names that the app has to call. These are marked `// provisional` in the code: `cadre::data::db`, `cadre::auth::Grants`/`SessionRecord`/`BearerRecord` contents, `Authorized::cx`, `cadre::data::with_framework_models`, `EnqueueOptions::default`, `cadre::core::SystemClock`, `cadre::app::serve`, the session lifecycle helpers `cadre::auth::session::{start_for, rotate_for, stop_for, mark_reauthenticated}`, `cadre::forms::csrf_field`, `cadre::data::CursorCodec`, `cadre::auth::CredentialIssuer`, the `AppServices::with_signing` / `with_flash_key` / `with_limiter` / `with_error_mapper` setters, `TestClient::without_csrf`, `cadre::auth::{safe_next, grants_in, recheck_credential}`, `cadre::limit::GovernorLimiter::local`, `cadre::config::load`, `Problem::default_mapper`, `TestClock::{as_clock, freeze}`, and the `TestResponse` accessors `status` (as `u16`), `header` and `json`. Application helpers (`fixtures::*`, `not_found`, `backroom_store`, `mail::send_refund_receipt`) are ordinary app code; fixture bodies are omitted but each fixture's dependency (the `TestApp`'s single `Db` and `TestClock`) is stated where it is used. M2 renames them if it has to; it does not change their meaning.
+> **Provisional names.** The ledger does not freeze a few helper names that the app has to call. These are marked `// provisional` in the code: `cadre::data::db`, `cadre::auth::Grants`/`SessionRecord`/`BearerRecord` contents, `Authorized::cx`, `cadre::data::with_framework_models`, `EnqueueOptions::default`, `cadre::core::{SystemClock, now_utc}`, `cadre::app::serve`, the session lifecycle helpers `cadre::auth::session::{start_for, rotate_for, stop_for, mark_reauthenticated}`, `cadre::data::CursorCodec`, `cadre::auth::CredentialIssuer`, the `AppServices::with_signing` / `with_flash_key` / `with_limiter` / `with_error_mapper` setters, `TestClient::without_csrf`, `cadre::auth::{safe_next, grants_in, recheck_credential}`, `cadre::limit::GovernorLimiter::local`, `cadre::config::load`, `Problem::default_mapper`, `TestClock::freeze`, and the `TestResponse` accessors `status` (as `u16`), `header` and `json`. (`cadre::forms::csrf_field` is **frozen** per [3-auth.md §3.3](3-auth.md#the-csrf-contract-frozen).) Application helpers (`fixtures::*`, `not_found`, `backroom_store`, `mail::send_refund_receipt`) are ordinary app code; fixture bodies are omitted but each fixture's dependency (the `TestApp`'s single `Db` and `TestClock`) is stated where it is used. M2 renames provisional helpers if it has to; it does not change their meaning.
 
 ---
 
@@ -24,7 +24,7 @@ backroom/
     ├── forms.rs       # garde wire DTOs
     ├── orders.rs      # domain services: refund, archive
     ├── jobs.rs        # outbox job
-    ├── mail.rs        # idempotent refund receipt send (inbox-deduped)
+    ├── mail.rs        # idempotent refund receipt send (provider key + retry horizon)
     ├── handlers/      # plain async fns: pages, session, api, receipts, search, bulk
     ├── views.rs       # Topcoat view! fragments + layouts::{root, shell, org_nav, bare}
     └── tests.rs       # TestApp suite
@@ -52,6 +52,7 @@ tokio   = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
 cadre      = { version = "0.1", features = ["testkit"] }
+http       = "1"
 serde_json = "1"
 ```
 
@@ -306,11 +307,41 @@ impl std::fmt::Debug for LoginForm {             // redacted: omits `password`
     }
 }
 
-#[derive(Debug, Default, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
 pub struct OrderFilter {                         // whole-query binding (T1); not a body, not validated
     pub status: Option<String>,
     pub cursor: Option<String>,
     pub per_page: Option<u32>,                   // clamped to 1..=100 in orders::list
+}
+
+/// Shared cursor binding for BOTH `CursorCodec::encode` and `CursorCodec::decode`.
+/// Crucially EXCLUDES `cursor` itself, so following page 2 matches the exact binding
+/// sealed on page 1 (tenant + normalized filters + sort + direction + effective page size).
+#[derive(serde::Serialize)]
+pub struct OrderCursorBinding<'a> {
+    pub org_id: crate::ids::OrgId,
+    pub status: Option<&'a str>,
+    pub sort: &'static str,
+    pub direction: &'static str,
+    pub per_page: u32,
+}
+
+impl OrderFilter {
+    pub fn effective_per_page(&self) -> u32 { self.per_page.unwrap_or(25).clamp(1, 100) }
+
+    pub fn cursor_binding(&self, org_id: crate::ids::OrgId) -> OrderCursorBinding<'_> {
+        OrderCursorBinding {
+            org_id,
+            status: self.status.as_deref(),
+            sort: "id",
+            direction: "desc",
+            per_page: self.effective_per_page(),
+        }
+    }
+
+    pub fn with_cursor(&self, cursor: String) -> Self {
+        Self { cursor: Some(cursor), ..self.clone() }
+    }
 }
 ```
 
@@ -509,7 +540,8 @@ pub async fn refund(
 }
 
 pub async fn orders_index(cx: &Cx, org_id: OrgId, filter: OrderFilter) -> Result<impl View> {
-    let page = orders::list(cx, org_id, &filter).await?;            // toasty::stmt::Page<Order>
+    let binding = filter.cursor_binding(org_id);                    // excludes `filter.cursor` so page 2 decodes
+    let page = orders::list(cx, org_id, &filter, &binding).await?;  // toasty::stmt::Page<Order>
     Ok(views::orders_table(cx, org_id, filter, page))               // owned OrderFilter moves into the view
 }
 
@@ -570,10 +602,11 @@ The JSON API uses the typed `-> O` surface:
 #[derive(serde::Serialize, serde::Deserialize)] pub struct RefundDto { pub id: RefundId }
 
 pub async fn list_orders(cx: &Cx, org_id: OrgId, filter: OrderFilter) -> Result<OrderPage> {
-    let page = orders::list(cx, org_id, &filter).await?;            // decodes filter.cursor via CursorCodec (400 if malformed)
+    let binding = filter.cursor_binding(org_id);                    // excludes `filter.cursor` so page 2 decodes!
+    let page = orders::list(cx, org_id, &filter, &binding).await?;  // decodes filter.cursor with `&binding` (400 if invalid)
     let codec = cadre::data::CursorCodec::from_cx(cx)?;             // provisional: registered CursorCodec service
     let next_cursor = match page.next_cursor.as_ref() {
-        Some(cursor) => Some(codec.encode(&(org_id, &filter), cursor)?),
+        Some(cursor) => Some(codec.encode(&binding, cursor)?),
         None => None,
     };
     Ok(OrderPage {
@@ -696,7 +729,7 @@ fn over_refund() -> cadre::Error {
 }
 ```
 
-The ledger's contract says `issue_refund` takes the proof and the validated input and nothing else: no second record, no target ID and no caller-chosen policy. The proof carries the actor, tenant and record IDs; the tenant is extracted fallibly (`ok_or_else`), never with `expect`. Inside the transaction the service re-reads the authoritative `Membership` row and its `BillingRefund` grant, and for bearer requests the token's scopes and tenant restriction (K13), so a revocation between admission and write fails closed. Amount and version arithmetic use `checked_add`. The conditional update carries `(org_id, id, status = 'paid', version)` and requires one changed row before the refund row and job are written. Domain failures are `cadre::core::Problem::conflict(...)`, a declared 409 that `ErrorLayer` passes through in HTML and RFC 9457 JSON (only production 500s are redacted, K20). `not_found`, `refunded_total`, `now`, `grants_in` and `recheck_credential` are application or provisional helpers; the ledger fixes only that the service gets a request-bound handle internally. `toasty::sql::statement(..).bind(..).exec(executor)` returns `Result<u64>`, and it uses the *same* transaction as the surrounding work. Placeholders are SQLite `?1` style.
+The ledger's contract says `issue_refund` takes the proof and the validated input and nothing else: no second record, no target ID and no caller-chosen policy. The proof carries the actor, tenant and record IDs; the tenant is extracted fallibly (`ok_or_else`), never with `expect`. Inside the transaction the service re-reads the authoritative `Membership` row and its `BillingRefund` grant, and for bearer requests the token's scopes and tenant restriction (K13), so a revocation between admission and write fails closed. Amount and version arithmetic use `checked_add`. The conditional update carries `(org_id, id, status = 'paid', version)` and requires one changed row before the refund row and job are written. Domain failures are `cadre::core::Problem::conflict(...)`, a declared 409 that `ErrorLayer` passes through in HTML and RFC 9457 JSON (only production 500s are redacted, K20). `not_found`, `load_order_scoped`, `refunded_total`, `cadre::core::now_utc`, `grants_in` and `recheck_credential` are application or provisional helpers; the ledger fixes only that the service gets a request-bound handle internally. `toasty::sql::statement(..).bind(..).exec(executor)` returns `Result<u64>`, and it uses the *same* transaction as the surrounding work. Placeholders are SQLite `?1` style.
 
 ```rust
 // src/jobs.rs
@@ -713,15 +746,17 @@ impl Job for NotifyRefund {
     async fn run(self, cx: &Cx, delivery: Delivery) -> Result<()> {
         // At-least-once delivery (K24): NEVER commit a local "sent" marker *before* the external send
         // (a crash or network error after marking would suppress all retries forever). Pass a stable
-        // provider idempotency key derived from `self.refund_id` to a qualifying idempotent mail API
-        // (e.g. Resend/Postmark Idempotency-Key), so retries after a crash before ack deduplicate safely.
+        // provider idempotency key derived from `self.refund_id` to a qualifying receiver/API with
+        // bounded deduplication (e.g., Resend's 24-hour `Idempotency-Key` window, paired with a job
+        // `max_age <= 24h` retry horizon so retries stay inside retention; past that horizon, dead-letter
+        // for explicit reconciliation rather than risking duplicate sends).
         let idempotency_key = format!("backroom:refund-receipt:{}", self.refund_id);
         crate::mail::send_refund_receipt(cx, self.refund_id, &idempotency_key, delivery).await
     }
 }
 ```
 
-If the transaction rolls back, no deliverable job exists (K24). Workers claim only committed rows. Because a local DB marker and an external SMTP/HTTP call cannot share one transaction, Backroom never writes a pre-send local suppression row (which would permanently lose the email on a failure between insert and send); instead it relies on an idempotent mail API keyed by `backroom:refund-receipt:{refund_id}` (and tests both failure-before-send retry and failure-after-send deduplication against a deterministic `fixtures::idempotent_mailer(&app)` capture).
+If the transaction rolls back, no deliverable job exists (K24). Workers claim only committed rows. Because a local DB marker and an external HTTP/SMTP call cannot share one transaction, Backroom never writes a pre-send local suppression row (which would permanently lose the email on a failure between insert and send). Instead it requires either durable receiver-side deduplication or a provider idempotency key whose retention window strictly bounds automatic retries (for example Resend's 24-hour `Idempotency-Key` window with a matching job retry deadline, dead-lettering for explicit reconciliation once expired; providers without idempotency keys such as raw SMTP cannot guarantee deduplication under crash-before-ack). M3 verifies recovery on both sides of that retention boundary against `fixtures::idempotent_mailer(&app)` (replay within retention deduplicates; recovery past the deadline transitions to `dead` without issuing a second send).
 
 ## 8.10 Views — `src/views.rs`
 
@@ -780,7 +815,8 @@ pub fn orders_table(cx: &Cx, org_id: OrgId, filter: OrderFilter, page: toasty::s
         } </table>
         if page.has_next() {
             if let Some(cursor) = page.next_cursor.as_ref() {
-                let token = cadre::data::CursorCodec::from_cx(cx)?.encode(&(org_id, &filter), cursor)?;
+                let binding = filter.cursor_binding(org_id);
+                let token = cadre::data::CursorCodec::from_cx(cx)?.encode(&binding, cursor)?;
                 link(href: App::org(org_id).orders().index().filter(filter.with_cursor(token)).href()?, "Next")
             }
         }
@@ -888,7 +924,7 @@ async fn app() -> Result<TestApp<Actor>> {
     TestApp::new(App::router_builder()?, toasty::models!(crate::*), |db, clock: std::sync::Arc<TestClock>| {
         let store = std::sync::Arc::new(crate::backroom_store(db.clone()));          // same Db
         Ok(AppServices::new(store.clone(), clock.clone())
-            .with_signing(fixtures::signing_keys(), "http://backroom.test", "backroom")
+            .with_signing(fixtures::signing_keys(), "https://backroom.test", "backroom")
             .with_flash_key(fixtures::flash_key())
             .with_limiter(cadre::limit::GovernorLimiter::local(clock.clone()))       // TestClock-driven
             .with_error_mapper(cadre::core::Problem::default_mapper())               // same 4xx/500 contract as prod
@@ -930,6 +966,8 @@ async fn refund_control_visible_and_csrf_enforced() -> Result<()> {
         .call(App::org(org).orders().refund(order).with_body(refund_form())).await?;
     assert_eq!(res.status(), 403);
     let raw = http::Request::post(format!("/orgs/{org}/orders/{order}/refund"))
+        .header("host", "backroom.test")
+        .header("origin", "https://backroom.test")
         .header("content-type", "application/x-www-form-urlencoded")
         .body(topcoat::router::Body::from("amount_cents=500&reason=damaged&_csrf=forged"))?;
     assert_eq!(client.send(raw).await.status(), 403);                // raw `send` returns Response directly
@@ -939,20 +977,75 @@ async fn refund_control_visible_and_csrf_enforced() -> Result<()> {
 
 #[tokio::test]
 async fn native_json_origin_and_tenant_enforced() -> Result<()> {
+    use topcoat::{
+        core::identity::Identity,
+        router::request::IDENTITY_HEADER,
+        runtime::{Arguments, Surrogated},
+    };
     let app = app().await?;
     let (org, admin, order) = fixtures::org_with_paid_order(&app, Role::Admin).await?;
+    let (other_org, _, foreign_order) = fixtures::org_with_paid_order(&app, Role::Admin).await?;
     let client = app.acting_as(&admin).await?;
-    // Topcoat browser procedure POST sends `application/json` + same-origin `Origin` (no `_csrf`).
-    let ok_req = http::Request::post(App::live().archive_orders().href()?.as_str())
-        .header("origin", "http://backroom.test")
+    let proc_body = serde_json::to_vec(&Arguments((org.0, vec![order.0]).into_surrogate()))?;
+
+    // 1. Missing origin, wrong-scheme origin (passes Topcoat OriginPolicy, caught by Cadre exact-origin),
+    //    foreign origin, and non-JSON media type all fail closed with 403 and ZERO mutations.
+    for req in [
+        http::Request::post(App::live().archive_orders().href()?.as_str())
+            .header("host", "backroom.test")
+            .header("content-type", "application/json")
+            .body(topcoat::router::Body::from(proc_body.clone()))?,
+        http::Request::post(App::live().archive_orders().href()?.as_str())
+            .header("host", "backroom.test")
+            .header("origin", "http://backroom.test")
+            .header("content-type", "application/json")
+            .body(topcoat::router::Body::from(proc_body.clone()))?,
+        http::Request::post(App::live().archive_orders().href()?.as_str())
+            .header("host", "backroom.test")
+            .header("origin", "https://evil.example")
+            .header("content-type", "application/json")
+            .body(topcoat::router::Body::from(proc_body.clone()))?,
+        http::Request::post(App::live().archive_orders().href()?.as_str())
+            .header("host", "backroom.test")
+            .header("origin", "https://backroom.test")
+            .header("content-type", "text/plain")
+            .body(topcoat::router::Body::from(proc_body.clone()))?,
+    ] {
+        assert_eq!(client.send(req).await.status(), 403);
+    }
+    assert_eq!(fixtures::order_status(&app, order).await?, "paid");
+
+    // 2. Cross-tenant native POST is hidden (404) via `authorize_in` with zero mutations.
+    let cross_body = serde_json::to_vec(&Arguments((other_org.0, vec![foreign_order.0]).into_surrogate()))?;
+    let cross_req = http::Request::post(App::live().archive_orders().href()?.as_str())
+        .header("host", "backroom.test")
+        .header("origin", "https://backroom.test")
         .header("content-type", "application/json")
-        .body(topcoat::router::Body::from(serde_json::to_vec(&(org.0, vec![order.0]))?))?;
-    assert_eq!(client.send(ok_req).await.status(), 200);
-    // Missing `Origin` header on a native session POST is rejected with 403.
-    let no_origin = http::Request::post(App::live().archive_orders().href()?.as_str())
+        .body(topcoat::router::Body::from(cross_body))?;
+    assert_eq!(client.send(cross_req).await.status(), 404);
+    assert_eq!(fixtures::order_status(&app, foreign_order).await?, "paid");
+
+    // 3. Valid procedure browser POST: Topcoat `Arguments<Surrogate>` + matching `Host` & exact `Origin` (no `_csrf`).
+    let ok_proc = http::Request::post(App::live().archive_orders().href()?.as_str())
+        .header("host", "backroom.test")
+        .header("origin", "https://backroom.test")
         .header("content-type", "application/json")
-        .body(topcoat::router::Body::from(serde_json::to_vec(&(org.0, vec![order.0]))?))?;
-    assert_eq!(client.send(no_origin).await.status(), 403);
+        .body(topcoat::router::Body::from(proc_body))?;
+    assert_eq!(client.send(ok_proc).await.status(), 200);
+    assert_eq!(fixtures::order_status(&app, order).await?, "archived");
+
+    // 4. Valid shard browser POST: `ShardRequest` surrogate payload + valid wire `Identity` header + exact origin.
+    let shard_body = serde_json::to_vec(&serde_json::json!({
+        "args": Arguments((org.0, String::from("INV")).into_surrogate()),
+        "signals": {}
+    }))?;
+    let ok_shard = http::Request::post(App::live().order_results().href()?.as_str())
+        .header("host", "backroom.test")
+        .header("origin", "https://backroom.test")
+        .header(IDENTITY_HEADER, Identity::ROOT.to_string())
+        .header("content-type", "application/json")
+        .body(topcoat::router::Body::from(shard_body))?;
+    assert_eq!(client.send(ok_shard).await.status(), 200);
     Ok(())
 }
 
@@ -1054,10 +1147,12 @@ async fn refund_rechecks_authority_and_version_in_tx() -> Result<()> {
     assert_eq!(fixtures::refund_rows(&app_a, order_a).await?, 0);
     assert_eq!(fixtures::pending_jobs(&app_a, "backroom.notify_refund").await?, 0);
 
-    // 2. Concurrent version bump *after* the tx reload makes the conditional UPDATE stale → 409.
+    // 2. Concurrent version bump inside the active `&mut Transaction` *after* the reload
+    //    (in-memory SQLite caps the pool at 1 connection, so mutating via `&mut tx` avoids deadlock
+    //    and makes the conditional UPDATE match 0 rows → 409; rollback restores the original version).
     let app_b = app().await?;                                         // fresh isolated app & quota bucket
     let (org_b, admin_b, order_b) = fixtures::org_with_paid_order(&app_b, Role::Admin).await?;
-    fixtures::after_refund_load_before_update(&app_b, |db| fixtures::bump_version(db, order_b)).await;
+    fixtures::after_refund_load_before_update(&app_b, |tx| fixtures::bump_version_in(tx, order_b)).await;
     let res = app_b.acting_as(&admin_b).await?
         .call(App::org(org_b).orders().refund(order_b).with_body(refund_form())).await?;
     assert_eq!(res.status(), 409);                                    // conditional UPDATE affected 0 rows
@@ -1069,13 +1164,31 @@ async fn refund_rechecks_authority_and_version_in_tx() -> Result<()> {
 #[tokio::test]
 async fn next_redirect_rejects_external() -> Result<()> {
     let app = app().await?;
-    let user = fixtures::user(&app, "a@example.test", "correct horse").await?;
+    let _user = fixtures::user(&app, "a@example.test", "correct horse").await?;
     let guest = app.guest();
-    assert_eq!(guest.call(App::site().login().form().request()).await?.status(), 200);   // pre-auth guest CSRF cookie
-    let login = App::site().login().submit().with_body(fixtures::login_form(&user));
-    let res = guest.call(login.with_query("next", "https://evil.example/")).await?;      // provisional setter
+    // Prove the real HTTPS `__Host-cadre_guest_csrf` round-trip: GET /login issues the cookie + hidden field.
+    let get_res = guest.call(App::site().login().form().request()).await?;
+    assert_eq!(get_res.status(), 200);
+    let set_cookie = get_res.header("set-cookie").expect("__Host-cadre_guest_csrf");
+    assert!(set_cookie.starts_with("__Host-cadre_guest_csrf=")
+        && set_cookie.contains("Secure") && set_cookie.contains("HttpOnly")
+        && set_cookie.contains("SameSite=Lax")
+        && set_cookie.contains("Path=/") && !set_cookie.contains("Domain="));
+    let csrf_val = fixtures::extract_hidden_input(&get_res.text()?, "_csrf")?;
+    let raw_post = http::Request::post("/login?next=https%3A%2F%2Fevil.example%2F")
+        .header("host", "backroom.test")
+        .header("origin", "https://backroom.test")
+        .header("cookie", fixtures::cookie_pair(set_cookie))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(topcoat::router::Body::from(format!(
+            "email=a%40example.test&password=correct+horse&_csrf={csrf_val}"
+        )))?;
+    let res = app.guest().send(raw_post).await;                      // fresh client: sends ONLY our captured cookie + field
     assert_eq!(res.status(), 303);
-    assert_eq!(res.header("location"), Some("/"));                                        // fallback, never off-origin (K14)
+    assert_eq!(
+        res.headers().get("location").and_then(|v| v.to_str().ok()),
+        Some("/")
+    );                                                                 // fallback, never off-origin (K14)
     Ok(())
 }
 
@@ -1083,17 +1196,21 @@ async fn next_redirect_rejects_external() -> Result<()> {
 async fn sensitive_field_never_flashed_and_consume_once() -> Result<()> {
     let app = app().await?;
     let guest = app.guest();
-    // Guest acquires the pre-auth CSRF cookie via GET /login, then submits invalid credentials.
-    assert_eq!(guest.call(App::site().login().form().request()).await?.status(), 200);
+    let get_res = guest.call(App::site().login().form().request()).await?;
+    assert_eq!(get_res.status(), 200);
+    let guest_cookie = fixtures::cookie_pair(get_res.header("set-cookie").expect("__Host-cadre_guest_csrf"));
     let bad = crate::forms::LoginForm { email: "not-an-email".into(), password: "hunter2-secret".into() };
     let res = guest.call(App::site().login().submit().with_body(bad)).await?;
-    assert_eq!(res.status(), 303);                                    // on_invalid PRG to the login form
-    // Two matching reads with the same flash cookie: at most one discloses the payload (K18).
-    let (r1, r2) = tokio::join!(
-        guest.call(App::site().login().form().request()),
-        guest.call(App::site().login().form().request()),
-    );
-    let bodies = [r1?.text()?, r2?.text()?];
+    assert_eq!(res.status(), 303);                                    // on_invalid PRG with sealed flash nonce cookie
+    let flash_cookie = fixtures::cookie_pair(res.header("set-cookie").expect("flash cookie"));
+    let captured_cookies = format!("{guest_cookie}; {flash_cookie}"); // exact same recipient + flash nonce on both reads
+    let make_get = || http::Request::get("/login")
+        .header("host", "backroom.test")
+        .header("cookie", captured_cookies.clone())
+        .body(topcoat::router::Body::empty());
+    // Two matching reads presenting the exact same captured cookies via stateless clients: at most one discloses (K18).
+    let (r1, r2) = tokio::join!(app.guest().send(make_get()?), app.guest().send(make_get()?));
+    let bodies = [fixtures::response_text(r1).await?, fixtures::response_text(r2).await?];
     assert_eq!(bodies.iter().filter(|h| h.contains("not-an-email")).count(), 1);
     assert!(bodies.iter().all(|h| !h.contains("hunter2-secret")));    // `#[cadre(sensitive)]` stripped
     assert!(!fixtures::flash_store_contains(&app, "hunter2-secret").await?);
@@ -1101,10 +1218,18 @@ async fn sensitive_field_never_flashed_and_consume_once() -> Result<()> {
 }
 
 #[tokio::test]
-async fn prod_500_redacted() -> Result<()> {
+async fn prod_500_redacted_and_503_preserved() -> Result<()> {
     let app = app().await?.with_profile(cadre::app::Profile::Production);   // provisional
     let (org, admin, order) = fixtures::org_with_paid_order(&app, Role::Admin).await?;
-    fixtures::break_refunds_table(&app).await?;                       // forces a store error inside the tx
+    // 1. Concrete Topcoat `ServiceUnavailableError` preserves 503 + Retry-After (K20).
+    fixtures::inject_service_unavailable(&app, std::time::Duration::from_secs(30)).await;
+    let res_503 = app.acting_as(&admin).await?
+        .call(App::org(org).orders().show(order).request()).await?;
+    assert_eq!(res_503.status(), 503);
+    assert_eq!(res_503.header("retry-after"), Some("30"));
+    fixtures::clear_service_unavailable(&app).await;
+    // 2. Unexpected store error in production yields a redacted 500 with no internals.
+    fixtures::break_refunds_table(&app).await?;
     let res = app.acting_as(&admin).await?
         .call(App::org(org).orders().refund(order).with_body(refund_form())).await?;
     assert_eq!(res.status(), 500);
@@ -1171,7 +1296,7 @@ async fn bad(cx: &Cx, order: &OrderRecord, input: Validated<RefundForm>) -> cadr
 |---|---|
 | happy | Session credential, auto-attached CSRF, admission, `Validated<T>`, proof, transaction and outbox enqueue run end to end through the real router |
 | refund control & CSRF | Eligible admin sees refund form + `_csrf` on GET (K07); `.without_csrf()` and raw `send` with forged `_csrf` get 403; no refund row |
-| native JSON origin | Topcoat procedure browser POST passes with same-origin `Origin` + `application/json`; missing `Origin` gets 403 |
+| native JSON origin | Topcoat procedure (`Arguments<Surrogate>`) and shard (`ShardRequest` + valid `Identity` header) browser POSTs pass with exact `Origin` + `Host` + `application/json`; missing, wrong-scheme, or foreign `Origin` and non-JSON get 403; cross-tenant gets 404 — all with zero unintended mutations |
 | 401 | An absent credential on a bearer leaf is unauthenticated |
 | session-cookie-only on bearer | A valid session cookie is never a bearer fallback (K10, K16) |
 | 403 admission | Route permission (`BillingRefund`) denies `Staff` |
@@ -1179,16 +1304,16 @@ async fn bad(cx: &Cx, order: &OrderRecord, input: Validated<RefundForm>) -> cadr
 | 404 Hide | Cross-tenant substitution is hidden both via the route and at the record check (K15) |
 | 422 | Decoded-but-invalid JSON returns `application/problem+json` with per-field `errors` (K17) |
 | bearer narrowing | Effective set = target grants ∩ token scopes ∩ token tenant restriction (K13) |
-| tx freshness | Revocation after admission and a concurrent version bump after load both fail inside the transaction with 0 refund/outbox rows (K13, K15) |
-| open redirect | An external `next` falls back to a same-origin target (K14) |
-| sensitive & consume-once flash | `#[cadre(sensitive)]` is never stored or re-rendered; `#[cadre(flash)]` email is disclosed at most once across two concurrent reads (K18) |
-| prod 500 | Production 500s carry no internals (K20); 4xx `Problem`s pass through |
+| tx freshness | Revocation after admission and a version bump inside `&mut Transaction` after reload both fail inside the transaction with 0 refund/outbox rows (K13, K15) |
+| open redirect & guest CSRF | Real HTTPS `__Host-cadre_guest_csrf` (`Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Domain`) + hidden `_csrf` round-trip succeeds, and an external `next` falls back to `/` (K14) |
+| sensitive & consume-once flash | `#[cadre(sensitive)]` is never stored or re-rendered; replaying the exact captured guest + flash cookies on two concurrent reads discloses `#[cadre(flash)]` email at most once (K18) |
+| prod 500 & 503 | Concrete Topcoat `ServiceUnavailableError` preserves 503 + `Retry-After`; production 500s carry no internals (K20); 4xx `Problem`s pass through |
 | 429 | With time frozen and `burst(5)`, five attempts reach the handler and the sixth gets 429 with numeric `Retry-After` |
 | outbox rollback | Outer rollback of the business transaction leaves no deliverable job (K24) |
 | 409 domain | `Problem::conflict` under the transaction; no job and no refund row |
 | wrong action (`trybuild`) | A `ViewOrder` proof cannot feed `issue_refund` (K15) |
 
-Fixtures (`fixtures::*`, `app.request_cx`, `before_refund_tx`, `after_refund_load_before_update`, `with_profile`, `with_query`, `TestResponse::{text, json}`) are provisional test helpers; every one reads and writes the `TestApp`'s single `Db` and `TestClock`. K08 (`is_current`), K11–K12 (credential hashing), K16 (memoization) and K19 (cookie staging) are covered by the named M2 batteries in [6.4](6-contracts.md#64-milestones-m0m4).
+Fixtures (`fixtures::*`, `app.request_cx`, `before_refund_tx`, `after_refund_load_before_update`, `with_profile`, `TestResponse::{text, json}`) are provisional test helpers; every one reads and writes the `TestApp`'s single `Db` and `TestClock`. K08 (`is_current`), K11–K12 (credential hashing), K16 (memoization) and K19 (cookie staging) are covered by the named M2 batteries in [6.4](6-contracts.md#64-milestones-m0m4).
 
 `TestApp::new(routes, models, |db, clock| -> Result<AppServices<U>>)` creates one isolated SQLite database. It registers the supplied and framework models, calls `push_schema`, installs `TestClock`, calls the deferred factory with that exact `Db` and `TestClock`, and goes through the same managed build path as production. `acting_as` issues a real credential through the registered `CredentialIssuer<U>` into that `Db`, and `call` serializes through the router, auto-attaching CSRF evidence for session clients (`.without_csrf()` opts out). Use `send` with a raw `topcoat::router::request::Request` for malformed bodies. These tests do not prove production migrations, PostgreSQL behavior or distributed limits (M4).
 

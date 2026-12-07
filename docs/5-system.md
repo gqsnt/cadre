@@ -4,7 +4,7 @@
 
 This chapter covers the batteries a production application needs around Topcoat and Toasty, and what each one promises per backend, failure mode and clock. All of these batteries are optional and opt in independently (T6). The proposed default facade features are `router`, `auth`, `forms`, `data` and `app`.
 
-**Status.** This is normative design. Commit `8dfd9da` contains no implementation, manifest or lockfile. The frozen signatures in this chapter are `Clock`, `CacheKey`, `LimitKey`, `RateLimit`, `Job` and `enqueue_in`. Everything else marked *sketch* is an unfrozen illustration. The backing crates `moka`, `fred`, `governor`, `opendal`, `infer`, `figment` and `clap` were **not** inspected for this design. Their integration is unverified until M3/M4.
+**Status.** This is normative design. Commit `8dfd9da` contains no implementation, manifest or lockfile. The frozen signatures in this chapter are `Clock`, `CacheKey`, `LimitKey`, `RateLimit`, `Job` and `enqueue_in`. Everything else marked *sketch* is an unfrozen illustration. The backing crates `moka`, `fred`, `governor`, `opendal`, `infer`, `figment` and `clap` were **not** inspected in the local Cargo registry for this design; the local `governor` adapter is pinned and verified in **M2** (where Backroom's rate-limit gate first requires it), and the remaining adapters (`moka`, `fred`, `opendal`, `infer`, `figment`, `clap`) are pinned and verified in **M3/M4**.
 
 ---
 
@@ -238,7 +238,7 @@ Each job row carries `(id, generation, state, lease_until, attempt, max_attempts
 
 ### At-least-once and idempotency
 
-Delivery is **at least once**. Any external effect, such as sending mail or calling a payment provider, uses a **stable idempotency key** derived from `Delivery`'s job ID (stable across attempts) or a **transactional inbox** on the receiving side. Workers receive **explicit service authority**. They have no ambient request principal, and delayed sensitive work **reauthorizes** against current grants before acting. A job runs under `Target::Global`, so a tenant record is checked with `cadre::auth::authorize_in(cx, &tenant, action, &record)` ([§3.6](3-auth.md#explicit-tenant-authorize_in)), never with an ID taken on trust from the payload.
+Delivery is **at least once**. Any external effect, such as sending mail or calling a payment provider, uses a **stable idempotency key** derived from `Delivery`'s job ID (stable across attempts) or a **transactional inbox** on the receiving side. When a provider's idempotency-key retention window is finite (for example Resend's 24-hour `Idempotency-Key` retention; providers without idempotency keys cannot guarantee deduplication under crash-before-ack), the job's retry deadline (`max_age`) must stay strictly within that retention window, and attempts arriving past that boundary must dead-letter for explicit reconciliation rather than re-sending blindly. Workers receive **explicit service authority**. They have no ambient request principal, and delayed sensitive work **reauthorizes** against current grants before acting. A job runs under `Target::Global`, so a tenant record is checked with `cadre::auth::authorize_in(cx, &tenant, action, &record)` ([§3.6](3-auth.md#explicit-tenant-authorize_in)), never with an ID taken on trust from the payload.
 
 ### Crash and replay traces
 
@@ -250,9 +250,9 @@ Delivery is **at least once**. Any external effect, such as sending mail or call
 | After the external call, before ack | `running`, stale lease | Reclaimed and **re-run**. The idempotency key de-duplicates at the provider or inbox. |
 | Ack after lease expiry, before reclaim | `running`, gen g, `lease_until <= now` | The ack fails `lease_until > now` and matches 0 rows. The next claim reclaims (gen+1) or dead-letters. |
 | Ack races a reclaim | Old worker holds gen g, new worker holds g+1 | The old ack matches 0 rows and is rejected. The new attempt runs idempotently. |
-| Attempts exhausted (by retry, or by an expired lease at claim) | `dead` | Kept for inspection. Diagnostics are redacted (K10). |
+| Attempts exhausted (by retry, expired lease at claim, or past a finite provider idempotency retention deadline) | `dead` | Kept for inspection and explicit reconciliation (no blind re-send past provider retention). Diagnostics are redacted (K10). |
 
-M3 must reproduce each row, including the failure, cancellation, retry and recovery cases.
+M3 must reproduce each row, including failure, cancellation, retry and recovery cases on **both sides** of a finite provider idempotency retention boundary (replay inside retention deduplicates without duplicating the external effect; recovery past the deadline transitions to `dead` for reconciliation without issuing a second external call).
 
 ### Durable cron leases (K25)
 
