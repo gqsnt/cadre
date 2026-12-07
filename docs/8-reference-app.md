@@ -748,10 +748,11 @@ impl Job for NotifyRefund {
     const VERSION: u32 = 1;
 
     async fn run(self, cx: &Cx, delivery: Delivery) -> Result<()> {
-        // Pre-send deadline guard (K24): claims and retries enforce `now < deadline_utc` in SQL,
-        // and the worker re-checks immediately before sending so a slow dispatch past the persisted
-        // 23h deadline (1h margin inside Resend's 24h retention) goes straight to `dead` for
-        // explicit reconciliation instead of risking a duplicate send.
+        // Fast fail-closed check before loading DB rows; `mail::send_refund_receipt` repeats the
+        // authoritative deadline guard immediately at the provider-call boundary (no awaits between
+        // check and HTTP dispatch). Returning `JobError::dead_letter` persists `state = dead` via
+        // the worker's fenced terminal transition (`id, generation, running, lease_until > now`,
+        // requiring no `next_run_at` and no attempt exhaustion).
         if delivery.is_past_deadline(cadre::core::now_utc(cx)?) {          // provisional
             return Err(JobError::dead_letter("idempotency_window_expired").into()); // provisional
         }
@@ -764,7 +765,27 @@ impl Job for NotifyRefund {
 }
 ```
 
-If the transaction rolls back, no deliverable job exists (K24). Workers claim only committed rows. Because a local DB marker and an external HTTP/SMTP call cannot share one transaction, Backroom never writes a pre-send local suppression row (which would permanently lose the email on a failure between insert and send). Instead it requires either durable receiver-side deduplication or a provider idempotency key whose retention window strictly bounds automatic retries via a persisted `deadline_utc` with explicit safety margin (23h persisted at enqueue and configured on `JobRegistry` for Resend's 24h `Idempotency-Key` window, enforced at claim, retry, and immediately before sending; `now >= deadline_utc` transitions directly to `dead` for reconciliation; providers without idempotency keys such as raw SMTP cannot guarantee deduplication under crash-before-ack). M3 verifies recovery on both sides of `deadline_utc` against `fixtures::idempotent_mailer(&app)` (`now < deadline_utc` replays idempotently; `now >= deadline_utc` transitions directly to `dead` with zero external calls).
+```rust
+// src/mail.rs — provider-call boundary contract
+use cadre::{jobs::{Delivery, JobError}, Result};
+use topcoat::context::Cx;
+
+pub async fn send_refund_receipt(
+    cx: &Cx,
+    refund_id: crate::ids::RefundId,
+    idempotency_key: &str,
+    delivery: Delivery,
+) -> Result<()> {
+    let payload = load_and_render_receipt(cx, refund_id).await?;            // private app helper: DB load + render
+    // Final authoritative pre-send guard AT the provider-call boundary (no awaits before send):
+    if delivery.is_past_deadline(cadre::core::now_utc(cx)?) {               // provisional
+        return Err(JobError::dead_letter("idempotency_window_expired").into());
+    }
+    provider_send_idempotent(cx, idempotency_key, payload).await            // private app helper: confirmed send may still `ack` after cutoff while lease holds
+}
+```
+
+If the transaction rolls back, no deliverable job exists (K24). Workers claim only committed rows. Because a local DB marker and an external HTTP/SMTP call cannot share one transaction, Backroom never writes a pre-send local suppression row (which would permanently lose the email on a failure between insert and send). Instead it requires either durable receiver-side deduplication or a provider idempotency key whose retention window strictly bounds automatic retries via a persisted `deadline_utc` with explicit safety margin (23h persisted at enqueue and configured on `JobRegistry` for Resend's 24h `Idempotency-Key` window, enforced at claim, renew, retry, and immediately at the provider-call boundary in `mail::send_refund_receipt`; `now >= deadline_utc` before send persists `state = dead` via claim or the worker's fenced terminal transition without needing `next_run_at`; a confirmed send initiated before `deadline_utc` can still `ack -> done` if the cutoff passes before `ack` while `lease_until > now`; providers without idempotency keys such as raw SMTP cannot guarantee deduplication under crash-before-ack). M3 verifies all three `deadline_utc` paths against `fixtures::idempotent_mailer(&app)`: replay inside `deadline_utc`, fenced `dead` persistence at claim and at the provider-call boundary (`now >= deadline_utc` with zero sends), and `ack -> done` across the cutoff for a confirmed pre-cutoff send.
 
 ## 8.10 Views — `src/views.rs`
 
