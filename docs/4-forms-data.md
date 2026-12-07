@@ -122,7 +122,7 @@ POST refund(order_id: OrderId, input: RefundForm) "/orders/{order_id}/refund" =>
 - **Server-side, consume-once storage.** The flash payload (errors plus allowlisted old input) is stored **server-side**, keyed by *(recipient, destination, nonce)*. The recipient is the session or guest-cookie identity, and the destination is the `on_invalid` page. The cookie carries only an **authenticated, opaque flash nonce** sealed with the flash key. It never carries the payload.
 - **Atomic read-and-delete.** The GET that renders the destination consumes the entry with one atomic read-and-delete (a conditional `DELETE … RETURNING` or an equivalent single-row transition that requires exactly one affected row). Two concurrent or replayed presentations of the same cookie therefore disclose the payload **at most once**: one wins, and the other sees nothing. Encrypting a self-contained cookie and then clearing it would not give this guarantee, because a copied cookie could be replayed. M2 tests that two matching reads produce at most one disclosure.
 - **Binding.** A nonce presented by another recipient, or on a different destination, matches no entry and discloses nothing. A mismatched entry is not deleted by that attempt.
-- **Guest recipients.** A guest who submits a form (for example `POST /login`) with no prior session or guest cookie has no recipient yet. Cadre then issues a **fresh signed guest-recipient cookie** in the same 303 PRG response that carries the flash nonce, and binds the stored entry to that new identity. A successful login later replaces the guest identity (`session::start_for`, [§3.2](3-auth.md#session-lifecycle-provisional-names)).
+- **Guest recipients.** A guest who renders `GET /login` under `guard session` receives the signed pre-auth guest CSRF cookie ([§3.3](3-auth.md#the-csrf-contract-frozen)); if an unsafe guest form submission arrives with no guest recipient yet (for example on a `guard none` public form), Cadre issues a **fresh signed guest-recipient cookie** in the same 303 PRG response that carries the flash nonce, and binds the stored entry to that identity. A successful login later replaces the guest identity (`session::start_for`, [§3.2](3-auth.md#session-lifecycle-provisional-names)).
 
 ### Size bound and expiry
 
@@ -172,7 +172,13 @@ request identity initialization and endpoint/method matching
 - Protocol headers are preserved: `Allow`, `Location`, authentication challenges, `Retry-After`, and pending cookies.
 - Logs are redacted, and request IDs are generated or validated at a trusted boundary.
 - Matched errors render in the leaf's **effective format**. Unmatched 404/405 responses negotiate from `Accept`, with HTML as the fallback for absent or wildcard values. A 405 has **no active leaf**.
-- Mapping, in order: `Decision::Deny` → 403. `Decision::Hide` → 404. A concrete `cadre::core::Problem` → its own 4xx status (`Problem::bad_request(..)` → 400, `Problem::conflict(code, title, detail)` → 409, `Problem::unprocessable(..)` → 422). An application `ErrorMapper` registered with `AppServices::with_error_mapper(...)` may map its own concrete error types to a 4xx `Problem` (door down). A Toasty error is 404 **only** when Toasty classifies it as record-not-found (`is_record_not_found`). Every other Toasty error, and every unmapped error, is a 500.
+- Mapping, in order:
+  1. `Decision::Deny` → 403; `Decision::Hide` → 404.
+  2. Concrete `cadre::core::Problem` → its own 4xx status (`Problem::bad_request(..)` → 400, `Problem::conflict(code, title, detail)` → 409, `Problem::unprocessable(..)` → 422), plus `ValidationError` → 422 with the collected `errors` map.
+  3. Registered application `ErrorMapper` (`AppServices::with_error_mapper(...)`) → mapped concrete 4xx `Problem` (door down).
+  4. Topcoat's concrete request/protocol errors (`BadRequestError` → 400, `UnauthorizedError` → 401, `ForbiddenError` → 403, `NotFoundError` → 404, `MethodNotAllowedError` → 405 preserving `Allow`, `ContentTooLargeError` → 413, `TooManyRequestsError` → 429 preserving `Retry-After`, `SeeOther` / `RedirectError` → 303/307/308 preserving `Location`).
+  5. Toasty errors → 404 **only** when Toasty classifies the error as record-not-found (`is_record_not_found`).
+  6. Every other Toasty error, and every unmapped error → **500** (redacted in production, K20).
 
 `topcoat::Error` downcasts only concrete types, so `ErrorLayer` recognizes `Problem` and mapper outputs by concrete type. A domain conflict such as an over-refund returns `Err(Problem::conflict("refund_exceeds_total", "Refund exceeds order total", …).into())` and renders 409 in both formats, with no side effects committed.
 
@@ -208,8 +214,9 @@ Cadre does **not** add a second generic `Page<T>`. It adds HTTP transport around
 - **`cadre::data::CursorCodec` (provisional).** The codec seals Toasty's cursor into an opaque, URL-safe string and opens it again:
 
   ```rust
-  // cadre::data — provisional
+  // cadre::data — provisional (registered as a service on AppServices)
   impl CursorCodec {
+      pub fn from_cx(cx: &Cx) -> Result<&Self>;
       pub fn encode<B: Serialize>(&self, binding: &B, cursor: &toasty::stmt::Value) -> Result<String>;
       pub fn decode<B: Serialize>(&self, binding: &B, token: &str) -> Result<toasty::stmt::Value>;
   }
@@ -293,8 +300,8 @@ The auth store, the credential issuer and the fixtures therefore share one datab
 
 - `acting_as(&user)` **writes a real session** through the registered `CredentialIssuer<U>` into the test database, and requests carry the real cookie.
 - `acting_as_token(&secret)` presents a bearer token that the test issued through the same `CredentialIssuer<U>`. Hashing and narrowing go through the same path as production.
-- `call(request)` serializes the `TypedRequest<O>` (from `handle.with_body(input)` or `handle.request()`, so the body DTO must implement `Serialize`) and dispatches it through the router's real `handle`. For `acting_as` clients it **automatically attaches valid CSRF evidence** on unsafe `guard session` requests (the `_csrf` field or the `X-CSRF-Token` header, per the body mode in [§3.3](3-auth.md#the-csrf-contract-frozen)). `client.without_csrf()` returns a client that omits it. `TestResponse<O>` decodes declared successful JSON **fallibly**, after checking status and content-type.
-- `send(raw)` exercises malformed requests and upstream runtime protocols (bad media types, oversized bodies, origin failures, shard POSTs, and missing or invalid CSRF tokens).
+- `call(request)` serializes the `TypedRequest<O>` (from `handle.with_body(input)` or `handle.request()`, so the body DTO must implement `Serialize`) and dispatches it through the router's real `handle`. For `acting_as` clients it **automatically attaches valid session CSRF evidence** on unsafe managed `guard session` requests (the `_csrf` field or the `X-CSRF-Token` header, per [§3.3](3-auth.md#the-csrf-contract-frozen)); for `guest()` clients calling an unsafe `guard session` leaf (such as `POST /login`), it acquires and submits the pre-auth guest CSRF cookie and field. `client.without_csrf()` returns a client that omits CSRF evidence. `TestResponse<O>` decodes declared successful JSON **fallibly**, after checking status and content-type.
+- `send(raw)` attaches the client's auth cookie or bearer header (if any) **without** auto-injecting CSRF evidence, so malformed requests, missing/forged CSRF tokens, origin failures, and native Topcoat shard/procedure JSON POSTs are exercised directly against `Router::handle`. It returns `topcoat::router::response::Response` directly (not `Result`).
 
 ```rust
 #[tokio::test]

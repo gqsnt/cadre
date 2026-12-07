@@ -142,7 +142,7 @@ let refund = App::org(org_id).orders().refund(order.id);
 view! {
     link(href: App::org(org_id).orders().index().filter(OrderFilter::default()).href()?, "All orders")
 
-    if refund.can(cx).await? && cadre::auth::can(cx, RefundOrder, order).await? {
+    if refund.can(cx).await? && cadre::auth::can(cx, RefundOrder, &order).await? {
         <form method=(refund.method().as_str()) action=(refund.href()?)>
             (csrf_field(cx)?)
             <input name="amount_cents" type="number" min="1" required="">

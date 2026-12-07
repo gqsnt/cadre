@@ -280,8 +280,8 @@ Topcoat's `live!` macro marks a page region whose async body calls `emit!` repea
 view! {
     (live! {
         cadre::auth::authorize(cx, ViewOrder, &order).await?;             // authorize BEFORE the first emission
-        emit! { (order_status(&order)) }?;                                 // first emission: ready immediately
-        if !connected(cx) { return Ok(()); }                               // plain HTTP GET: one emission, no subscription
+        let first = emit! { (order_status(&order)) }?;                     // first emission: returns EmitToken
+        if !topcoat::runtime::connected(cx) { return Ok(first); }          // plain HTTP GET: return EmitToken, no subscription
         let mut sub = events(cx)?.subscribe::<OrderChanged>(org_id);       // sketch
         while let Some(ev) = sub.next().await {
             let order = reload(cx, org_id, ev.order_id).await?;
@@ -295,7 +295,7 @@ view! {
 }
 ```
 
-*`connected`, `events`, `reload` and `order_status` are sketch names. `connected(cx)` reports whether the region is running over a live transport rather than a plain HTTP render.*
+*`events`, `reload` and `order_status` are sketch names. `topcoat::runtime::connected(cx)` is Topcoat `0.12.1`'s real connection check (`connection.rs:36`); `live!` requires `Result<EmitToken>`, so the plain-HTTP branch returns `Ok(first)`.*
 
 - **Authorize before the first emission, and reauthorize before each later one** ([§3.9](3-auth.md#39-live-render-revocation)). The first emission uses ordinary `authorize`. Later emissions use the **un-memoized** `cadre::auth::reauthorize` (or `reauthorize_in` when the region runs under `Target::Global`), because plain `authorize` would reuse the credential and grants memoized when the stream opened (K16). On revocation or expiry the loop terminates and emits a replacement, never the record. Events carry IDs, not payloads to render. The region reloads and re-checks before every emission.
 - **Without a live transport, do not subscribe.** The `if !connected(cx)` guard stops an ordinary HTTP GET from blocking on `sub.next()` after the document has rendered.

@@ -123,8 +123,8 @@ Keys are services on `AppServices`, typed `Secret<…>` and never logged:
 ```rust
 // provisional builder names
 let services = cadre::app::AppServices::new(store, clock)
-    .with_signing_keys(SigningKeys::new(audience, [(kid, Secret::new(key_bytes))]))  // K27; first kid signs, all verify
-    .with_flash_key(Secret::new(flash_aead_key))                                      // K18 cookie sealing
+    .with_signing(SigningKeys::new([(kid, Secret::new(key_bytes))]), origin, audience)  // K27; first kid signs, all verify
+    .with_flash_key(Secret::new(flash_aead_key))                                       // K18 cookie sealing
     .with(OrderPolicy);
 ```
 
@@ -154,14 +154,16 @@ The rules (C2 inheritance table, [§2](2-dsl.md)):
 
 | Aspect | Contract |
 |---|---|
-| Scope | Every unsafe method (POST, PUT, PATCH, DELETE) on a leaf whose effective guard is `session`. Safe methods and `guard bearer` leaves are not checked. |
-| Token | **Session-bound**: derived from the session's server-side CSRF secret (`SessionRecord::csrf_secret`). It is not a double-submit cookie, so it is invalid under any other session. Rotation (`start_for`, `rotate_for`) changes it. |
-| Verifier | `AuthLayer`, after the session resolves and **before** `LimitLayer`, scope layers and the handler. A missing or invalid token is a **403** in the leaf's effective format. It never becomes an allow or a guest. |
+| Managed HTTP unsafe leaves | Every unsafe method (POST, PUT, PATCH, DELETE) on a managed HTTP leaf whose effective guard is `session` requires a session-bound (or pre-auth guest) CSRF token. Safe methods and `guard bearer` leaves are not checked. |
+| Authenticated session token | Derived from the authenticated session's server-side secret (`SessionRecord::csrf_secret`). Not a double-submit cookie, so it is invalid under any other session. Rotation (`start_for`, `rotate_for`) changes it. |
+| Pre-authentication guest token (`GuestOnly` / guest forms) | When `csrf_field(cx)?` runs on a `guard session` page with no authenticated session (for example `GET /login`), Cadre stages a signed, `HttpOnly`, `SameSite=Lax` pre-auth guest CSRF cookie (`__Host-cadre_guest_csrf`) bound to a fresh random secret. It **preserves guest status** (never elevates `GuestOnly` to `Authenticated`), satisfies `AuthLayer`'s CSRF check on `POST /login`, and is revoked/replaced when `session::start_for` promotes the browser to a real session. |
+| Topcoat native endpoints (`#[shard]` / `#[procedure]`) | Topcoat `0.12.1`'s browser runtime (`procedure.ts`, `shard.ts`, `socket.rs`) posts JSON with `Content-Type: application/json` (plus `X-Topcoat-Identity` on shards) and does **not** send `_csrf` or `X-CSRF-Token` (and WebSocket run frames exclude `X-CSRF-Token`). Therefore native leaves under `guard session` **do not** require `_csrf`/`X-CSRF-Token`; instead `AuthLayer` enforces **strict non-empty same-origin verification** (rejecting missing `Origin`/`Sec-Fetch-Site` headers rather than relying on Topcoat's permissive missing-origin default) **plus strict `Content-Type: application/json`** (CORS-preflighted, never a simple HTML form media type) alongside `SameSite=Lax` session cookies. Sensitive mutations that require an explicit session-bound CSRF token belong on a managed HTTP leaf. |
+| Verifier | `AuthLayer`, after credential resolution and **before** `LimitLayer`, scope layers and the handler. A missing or invalid CSRF token (or missing origin / non-JSON media type on a native POST) is a **403** in the leaf's effective format. It never becomes an allow or a guest. |
 | `body form(...)` / `form_raw(...)` (URL-encoded) | Token accepted from the `_csrf` field **or** the `X-CSRF-Token` header. Cadre removes the reserved `_csrf` field before DTO decoding. |
-| `body json(...)` / `json_raw(...)` | `X-CSRF-Token` header. |
+| `body json(...)` / `json_raw(...)` (managed HTTP leaves) | `X-CSRF-Token` header. |
 | `body multipart(...)` / `raw(...)` | `X-CSRF-Token` header is **required**. A `_csrf` field inside the body is not consulted, so the streaming body is never buffered or pre-read for admission. |
-| View helper | `cadre::forms::csrf_field(cx)?` renders `<input type="hidden" name="_csrf" value="…">` for the current session. It returns `Err` when no session is resolved, so it cannot silently render an empty token. |
-| Tests | `TestClient::call` automatically attaches valid CSRF evidence for `acting_as` clients. `.without_csrf()` returns a client that does not. The rejection path (missing or wrong token) is also tested through raw `send` ([§4.5](4-forms-data.md#45-zero-docker-testing-cadre-testkit)). |
+| View helper | `cadre::forms::csrf_field(cx)?` (frozen) renders `<input type="hidden" name="_csrf" value="…">` using the authenticated session's secret when signed in, or staging/reusing the pre-auth guest CSRF cookie on a `guard session` guest page (before response streaming begins, K19). Calling it outside `guard session` or after streaming commits returns `Err`. |
+| Tests | `TestClient::call` automatically attaches valid CSRF evidence for `acting_as` clients and acquires/submits pre-auth guest CSRF for `guest()` clients calling unsafe `guard session` leaves (such as `POST /login`). `.without_csrf()` returns a client that omits CSRF evidence. Raw `TestClient::send` attaches the client's auth cookie/header *without* auto-CSRF so missing/forged tokens and native JSON browser requests are tested directly ([§4.5](4-forms-data.md#45-zero-docker-testing-cadre-testkit)). |
 
 ---
 

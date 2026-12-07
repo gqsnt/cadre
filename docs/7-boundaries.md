@@ -2,7 +2,7 @@
 
 *Cadre design · chapter 7 · [index](../README.md) · prev: [6. Contracts](6-contracts.md) · next: [8. Reference App](8-reference-app.md)*
 
-This chapter assigns every Laravel-class capability to **exactly one primary owner** in the Cadre + Topcoat `0.12.1` + Toasty `0.11.0` + Rust stack. The upstream facts that set those boundaries come first. Topcoat `0.12.1` and Toasty `0.11.0` facts were read from the pinned local registry crates (`~/.cargo/registry/src/index.crates.io-*/`). The Moka and Governor clock rows in [7.3](#73-clock-ownership) come from those crates' separate upstream documentation, not from a local registry checkout; their exact versions are pinned and re-verified when `cadre-cache` / `cadre-limit` are implemented (M3). Cadre rows are **normative design**.
+This chapter assigns every Laravel-class capability to **exactly one primary owner** in the Cadre + Topcoat `0.12.1` + Toasty `0.11.0` + Rust stack. The upstream facts that set those boundaries come first. Topcoat `0.12.1` and Toasty `0.11.0` facts were read from the pinned local registry crates (`~/.cargo/registry/src/index.crates.io-*/`). The Moka and Governor clock rows in [7.3](#73-clock-ownership) come from those crates' separate upstream documentation, not from a local registry checkout; the local Governor adapter is pinned and verified in **M2** (where Backroom's rate-limit gate first requires it), and Moka is pinned and verified in **M3** when `cadre-cache` is implemented. Cadre rows are **normative design**.
 
 ---
 
@@ -22,11 +22,11 @@ This chapter assigns every Laravel-class capability to **exactly one primary own
 
 ## 7.1 Request lifecycle facts
 
-**Managed registration order** (first to last), installed by `cadre::App::builder(App::router_builder()?, services).build()?`:
+**Managed registration order** (first to last):
 
-1. Generated scoped layers, with equal-prefix declarations reversed.
-2. `LimitLayer`, `AuthLayer`, `FlashLayer` and native `CookieLayer`, with path `Some("/")`.
-3. `TraceLayer`, `ErrorLayer` and `RuntimeLayer`, with path `None`.
+1. Registered by `App::router_builder()`: generated scoped layers (with equal-prefix declarations reversed) and the generated `ManagedAdmissionLayer` at the reserved `/(cadre_managed)` group prefix (outside all user scope layers and layouts, K01).
+2. Registered by `cadre::App::builder(App::router_builder()?, services).build()?`: `LimitLayer`, `AuthLayer`, `FlashLayer` and native `CookieLayer`, with path `Some("/")`.
+3. Registered by `cadre::App::builder(...).build()?`: `TraceLayer`, `ErrorLayer` and `RuntimeLayer`, with path `None`.
 
 Topcoat supplies `CookieLayer` and `RuntimeLayer`. The Cadre layers are design obligations.
 
@@ -37,6 +37,7 @@ request identity initialization and endpoint/method matching
 → effective OriginPolicy::verify
 → RuntimeLayer → ErrorLayer → TraceLayer
 → CookieLayer → FlashLayer → AuthLayer → LimitLayer
+→ ManagedAdmissionLayer (at /(cadre_managed))
 → managed scope layers → leaf layers → handler/page with effective layouts
 ```
 

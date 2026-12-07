@@ -394,7 +394,7 @@ fn signed(&self, cx: &Cx, ttl: Duration) -> Result<SignedHref>;
 `signed` uses the configured audience and origin. It fails on an unsupported leaf. **Day‑1 signing is restricted to safe read links**, and sensitive state changes require separately authorized submission:
 
 - Startup rejects a leaf whose materialized access rule contains `SignedUrl` on `POST`, `PUT`, `PATCH` or `DELETE`, and expansion rejects a literal `access SignedUrl;` / `AccessRule::SignedUrl` on those methods ([2b B-K27-1](2b-diagnostics.md#startup-and-materialization-checks)).
-- The wire names `kid`, `exp` and `sig` are reserved on every managed leaf. Expansion rejects them in `query { … }` (as an ident or as a `"…" =` alias), and startup rejects a whole-query DTO whose materialized field list contains them ([2b C3-17](2b-diagnostics.md#c3-17-reserved-signed-url-query-name)).
+- The wire names `kid`, `exp` and `sig` are reserved on every managed leaf. Expansion rejects them in `query { … }` (as an ident or as a `"…" =` alias). For whole-query DTOs (`query(filter)`), Serde provides no exhaustive compile-time field-name reflection, so the reservation is enforced at outbound signing (`signed()` fails if serialized query keys contain `kid`, `exp` or `sig`) and at inbound `SignedUrl` verification (which strips the single canonical `kid`, `exp` and `sig` before DTO decoding and rejects duplicate reserved keys) ([2b C3-17](2b-diagnostics.md#c3-17-reserved-signed-url-query-name)).
 
 **Canonical MAC input.** The tag is a full HMAC‑SHA256 over a versioned, length-framed encoding of:
 

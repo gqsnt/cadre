@@ -524,7 +524,7 @@ GET download(file: FileId, kid?: String) "/files/{file}" => files::download {
 
 - **Span:** the ident or string literal naming `kid`, `exp` or `sig`.
 - **Text:** ``cadre[C3]: query name `{wire}` on `{leaf}` is reserved for signed URLs (`kid`, `exp`, `sig`); choose another wire name``
-- **Phase:** expansion for field-mapped `query { … }` on **every** managed leaf (`trybuild/expansion`). A whole-query DTO is checked at materialization against its serde field names (builder test, same text).
+- **Phase:** expansion for field-mapped `query { … }` on **every** managed leaf (`trybuild/expansion`). For whole-query DTOs (`query(filter)`), Serde provides no exhaustive field-name metadata at macro or startup time (for example under `#[serde(flatten)]` or custom `Deserialize`), so the reservation is enforced at outbound signing (`signed()` fails if serialized query output includes `kid`, `exp` or `sig`) and at inbound `SignedUrl` verification (`dispatch` test: duplicate reserved keys reject with 400/403 before DTO decoding).
 - **Fix:** remove the input, or rename the wire name (`"key_id" = kid;`).
 
 ---
