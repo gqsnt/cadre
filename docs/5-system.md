@@ -216,21 +216,22 @@ tx.commit().await?;      // job becomes claimable only now
 
 ### Fenced claims
 
-Each job row carries `(id, generation, state, lease_until, attempt, max_attempts)`. Every transition is a **conditional update** that requires **exactly one affected row**. Lease expiry alone does **not** change the generation, so every worker-owned transition must check lease validity itself:
+Each job row carries `(id, generation, state, lease_until, attempt, max_attempts, deadline_utc)`, where `deadline_utc: Option<Timestamp>` is persisted at enqueue from `EnqueueOptions` or job registry configuration (for finite provider idempotency retention windows, strictly shorter than retention with safety margin for clock skew and in-flight execution). Every transition is a **conditional update** that requires **exactly one affected row**. Lease expiry alone does **not** change the generation, so every worker-owned transition must check lease validity itself, and claim/retry transitions must also enforce `deadline_utc`:
 
 | Transition | Condition | Effect |
 |---|---|---|
-| claim (ready) | `id = j AND state = ready AND generation = g_observed AND due` | `state = running`, `generation = g_observed + 1`, `lease_until = now + L` |
-| claim (expired lease, retries left) | `id = j AND state = running AND generation = g_observed AND lease_until <= now AND attempt < max_attempts` | `state = running`, `generation = g_observed + 1`, `attempt + 1`, `lease_until = now + L` |
-| claim (expired lease, exhausted) | `id = j AND state = running AND generation = g_observed AND lease_until <= now AND attempt >= max_attempts` | `state = dead`, `generation = g_observed + 1` (never handed to a worker, so the job cannot loop forever) |
-| renew | `id = j AND generation = g AND state = running AND lease_until > now` | extend lease |
+| claim (ready, before deadline) | `id = j AND state = ready AND generation = g_observed AND due AND (deadline_utc IS NULL OR now < deadline_utc)` | `state = running`, `generation = g_observed + 1`, `lease_until = now + L` |
+| claim (ready, deadline expired) | `id = j AND state = ready AND generation = g_observed AND deadline_utc IS NOT NULL AND now >= deadline_utc` | `state = dead`, `generation = g_observed + 1` (sent directly to reconciliation; never handed to a worker) |
+| claim (expired lease, retries left, before deadline) | `id = j AND state = running AND generation = g_observed AND lease_until <= now AND attempt < max_attempts AND (deadline_utc IS NULL OR now < deadline_utc)` | `state = running`, `generation = g_observed + 1`, `attempt + 1`, `lease_until = now + L` |
+| claim (expired lease, exhausted or deadline expired) | `id = j AND state = running AND generation = g_observed AND lease_until <= now AND (attempt >= max_attempts OR (deadline_utc IS NOT NULL AND now >= deadline_utc))` | `state = dead`, `generation = g_observed + 1` (never handed to a worker, so the job cannot loop forever or fire past provider retention) |
+| renew | `id = j AND generation = g AND state = running AND lease_until > now AND (deadline_utc IS NULL OR now < deadline_utc)` | extend lease |
 | ack | `id = j AND generation = g AND state = running AND lease_until > now` | `state = done` |
-| retry | `id = j AND generation = g AND state = running AND lease_until > now AND attempt < max_attempts` | `state = ready`, backoff, attempt + 1 |
-| dead-letter | `id = j AND generation = g AND state = running AND lease_until > now AND attempt >= max_attempts` | `state = dead` |
+| retry | `id = j AND generation = g AND state = running AND lease_until > now AND attempt < max_attempts AND (deadline_utc IS NULL OR next_run_at < deadline_utc)` | `state = ready`, backoff, attempt + 1 |
+| dead-letter | `id = j AND generation = g AND state = running AND lease_until > now AND (attempt >= max_attempts OR (deadline_utc IS NOT NULL AND next_run_at >= deadline_utc))` | `state = dead` |
 
-`claim` compares the **observed** `(state, generation)` it read and increments `generation` on success, so two racing claimers cannot both win. A worker whose lease expired fails its own `lease_until > now` check even **before** anyone reclaims the row, and after a reclaim it also holds a stale generation. Either way its renew, ack, retry or dead-letter matches zero rows and is rejected. This is the fence.
+`claim` compares the **observed** `(state, generation)` it read and increments `generation` on success, so two racing claimers cannot both win. A worker whose lease expired fails its own `lease_until > now` check even **before** anyone reclaims the row, and after a reclaim it also holds a stale generation. Either way its renew, ack, retry or dead-letter matches zero rows and is rejected. This is the fence. Any row with `deadline_utc IS NOT NULL AND now >= deadline_utc` goes directly to `dead` at claim without dispatching to a worker, and workers also enforce a pre-send deadline check (`now < deadline_utc`) immediately before issuing an external call so a slow claim-to-send delay cannot emit a duplicate past provider retention.
 
-**Test obligation (M3).** For each of renew, ack, retry and dead-letter, a test lets the lease expire **without** a reclaim and shows the transition matches zero rows. A second test shows an exhausted expired job goes straight to `dead` on the next claim.
+**Test obligation (M3).** For each of renew, ack, retry and dead-letter, a test lets the lease expire **without** a reclaim and shows the transition matches zero rows. A second test shows an exhausted expired job goes straight to `dead` on the next claim. A third test shows a job with retries remaining whose `deadline_utc` has passed (`now >= deadline_utc`) goes straight to `dead` at claim (and fails closed before sending if `now >= deadline_utc` is crossed mid-dispatch) with zero external calls.
 
 **Day-1 SQLite claim algorithm.** A short **immediate writer transaction** performs the conditional transition and the affected-row check and commits the new claim generation. The inspected typed Toasty surface exposes **no public `FOR UPDATE SKIP LOCKED`**. PostgreSQL, Redis and other claim protocols each require separate qualification (T5, M4).
 
@@ -238,7 +239,7 @@ Each job row carries `(id, generation, state, lease_until, attempt, max_attempts
 
 ### At-least-once and idempotency
 
-Delivery is **at least once**. Any external effect, such as sending mail or calling a payment provider, uses a **stable idempotency key** derived from `Delivery`'s job ID (stable across attempts) or a **transactional inbox** on the receiving side. When a provider's idempotency-key retention window is finite (for example Resend's 24-hour `Idempotency-Key` retention; providers without idempotency keys cannot guarantee deduplication under crash-before-ack), the job's retry deadline (`max_age`) must stay strictly within that retention window, and attempts arriving past that boundary must dead-letter for explicit reconciliation rather than re-sending blindly. Workers receive **explicit service authority**. They have no ambient request principal, and delayed sensitive work **reauthorizes** against current grants before acting. A job runs under `Target::Global`, so a tenant record is checked with `cadre::auth::authorize_in(cx, &tenant, action, &record)` ([§3.6](3-auth.md#explicit-tenant-authorize_in)), never with an ID taken on trust from the payload.
+Delivery is **at least once**. Any external effect, such as sending mail or calling a payment provider, uses a **stable idempotency key** derived from `Delivery`'s job ID (stable across attempts) or a **transactional inbox** on the receiving side. When a provider's idempotency-key retention window is finite (for example Resend's 24-hour `Idempotency-Key` retention; providers without idempotency keys cannot guarantee deduplication under crash-before-ack), the job must persist a `deadline_utc` strictly shorter than that retention window with explicit safety margin (for example 23 hours for a 24-hour window), enforced at claim, retry, and immediately before the external call; any attempt reaching `now >= deadline_utc` transitions directly to `dead` for explicit reconciliation rather than re-sending blindly. Workers receive **explicit service authority**. They have no ambient request principal, and delayed sensitive work **reauthorizes** against current grants before acting. A job runs under `Target::Global`, so a tenant record is checked with `cadre::auth::authorize_in(cx, &tenant, action, &record)` ([§3.6](3-auth.md#explicit-tenant-authorize_in)), never with an ID taken on trust from the payload.
 
 ### Crash and replay traces
 
@@ -250,9 +251,9 @@ Delivery is **at least once**. Any external effect, such as sending mail or call
 | After the external call, before ack | `running`, stale lease | Reclaimed and **re-run**. The idempotency key de-duplicates at the provider or inbox. |
 | Ack after lease expiry, before reclaim | `running`, gen g, `lease_until <= now` | The ack fails `lease_until > now` and matches 0 rows. The next claim reclaims (gen+1) or dead-letters. |
 | Ack races a reclaim | Old worker holds gen g, new worker holds g+1 | The old ack matches 0 rows and is rejected. The new attempt runs idempotently. |
-| Attempts exhausted (by retry, expired lease at claim, or past a finite provider idempotency retention deadline) | `dead` | Kept for inspection and explicit reconciliation (no blind re-send past provider retention). Diagnostics are redacted (K10). |
+| Attempts exhausted (by retry, expired lease at claim, or `now >= deadline_utc`) | `dead` | Kept for inspection and explicit reconciliation (no blind re-send past `deadline_utc`). Diagnostics are redacted (K10). |
 
-M3 must reproduce each row, including failure, cancellation, retry and recovery cases on **both sides** of a finite provider idempotency retention boundary (replay inside retention deduplicates without duplicating the external effect; recovery past the deadline transitions to `dead` for reconciliation without issuing a second external call).
+M3 must reproduce each row, including failure, cancellation, retry and recovery cases on **both sides** of a persisted `deadline_utc` boundary (`now < deadline_utc` replays idempotently without duplicating the external effect; `now >= deadline_utc` transitions directly to `dead` at claim or pre-send for reconciliation without issuing a second external call).
 
 ### Durable cron leases (K25)
 

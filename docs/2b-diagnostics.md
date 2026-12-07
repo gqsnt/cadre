@@ -281,7 +281,7 @@ POST refund(id: OrderId, input: RefundForm) "/orders/{id}/refund" => orders::ref
 
 ## C3 — complete, one-to-one parameter binding
 
-**Phase:** expansion. Rust checks extractor and encoder bounds. Concrete values are checked at request time. **Verification:** C3-01–C3-11 and C3-14–C3-17 (explicit `query { … }` maps) `trybuild/expansion`; C3-12 `trybuild/rustc`; C3-13 dispatch tests; C3-17 whole-query DTO signed-path cases at outbound `signed()` and inbound `SignedUrl` dispatch tests. **Contract:** K03.
+**Phase:** expansion. Rust checks extractor and encoder bounds. Concrete values are checked at request time. **Verification:** C3-01–C3-11, C3-14–C3-16, and C3-17 (explicit `query { … }` maps) `trybuild/expansion`; C3-12 `trybuild/rustc`; C3-13 dispatch tests; C3-17 whole-query DTO signed-path cases at outbound `signed()` and inbound `SignedUrl` dispatch tests. **Contract:** K03.
 
 ### C3-01 Path capture not declared
 
