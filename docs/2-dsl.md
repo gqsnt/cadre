@@ -121,7 +121,8 @@ This is the canonical parameterized scope.
 - **Binding once.** An inherited capture appears once in the handle chain (`App::org(org_id)`) and once in the handler arguments. A descendant leaf does not redeclare it.
 - **`tenant`** is permitted only on a scope with a required local capture whose type is `U::TenantId`. The macro checks the name and optionality. Rust checks the type. A tenant binding cannot be rebound by a descendant.
 - **Tenant semantics.** Every leaf below a tenant-bound scope requires authenticated membership of the actor in that target tenant, in addition to its access expression.
-- **Native leaves** (`shard`, `procedure`) cannot appear under a parameterized or tenant-bound scope (C7). Their URL is baked by the upstream macro and cannot carry a capture.
+- **Native leaves** (`shard`, `procedure`) cannot appear under a parameterized or tenant-bound scope (C7). Their URL is baked by the upstream macro and cannot carry a capture. A native leaf therefore sits under a global scope (for example `scope live { access AccessRule::Authenticated; … }`, request target `Target::Global`). Its wire arguments are `u64` / `Vec<u64>`, which implement Topcoat 0.12.1 `Surrogated`, and are converted immediately to `OrgId` / `OrderId`. Tenant permission and per-record policy then run through `cadre::auth::authorize_in(cx, &org_id, action, &record)`, never through target-implicit `authorize` ([3. Auth](3-auth.md)).
+- **Scope captures are always required.** The `capture` production has no `?`, so `scope team(team_id?: TeamId)` is a capture grammar error ([2b C3-14](2b-diagnostics.md#c3-14-optional-path-or-scope-capture)).
 
 ---
 
@@ -139,7 +140,10 @@ Arguments are `&Cx`, then outer-to-inner **scope captures**, then the leaf's inp
 - **Exactly one source per input (K03).** Each expanded input binds to exactly one source: a path capture, a `query` entry (or the whole-query DTO), a `header` entry, a `cookie` entry or the `body`. Scope captures bind once. Aliases and parts cannot claim the same scalar input twice.
 - **Whole-query binding is exclusive** with field-mapped query binding on the same leaf.
 - **Optionality.** A missing optional input yields `None`. A missing required input, or a malformed scalar, fails extraction. Repeated scalar keys are rejected.
-- **Path captures.** A scalar path capture requires inbound parsing and outbound formatting. A catch-all preserves segment boundaries and encodes each segment separately. URL construction rejects invalid segments.
+- **Path captures.** A scalar path capture requires inbound parsing and outbound formatting. A path capture is always required: `PAGE show(id?: OrderId) "/{id}"` is rejected at expansion ([2b C3-14](2b-diagnostics.md#c3-14-optional-path-or-scope-capture)). URL construction rejects invalid segments.
+- **Catch-all captures.** A `{*rest}` capture binds a signature input whose type is `topcoat::router::CatchAllSegments` (read by `path_param_segments(cx, name)`, [seams §7](seams.md#7-routeid-is_current-and-links)) or a type implementing `TryFrom<CatchAllSegments>` for inbound parsing and yielding an iterator of segments for outbound formatting. It preserves segment boundaries and encodes each segment separately. A catch-all must be the last segment of the effective path and cannot be optional.
+- **Path syntax (validated before matching).** Expansion first validates every scope `path` and leaf path with Topcoat's full-segment rules (`topcoat-router-0.12.1/src/path.rs:818`, `validate_segment`): a capture `{name}` or `{*name}` must occupy a whole segment, segments are non-empty, and braces are balanced. `"/orders/{id}.json"` is therefore invalid, and `"/orders/{id}/json"` is valid. Only syntactically valid paths proceed to the C5 `matchit` check. An invalid path is its own diagnostic ([2b C3-15](2b-diagnostics.md#c3-15-invalid-topcoat-path-syntax)).
+- **Path joining.** The effective path is the Topcoat `Path::join` of ancestor scope `path`s and the leaf path (`topcoat-router-0.12.1/src/path.rs:211-234`). Joining the root path `"/"` onto either side leaves the other side unchanged, so `path "/login";` plus a leaf `"/"` yields `/login`, and a root-level leaf `"/"` yields `/`. A trailing slash on the left side is dropped when segments follow it (`"/settings/"` + `"/export"` → `/settings/export`). An explicitly declared trailing slash on the final segment (a leaf `"/orders/"`) is preserved and, under the managed `TrailingSlash::Strict` policy (§2.7), is a different endpoint from `/orders`.
 - **Body.** When declared, a body is required and unique. It is allowed only on `POST`, `PUT`, `PATCH` and `DELETE` (C4).
 
 ### Body modes and the argument type the handler receives
@@ -150,14 +154,14 @@ Arguments are `&Cx`, then outer-to-inner **scope captures**, then the leaf's inp
 | `json(input)` | `cadre::forms::Validated<T>` | `T: DeserializeOwned + garde::Validate<Context = ()> + Send` |
 | `form_raw(input)` | `T` after deserialization | explicit raw opt-out |
 | `json_raw(input)` | `T` after deserialization | explicit raw opt-out |
-| `multipart(input)` | `topcoat::router::content::multipart::Multipart` | — |
+| `multipart(input)` | `topcoat::router::content::multipart::Multipart` | requires the `topcoat/multipart` feature (not enabled by the plain pin; Cadre's proposed `multipart` feature forwards it) |
 | `raw(input)` | `topcoat::router::Body` | — |
 
 `Validated<T>` derefs to `T` and has `into_inner(self) -> T`. Only successful validation constructs it. It has no public unchecked constructor and no `Deserialize`, `From<T>` or `DerefMut`. Async or database-dependent checks are explicit service calls (T4). Only successfully decoded validated form or JSON input reaches a validated handler (K17).
 
 ### `on_invalid`
 
-`on_invalid` is leaf-local and applies to a validated HTML form. Its expression constructs a local GET page handle from the already-decoded path captures. It cannot depend on a successfully decoded invalid form. Without a fallback, Cadre uses a safe local configured destination or an inline error.
+`on_invalid` is leaf-local and applies only to a leaf with a validated `body form(input)` and effective `format Html`. Its expression must have a generated **PAGE handle** type: every `PAGE` handle implements the sealed marker trait `cadre::router::PageHandle` (GET, HTML), and HTTP route handles (`POST`, `Json`, native) do not, so a non-GET or non-HTML target fails the Rust bound `impl PageHandle`. The expression is built from the already-decoded path captures and cannot depend on a successfully decoded invalid form. Expansion rejects `on_invalid` on a leaf without `body form(..)` (including `form_raw`, `json`, `json_raw`, `multipart`, `raw`) or with effective `format Json` ([2b C2-10](2b-diagnostics.md#c2-10-misplaced-on_invalid-or-wrong-target)). Without a fallback, Cadre responds with an inline HTML error page at status 422 carrying the collected field errors (K17).
 
 ### Return types
 
@@ -215,7 +219,7 @@ cadre::router! {
 
             PAGE login() "/login" => account::login_page;
             POST login_submit(input: LoginForm) "/login" => account::login {
-                limit RateLimit::per_min(TEN).by(LimitKey::Ip);
+                limit RateLimit::per_min(TEN).burst(TEN).by(LimitKey::Ip);
                 body form(input);
                 on_invalid App::account().login();
             }
@@ -318,14 +322,14 @@ pub async fn refund(
     let order = orders::load(cx, &org_id, &id).await?;
     let proof = cadre::auth::authorize(cx, Refund, &order).await?;
     billing::issue_refund(proof, input).await?;
-    Ok(see_other(App::org(org_id).orders().show(id).resolve(cx)?))
+    Ok(topcoat::router::error::see_other(App::org(org_id).orders().show(id).resolve(cx)?))
 }
 
 // GET export(filter: ExportFilter) -> ExportSummary with `format Json; query(filter);`
 pub async fn export(cx: &Cx, org_id: OrgId, filter: ExportFilter) -> Result<ExportSummary> { /* … */ }
 ```
 
-`see_other` is Topcoat's redirect helper (`topcoat-router-0.12.1/src/error/redirect.rs:161`). `issue_refund` consumes the action-specific proof `Authorized<'_, Order, Refund>` and takes target identity from it (K15; [3. Auth](3-auth.md)).
+`topcoat::router::error::see_other` is Topcoat's redirect helper (`topcoat-router-0.12.1/src/error/redirect.rs:161`). `issue_refund` consumes the action-specific proof `Authorized<'_, Order, Refund>` and takes target identity from it (K15; [3. Auth](3-auth.md)).
 
 ---
 
@@ -335,7 +339,7 @@ pub async fn export(cx: &Cx, org_id: OrgId, filter: ExportFilter) -> Result<Expo
 
 Topcoat 0.12.1 selects a page's layouts by **path prefix**. A Topcoat layout has no opt-out (`page.rs:279-290`). Virtual group segments `(name)` are stripped from the public URL (`path.rs:170`) but kept for prefix matching. Cadre uses this as follows:
 
-1. Assign reserved virtual groups to the managed root, each lexical scope and each leaf.
+1. Assign reserved virtual groups to the managed root (`/(cadre_managed)`, see below), each lexical scope and each leaf.
 2. Each page's registered path is the complete scope-group chain, then a unique leaf group, then one nested group for each element of the page's **effective** layout chain, then the public path.
 3. Each layout is registered at its corresponding page-specific prefix.
 4. Scope layers are registered at scope-group prefixes. Leaf layers are registered at the leaf prefix.
@@ -359,7 +363,11 @@ Registering a raw `/` layout would wrap every managed page, including a page who
 - An HTTP leaf lowers to a generated `topcoat::router::Route` with exactly its declared method.
 - Both hold the leaf's shared `RouteId`, which the generated handle also uses (K08).
 - An explicit `HEAD` leaf may share the exact path of a GET leaf. Otherwise Topcoat aliases HEAD to GET (`endpoint.rs:127`).
-- The managed trailing-slash policy is `Strict`.
+- **Trailing slash.** Topcoat's default `TrailingSlash` is `Redirect` (`topcoat-router-0.12.1/src/trailing_slash.rs:36-37`). `cadre::App::build()` explicitly installs `TrailingSlash::Strict` (`RouterBuilder::trailing_slash`, `builder.rs:239`), so the declared form is the only matching form. `App::router_builder()` alone does not set it; a raw `build()` on that builder keeps `Redirect`.
+
+### Managed admission boundary (K01)
+
+Every managed leaf — page, HTTP route and native `ScopedRoute` — is registered beneath one reserved internal virtual group prefix, `/(cadre_managed)`, ahead of every scope, leaf and layout group. The macro generates a `ManagedAdmissionLayer` registered at `/(cadre_managed)`. Because that prefix is shorter than every scope-group prefix, the layer runs **outside all user scope layers, leaf layers and layouts** of every managed leaf (path-bound layers nest least-specific first, [seams §3](seams.md#3-layer-selection-specificity-first-lifo-only-on-ties)). It requires the private request frame that only `cadre::App::build()`'s `AuthLayer` installs. If a caller builds the output of `App::router_builder()` with raw `RouterBuilder::build()`, no frame exists, and `ManagedAdmissionLayer` fails closed (generic 500 response, no handler call) **before any user scope layer, layout or handler runs**. The group is stripped from the public URL. Ordinary raw routes that an integrator adds to the builder outside `/(cadre_managed)` are not managed leaves and stay under K09.
 
 ### Native leaves (K06)
 
@@ -381,7 +389,12 @@ A leaf whose effective access includes `SignedUrl` (for example `access SignedUr
 fn signed(&self, cx: &Cx, ttl: Duration) -> Result<SignedHref>;
 ```
 
-`signed` uses the configured audience and origin. It fails on an unsupported leaf. **Day‑1 signing is restricted to safe read links**, and sensitive state changes require separately authorized submission.
+`SignedHref` implements `topcoat::view::AttributeValueViewParts + Send`, like `RouteUrl`, so it can be used directly in `href=(…)` and with both `link_attrs` and the `link` component.
+
+`signed` uses the configured audience and origin. It fails on an unsupported leaf. **Day‑1 signing is restricted to safe read links**, and sensitive state changes require separately authorized submission:
+
+- Startup rejects a leaf whose materialized access rule contains `SignedUrl` on `POST`, `PUT`, `PATCH` or `DELETE`, and expansion rejects a literal `access SignedUrl;` / `AccessRule::SignedUrl` on those methods ([2b B-K27-1](2b-diagnostics.md#startup-and-materialization-checks)).
+- The wire names `kid`, `exp` and `sig` are reserved on every managed leaf. Expansion rejects them in `query { … }` (as an ident or as a `"…" =` alias), and startup rejects a whole-query DTO whose materialized field list contains them ([2b C3-17](2b-diagnostics.md#c3-17-reserved-signed-url-query-name)).
 
 **Canonical MAC input.** The tag is a full HMAC‑SHA256 over a versioned, length-framed encoding of:
 
@@ -417,7 +430,7 @@ impl App {
 }
 ```
 
-`router_builder()` returns a Topcoat `RouterBuilder` pre-populated with the managed pages, routes, layouts and scoped layers. It never calls `.discover()` (K09). It also runs the **opaque-identity preflight** that a proc macro cannot do: it adds the actual native marker paths, IDs and methods to the C5 preflight and returns an error on conflicts.
+`router_builder()` returns a Topcoat `RouterBuilder` pre-populated with the managed pages, routes, layouts, scoped layers and the generated `ManagedAdmissionLayer` at `/(cadre_managed)` (§2.7, K01). It never calls `.discover()` (K09). It also runs the **opaque-identity preflight** that a proc macro cannot do: it adds the actual native marker paths, IDs and methods to the C5 preflight and returns an error on conflicts.
 
 The production construction expression is:
 
@@ -431,7 +444,7 @@ cadre::App::builder(App::router_builder()?, services).build()?
 | `cadre::App<U>` | `pub fn build(self) -> Result<topcoat::router::Router>` |
 | `cadre::app::AppServices<U>` | `pub fn new(store: Arc<dyn AuthStore<U>>, clock: Arc<dyn Clock>) -> Self`; `pub fn with<T: Send + Sync + 'static>(self, service: T) -> Self` |
 
-`cadre::App::build` installs the managed layer stack in its fixed order, runs the startup checks ([2b §Startup](2b-diagnostics.md#startup-and-materialization-checks)), and calls Topcoat's `build()`. The resulting router's `handle` is the hosting entry point. `App::router_builder()` is also the explicit upstream integration boundary (T3). Raw additions made to the builder are the integrator's policy boundary, and they remain subject to Topcoat's consuming `build()`, which can panic.
+`cadre::App::build` installs the managed layer stack in its fixed order, sets `TrailingSlash::Strict`, runs the startup checks ([2b §Startup](2b-diagnostics.md#startup-and-materialization-checks)), and calls Topcoat's `build()`. The resulting router's `handle` is the hosting entry point. `App::router_builder()` is also the explicit upstream integration boundary (T3). Raw additions made to the builder are the integrator's policy boundary, and they remain subject to Topcoat's consuming `build()`, which can panic.
 
 ### Output 2 — typed route handles
 
@@ -443,7 +456,7 @@ let listing = App::org(org_id).orders().index().status(OrderStatus::Open).page(2
 let export = App::org(org_id).orders().export().filter(ExportFilter::default());
 ```
 
-- Each query field has a consuming named setter. Whole-query binding generates one setter named for the argument (`.filter(..)` above).
+- Each query field has a consuming named setter. Whole-query binding generates one setter named for the argument (`.filter(..)` above). A setter name that equals a generated handle method (`href`, `method`, `is_current`, `can`, `resolve`, `signed`, `with_body`, `request`) or a child accessor is rejected at expansion ([2b C3-16](2b-diagnostics.md#c3-16-generated-method-name-collision)).
 - A missing required query value makes URL construction fail.
 
 Every handle implements `cadre::router::RouteHandle`:
@@ -457,10 +470,10 @@ fn resolve(&self, cx: &Cx) -> Result<String>;
 fn signed(&self, cx: &Cx, ttl: Duration) -> Result<SignedHref>;
 ```
 
-- **`href()`** yields an encoded, attribute-compatible `RouteUrl` for Topcoat links (`link_attrs` accepts any `AttributeValueViewParts + Send`, `topcoat-runtime-0.12.1/src/link.rs:72`). Use `method().as_str()` where a method string is required. Native HTML forms submit GET or POST; other methods need an HTTP client.
+- **`href()`** yields an encoded `RouteUrl: AttributeValueViewParts + Send` for Topcoat links. `link_attrs` takes `href: impl AttributeValueViewParts` (`topcoat-runtime-0.12.1/src/link.rs:72`); the `link` component separately requires `H: AttributeValueViewParts + Send` (`link.rs:102`). `RouteUrl` and `SignedHref` satisfy both. Use `method().as_str()` where a method string is required. Native HTML forms submit GET or POST; other methods need an HTTP client.
 - **`resolve(cx)`** applies the application base path. Absolute mail links use the configured origin.
 - **`is_current(cx)`** compares the shared `RouteId` through `try_route(cx)` in O(1) (K08). Different parameter values of one leaf compare current. A missing matched route (for example on a 404) returns `false`.
-- **`can(cx)`** evaluates the target leaf's registered rule, target tenant and selected guard (K07). Request-only evidence is unknown in preview, and only a definitely allowed branch yields `true`. Store failures propagate. Dispatch still independently verifies actual evidence, CSRF, quota, input and resource policy. A refund button that depends on record eligibility checks both `refund.can(cx)` and `cadre::auth::can(cx, Refund, &order)`.
+- **`can(cx)`** (K07) evaluates exactly three things: the target leaf's registered `AccessRule` expression, target membership (the tenant bound by the handle's captures), and identity evidence valid for the **target leaf's guard**. `SignedUrl` evaluates as unknown (`false` in that branch). Identity evidence from a different guard (for example the current session when the target is `guard bearer`) is unknown and is never reused as proof. Only a definitely allowed branch yields `true`; store failures propagate. CSRF, `RateLimit` quota and body extraction are **not** `.can(cx)` conjuncts: they are independent dispatch checks, so an eligible session admin sees the refund control even though the actual submission must still carry CSRF evidence. Dispatch also independently verifies resource policy. A refund button that depends on record eligibility checks both `refund.can(cx)` and `cadre::auth::can(cx, Refund, &order)`.
 - **Native leaves** get handles too (`App::admin().search_results().can(cx)`). The handle previews access without constructing a native POST body. Opaque native markers keep their own calling convention.
 
 **Typed requests.** An HTTP handle whose leaf declares a body provides `handle.with_body(input: T) -> TypedRequest<O>`, which accepts the wire DTO. A bodyless leaf provides `handle.request() -> TypedRequest<O>`. Named header and cookie setters belong to the request. A missing required wire input makes request materialization fail. `TestClient::call<O>(request: TypedRequest<O>)` dispatches it through the real router ([6. Contracts](6-contracts.md)).
@@ -477,7 +490,7 @@ impl App {
 
 - Descriptions come from the **materialized managed registrations** of a built router, not from the macro's text.
 - Display labels (`access_label`, `limit_label`) have no security or schema semantics.
-- An optional OpenAPI bridge must attach structured operation, schema, status and security metadata. The inspected upstream generator skips routes without a combined `Operation`.
+- An optional OpenAPI bridge must attach structured operation, schema, status and security metadata. The inspected upstream generator skips routes without a combined `Operation`. That observation comes from the **reference checkout** (`ref/topcoat/crates/topcoat-openapi/src/generate.rs:32`), not from a published registry artifact; matching it against a published `topcoat-openapi` release is an open verification gap.
 - Sitemap auto-inclusion requires a public GET page with a constructible URL and no credential or request-evidence dependency.
 - No CLI flag or OpenAPI output is accepted solely from a documentation example (release gates).
 
@@ -489,14 +502,14 @@ impl App {
 |---|---|
 | **C1** | Expansion rejects any page, HTTP route, shard or procedure without effective explicit access. |
 | **C2** | Expansion applies the inheritance table (§2.3). Rust checks expression types. Startup checks materialized values such as empty rule lists and guard compatibility. |
-| **C3** | Expansion checks captures, part expansion, names, aliases, optionality and exactly one wire source per input. Rust checks extractor and encoder bounds. Concrete request values are checked at request time. |
+| **C3** | Expansion validates Topcoat path syntax first, then checks captures, part expansion, names, generated-method collisions, aliases, optionality and exactly one wire source per input. Rust checks extractor and encoder bounds. Concrete request values are checked at request time. |
 | **C4** | Expansion rejects duplicate, optional or disallowed bodies, including bodies on PAGE, GET, HEAD, OPTIONS and native leaves. |
 | **C5** | Expansion checks literal endpoints after group stripping, groups exact matcher spellings, and checks distinct spellings with locked `matchit` 0.9.2 across **all** methods. PAGE occupies GET. Explicit HEAD may share the exact GET path. Differently named captures with conflicting shapes may collide across methods. |
 | **C5, opaque identities** | `App::router_builder()` adds actual marker paths, IDs and methods to the preflight and returns an error on conflicts. |
-| **C6** | Expansion rejects a declared layer that reaches no leaf, and a declared layout that survives on no PAGE (including a layout overridden everywhere). |
+| **C6** | Expansion rejects a declared layer that reaches no leaf, and a declared layout that survives on no PAGE (zero pages below it, or every page below overrides it). |
 | **C7** | Expansion rejects native wire/path overrides, native leaf layouts, and native leaves under parameterized or tenant-bound scopes. Startup verifies the marker is POST-only, preserves its ID, and checks its stripped URL. |
 | **C8** | Rust checks the generated adapter's call, argument order, awaited output, lifetime and `Send` boundary. Spans and literal type equality beyond ordinary coercion are outside the guarantee. |
 
-Every check, with a failing snippet, span target, required diagnostic text and fix, is listed in **[2b. Diagnostics catalog](2b-diagnostics.md)**. Release gate **M1** must prove C1–C8 at these phases before any of them is described as working.
+Every check, with a failing snippet, span target, required diagnostic text and fix, is listed in **[2b. Diagnostics catalog](2b-diagnostics.md)**. Release gate **M1** must prove C1–C8 at these phases before any of them is described as working: `trybuild` for expansion and rustc failures (including every C8 argument, output, lifetime and `Send` case), builder tests for `App::router_builder()` and `cadre::App::build()` errors, and dispatch tests for request-time extraction. 2b labels each case with its phase.
 
 **Deferred beyond Day 1 (T2): `subrouter!` and `mount`.** Day 1 keeps a single root tree so that one invocation sees every managed endpoint, duplicate, dead layer and access hole. Multi-file or multi-crate composition through `subrouter!`/`mount` is a Phase 2+ item and is not part of this grammar.

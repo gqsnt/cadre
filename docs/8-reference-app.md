@@ -6,7 +6,7 @@ Backroom is a small multi-tenant back office. Staff of an organization browse or
 
 > **Status.** Cadre has no implementation yet. Everything below is **normative design**: it says what the code *will* look like and what the tests *must* prove. Signatures marked *frozen* come from the Canonical Specification Ledger and match [tour.md](tour.md), [2-dsl.md](2-dsl.md), [3-auth.md](3-auth.md), [4-forms-data.md](4-forms-data.md) and [6-contracts.md](6-contracts.md). Upstream calls (`toasty::*`, `topcoat::*`) come from the pinned `topcoat 0.12.1` / `toasty 0.11.0` source.
 >
-> **Provisional names.** The ledger does not freeze a few helper names that the app has to call. These are marked `// provisional` in the code: `cadre::data::db`, `cadre::auth::Grants`/`SessionRecord`/`BearerRecord` contents, `Authorized::cx`, `cadre::data::with_framework_models`, `EnqueueOptions::default`, `cadre::core::SystemClock`, `cadre::app::serve`, and the `TestResponse` accessors `status` (as `u16`) and `header`. Application helpers (`fixtures::*`, `not_found`, `refund_conflict`, `backroom_store`) are ordinary app code whose bodies are omitted. M2 renames them if it has to; it does not change their meaning.
+> **Provisional names.** The ledger does not freeze a few helper names that the app has to call. These are marked `// provisional` in the code: `cadre::data::db`, `cadre::auth::Grants`/`SessionRecord`/`BearerRecord` contents, `Authorized::cx`, `cadre::data::with_framework_models`, `EnqueueOptions::default`, `cadre::core::SystemClock`, `cadre::app::serve`, the session lifecycle helpers `cadre::auth::session::{start_for, rotate_for, stop_for, mark_reauthenticated}`, `cadre::forms::csrf_field`, `cadre::data::CursorCodec`, `cadre::auth::CredentialIssuer`, the `AppServices::with_signing` / `with_flash_key` / `with_limiter` / `with_error_mapper` setters, `TestClient::without_csrf`, `cadre::auth::{safe_next, grants_in, recheck_credential}`, `cadre::limit::GovernorLimiter::local`, `cadre::config::load`, `Problem::default_mapper`, `TestClock::{as_clock, freeze}`, and the `TestResponse` accessors `status` (as `u16`), `header` and `json`. Application helpers (`fixtures::*`, `not_found`, `backroom_store`, `mail::send_refund_receipt`) are ordinary app code; fixture bodies are omitted but each fixture's dependency (the `TestApp`'s single `Db` and `TestClock`) is stated where it is used. M2 renames them if it has to; it does not change their meaning.
 
 ---
 
@@ -24,12 +24,13 @@ backroom/
     ├── forms.rs       # garde wire DTOs
     ├── orders.rs      # domain services: refund, archive
     ├── jobs.rs        # outbox job
-    ├── handlers/      # plain async fns: pages, api, receipts, search, bulk
-    ├── views.rs       # Topcoat view! fragments
+    ├── mail.rs        # idempotent refund receipt send (inbox-deduped)
+    ├── handlers/      # plain async fns: pages, session, api, receipts, search, bulk
+    ├── views.rs       # Topcoat view! fragments + layouts::{root, shell, org_nav, bare}
     └── tests.rs       # TestApp suite
 ```
 
-Everything is ordinary Rust modules. Only `routes.rs` contains the route tree. There is one tree (T2); no `subrouter!` and no `mount`.
+Everything is ordinary Rust modules. Only `routes.rs` contains the route tree. There is one tree (T2); route-tree composition is a Phase 2+ deferral ([8.14](#814-escape-hatches-used-or-available)).
 
 ## 8.2 `Cargo.toml`
 
@@ -53,7 +54,7 @@ tokio   = { version = "1", features = ["macros", "rt-multi-thread"] }
 cadre = { version = "0.1", features = ["testkit"] }
 ```
 
-`router`, `auth`, `forms`, `data` and `app` are the proposed default features (T6). `limit` and `jobs` are opt-in batteries. `jiff` stays on the 0.2 line that Toasty's `jiff` feature uses, so models and `Clock::now_utc` share one `jiff::Timestamp`. The `0.1` Cadre version is a placeholder: nothing is published, and compatibility is advertised only after the executable graph passes on stable 1.99. The `garde` version is the app's choice; Cadre has not selected one.
+`router`, `auth`, `forms`, `data` and `app` are the proposed default features (T6). `limit` and `jobs` are opt-in batteries. `jiff` stays on the 0.2 line that Toasty's `jiff` feature uses, so models and `Clock::now_utc` share one `jiff::Timestamp`. The `0.1` Cadre version is a placeholder: nothing is published, and compatibility is advertised only after the executable graph passes on stable 1.99. The app's `garde` must be a version compatible with the `garde::Validate` trait Cadre's `Validated<T>` bound depends on (one `garde` in the graph); the app cannot select an independent trait version.
 
 ## 8.3 Typed IDs — `src/ids.rs`
 
@@ -88,12 +89,19 @@ A scalar path capture needs inbound parsing and outbound formatting; these two i
 ```rust
 use jiff::Timestamp;
 
-#[derive(Debug, toasty::Model)]
+#[derive(toasty::Model)]                // no derived Debug: it would print the verifier
 pub struct User {
     #[key] #[auto] pub id: u64,
     #[unique] pub email: String,
     pub name: String,
     pub password_hash: String,          // Argon2id PHC string (K11)
+}
+
+impl std::fmt::Debug for User {         // redacted: `password_hash` is never formatted
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User").field("id", &self.id).field("email", &self.email)
+            .field("name", &self.name).finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, toasty::Model)]
@@ -103,6 +111,7 @@ pub struct Org {
 }
 
 #[derive(Debug, toasty::Model)]
+#[unique(user_id, org_id)]              // composite unique: at most one grant per actor/tenant pair
 pub struct Membership {                 // the authoritative tenant grant
     #[key] #[auto] pub id: u64,
     #[index] pub user_id: u64,
@@ -132,6 +141,8 @@ pub struct Refund {
     pub created_at: Timestamp,
 }
 ```
+
+`Membership` is fail-closed: the struct-level `#[unique(user_id, org_id)]` (Toasty 0.11.0 composite unique index) makes contradictory rows unrepresentable, and `backroom_store`'s `grants` read maps an unknown `role` string to **no permissions** (a warned, empty grant set), never to a default role. A missing row is "no membership" → `Hide`.
 
 The models are honest persistence rows. They are not the wire DTOs in [8.6](#86-forms--srcformsrs), and they keep their own invariants (K17). Sessions, bearer tokens, the job outbox and schedule ticks are framework models that `cadre-auth` and `cadre-jobs` register.
 
@@ -181,6 +192,7 @@ impl Resource for OrderRecord {
 /// ZST action markers. Each fixes its actor, its permission and its policy type.
 #[derive(Clone, Copy)] pub struct ViewOrder;
 #[derive(Clone, Copy)] pub struct RefundOrder;
+#[derive(Clone, Copy)] pub struct ArchiveOrder;
 
 impl Action<OrderRecord> for ViewOrder {
     type Actor = Actor;
@@ -194,6 +206,12 @@ impl Action<OrderRecord> for RefundOrder {
     const PERMISSION: Perm = Perm::BillingRefund;
 }
 
+impl Action<OrderRecord> for ArchiveOrder {
+    type Actor = Actor;
+    type Policy = OrderArchivePolicy;
+    const PERMISSION: Perm = Perm::OrdersArchive;
+}
+
 /// The refund policy. Synchronous, over already-loaded facts.
 pub struct OrderPolicy;
 
@@ -204,9 +222,8 @@ impl Policy<OrderRecord> for OrderPolicy {
     fn decide(&self, _actor: &Actor, _action: RefundOrder, order: &OrderRecord) -> Decision {
         match order.status.as_str() {
             "archived" => Decision::Hide,                       // 404: not even its existence
-            "refunded" => Decision::Deny,                       // 403
-            _ if order.refunded_cents >= order.total_cents => Decision::Deny,
-            _ => Decision::Allow,
+            "paid" if order.refunded_cents < order.total_cents => Decision::Allow,  // remaining balance
+            _ => Decision::Deny,                                // 403: refunded, unknown, or fully refunded
         }
     }
 }
@@ -221,9 +238,26 @@ impl Policy<OrderRecord> for OrderViewPolicy {
         if order.status == "archived" { Decision::Hide } else { Decision::Allow }
     }
 }
+
+pub struct OrderArchivePolicy;
+
+impl Policy<OrderRecord> for OrderArchivePolicy {
+    type Actor = Actor;
+    type Action = ArchiveOrder;
+
+    fn decide(&self, _actor: &Actor, _action: ArchiveOrder, order: &OrderRecord) -> Decision {
+        match order.status.as_str() {
+            "archived" => Decision::Hide,                       // already gone from the staff view
+            "paid" | "refunded" => Decision::Allow,
+            _ => Decision::Deny,
+        }
+    }
+}
 ```
 
-`Policy<R>` has `type Action: Action<R>` and every `Action` names its policy with `Action = Self`, so **each action has exactly one trusted policy type**. Backroom therefore has `OrderPolicy` for `RefundOrder` and `OrderViewPolicy` for `ViewOrder`. You cannot pass a weaker policy at the call site.
+`Policy<R>` has `type Action: Action<R>` and every `Action` names its policy with `Action = Self`, so **each action has exactly one trusted policy type**. Backroom therefore has `OrderPolicy` for `RefundOrder`, `OrderViewPolicy` for `ViewOrder` and `OrderArchivePolicy` for `ArchiveOrder`; all three are registered in [8.11](#811-wiring--srcmainrs). You cannot pass a weaker policy at the call site.
+
+`OrderPolicy` and the write in [8.9](#89-the-mutation-and-the-outbox--srcordersrs-srcjobsrs) agree: only `"paid"` with a remaining refundable balance is refundable, archived is hidden, and every other state is denied. `Policy::decide` returns a `Decision`; `authorize` mints the `Authorized` proof only after `Allow`.
 
 `authorize` does the work in a fixed order before `decide` runs: it resolves the actor, checks target membership, checks that the record's tenant matches, and checks `A::PERMISSION` against the effective grants. Missing membership and cross-tenant records are `Hide`. `decide` only adds record-specific rules.
 
@@ -241,23 +275,34 @@ A bearer token carries **permissions only**. Its effective set is the actor's gr
 
 ```rust
 use garde::Validate;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize, Validate)]
+// `cadre::forms::Form` registers the `#[cadre(...)]` helper attributes:
+// `#[cadre(flash)]` = K18 opt-in allowlist for old input; `#[cadre(sensitive)]` = denylist + redaction.
+#[derive(Debug, Serialize, Deserialize, Validate, cadre::forms::Form)]
 pub struct RefundForm {
+    #[cadre(flash)]
     #[garde(range(min = 1))]
     pub amount_cents: i64,
+    #[cadre(flash)]
     #[garde(length(min = 3, max = 500))]
     pub reason: String,
 }
 
-#[derive(Debug, Deserialize, Validate)]
+#[derive(Serialize, Deserialize, Validate, cadre::forms::Form)]   // no derived Debug
 pub struct LoginForm {
+    #[cadre(flash)]
     #[garde(email)]
     pub email: String,
+    #[cadre(sensitive)]                          // never flashed back, never formatted (K18)
     #[garde(length(min = 1, max = 1024))]
-    #[cadre(sensitive)]                          // never flashed back (K18)
     pub password: String,
+}
+
+impl std::fmt::Debug for LoginForm {             // redacted: omits `password`
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginForm").field("email", &self.email).finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default, Deserialize, serde::Serialize)]
@@ -270,7 +315,7 @@ pub struct OrderFilter {                         // whole-query binding (T1); no
 
 ### The two-boundary validation rule
 
-1. **Wire boundary — synchronous, in the router.** `body form(input)` and `body json(input)` decode `T`, run `garde::Validate<Context = ()>`, and pass `Validated<T>` to the handler. A decoded but invalid DTO gets the validator's collected errors: an HTML form is redirected to its `on_invalid` page with allowlisted old input, and JSON returns 422 (K17).
+1. **Wire boundary — synchronous, in the router.** `body form(input)` and `body json(input)` decode `T`, run `garde::Validate<Context = ()>`, and pass `Validated<T>` to the handler. Malformed, missing or type-incompatible fields (an empty `amount_cents`, for example) fail *decoding* before Garde runs. A decoded but invalid DTO gets the validator's collected errors: an HTML form is redirected to its `on_invalid` page with only the `#[cadre(flash)]` fields as old input (`#[cadre(sensitive)]` fields are stripped even if allowlisted), and JSON returns 422 with an `errors` field map as `application/problem+json` (K17).
 2. **Domain boundary — explicit, in the service.** Checks that need the database or other async work ("is this amount still refundable?") run inside the service and under its transaction. Cadre has **no `AsyncValidate` trait** and runs no async validation for you (T4). A domain failure is an ordinary `Result` error that the handler turns into a response.
 
 `Validated<T>` has no public constructor, no `Deserialize`, no `From<T>` and no `DerefMut`. Holding one proves that the wire check passed. It proves nothing about the database.
@@ -308,7 +353,7 @@ router! {
                 POST submit(input: LoginForm) "/" => session::login {
                     body form(input);
                     on_invalid App::site().login().form();
-                    limit RateLimit::per_min(LOGIN_PER_MIN).by(LimitKey::Ip);
+                    limit RateLimit::per_min(LOGIN_PER_MIN).burst(LOGIN_PER_MIN).by(LimitKey::Ip);
                 }
             }
 
@@ -373,7 +418,8 @@ router! {
 
             shard search::order_results;
             procedure bulk::archive_orders {
-                access AccessRule::Perm(Perm::OrdersArchive);
+                // native admission stays `Authenticated` (inherited): `live` is global, so a
+                // tenant permission cannot be evaluated here. Tenant + record checks: `authorize_in`.
                 limit RateLimit::per_min(WRITES_PER_MIN).by(LimitKey::UserOrIp);
             }
         }
@@ -413,19 +459,19 @@ How the inheritance table resolves a few leaves:
 |---|---|---|---|---|---|
 | `site.home` | session | `Public` | `[shell]` | off | Html |
 | `site.healthz` | session | `Public` | — (not a PAGE) | off | Html |
-| `site.login.submit` | session | `GuestOnly` (override) | — (not a PAGE) | 5/min by IP | Html |
+| `site.login.submit` | session | `GuestOnly` (override) | — (not a PAGE) | 5/min, burst 5, by IP | Html |
 | `receipts.show` | none | `SignedUrl` | `[]` | off | Html |
 | `org.orders.show` | session | tenant membership ∧ `Authenticated` ∧ `Perm(OrdersRead)` | `[shell, org_nav]` | off | Html |
 | `org.orders.refund` | session | tenant membership ∧ `Authenticated` ∧ `Perm(OrdersRead)` ∧ `Perm(BillingRefund)` | — | 30/min by user-or-IP | Html |
 | `org.admin.members` | session | tenant membership ∧ `Authenticated` ∧ `AllOf[Role(Admin), RecentAuth(15m)]` | `[bare]` (override) | off | Html |
-| `live.archive_orders` | session | `Authenticated` ∧ `Perm(OrdersArchive)` | — (native) | 30/min | Html |
+| `live.archive_orders` | session | `Authenticated` (tenant `OrdersArchive` + per-record `ArchiveOrder` checked by `authorize_in`) | — (native) | 30/min | Html |
 | `api.tenant_orgs.refund` | bearer | tenant membership ∧ `Authenticated` ∧ `Perm(BillingRefund)` | — | `both(token, ip)` | Json |
 
 The tree follows the rules in [2-dsl.md](2-dsl.md):
 
 - **C1.** Every leaf has effective access. Remove `access` from `scope receipts` and expansion fails.
 - **Tenant boundary.** `tenant org_id` adds authenticated target membership *apart from* the access expression. An `override access AccessRule::Public` under `org` would still require membership. That is why `receipts` sits outside `org`.
-- **C7.** `shard` and `procedure` live in `scope live`, which has no captures and no tenant. Their baked URLs stay under `/_topcoat/runtime/…`. The scope contributes only virtual groups, admission and layers, never a path prefix.
+- **C7.** `shard` and `procedure` live in `scope live`, which has no captures and no tenant, so their admission is `Authenticated` only; tenant permission is checked explicitly with `cadre::auth::authorize_in` ([8.8](#88-plain-handlers--srchandlers)). Their baked URLs stay under `/_topcoat/runtime/…`. The scope contributes only virtual groups, admission and layers, never a path prefix.
 - **C4.** Bodies appear only on `POST`. `PAGE` and native leaves take none.
 - **`override`.** It always replaces an *explicit* inherited value: `override access` on login and logout, `override layout` on admin. A bare `limit` on `api.tenant_orgs` would be an error, because `api` already set one.
 - **Leaf `"/"` under a scope path.** Backroom follows the `index "/"` convention in [2-dsl.md](2-dsl.md): the leaf serves the scope path itself (`/login`, `/orgs/{org_id}/orders`). The managed trailing-slash policy is `Strict`. The ledger fixes `path` as "append literal segments to parent", and the exact normalization of a bare `"/"` is defined by 2-dsl.md.
@@ -445,7 +491,8 @@ use crate::{access::*, forms::*, ids::*, orders, routes::App, views};
 pub async fn order_show(cx: &Cx, org_id: OrgId, order_id: OrderId) -> Result<impl View> {
     let order = orders::load(cx, org_id, order_id).await?;          // Toasty not-found → 404
     let proof = authorize(cx, ViewOrder, &order).await?;            // Deny → 403, Hide → 404
-    Ok(views::order_detail(cx, org_id, proof.resource()))
+    drop(proof);                                                    // read-only proof: end the `&order` borrow
+    Ok(views::order_detail(cx, org_id, order))                      // move the owned OrderRecord into the view
 }
 
 pub async fn refund(
@@ -456,30 +503,75 @@ pub async fn refund(
 ) -> Result<impl AsyncIntoResponse + Send> {
     let order = orders::load(cx, org_id, order_id).await?;
     let proof = authorize(cx, RefundOrder, &order).await?;
-    orders::issue_refund(proof, input).await?;                      // domain errors → 409 via app error type
+    orders::issue_refund(proof, input).await?;                      // Problem::conflict → 409 (passes ErrorLayer)
     Ok(see_other(App::org(org_id).orders().show(order_id).resolve(cx)?))
 }
 
 pub async fn orders_index(cx: &Cx, org_id: OrgId, filter: OrderFilter) -> Result<impl View> {
     let page = orders::list(cx, org_id, &filter).await?;            // toasty::stmt::Page<Order>
-    Ok(views::orders_table(cx, org_id, &filter, page))
+    Ok(views::orders_table(cx, org_id, filter, page))               // owned OrderFilter moves into the view
+}
+
+pub async fn home(cx: &Cx) -> Result<impl View> {
+    Ok(views::home(cx))                                             // Public; reads `auth::auth::<Actor>(cx)?` in the view
+}
+
+pub async fn healthz(_cx: &Cx) -> Result<impl AsyncIntoResponse + Send> {
+    Ok("ok")                                                        // declared leaf, Public (K09)
+}
+
+pub async fn dashboard(cx: &Cx, org_id: OrgId) -> Result<impl View> { Ok(views::dashboard(cx, org_id)) }
+pub async fn members(cx: &Cx, org_id: OrgId) -> Result<impl View> {
+    Ok(views::members(cx, org_id, orders::members(cx, org_id).await?))
 }
 ```
 
-`order_show` reads the actor through the proof; when it needs the user directly it calls `auth::user::<Actor>(cx)?`. Changing a scope's `access` never changes a handler signature. `query(filter)` binds the whole query to `OrderFilter` without validation: query DTOs are not body inputs. `per_page` is clamped in `orders::list`.
+Every view helper takes **owned** inputs: `views::order_detail(cx: &Cx, org_id: OrgId, order: OrderRecord) -> impl View + '_`, `views::receipt(cx: &Cx, order: OrderRecord)` and `views::orders_table(cx: &Cx, org_id: OrgId, filter: OrderFilter, page: toasty::stmt::Page<models::Order>)`. A `view!` renders lazily after the handler returns, so borrowing a handler local would be `E0515`. For reads, `authorize(&order)` then drop the proof and move `order`. Mutations keep `Authorized<'r, R, A>` borrowing `&'r R` and consume it.
+
+Session handlers (provisional lifecycle helpers; see [3-auth.md](3-auth.md)):
+
+```rust
+// src/handlers/session.rs
+use cadre::{auth::session, core::Problem, forms::Validated, Result};
+use topcoat::{context::Cx, router::{error::see_other, response::AsyncIntoResponse}, view::View};
+use crate::{forms::LoginForm, routes::App, views};
+
+pub async fn login_page(cx: &Cx) -> Result<impl View> { Ok(views::login_form(cx)) }
+
+pub async fn login(cx: &Cx, input: Validated<LoginForm>) -> Result<impl AsyncIntoResponse + Send> {
+    let input = input.into_inner();
+    let Some(user) = crate::orders::verify_password(cx, &input.email, &input.password).await? else {
+        // Fixed-cost Argon2id verify on miss (K11). Re-render via PRG; `password` is never flashed.
+        return Err(Problem::unprocessable("invalid_credentials", "Login failed", "Email or password is wrong").into());
+    };
+    session::start_for(cx, &user).await?;                           // provisional: rotate + commit + stage cookie (K19)
+    session::mark_reauthenticated(cx).await?;                       // provisional: RecentAuth evidence
+    let next = cadre::auth::safe_next(cx, App::site().home())?;     // provisional: same-origin `next` or fallback (K14)
+    Ok(see_other(next))
+}
+
+pub async fn logout(cx: &Cx) -> Result<impl AsyncIntoResponse + Send> {
+    session::stop_for(cx).await?;                                   // provisional: revoke row + clear cookie
+    Ok(see_other(App::site().home().resolve(cx)?))
+}
+```
+
+`session::rotate_for(cx)` wraps Topcoat's `async fn rotate(cx: &Cx)` and commits the replacement and the old-row revocation together.
+
+When a handler needs the user directly it calls `auth::user::<Actor>(cx)?`. Changing a scope's `access` never changes a handler signature. `query(filter)` binds the whole query to `OrderFilter` without validation: query DTOs are not body inputs. `per_page` is clamped in `orders::list`.
 
 The JSON API uses the typed `-> O` surface:
 
 ```rust
 // src/handlers/api.rs
-#[derive(serde::Serialize)] pub struct OrderDto { pub id: OrderId, pub reference: String, pub total_cents: i64, pub status: String }
-#[derive(serde::Serialize)] pub struct OrderPage { pub items: Vec<OrderDto>, pub next_cursor: Option<String> }
-#[derive(serde::Serialize)] pub struct RefundDto { pub id: RefundId }
+#[derive(serde::Serialize, serde::Deserialize)] pub struct OrderDto { pub id: OrderId, pub reference: String, pub total_cents: i64, pub status: String }
+#[derive(serde::Serialize, serde::Deserialize)] pub struct OrderPage { pub items: Vec<OrderDto>, pub next_cursor: Option<String> }
+#[derive(serde::Serialize, serde::Deserialize)] pub struct RefundDto { pub id: RefundId }
 
 pub async fn list_orders(cx: &Cx, org_id: OrgId, filter: OrderFilter) -> Result<OrderPage> {
-    let page = orders::list(cx, org_id, &filter).await?;
+    let page = orders::list(cx, org_id, &filter).await?;            // decodes filter.cursor via CursorCodec (400 if malformed)
     Ok(OrderPage {
-        next_cursor: orders::encode_cursor(cx, org_id, &filter, &page)?,   // tenant/filter/order/size-bound
+        next_cursor: cadre::data::CursorCodec::encode(cx, org_id, &filter, page.next_cursor.as_ref())?,  // provisional; tenant/filter/order/size-bound
         items: page.items.into_iter().map(OrderDto::from).collect(),
     })
 }
@@ -491,7 +583,7 @@ pub async fn refund(cx: &Cx, org_id: OrgId, order_id: OrderId, input: Validated<
 }
 ```
 
-Public JSON returns an application DTO (`OrderPage`) built from `toasty::stmt::Page`. There is no second generic Cadre `Page<T>`. The cursor is opaque and bound to tenant, filter, ordering, direction and page size.
+Public JSON returns an application DTO (`OrderPage`) built from `toasty::stmt::Page`. There is no second generic Cadre `Page<T>`. The cursor is opaque, produced and checked by `cadre::data::CursorCodec` (`encode` / `decode`; a malformed or foreign cursor is 400), and bound to tenant, filter, ordering, direction and page size.
 
 The signed receipt and the natives:
 
@@ -499,25 +591,41 @@ The signed receipt and the natives:
 // src/handlers/receipts.rs — access SignedUrl, guard none
 pub async fn show(cx: &Cx, order_id: OrderId) -> Result<impl View> {
     let order = orders::load_for_receipt(cx, order_id).await?;      // read-only, no actor
-    Ok(views::receipt(cx, &order))
+    Ok(views::receipt(cx, order))                                   // owned OrderRecord
 }
 
 // src/handlers/search.rs — Topcoat shard; runs inline AND as an independent POST
 #[shard]                                            // Topcoat attribute, unchanged
-pub async fn order_results(cx: &Cx, org_id: OrgId, q: String) -> Result<impl View> {
-    let actor = auth::user::<Actor>(cx)?;
-    let hits = orders::search(cx, actor, org_id, &q).await?;        // authorizes inside the service (K06)
+pub async fn order_results(cx: &Cx, org_id: u64, q: String) -> Result<impl View> {
+    let org_id = OrgId(org_id);                                     // wire `u64` (Surrogated) → typed ID at once
+    // Both paths (inline render AND independent POST) reach this line, so the tenant check lives here:
+    let probe = orders::tenant_probe(org_id);                       // OrderRecord-shaped tenant witness, no row
+    cadre::auth::authorize_in(cx, &org_id, ViewOrder, &probe).await?;   // membership + OrdersRead in `org_id`
+    let hits = orders::search(cx, org_id, &q).await?;               // tenant-filtered query; per-row ViewOrder policy
     Ok(views::search_hits(cx, org_id, hits))
 }
 
 // src/handlers/bulk.rs — Topcoat procedure; baked POST URL
 #[procedure]                                        // Topcoat attribute, unchanged
-pub async fn archive_orders(cx: &Cx, org_id: OrgId, ids: Vec<OrderId>) -> Result<u32> {
-    orders::archive_many(cx, org_id, &ids).await                    // per-record authorize + tx
+pub async fn archive_orders(cx: &Cx, org_id: u64, ids: Vec<u64>) -> Result<u32> {
+    let org_id = OrgId(org_id);                                     // wire types are `u64` / `Vec<u64>` (Surrogated)
+    let ids: Vec<OrderId> = ids.into_iter().map(OrderId).collect();
+    let mut archived = 0u32;
+    for id in ids {
+        let order = orders::load(cx, org_id, id).await?;            // tenant-scoped load: foreign IDs → 404
+        let proof = cadre::auth::authorize_in(cx, &org_id, ArchiveOrder, &order).await?;
+        orders::archive(proof).await?;                              // consumes the ArchiveOrder proof, own tx
+        archived = archived.saturating_add(1);
+    }
+    Ok(archived)
 }
 ```
 
-The shard's inline render runs in the enclosing page's `Cx`, so its POST wrapper's admission never runs on that path. That is why `orders::search` authorizes membership and permission itself, on both paths. The org comes from the shard's own arguments, not from a scope capture, because natives cannot live under a parameterized scope (C7).
+Topcoat `0.12.1` native arguments must implement `Surrogated`, so the wire boundary takes `u64` / `Vec<u64>` and converts to `OrgId` / `OrderId` on the first line; the domain keeps typed IDs. Native admission is `Authenticated` only, because `scope live` is global. Tenant authority comes from `cadre::auth::authorize_in(cx, &org_id, action, &record)`, which evaluates `Target::Tenant(org_id)` grants (memoized per K16) and verifies `record.tenant_id() == Some(&org_id)`.
+
+- **Shard, inline path.** The render runs in the enclosing page's `Cx`; the POST wrapper's admission never runs. `authorize_in(…, ViewOrder, …)` inside `order_results` checks membership and `OrdersRead` for the requested `org_id`.
+- **Shard, POST path.** The wrapper admits `Authenticated` + session/CSRF; the same `authorize_in` line then checks the tenant, so a forged `org_id` gets 404.
+- **Procedure.** Every record is loaded tenant-scoped and passed through `authorize_in(…, ArchiveOrder, …)`, which applies `OrdersArchive` in that tenant and `OrderArchivePolicy`; the mutation consumes the proof. The org comes from the shard's own arguments, not from a scope capture, because natives cannot live under a parameterized scope (C7).
 
 ## 8.9 The mutation and the outbox — `src/orders.rs`, `src/jobs.rs`
 
@@ -530,31 +638,42 @@ pub async fn issue_refund(
     proof: Authorized<'_, OrderRecord, RefundOrder>,
     input: Validated<RefundForm>,
 ) -> Result<RefundId> {
-    let mut db = cadre::data::db(proof.cx())?;                       // provisional: request-bound handle
+    let cx = proof.cx();                                             // provisional accessor
+    let org_id = proof.tenant_id().ok_or_else(not_found)?;           // fallible: never `expect`
+    let (actor_id, order_id) = (proof.actor_id(), proof.resource_id());
+    let mut db = cadre::data::db(cx)?;                               // provisional: request-bound handle
     let mut tx = db.transaction().await?;
 
-    // Reload with the IDs the proof captured. Never trust a second record.
-    let order = models::Order::get_by_id(&mut tx, &proof.resource_id().0).await?;
-    if order.org_id != proof.tenant_id().expect("tenant-bound").0 { return Err(not_found()); }
-    let refunded = refunded_total(&mut tx, order.id).await?;
-    if order.status != "paid" || refunded + input.amount_cents > order.total_cents {
-        return Err(refund_conflict());                               // domain boundary, not garde
-    }
+    // K13/K15 freshness: re-read authority inside the SAME transaction.
+    let grants = cadre::auth::grants_in(&mut tx, cx, actor_id, org_id).await?;  // provisional: Membership row + role map
+    if !grants.allows(Perm::BillingRefund) { return Err(not_found()); }        // revoked since admission → hidden
+    cadre::auth::recheck_credential(&mut tx, cx, org_id, Perm::BillingRefund).await?; // provisional: bearer scopes ∩ tenant restriction
 
-    // Conditional update on the expected version: exactly one row must change.
+    // Reload with the IDs the proof captured. Never trust a second record.
+    let order = models::Order::get_by_id(&mut tx, &order_id.0).await?;   // record-not-found → 404
+    if order.org_id != org_id.0 { return Err(not_found()); }        // tenant re-checked against the proof
+    let refunded = refunded_total(&mut tx, order.id).await?;
+    let new_total = refunded.checked_add(input.amount_cents).ok_or_else(over_refund)?;
+    if order.status != "paid" || new_total > order.total_cents { return Err(over_refund()); }
+    let next_version = order.version.checked_add(1).ok_or_else(over_refund)?;
+
+    // Conditional update on the full authorized target and expected state: exactly one row.
     let changed = toasty::sql::statement(
-        "UPDATE orders SET status = ?1, version = version + 1 WHERE id = ?2 AND version = ?3",
+        "UPDATE orders SET status = ?1, version = ?2 \
+         WHERE org_id = ?3 AND id = ?4 AND status = 'paid' AND version = ?5",
     )
-    .bind(if refunded + input.amount_cents == order.total_cents { "refunded" } else { "paid" })
+    .bind(if new_total == order.total_cents { "refunded" } else { "paid" })
+    .bind(next_version)
+    .bind(org_id.0 as i64)
     .bind(order.id as i64)
     .bind(order.version)
     .exec(&mut tx)
     .await?;
-    if changed != 1 { return Err(refund_conflict()); }
+    if changed != 1 { return Err(over_refund()); }
 
     let input = input.into_inner();
     let refund = toasty::create!(models::Refund {
-        order_id: order.id, org_id: order.org_id, actor_id: proof.actor_id().0,
+        order_id: order.id, org_id: org_id.0, actor_id: actor_id.0,
         amount_cents: input.amount_cents, reason: input.reason, created_at: now(&tx),
     })
     .exec(&mut tx)
@@ -564,9 +683,14 @@ pub async fn issue_refund(
     tx.commit().await?;                                              // job deliverable only after this
     Ok(RefundId(refund.id))
 }
+
+fn over_refund() -> cadre::Error {
+    cadre::core::Problem::conflict("refund_conflict", "Refund not possible",
+        "The order is not refundable for that amount, or it changed concurrently").into()   // 409
+}
 ```
 
-The ledger's contract says `issue_refund` takes the proof and the validated input and nothing else: no second record, no target ID and no caller-chosen policy. The proof carries the actor, tenant and record IDs. `not_found`, `refund_conflict`, `refunded_total` and `now` are application or provisional helpers; the ledger fixes only that the service gets a request-bound handle internally. `toasty::sql::statement(..).bind(..).exec(executor)` returns `Result<u64>`, and it uses the *same* transaction as the surrounding work. Placeholders are SQLite `?1` style.
+The ledger's contract says `issue_refund` takes the proof and the validated input and nothing else: no second record, no target ID and no caller-chosen policy. The proof carries the actor, tenant and record IDs; the tenant is extracted fallibly (`ok_or_else`), never with `expect`. Inside the transaction the service re-reads the authoritative `Membership` row and its `BillingRefund` grant, and for bearer requests the token's scopes and tenant restriction (K13), so a revocation between admission and write fails closed. Amount and version arithmetic use `checked_add`. The conditional update carries `(org_id, id, status = 'paid', version)` and requires one changed row before the refund row and job are written. Domain failures are `cadre::core::Problem::conflict(...)`, a declared 409 that `ErrorLayer` passes through in HTML and RFC 9457 JSON (only production 500s are redacted, K20). `not_found`, `refunded_total`, `now`, `grants_in` and `recheck_credential` are application or provisional helpers; the ledger fixes only that the service gets a request-bound handle internally. `toasty::sql::statement(..).bind(..).exec(executor)` returns `Result<u64>`, and it uses the *same* transaction as the surrounding work. Placeholders are SQLite `?1` style.
 
 ```rust
 // src/jobs.rs
@@ -581,21 +705,24 @@ impl Job for NotifyRefund {
     const VERSION: u32 = 1;
 
     async fn run(self, cx: &Cx, delivery: Delivery) -> Result<()> {
-        // At-least-once: the mail provider dedupes on a stable key derived from the job ID.
+        // At-least-once delivery, exactly-once effect: `mail::send_refund_receipt` first inserts
+        // `(job_id, "refund_receipt")` into the app's `MailInbox` table (unique key) and sends only
+        // if the insert succeeded; a redelivery finds the row and returns Ok(()).
         crate::mail::send_refund_receipt(cx, self.refund_id, delivery).await
     }
 }
 ```
 
-If the transaction rolls back, no deliverable job exists (K24). Workers claim only committed rows. Delivery is at least once, so the external send uses a stable idempotency key.
+If the transaction rolls back, no deliverable job exists (K24). Workers claim only committed rows. Delivery is at least once, so the send is made idempotent by a **transactional inbox**: a `MailInbox` row with a unique `(job_id, kind)` key, written in the same transaction that records the send, so no qualifying provider-side deduplication is assumed. Tests use the deterministic `fixtures::outbox_mailer(&app)` capture, which records each message once per inbox key.
 
 ## 8.10 Views — `src/views.rs`
 
 ```rust
+use cadre::forms::csrf_field;                                     // provisional helper name
 use topcoat::{context::Cx, runtime::link, view::{view, View}};
-use crate::{access::OrderRecord, forms::OrderFilter, ids::OrgId, routes::App};
+use crate::{access::OrderRecord, forms::OrderFilter, ids::OrgId, models, routes::App};
 
-pub fn order_detail<'a>(cx: &'a Cx, org_id: OrgId, order: &'a OrderRecord) -> impl View + 'a {
+pub fn order_detail(cx: &Cx, org_id: OrgId, order: OrderRecord) -> impl View + '_ {   // owned record
     let back = App::org(org_id).orders().index().filter(OrderFilter::default());   // whole-query setter
     let refund = App::org(org_id).orders().refund(order.id);      // path-only handle
 
@@ -604,9 +731,10 @@ pub fn order_detail<'a>(cx: &'a Cx, org_id: OrgId, order: &'a OrderRecord) -> im
         <h1>(order.reference.as_str())</h1>
 
         // Route rule preview AND record policy: both must allow (K07).
-        if refund.can(cx).await? && cadre::auth::can(cx, crate::access::RefundOrder, order).await? {
+        if refund.can(cx).await? && cadre::auth::can(cx, crate::access::RefundOrder, &order).await? {
             <form method=(refund.method().as_str()) action=(refund.href()?)>
-                <input name="amount_cents" type="number" min="1">
+                (csrf_field(cx)?)                                   // hidden `_csrf`, verified by AuthLayer
+                <input name="amount_cents" type="number" min="1" required="">
                 <input name="reason" required="">
                 <button type="submit">"Refund"</button>
             </form>
@@ -620,17 +748,76 @@ pub fn order_detail<'a>(cx: &'a Cx, org_id: OrgId, order: &'a OrderRecord) -> im
 }
 ```
 
-- `refund.can(cx)` evaluates the target leaf's registered rule, the target tenant and the selected guard. It cannot know request-only evidence such as a valid signature or a fresh CSRF origin, so only a *definitely allowed* branch is `true`. `auth::can` adds the record policy (archived → hidden, refunded → denied). Dispatch checks everything again on its own.
+- `refund.can(cx)` evaluates the target leaf's registered `access` expression, target membership, and identity evidence valid for the target guard (K07). `SignedUrl` evaluates as unknown (`false`); credentials from a different guard are unknown and never reused. CSRF, `RateLimit` and body extraction are independent dispatch checks, **not** `.can(cx)` conjuncts, so an eligible admin sees the form and the POST still needs the `_csrf` field. `auth::can` adds the record policy (archived → hidden; only `"paid"` with remaining balance allowed). Dispatch checks everything again on its own.
+- `cadre::forms::csrf_field(cx)?` renders `<input type="hidden" name="_csrf" value="…">` with the session-bound token. URL-encoded forms may use the field; `multipart` / `raw` bodies must send `X-CSRF-Token` so streaming bodies are not buffered.
 - `href()` returns an encoded `RouteUrl` for Topcoat's `link` and attributes. `method().as_str()` gives the form method. Native HTML forms only submit GET or POST.
 - `signed(cx, ttl)` uses the configured audience and origin. It is a safe read link (K27), and replay stays possible until expiry.
 - Active navigation uses `App::org(org_id).orders().index().is_current(cx)`, an O(1) `RouteId` comparison (K08).
 - `view!` bodies here show structure. Exact Topcoat control-flow spelling follows Topcoat 0.12.1.
 
+The remaining views and the layouts the tree names. Every input is owned; layouts match Topcoat 0.12.1's `LayoutRenderFn = for<'a> fn(&'a Cx, Slot<'a>) -> BoxView<'a>` (boxing spelling follows Topcoat):
+
+```rust
+pub fn receipt(cx: &Cx, order: OrderRecord) -> impl View + '_ {
+    view! { <h1>"Receipt " (order.reference.as_str())</h1> <p>(order.total_cents) " cents"</p> }
+}
+
+pub fn orders_table(cx: &Cx, org_id: OrgId, filter: OrderFilter, page: toasty::stmt::Page<models::Order>)
+    -> impl View + '_
+{
+    view! {
+        <table> for o in page.items.iter() {
+            <tr><td>link(href: App::org(org_id).orders().show(crate::ids::OrderId(o.id)).href()?, o.reference.as_str())</td>
+                <td>(o.status.as_str())</td></tr>
+        } </table>
+        if page.has_next { link(href: App::org(org_id).orders().index().filter(filter.next_page(&page)).href()?, "Next") }
+    }
+}
+
+pub fn home(cx: &Cx) -> impl View + '_ { view! { <h1>"Backroom"</h1> link(href: App::site().login().form().href()?, "Log in") } }
+pub fn dashboard(cx: &Cx, org_id: OrgId) -> impl View + '_ { view! { link(href: App::org(org_id).orders().index().filter(OrderFilter::default()).href()?, "Orders") } }
+pub fn members(cx: &Cx, org_id: OrgId, rows: Vec<models::Membership>) -> impl View + '_ { view! { <ul> for m in rows.iter() { <li>(m.role.as_str())</li> } </ul> } }
+pub fn search_hits(cx: &Cx, org_id: OrgId, hits: Vec<OrderRecord>) -> impl View + '_ { view! { <ul> for h in hits.iter() { <li>(h.reference.as_str())</li> } </ul> } }
+
+pub fn login_form(cx: &Cx) -> impl View + '_ {
+    let submit = App::site().login().submit();
+    view! {
+        <form method=(submit.method().as_str()) action=(submit.href()?)>
+            (csrf_field(cx)?)                                       // guest session CSRF token
+            <input name="email" type="email" required="">           // `#[cadre(flash)]`: old input may refill it
+            <input name="password" type="password" required="">     // `#[cadre(sensitive)]`: never refilled
+            <button type="submit">"Log in"</button>
+        </form>
+    }
+}
+
+pub mod layouts {
+    use super::*;
+    use topcoat::router::page::{BoxView, Slot};                     // Topcoat 0.12.1 layout types
+
+    /// The shared HTML document; `shell` and `bare` both render inside it.
+    pub fn root<'a>(cx: &'a Cx, title: &'static str, body: impl View + 'a) -> impl View + 'a {
+        view! { <html><head><title>(title)</title></head><body>(body)</body></html> }
+    }
+    pub fn shell<'a>(cx: &'a Cx, slot: Slot<'a>) -> BoxView<'a> {
+        let logout = App::site().logout();
+        root(cx, "Backroom", view! {
+            <nav><form method="post" action=(logout.href()?)>(csrf_field(cx)?)<button>"Log out"</button></form></nav>
+            (slot)
+        }).boxed()
+    }
+    pub fn org_nav<'a>(cx: &'a Cx, slot: Slot<'a>) -> BoxView<'a> { view! { <aside>"Orders"</aside> (slot) }.boxed() }
+    pub fn bare<'a>(cx: &'a Cx, slot: Slot<'a>) -> BoxView<'a> { root(cx, "Backroom admin", view! { (slot) }).boxed() }
+}
+```
+
+`OrderFilter::next_page` copies the filter and sets `cursor` from `CursorCodec::encode`. The logout control in `shell` is shown only to authenticated users in the real app; it is a `POST` with `_csrf` because logout is an unsafe method.
+
 ## 8.11 Wiring — `src/main.rs`
 
 ```rust
 use std::sync::Arc;
-use cadre::{app::AppServices, auth::AuthStore, core::Clock};
+use cadre::{app::AppServices, auth::AuthStore, core::Clock, limit::GovernorLimiter};
 use crate::{access::*, routes::App};
 
 #[tokio::main]
@@ -642,11 +829,18 @@ async fn main() -> cadre::Result<()> {
 
     let store: Arc<dyn AuthStore<Actor>> = Arc::new(backroom_store(db.clone()));   // three reads: session, bearer, grants
     let clock: Arc<dyn Clock> = Arc::new(cadre::core::SystemClock);              // provisional name
+    let cfg = cadre::config::load()?;                                            // provisional: figment-backed
 
-    let services = AppServices::new(store, clock)
+    let services = AppServices::new(store, clock.clone())
+        .with_signing(cfg.signing_keys()?, cfg.public_origin()?, "backroom")     // provisional: kid-keyed keys, origin, audience (K27)
+        .with_flash_key(cfg.flash_key()?)                                        // provisional: AEAD key for flash nonce cookie (K18/K19)
+        .with_limiter(GovernorLimiter::local(clock.clone()))                     // provisional: deterministic local governor over Clock::monotonic
+        .with_error_mapper(cadre::core::Problem::default_mapper())               // provisional: 4xx pass through, prod 500 redacted (K20)
         .with(db)
         .with(OrderPolicy)
-        .with(OrderViewPolicy);
+        .with(OrderViewPolicy)
+        .with(OrderArchivePolicy);
+    // CSRF needs no extra service: `AuthLayer` derives the token from the session row (guard session).
 
     let router = cadre::App::builder(App::router_builder()?, services).build()?;
     cadre::app::serve(router).await                                               // provisional: or host `router.handle` directly
@@ -655,8 +849,8 @@ async fn main() -> cadre::Result<()> {
 
 The one production construction expression is `cadre::App::builder(App::router_builder()?, services).build()?`.
 
-- `App::router_builder()` preflights native marker paths, IDs and methods (C5 opaque identities). It returns an error on a conflict.
-- `cadre::App::builder` installs the managed layers in this order: `LimitLayer`, `AuthLayer`, `FlashLayer`, native `CookieLayer`, `TraceLayer`, `ErrorLayer`, `RuntimeLayer`.
+- `App::router_builder() -> Result<topcoat::router::RouterBuilder>` preflights native marker paths, IDs and methods (C5 opaque identities). It returns `Err` on a conflict.
+- `build()` installs the managed layers. In **registration order** (Topcoat reverses each tier at execution; see [seams.md](seams.md)): `LimitLayer`, `AuthLayer`, `FlashLayer`, native `CookieLayer`, `TraceLayer`, `ErrorLayer`, `RuntimeLayer`. It also installs the generated `ManagedAdmissionLayer` on the reserved `/(cadre_managed)` group (K01).
 - `build()` returns a `topcoat::router::Router`.
 
 Policies are services, so `authorize` finds the configured policy by type. A missing one is a startup or request error, never an allow.
@@ -664,13 +858,22 @@ Policies are services, so `authorize` finds the configured policy by type. A mis
 ## 8.12 Tests — `src/tests.rs`
 
 ```rust
-use cadre::{app::AppServices, core::Secret, testkit::TestApp, Result};
+use cadre::{app::AppServices, auth::CredentialIssuer, core::Secret, testkit::{TestApp, TestClock}, Result};
 use crate::{access::*, ids::*, routes::App};
 
+/// Deferred factory: `TestApp::new` creates ONE isolated SQLite `Db` and ONE `TestClock`, then calls this
+/// closure with exactly those, so the auth store, limiter, fixtures and transactional rechecks share them.
 async fn app() -> Result<TestApp<Actor>> {
-    let (store, clock) = fixtures::store_and_clock();                 // one shared SQLite store
-    let services = AppServices::new(store, clock).with(OrderPolicy).with(OrderViewPolicy);
-    TestApp::new(App::router_builder()?, toasty::models!(crate::*), services).await
+    TestApp::new(App::router_builder()?, toasty::models!(crate::*), |db, clock: TestClock| {
+        let store = std::sync::Arc::new(crate::backroom_store(db.clone()));          // same Db
+        Ok(AppServices::new(store.clone(), clock.as_clock())
+            .with_signing(fixtures::signing_keys(), "http://backroom.test", "backroom")
+            .with_flash_key(fixtures::flash_key())
+            .with_limiter(cadre::limit::GovernorLimiter::local(clock.as_clock()))    // TestClock-driven
+            .with(CredentialIssuer::<Actor>::toasty(db.clone()))                      // acting_as writes real rows here
+            .with(db)
+            .with(OrderPolicy).with(OrderViewPolicy).with(OrderArchivePolicy))
+    }).await
 }
 
 fn refund_form() -> crate::forms::RefundForm {
@@ -682,10 +885,26 @@ async fn refund_happy_path_redirects_and_enqueues() -> Result<()> {
     let app = app().await?;
     let (org, admin, order) = fixtures::org_with_paid_order(&app, Role::Admin).await?;
     let client = app.acting_as(&admin).await?;                        // real session credential
-
+    // `call` auto-attaches valid CSRF evidence for `acting_as` clients.
     let res = client.call(App::org(org).orders().refund(order).with_body(refund_form())).await?;
     assert_eq!(res.status(), 303);
     assert_eq!(fixtures::pending_jobs(&app, "backroom.notify_refund").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refund_without_csrf_is_rejected() -> Result<()> {
+    let app = app().await?;
+    let (org, admin, order) = fixtures::org_with_paid_order(&app, Role::Admin).await?;
+    let client = app.acting_as(&admin).await?;
+    let res = client.without_csrf()
+        .call(App::org(org).orders().refund(order).with_body(refund_form())).await?;
+    assert_eq!(res.status(), 403);                                    // missing evidence fails closed
+    let raw = topcoat::router::request::Request::post(format!("/orgs/{org}/orders/{order}/refund"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("amount_cents=500&reason=damaged&_csrf=forged")?;
+    assert_eq!(client.send(raw).await?.status(), 403);                // invalid token via raw `send`
+    assert_eq!(fixtures::refund_rows(&app, order).await?, 0);
     Ok(())
 }
 
@@ -698,12 +917,32 @@ async fn guest_gets_401_on_api() -> Result<()> {
 }
 
 #[tokio::test]
+async fn session_cookie_is_not_bearer_fallback() -> Result<()> {
+    let app = app().await?;
+    let (org, admin, _) = fixtures::org_with_paid_order(&app, Role::Admin).await?;
+    let session = app.acting_as(&admin).await?;                       // holds ONLY a session cookie
+    let res = session.call(App::api().tenant_orgs(org).orders().filter(Default::default()).request()).await?;
+    assert_eq!(res.status(), 401);                                    // guard bearer never reads the cookie
+    Ok(())
+}
+
+#[tokio::test]
 async fn staff_gets_403_on_refund() -> Result<()> {
     let app = app().await?;
     let (org, staff, order) = fixtures::org_with_paid_order(&app, Role::Staff).await?;
     let res = app.acting_as(&staff).await?
         .call(App::org(org).orders().refund(order).with_body(refund_form())).await?;
-    assert_eq!(res.status(), 403);                  // lacks BillingRefund
+    assert_eq!(res.status(), 403);                  // route admission: lacks BillingRefund
+    Ok(())
+}
+
+#[tokio::test]
+async fn policy_denial_after_admission_is_403() -> Result<()> {
+    let app = app().await?;
+    let (org, admin, order) = fixtures::org_with_refunded_order(&app, Role::Admin).await?;   // status "refunded"
+    let res = app.acting_as(&admin).await?
+        .call(App::org(org).orders().refund(order).with_body(refund_form())).await?;
+    assert_eq!(res.status(), 403);                  // admitted, then OrderPolicy::decide → Deny
     Ok(())
 }
 
@@ -715,6 +954,10 @@ async fn cross_tenant_order_is_hidden_404() -> Result<()> {
     let res = app.acting_as(&admin_a).await?
         .call(App::org(org_a).orders().show(order_b).request()).await?;  // record substitution
     assert_eq!(res.status(), 404);
+    // The record-level check is reached directly too: `authorize` on a foreign record is Hide.
+    let foreign = fixtures::order_record(&app, order_b).await?;
+    let cx = app.request_cx(&admin_a, App::org(org_a).orders().show(order_b)).await?;   // provisional fixture
+    assert_eq!(cadre::auth::authorize(&cx, ViewOrder, &foreign).await.unwrap_err().status(), 404);
     Ok(())
 }
 
@@ -726,20 +969,100 @@ async fn invalid_json_refund_is_422() -> Result<()> {
     let bad = crate::forms::RefundForm { amount_cents: 0, reason: "x".into() };
     let res = app.acting_as_token(&token)
         .call(App::api().tenant_orgs(org).refund(order).with_body(bad)).await?;
-    assert_eq!(res.status(), 422);       // RFC 9457 body
+    assert_eq!(res.status(), 422);
+    assert_eq!(res.header("content-type"), Some("application/problem+json"));
+    let body: serde_json::Value = res.json()?;
+    assert!(body["errors"]["amount_cents"].is_array());
+    assert!(body["errors"]["reason"].is_array());
+    Ok(())
+}
+
+#[tokio::test]
+async fn bearer_scope_narrowing() -> Result<()> {
+    let app = app().await?;
+    let (org, admin, order) = fixtures::org_with_paid_order(&app, Role::Admin).await?;   // admin HAS BillingRefund
+    let read_only = fixtures::issue_token(&app, &admin, &[Perm::OrdersRead]).await?;     // token scope narrows it
+    let res = app.acting_as_token(&read_only)
+        .call(App::api().tenant_orgs(org).refund(order).with_body(refund_form())).await?;
+    assert_eq!(res.status(), 403);                                    // grants ∩ scopes
+    let (other_org, _, _) = fixtures::org_with_paid_order_for(&app, &admin).await?;    // admin also member there
+    let pinned = fixtures::issue_tenant_token(&app, &admin, org, &[Perm::OrdersRead]).await?;
+    let res = app.acting_as_token(&pinned)
+        .call(App::api().tenant_orgs(other_org).orders().filter(Default::default()).request()).await?;
+    assert_eq!(res.status(), 404);                                    // ∩ tenant restriction → hidden
+    Ok(())
+}
+
+#[tokio::test]
+async fn refund_rechecks_version_in_tx() -> Result<()> {
+    let app = app().await?;
+    let (org, admin, order) = fixtures::org_with_paid_order(&app, Role::Admin).await?;
+    let client = app.acting_as(&admin).await?;
+    // Revoke between admission and the write: the hook runs after `authorize`, before `issue_refund`'s tx.
+    fixtures::before_refund_tx(&app, |db| fixtures::revoke_membership(db, &admin, org)).await;
+    let res = client.call(App::org(org).orders().refund(order).with_body(refund_form())).await?;
+    assert_eq!(res.status(), 404);                                    // fresh grants read inside the tx
+    // Concurrent write: version bumped after the load → conditional update changes 0 rows → 409.
+    fixtures::restore_membership(&app, &admin, org, Role::Admin).await?;
+    fixtures::before_refund_tx(&app, |db| fixtures::bump_version(db, order)).await;
+    let res = client.call(App::org(org).orders().refund(order).with_body(refund_form())).await?;
+    assert_eq!(res.status(), 409);
+    assert_eq!(fixtures::refund_rows(&app, order).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn next_redirect_rejects_external() -> Result<()> {
+    let app = app().await?;
+    let user = fixtures::user(&app, "a@example.test", "correct horse").await?;
+    let login = App::site().login().submit().with_body(fixtures::login_form(&user));
+    let res = app.guest().call(login.with_query("next", "https://evil.example/")).await?;  // provisional setter
+    assert_eq!(res.status(), 303);
+    assert_eq!(res.header("location"), Some("/"));                    // fallback, never off-origin (K14)
+    Ok(())
+}
+
+#[tokio::test]
+async fn sensitive_field_never_flashed() -> Result<()> {
+    let app = app().await?;
+    let guest = app.guest();
+    let bad = crate::forms::LoginForm { email: "not-an-email".into(), password: "hunter2-secret".into() };
+    let res = guest.call(App::site().login().submit().with_body(bad)).await?;
+    assert_eq!(res.status(), 303);                                    // on_invalid PRG to the login form
+    let page = guest.call(App::site().login().form().request()).await?;
+    let html = page.text()?;
+    assert!(html.contains("not-an-email"));                           // `#[cadre(flash)]` email refilled
+    assert!(!html.contains("hunter2-secret"));                        // `#[cadre(sensitive)]` stripped
+    assert!(!fixtures::flash_store_contains(&app, "hunter2-secret").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prod_500_redacted() -> Result<()> {
+    let app = app().await?.with_profile(cadre::app::Profile::Production);   // provisional
+    let (org, admin, order) = fixtures::org_with_paid_order(&app, Role::Admin).await?;
+    fixtures::break_refunds_table(&app).await?;                       // forces a store error inside the tx
+    let res = app.acting_as(&admin).await?
+        .call(App::org(org).orders().refund(order).with_body(refund_form())).await?;
+    assert_eq!(res.status(), 500);
+    let body = res.text()?;
+    assert!(!body.contains("refunds") && !body.contains("SQLITE"));   // no internals (K20)
     Ok(())
 }
 
 #[tokio::test]
 async fn sixth_login_attempt_is_429() -> Result<()> {
     let app = app().await?;
+    app.clock().freeze();                                             // fixed monotonic time: no refill
     let guest = app.guest();
-    for _ in 0..5 {
-        guest.call(App::site().login().submit().with_body(fixtures::bad_login())).await?;
+    for _ in 0..5 {                                                   // burst = 5: all five reach the handler
+        let res = guest.call(App::site().login().submit().with_body(fixtures::bad_login())).await?;
+        assert_eq!(res.status(), 422);                                // login failure, not 429
     }
     let res = guest.call(App::site().login().submit().with_body(fixtures::bad_login())).await?;
     assert_eq!(res.status(), 429);
-    assert!(res.header("retry-after").is_some());
+    let retry: u64 = res.header("retry-after").expect("Retry-After").parse().expect("numeric seconds");
+    assert!(retry >= 1);                                              // ceiling seconds until next token
     Ok(())
 }
 
@@ -762,25 +1085,47 @@ async fn over_refund_is_409_without_side_effects() -> Result<()> {
     let client = app.acting_as(&admin).await?;
     let big = crate::forms::RefundForm { amount_cents: 5_000, reason: "too much".into() };
     let res = client.call(App::org(org).orders().refund(order).with_body(big)).await?;
-    assert_eq!(res.status(), 409);                                    // domain boundary, not garde
+    assert_eq!(res.status(), 409);                                    // Problem::conflict, not garde
     assert_eq!(fixtures::pending_jobs(&app, "backroom.notify_refund").await?, 0);
     assert_eq!(fixtures::refund_rows(&app, order).await?, 0);
     Ok(())
 }
 ```
 
+`wrong_action_proof_fails_compile` (K15) is a `trybuild` compile-fail case, not a `#[tokio::test]`:
+
+```rust
+// tests/ui/wrong_action_proof.rs — expected: E0308 mismatched types
+async fn bad(cx: &Cx, order: &OrderRecord, input: Validated<RefundForm>) -> cadre::Result<()> {
+    let proof = cadre::auth::authorize(cx, ViewOrder, order).await?;   // Authorized<'_, OrderRecord, ViewOrder>
+    backroom::orders::issue_refund(proof, input).await?;               // wants Authorized<'_, OrderRecord, RefundOrder>
+    Ok(())
+}
+```
+
 | Case | Proves |
 |---|---|
-| happy | Session credential, admission, `Validated<T>`, proof, transaction and outbox enqueue run end to end through the real router |
-| 401 | An absent credential on a bearer leaf is unauthenticated; the session is not used as a fallback |
-| 403 | `Policy`/permission `Deny` maps to 403 |
-| 404 Hide | Cross-tenant record substitution is hidden (K15) |
-| 422 | Decoded-but-invalid JSON returns collected validator errors (K17) |
-| 429 | Quota rejection with `Retry-After` (ceiling seconds) |
+| happy | Session credential, auto-attached CSRF, admission, `Validated<T>`, proof, transaction and outbox enqueue run end to end through the real router |
+| missing CSRF | `.without_csrf()` and a raw `send` with a forged `_csrf` are rejected; no refund row |
+| 401 | An absent credential on a bearer leaf is unauthenticated |
+| session-cookie-only on bearer | A valid session cookie is never a bearer fallback (K10, K16) |
+| 403 admission | Route permission (`BillingRefund`) denies `Staff` |
+| 403 policy | An admitted admin is denied by `OrderPolicy::decide` on a refunded order |
+| 404 Hide | Cross-tenant substitution is hidden both via the route and at the record check (K15) |
+| 422 | Decoded-but-invalid JSON returns `application/problem+json` with per-field `errors` (K17) |
+| bearer narrowing | Effective set = target grants ∩ token scopes ∩ token tenant restriction (K13) |
+| tx freshness | Revocation after admission and a concurrent version bump both fail inside the transaction (K13, K15) |
+| open redirect | An external `next` falls back to a same-origin target (K14) |
+| sensitive flash | `#[cadre(sensitive)]` input is never stored or re-rendered; `#[cadre(flash)]` input is (K18) |
+| prod 500 | Production 500s carry no internals (K20); 4xx `Problem`s pass through |
+| 429 | With time frozen and `burst(5)`, five attempts reach the handler and the sixth gets 429 with numeric `Retry-After` |
 | outbox rollback | Outer rollback of the business transaction leaves no deliverable job (K24) |
-| 409 domain | The domain check runs under the transaction; a failure leaves no job and no refund row |
+| 409 domain | `Problem::conflict` under the transaction; no job and no refund row |
+| wrong action (`trybuild`) | A `ViewOrder` proof cannot feed `issue_refund` (K15) |
 
-`TestApp::new` creates one isolated SQLite database. It registers the supplied and framework models, calls `push_schema`, installs `TestClock`, and goes through the same managed build path as production. `acting_as` issues a real credential and `call` serializes through the router. Use `send` with a raw `topcoat::router::request::Request` for malformed bodies. These tests do not prove production migrations, PostgreSQL behavior or distributed limits (M4).
+Fixtures (`fixtures::*`, `app.request_cx`, `before_refund_tx`, `with_profile`, `with_query`, `TestResponse::{text, json}`) are provisional test helpers; every one reads and writes the `TestApp`'s single `Db` and `TestClock`. K08 (`is_current`), K11–K12 (credential hashing), K16 (memoization) and K19 (cookie staging) are covered by the M2 unit batteries named in [6.4](6-contracts.md#64-milestones-m0m4), not by this listing.
+
+`TestApp::new(routes, models, |db, clock| -> Result<AppServices<U>>)` creates one isolated SQLite database. It registers the supplied and framework models, calls `push_schema`, installs `TestClock`, calls the deferred factory with that exact `Db` and `TestClock`, and goes through the same managed build path as production. `acting_as` issues a real credential through the registered `CredentialIssuer<U>` into that `Db`, and `call` serializes through the router, auto-attaching CSRF evidence for session clients (`.without_csrf()` opts out). Use `send` with a raw `topcoat::router::request::Request` for malformed bodies. These tests do not prove production migrations, PostgreSQL behavior or distributed limits (M4).
 
 ## 8.13 `app routes`
 
@@ -792,7 +1137,7 @@ NAME                       METHOD  PATH                                    FORMA
 site.home                  GET     /                                       html    public                                   -
 site.healthz               GET     /healthz                                html    public                                   -
 site.login.form            GET     /login                                  html    guest-only                               -
-site.login.submit          POST    /login                                  html    guest-only                               5/min ip
+site.login.submit          POST    /login                                  html    guest-only                               5/min b5 ip
 site.logout                POST    /logout                                 html    authenticated                            -
 receipts.show              GET     /receipts/{order_id}                    html    signed-url                               -
 org.dashboard              GET     /orgs/{org_id}                          html    tenant ∧ authenticated                   -
@@ -801,12 +1146,12 @@ org.orders.show            GET     /orgs/{org_id}/orders/{order_id}        html 
 org.orders.refund          POST    /orgs/{org_id}/orders/{order_id}/refund html    tenant ∧ perm(BillingRefund)             30/min user|ip
 org.admin.members          GET     /orgs/{org_id}/admin/members            html    tenant ∧ role(Admin) ∧ recent-auth(15m)  -
 live.order_results         POST    /_topcoat/runtime/shards/<hash>         html    authenticated                            -
-live.archive_orders        POST    /_topcoat/runtime/procedures/<hash>     html    perm(OrdersArchive)                      30/min user|ip
+live.archive_orders        POST    /_topcoat/runtime/procedures/<hash>     html    authenticated                            30/min user|ip
 api.tenant_orgs.orders     GET     /api/v1/orgs/{org_id}/orders            json    tenant ∧ perm(OrdersRead)                120/min token+ip
 api.tenant_orgs.refund     POST    /api/v1/orgs/{org_id}/orders/{order_id}/refunds json tenant ∧ perm(BillingRefund)    120/min token+ip
 ```
 
-Labels are for display only and carry no security or schema meaning. Explicit HEAD aliasing of GET routes and the runtime transport endpoints are documented separately (K09).
+Labels are for display only and carry no security or schema meaning. `HEAD` aliases each `GET` route automatically unless an explicit `HEAD` leaf exists; that aliasing and the runtime transport endpoints are documented separately (K09).
 
 ## 8.14 Escape hatches used or available
 
@@ -821,4 +1166,4 @@ Labels are for display only and carry no security or schema meaning. Explicit HE
 | Large filters | `query(filter);` whole-query DTO (T1) | `orders.index`, `api.orders` |
 | Raw input | `body form_raw` / `json_raw` / `multipart` / `raw` (weaker, declared contract) | — |
 | Plain Rust | Typed IDs, `From<Order>` DTOs, `tokio` concurrency, `std::num::NonZeroU32` consts | everywhere |
-| Modular routing | Split handlers/policies/views into modules or crates. `subrouter!`/`mount` are **Phase 2+ deferrals**, not Day 1 syntax | — |
+| Modular routing | Split handlers/policies/views into modules or crates. Route-tree composition (`subrouter!`/`mount`) is a **Phase 2+ deferral**, not Day 1 syntax | — |

@@ -23,7 +23,9 @@ impl<T> Validated<T> {
 }
 ```
 
-`Validated<T>` can only be built privately, after a check succeeds. There is **no** public unchecked constructor, no `Deserialize`, no `From<T>` and no `DerefMut`. Holding one means the value passed validation and has not been mutated since. Read it through `Deref`, or take ownership with `into_inner()`. Ownership ends the proof.
+`Validated<T>` can only be built privately, after a check succeeds. There is **no** public unchecked constructor, no `Deserialize`, no `From<T>` and no `DerefMut`. Holding one means **validation succeeded when the wrapper was constructed**, and the wrapper itself never exposes a `&mut T`. Read it through `Deref`, or take ownership with `into_inner()`. Ownership ends the proof.
+
+*Interior-mutability caveat.* A generic wrapper cannot prove that `T` is unchanged: a `&T` can still mutate through `Cell`, `RefCell`, `Mutex` or atomics inside `T`. Application form DTOs that the handler relies on through shared access must therefore be plain data with no interior mutability. Cadre's own derive (below) does not add any.
 
 ### Body modes
 
@@ -40,12 +42,27 @@ A body is allowed only on POST, PUT, PATCH and DELETE. It is required and unique
 
 **K17.** Only successfully decoded and validated form/JSON input reaches a validated handler. For a decoded DTO that fails validation, Cadre returns the validator's **collected** errors, every field, not just the first. Malformed, oversized or wrong-media input may fail earlier, at the extractor. That is a 4xx with no field errors, because no DTO exists. Persistent models keep their own invariants, so `Validated<T>` does not replace model-level constraints.
 
+### The `Form` derive (`cadre::forms::Form`)
+
+`#[derive(cadre::forms::Form)]` is the macro that **owns** the `#[cadre(...)]` field attributes. Without it, `rustc` rejects `#[cadre(...)]` as an unknown attribute.
+
+| Attribute | Meaning |
+|---|---|
+| `#[cadre(flash)]` | The field is on the **explicit K18 allowlist**: its old value may be flashed back after an invalid submission. Fields without it are never flashed. |
+| `#[cadre(sensitive)]` | Defense-in-depth **denylist** plus redaction. The field is never flashed (even with `#[cadre(flash)]`, which is a compile error on the same field) and is redacted from Cadre's diagnostics. |
+
+The derive also applies the name heuristic: password-like, token-like and secret-like field names are treated as sensitive even without the attribute.
+
+**Derive set.** A form DTO that tests pass to `handle.with_body(...)` derives `serde::Serialize, serde::Deserialize, garde::Validate, cadre::forms::Form`. `Serialize` is needed because the test client encodes the typed request. A response DTO whose JSON tests decode derives `serde::Serialize, serde::Deserialize`. A form with a `#[cadre(sensitive)]` field must **not** derive raw `Debug`. It implements a hand-written redacted `Debug` that omits the sensitive fields, so a stray `{:?}` cannot print a password.
+
 ```rust
-#[derive(Deserialize, garde::Validate)]
+#[derive(serde::Serialize, serde::Deserialize, garde::Validate, cadre::forms::Form)]
 pub struct RefundForm {
     #[garde(range(min = 1))]
-    pub amount_cents: u64,
-    #[garde(length(max = 500))]
+    #[cadre(flash)]
+    pub amount_cents: i64,
+    #[garde(length(min = 3, max = 500))]
+    #[cadre(flash)]
     pub reason: String,
 }
 
@@ -90,28 +107,30 @@ POST /orgs/7/orders/42/refund (body form)
 ```text
 POST refund(order_id: OrderId, input: RefundForm) "/orders/{order_id}/refund" => billing::refund {
     body form(input);
-    on_invalid App::org(org_id).orders().refund_form(order_id);
+    on_invalid App::org(org_id).orders().show(order_id);
 }
 ```
 
 - `on_invalid` is **leaf-local**, appears at most once, applies to a validated HTML form, and cannot be overridden.
 - The expression builds a **local GET page handle** from path captures that were **already decoded** (here `org_id` from the scope and `order_id` from the leaf). It **cannot** depend on fields of the invalid form, because a form that failed validation has no trustworthy values.
-- With no `on_invalid`, Cadre falls back to a safe local configured destination or an inline error response. It never derives an unvalidated Referer redirect. Every redirect target passes K14 ([§3.10](3-auth.md#310-sessions-secrets-and-clock-honesty)).
+- With no `on_invalid`, Cadre does **not** redirect. It renders an inline **422** HTML response with the collected field errors (in the leaf's effective format; JSON leaves get the RFC 9457 `422` with the `errors` map). Nothing is flashed in that case. It never derives an unvalidated Referer redirect. Every redirect target passes K14 ([§3.10](3-auth.md#310-sessions-secrets-and-clock-honesty)).
 
 ### What may be flashed (K18)
 
-- **Allowlist only.** Old input is flashed only for fields that are explicitly allowlisted.
+- **Allowlist only.** Old input is flashed only for fields marked `#[cadre(flash)]` by the `Form` derive.
 - **Sensitive stripping.** Fields marked `#[cadre(sensitive)]`, and fields whose names are sensitive (password-like, token-like, secret-like), are **excluded even if allowlisted**.
-- **Recipient and destination binding.** Flash is bound to its recipient (session or guest cookie identity) and to the intended destination. It is **consumed once**. A flash read by another recipient, or on a different page, is discarded.
-- **Sealing.** The cookie payload uses **private authenticated encryption**: confidentiality plus integrity, not a signature alone. Alternatively it holds an **opaque reference** to server state bound to the recipient.
+- **Server-side, consume-once storage.** The flash payload (errors plus allowlisted old input) is stored **server-side**, keyed by *(recipient, destination, nonce)*. The recipient is the session or guest-cookie identity, and the destination is the `on_invalid` page. The cookie carries only an **authenticated, opaque flash nonce** sealed with the flash key. It never carries the payload.
+- **Atomic read-and-delete.** The GET that renders the destination consumes the entry with one atomic read-and-delete (a conditional `DELETE … RETURNING` or an equivalent single-row transition that requires exactly one affected row). Two concurrent or replayed presentations of the same cookie therefore disclose the payload **at most once**: one wins, and the other sees nothing. Encrypting a self-contained cookie and then clearing it would not give this guarantee, because a copied cookie could be replayed. M2 tests that two matching reads produce at most one disclosure.
+- **Binding.** A nonce presented by another recipient, or on a different destination, matches no entry and discloses nothing. A mismatched entry is not deleted by that attempt.
+- **Guest recipients.** A guest who submits a form (for example `POST /login`) with no prior session or guest cookie has no recipient yet. Cadre then issues a **fresh signed guest-recipient cookie** in the same 303 PRG response that carries the flash nonce, and binds the stored entry to that new identity. A successful login later replaces the guest identity (`session::start_for`, [§3.2](3-auth.md#session-lifecycle-provisional-names)).
 
-### Size bound and spill
+### Size bound and expiry
 
-The encoded size is bounded. Browsers guarantee only about **4 KB per cookie** (name, value and attributes together). When a sealed payload would exceed the configured budget, Cadre **spills**: it stores the payload as recipient-bound server state and puts only an opaque, sealed reference in the cookie. The spill store uses the same recipient binding, single consumption and expiry (`Clock::now_utc`, `now >= expires_at`). Cadre never silently truncates. If neither the cookie nor the spill store can hold the flash, the request fails visibly.
+RFC 6265 §6.1 sets **4,096 bytes per cookie** (name, value and attributes together) as a *recommended minimum* that browsers should support, not a guaranteed maximum. Cadre therefore keeps an explicit encoded budget for its own cookies. The flash cookie holds only the sealed nonce, which is small and fixed in size, so the payload size does not depend on the cookie limit. The server-side payload is bounded by a configured size limit. Entries expire on `Clock::now_utc` (`now >= expires_at`), and expired entries disclose nothing. Cadre never silently truncates. If the flash store cannot hold the payload, the request fails visibly.
 
 ### When writes happen (K19)
 
-Flash consumption, flash writes and session refresh are staged **on matched requests while the jar is writable**. Cookie changes are preserved on early errors, so an invalid-form 303 still carries its flash. On 404/405 there is **no** native cookie jar (only pathless layers run), so flash is neither read nor written. Background tasks and later stream frames **cannot** change a committed response.
+Flash consumption, flash writes and session refresh are staged **on matched requests while the jar is writable**. Staged cookie changes are preserved on the **terminal matched response after `CookieLayer` runs**, including early errors, so an invalid-form 303 still carries its flash nonce. Cookies staged on a dispatch that is then **rewritten** are discarded with that dispatch. On 404/405 there is **no** native cookie jar: only pathless layers run, and only after a successful origin verification. Flash is neither read nor written there. Background tasks and later stream frames **cannot** change a committed response.
 
 ### Form views
 
@@ -120,7 +139,7 @@ Form helpers read flashed errors and old input from the request frame and render
 ```rust
 view! {
     <form method="post" action=(App::org(org_id).orders().refund(order_id).href()?)>
-        (csrf_field(cx)?)                                  // explicit CSRF (§3.3)
+        (cadre::forms::csrf_field(cx)?)                    // hidden _csrf field (§3.3)
         (field_errors(cx, "amount_cents"))
         <input name="amount_cents" value=(old(cx, "amount_cents"))/>
         <button>"Refund"</button>
@@ -128,7 +147,7 @@ view! {
 }
 ```
 
-*`csrf_field`, `field_errors` and `old` are illustrative helper names.* `href()` returns an encoded, attribute-compatible `RouteUrl`. Native HTML forms can submit GET or POST only. Other methods need an HTTP client.
+`cadre::forms::csrf_field(cx)?` is the frozen CSRF helper ([§3.3](3-auth.md#the-csrf-contract-frozen)). *`field_errors` and `old` are illustrative helper names.* `href()` returns an encoded, attribute-compatible `RouteUrl`. Native HTML forms can submit GET or POST only. Other methods need an HTTP client.
 
 ---
 
@@ -148,11 +167,14 @@ request identity initialization and endpoint/method matching
 
 ### What `ErrorLayer` covers (K20)
 
-- In production, error bodies under Cadre's control disclose **only a safe message and a correlation ID**. HTML pages use the effective format, and JSON uses **RFC 9457** `application/problem+json`.
+- **Redaction applies to production 500s only.** A Cadre-controlled production 500 discloses **only a safe message and a correlation ID**. HTML pages use the effective format, and JSON uses **RFC 9457** `application/problem+json`.
+- **Declared 4xx responses pass through.** A 422 keeps its collected field `errors` map (K17). A 401, 403, 404 or 429 keeps its documented body and headers. A concrete `cadre::core::Problem` keeps its status, code, title and detail in both HTML and RFC 9457 JSON.
 - Protocol headers are preserved: `Allow`, `Location`, authentication challenges, `Retry-After`, and pending cookies.
 - Logs are redacted, and request IDs are generated or validated at a trusted boundary.
 - Matched errors render in the leaf's **effective format**. Unmatched 404/405 responses negotiate from `Accept`, with HTML as the fallback for absent or wildcard values. A 405 has **no active leaf**.
-- `Decision::Deny` → 403, `Decision::Hide` → 404, and only Toasty's record-not-found becomes 404. Anything else is a 500.
+- Mapping, in order: `Decision::Deny` → 403. `Decision::Hide` → 404. A concrete `cadre::core::Problem` → its own 4xx status (`Problem::bad_request(..)` → 400, `Problem::conflict(code, title, detail)` → 409, `Problem::unprocessable(..)` → 422). An application `ErrorMapper` registered with `AppServices::with_error_mapper(...)` may map its own concrete error types to a 4xx `Problem` (door down). A Toasty error is 404 **only** when Toasty classifies it as record-not-found (`is_record_not_found`). Every other Toasty error, and every unmapped error, is a 500.
+
+`topcoat::Error` downcasts only concrete types, so `ErrorLayer` recognizes `Problem` and mapper outputs by concrete type. A domain conflict such as an over-refund returns `Err(Problem::conflict("refund_exceeds_total", "Refund exceeds order total", …).into())` and renders 409 in both formats, with no side effects committed.
 
 ### What `ErrorLayer` does *not* cover
 
@@ -183,10 +205,21 @@ Toasty 0.11.0's generated `paginate(self, per_page: usize)` returns `toasty::stm
 Cadre does **not** add a second generic `Page<T>`. It adds HTTP transport around Toasty's page:
 
 - **Opaque cursor binding.** The cursor that goes over HTTP is sealed and bound to tenant, filter, ordering, direction and page size. A cursor from another tenant or another filter is rejected, never reinterpreted.
+- **`cadre::data::CursorCodec` (provisional).** The codec seals Toasty's cursor into an opaque, URL-safe string and opens it again:
+
+  ```rust
+  // cadre::data — provisional
+  impl CursorCodec {
+      pub fn encode<B: Serialize>(&self, binding: &B, cursor: &toasty::stmt::Value) -> Result<String>;
+      pub fn decode<B: Serialize>(&self, binding: &B, token: &str) -> Result<toasty::stmt::Value>;
+  }
+  ```
+
+  `binding` is the tuple of tenant, filter, ordering, direction and page size. `decode` returns a **400** problem for a cursor that is malformed, tampered with, expired, or bound to a different binding. It never falls back to the first page. Applications call the codec instead of writing their own cursor encoding.
 - **Public JSON** returns an application DTO. Cadre does not serialize Toasty internals.
 - **Usage rules.** Use a positive, bounded `per_page` and a **stable total ordering** on an unlimited base query, with a unique tiebreaker.
 - **Edge cases.** A short page may still have a cursor, and a full SQL page can lead to an empty next page. UIs must handle both. Backward traversal depends on the backend's capability.
-- **Numbered admin pages** use limit/offset plus a separately scoped count, with its consistency documented. The count and the page are not one snapshot unless they run inside one transaction.
+- **Numbered admin pages** use limit/offset plus a separately scoped count, with its consistency documented. Running both inside one transaction is **not enough** by itself: the count and the page are one snapshot only under an isolation level that gives a consistent snapshot for the whole transaction on that driver (for example a repeatable-read or serializable Toasty transaction where the driver supports it). Each use documents its strategy, or labels the count as approximate.
 
 ### Raw SQL
 
@@ -230,7 +263,11 @@ tx.commit().await?;
 ```rust
 // cadre::testkit
 impl<U: Principal> TestApp<U> {
-    pub async fn new(routes: topcoat::router::RouterBuilder, models: toasty::ModelSet, services: AppServices<U>) -> Result<Self>;
+    pub async fn new(
+        routes: topcoat::router::RouterBuilder,
+        models: toasty::ModelSet,
+        services: impl FnOnce(toasty::Db, Arc<TestClock>) -> Result<AppServices<U>>,
+    ) -> Result<Self>;
     pub fn guest(&self) -> TestClient<U>;
     pub async fn acting_as(&self, user: &U) -> Result<TestClient<U>>;
     pub fn acting_as_token(&self, token: &Secret<String>) -> TestClient<U>;
@@ -245,26 +282,26 @@ impl<U: Principal> TestClient<U> {
 
 ### What `TestApp::new` does
 
-1. Creates **one isolated SQLite database** per `TestApp`. The SQLite driver caps its connection pool, so tests should not expect pool-level concurrency.
-2. Registers the supplied models and the framework models (for example sessions and the job outbox), then calls `push_schema`.
-3. Installs its `TestClock` and test services.
+1. Creates **one isolated SQLite database** per `TestApp`. For an in-memory database (`:memory:`) the Toasty SQLite driver caps the pool at **one connection**, so tests should not expect pool-level concurrency. A file-backed SQLite database is not subject to that one-connection cap.
+2. Registers the supplied models and the framework models (for example sessions, flash and the job outbox), then calls `push_schema`.
+3. Creates its `TestClock`, then calls the `services` factory **once** with that exact `Db` and `TestClock`. The factory builds the `AppServices<U>`, including the `AuthStore<U>` and its `CredentialIssuer<U>` over that same database (for example Cadre's Toasty test store). Building `AppServices` before `TestApp::new` cannot work, because the store would not see the test database or the test clock.
 4. Takes **the same managed build path** as production: `cadre::App::builder(routes, services).build()`. Production uses `cadre::App::builder(App::router_builder()?, services).build()?`. No test-only router exists.
 
-The auth store and the session fixture issuer must share that database, or the same explicitly configured test store, so that fixtures go through real persistence.
+The auth store, the credential issuer and the fixtures therefore share one database and one clock, so fixtures go through real persistence.
 
 ### Clients
 
-- `acting_as(&user)` **issues a real credential** through the store, and requests carry the real cookie.
-- `acting_as_token(&secret)` presents a bearer token. Hashing and narrowing go through the same path as production.
-- `call(request)` serializes the `TypedRequest<O>` (from `handle.with_body(input)` or `handle.request()`) and dispatches it through the router's real `handle`. `TestResponse<O>` decodes declared successful JSON **fallibly**, after checking status and content-type.
-- `send(raw)` exercises malformed requests and upstream runtime protocols (bad media types, oversized bodies, origin failures, shard POSTs).
+- `acting_as(&user)` **writes a real session** through the registered `CredentialIssuer<U>` into the test database, and requests carry the real cookie.
+- `acting_as_token(&secret)` presents a bearer token that the test issued through the same `CredentialIssuer<U>`. Hashing and narrowing go through the same path as production.
+- `call(request)` serializes the `TypedRequest<O>` (from `handle.with_body(input)` or `handle.request()`, so the body DTO must implement `Serialize`) and dispatches it through the router's real `handle`. For `acting_as` clients it **automatically attaches valid CSRF evidence** on unsafe `guard session` requests (the `_csrf` field or the `X-CSRF-Token` header, per the body mode in [§3.3](3-auth.md#the-csrf-contract-frozen)). `client.without_csrf()` returns a client that omits it. `TestResponse<O>` decodes declared successful JSON **fallibly**, after checking status and content-type.
+- `send(raw)` exercises malformed requests and upstream runtime protocols (bad media types, oversized bodies, origin failures, shard POSTs, and missing or invalid CSRF tokens).
 
 ```rust
 #[tokio::test]
 async fn refund_requires_permission() -> Result<()> {
-    let app = TestApp::new(App::router_builder()?, models(), services()).await?;
-    let clerk = app.acting_as(&fixtures::clerk()).await?;
-    let req = App::org(org_id).orders().refund(order_id).with_body(RefundForm { amount_cents: 500, reason: "dup".into() });
+    let app = TestApp::new(App::router_builder()?, models(), |db, clock| fixtures::services(db, clock)).await?;
+    let clerk = app.acting_as(&fixtures::clerk()).await?;          // real session row; CSRF auto-attached by `call`
+    let req = App::org(org_id).orders().refund(order_id).with_body(RefundForm { amount_cents: 500, reason: "duplicate".into() });
     let res = clerk.call(req).await?;
     assert_eq!(res.status(), 403);
     Ok(())
@@ -295,9 +332,9 @@ They do not establish production migration correctness, distributed behavior (mu
 | ID | Summary | Gate |
 |---|---|---|
 | K17 | Only validated input reaches validated handlers. Errors are collected. | M2 |
-| K18 | Allowlisted, sensitive-stripped, sealed, bounded, recipient/destination-bound, consume-once flash | M2 |
-| K19 | Staged cookie writes on matched requests. Nothing after commit. | M0/M2 |
-| K20 | Safe 500 bodies. Protocol headers preserved. Upstream boundaries kept. | M0/M2 |
+| K18 | `#[cadre(flash)]`-allowlisted, sensitive-stripped, server-side, bounded, recipient/destination-bound flash consumed by atomic read-and-delete (at most one disclosure) | M2 |
+| K19 | Staged cookie writes preserved on terminal matched responses after `CookieLayer`. Nothing after commit or on a discarded rewrite. | M0/M2 |
+| K20 | Safe bodies for production 500s only. Declared 4xx (422 field errors, `Problem`) preserved. Protocol headers preserved. Upstream boundaries kept. | M0/M2 |
 | K26 | Clock determinism only for listed owners | M3 |
 
 None of these has passed a gate yet.

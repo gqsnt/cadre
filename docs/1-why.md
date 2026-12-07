@@ -10,7 +10,7 @@ Topcoat (`=0.12.1`) and Toasty (`=0.11.0`) are deliberately focused Tokio founda
 
 An application's HTTP surface is a **tree**. Guards, access rules, layouts, layers, limits and formats flow from the root to each leaf. Cadre writes that tree once in `cadre::router!` and derives three things from it:
 
-1. **The backend:** `App::router_builder()` returns a Topcoat `RouterBuilder`. It never calls `.discover()`.
+1. **The backend:** `App::router_builder() -> Result<topcoat::router::RouterBuilder>`; `App::router_builder()?` yields the Topcoat `RouterBuilder`. It never calls `.discover()`.
 2. **Handles:** typed, path-only URL handles with `href()`, `method()`, `is_current(cx)`, `can(cx)`, `signed(cx, ttl)` and `with_body(dto)`.
 3. **Utilities:** `App::describe(&router)` returns `Vec<RouteDescriptor>` for `app routes`, sitemaps and the optional OpenAPI bridge.
 
@@ -28,7 +28,7 @@ Cadre's design rests on four counts: **one** `router!` tree, **one** lifecycle o
 
 ## 1.3 The two-boundary validation rule
 
-Untrusted input is checked at **exactly two boundaries**. Neither one stands in for the other.
+A **validated mutation DTO** (a `body form(input)` / `body json(input)` leaf) is checked at **exactly two boundaries**. Neither one stands in for the other. Other untrusted input (path captures, query DTOs, `*_raw` / `multipart` / `raw` bodies) is decoded or handed to the handler as described in [4-forms-data.md](4-forms-data.md).
 
 | Boundary | Where | Mechanism | Produces |
 |---|---|---|---|
@@ -37,7 +37,7 @@ Untrusted input is checked at **exactly two boundaries**. Neither one stands in 
 
 Consequences:
 
-- **Wire DTOs are not models.** `RefundForm { amount_cents: i64, reason: String }` always deserializes, so every field error is collected in one pass. Toasty models keep honest structural types (`u64`, `String`, `jiff::Timestamp`) and their own invariants (K17). Validating on every database read would be both slow and brittle.
+- **Wire DTOs are not models.** When `RefundForm { amount_cents: i64, reason: String }` deserializes, Garde collects every field error in one pass. Malformed, missing or type-incompatible fields (for example an empty or non-numeric `amount_cents`) can fail *decoding* before Garde runs; that is a decode error, not a collected validation error. Toasty models keep honest structural types (`u64`, `String`, `jiff::Timestamp`) and their own invariants (K17). Validating on every database read would be both slow and brittle.
 - **No async validation magic.** Cadre has no async validation trait and never runs database checks during extraction (T4). Database facts can change between a UI check and a write, so the check belongs where the write happens.
 - **The proof is honest.** `Validated<T>` has no public constructor, no `Deserialize`, no `From<T>` and no `DerefMut`. It proves the wire check passed, and nothing about the database.
 - **Real newtypes only at hard sinks.** `Secret<T>`, typed IDs and `NonZeroU32` are parsed once where breaking the invariant is dangerous. They are never minted unchecked from storage.
@@ -54,7 +54,7 @@ The test for any proposed feature: *does Topcoat or Toasty own it? Does a mature
 | **Engine crates** | `garde`, `argon2`, `governor`, `moka`/`fred`, `opendal`, `tracing`, `figment`, `clap`, `jiff` |
 | **Cadre** | The tree and its three outputs; `Principal`/`Guard`/`AccessRule`/`Policy<R>`/proofs; `Validated<T>`, flash and error presentation; cursor transport; the transactional outbox; `Clock`; `cadre::App`; `TestApp` |
 
-The full ~55-row matrix is [7-boundaries.md](7-boundaries.md).
+The full 66-row matrix is [7-boundaries.md](7-boundaries.md).
 
 What Cadre **refuses** to do:
 

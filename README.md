@@ -9,7 +9,7 @@ let router = cadre::App::builder(App::router_builder()?, services).build()?;
 ```
 
 - **`cadre::router!`.** One nested tree with `principal`, explicit `guard`s, conjoined `access`, parameterized `scope org(org_id: OrgId)` with `tenant org_id;`, layouts, layers, limits, `shard`/`procedure`, and validated bodies. It produces three things:
-  1. `App::router_builder()`, a Topcoat `RouterBuilder`;
+  1. `App::router_builder() -> Result<topcoat::router::RouterBuilder>` (unwrap it with `App::router_builder()?`);
   2. path-only handles (`href`, `is_current`, `can`, `signed`, `with_body`);
   3. `App::describe(&router)`.
 - **`cadre::auth`.** `Principal`, `Guard`, `AccessRule`, ZST `Action<R>` markers, synchronous `Policy::decide` → `Decision::{Allow, Deny, Hide}`, and unforgeable `Authorized<'r, R, A>` proofs.

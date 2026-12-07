@@ -29,7 +29,7 @@ The clock is injected once through `AppServices::new(store, clock)`. Wall time (
 | Outbox leases (shared deployment) | **Authoritative database time**. A single-process SQLite fixture may inject time. |
 | Storage staging | Cadre owns local staging deadlines. Provider signatures and object expiry are external. |
 
-`cadre::core::Secret<T>` wraps credentials and keys. Its `Debug`/`Display` are redacted, and it never appears in URLs, logs, traces, flash or job diagnostics (K10).
+`cadre::core::Secret<T>` wraps credentials and keys. Its `Debug`/`Display` are redacted (K10). A secret is **never** written to logs, traces, logged URLs, flash, error bodies or job diagnostics. **Intentional delivery is allowed**: a password-reset or magic-link mail, or a newly issued API token shown once, exposes the secret through an explicit accessor to the one intended recipient. The URL inside that mail is a credential, so it must never be logged or traced, and `TraceLayer` redacts it when the link is later followed.
 
 ---
 
@@ -87,10 +87,10 @@ Within **one process and one shared cache instance**, overlapping misses for the
 
 | Backend | Expiry clock | Singleflight | Invalidation visibility | Unavailability |
 |---|---|---|---|---|
-| In-process (Moka) | Moka native. Not `TestClock`. | Per process (K22) | Immediate in-process | n/a |
-| Redis via `fred` | Redis server TTL | Per process only | Immediate for subsequent reads. Generations stored in Redis. | Distinguishable error |
-| Tiered L1 (Moka) + L2 (Redis) | L1 local, L2 server | Per process | **Bounded stale window** on L1. Peers see the bump once their L1 entry expires or their generation check refreshes. | L2 error surfaces. L1 hits continue. |
-| Test fake | `TestClock` | Per instance | Immediate | Injectable |
+| In-process (Moka) | Moka native. Not `TestClock`. | Per shared cache instance, within one process (K22) | Immediate in-process | n/a |
+| Redis via `fred` | Redis server TTL | Per shared cache instance, within one process | Immediate for subsequent reads. Generations stored in Redis. | Distinguishable error |
+| Tiered L1 (Moka) + L2 (Redis) | L1 local, L2 server | Per shared cache instance, within one process | **Bounded stale window** on L1. Peers see the bump once their L1 entry expires or their generation check refreshes. | L2 error surfaces. L1 hits continue. |
+| Test fake | `TestClock` | Per shared cache instance, within one process | Immediate | Injectable |
 
 The tiered stale window is a configured bound and must be documented next to each use. Tiering never promises immediate cross-node invalidation.
 
@@ -114,6 +114,7 @@ impl RateLimit {
 ```text
 scope api {
     guard bearer;
+    access AccessRule::Authenticated;
     limit RateLimit::per_min(nz!(600)).by(LimitKey::ApiToken);
     POST import(input: ImportDto) "/import" => api::import {
         body json(input);
@@ -125,7 +126,7 @@ scope api {
 }
 ```
 
-*`nz!` stands for any `NonZeroU32` construction.*
+*`nz!` stands for any `NonZeroU32` construction. The `access` line is required here: every leaf needs an explicit or inherited access expression (C1/K01).*
 
 **Semantics.**
 
@@ -149,7 +150,7 @@ scope api {
 
 ## 5.3 Storage (`cadre-storage`)
 
-*Sketch. The OpenDAL adapter, `infer` sniffing and image re-encoding are unverified integrations.* Named disks (`"uploads"`, `"public"`) map to backends such as local FS or S3-compatible stores through an OpenDAL operator.
+*Sketch. The OpenDAL adapter, `infer` sniffing and image re-encoding are unverified integrations.* **Feature gate:** `body multipart(...)` and `topcoat::router::content::multipart::Multipart` need Topcoat's `multipart` feature (`topcoat/multipart`), which the plain `topcoat = "=0.12.1"` pin does not enable by default. The proposed `cadre/storage` feature must forward it. Named disks (`"uploads"`, `"public"`) map to backends such as local FS or S3-compatible stores through an OpenDAL operator.
 
 ### Ingest pipeline (K23)
 
@@ -215,17 +216,21 @@ tx.commit().await?;      // job becomes claimable only now
 
 ### Fenced claims
 
-Each job row carries `(id, generation, state, lease_until)`. Every transition is a **conditional update** that checks the job ID, generation, state and lease validity, and it requires **exactly one affected row**:
+Each job row carries `(id, generation, state, lease_until, attempt, max_attempts)`. Every transition is a **conditional update** that requires **exactly one affected row**. Lease expiry alone does **not** change the generation, so every worker-owned transition must check lease validity itself:
 
 | Transition | Condition | Effect |
 |---|---|---|
-| claim | `(state = ready AND due) OR (state = running AND lease_until <= now)` | `state = running`, `generation += 1`, `lease_until = now + L` |
-| renew | `generation = g AND state = running AND lease valid` | extend lease |
-| ack | `generation = g AND state = running` | `state = done` |
-| retry | `generation = g AND state = running` | `state = ready`, backoff, attempt + 1 |
-| dead-letter | `generation = g`, attempts exhausted | `state = dead` |
+| claim (ready) | `id = j AND state = ready AND generation = g_observed AND due` | `state = running`, `generation = g_observed + 1`, `lease_until = now + L` |
+| claim (expired lease, retries left) | `id = j AND state = running AND generation = g_observed AND lease_until <= now AND attempt < max_attempts` | `state = running`, `generation = g_observed + 1`, `attempt + 1`, `lease_until = now + L` |
+| claim (expired lease, exhausted) | `id = j AND state = running AND generation = g_observed AND lease_until <= now AND attempt >= max_attempts` | `state = dead`, `generation = g_observed + 1` (never handed to a worker, so the job cannot loop forever) |
+| renew | `id = j AND generation = g AND state = running AND lease_until > now` | extend lease |
+| ack | `id = j AND generation = g AND state = running AND lease_until > now` | `state = done` |
+| retry | `id = j AND generation = g AND state = running AND lease_until > now AND attempt < max_attempts` | `state = ready`, backoff, attempt + 1 |
+| dead-letter | `id = j AND generation = g AND state = running AND lease_until > now AND attempt >= max_attempts` | `state = dead` |
 
-A worker whose lease expired holds a stale generation. Its ack, renew or retry matches zero rows and is rejected. This is the fence.
+`claim` compares the **observed** `(state, generation)` it read and increments `generation` on success, so two racing claimers cannot both win. A worker whose lease expired fails its own `lease_until > now` check even **before** anyone reclaims the row, and after a reclaim it also holds a stale generation. Either way its renew, ack, retry or dead-letter matches zero rows and is rejected. This is the fence.
+
+**Test obligation (M3).** For each of renew, ack, retry and dead-letter, a test lets the lease expire **without** a reclaim and shows the transition matches zero rows. A second test shows an exhausted expired job goes straight to `dead` on the next claim.
 
 **Day-1 SQLite claim algorithm.** A short **immediate writer transaction** performs the conditional transition and the affected-row check and commits the new claim generation. The inspected typed Toasty surface exposes **no public `FOR UPDATE SKIP LOCKED`**. PostgreSQL, Redis and other claim protocols each require separate qualification (T5, M4).
 
@@ -233,7 +238,7 @@ A worker whose lease expired holds a stale generation. Its ack, renew or retry m
 
 ### At-least-once and idempotency
 
-Delivery is **at least once**. Any external effect, such as sending mail or calling a payment provider, uses a **stable idempotency key** derived from `Delivery`'s job ID (stable across attempts) or a **transactional inbox** on the receiving side. Workers receive **explicit service authority**. They have no ambient request principal, and delayed sensitive work **reauthorizes** against current grants before acting.
+Delivery is **at least once**. Any external effect, such as sending mail or calling a payment provider, uses a **stable idempotency key** derived from `Delivery`'s job ID (stable across attempts) or a **transactional inbox** on the receiving side. Workers receive **explicit service authority**. They have no ambient request principal, and delayed sensitive work **reauthorizes** against current grants before acting. A job runs under `Target::Global`, so a tenant record is checked with `cadre::auth::authorize_in(cx, &tenant, action, &record)` ([§3.6](3-auth.md#explicit-tenant-authorize_in)), never with an ID taken on trust from the payload.
 
 ### Crash and replay traces
 
@@ -243,8 +248,9 @@ Delivery is **at least once**. Any external effect, such as sending mail or call
 | After commit, before any claim | `ready` | A worker claims it later |
 | After claim commit, before the external call | `running`, lease L | The lease expires and the job is reclaimed (gen+1). The first attempt never acted. |
 | After the external call, before ack | `running`, stale lease | Reclaimed and **re-run**. The idempotency key de-duplicates at the provider or inbox. |
+| Ack after lease expiry, before reclaim | `running`, gen g, `lease_until <= now` | The ack fails `lease_until > now` and matches 0 rows. The next claim reclaims (gen+1) or dead-letters. |
 | Ack races a reclaim | Old worker holds gen g, new worker holds g+1 | The old ack matches 0 rows and is rejected. The new attempt runs idempotently. |
-| Attempts exhausted | `dead` | Kept for inspection. Diagnostics are redacted (K10). |
+| Attempts exhausted (by retry, or by an expired lease at claim) | `dead` | Kept for inspection. Diagnostics are redacted (K10). |
 
 M3 must reproduce each row, including the failure, cancellation, retry and recovery cases.
 
@@ -273,11 +279,15 @@ Topcoat's `live!` macro marks a page region whose async body calls `emit!` repea
 ```rust
 view! {
     (live! {
-        emit! { (order_status(&order)) }?;                // first emission: ready immediately
-        let mut sub = events(cx)?.subscribe::<OrderChanged>(org_id);   // sketch
+        cadre::auth::authorize(cx, ViewOrder, &order).await?;             // authorize BEFORE the first emission
+        emit! { (order_status(&order)) }?;                                 // first emission: ready immediately
+        if !connected(cx) { return Ok(()); }                               // plain HTTP GET: one emission, no subscription
+        let mut sub = events(cx)?.subscribe::<OrderChanged>(org_id);       // sketch
         while let Some(ev) = sub.next().await {
-            let order = reload(cx, ev.order_id).await?;
-            cadre::auth::authorize(cx, ViewOrder, &order).await?;           // reauthorize before disclosure
+            let order = reload(cx, org_id, ev.order_id).await?;
+            if cadre::auth::reauthorize(cx, ViewOrder, &order).await.is_err() {   // un-memoized: fresh credential, grants, clock
+                break;                                                     // revoked or expired: terminate the subscription
+            }
             emit! { (order_status(&order)) }?;
         }
         emit! { <p>"Updates ended."</p> }
@@ -285,7 +295,11 @@ view! {
 }
 ```
 
-- **Reauthorize before each disclosure, and terminate on expiry or revocation** ([§3.9](3-auth.md#39-live-render-revocation)). Events carry IDs, not payloads to render. The region reloads and re-checks before every emission.
+*`connected`, `events`, `reload` and `order_status` are sketch names. `connected(cx)` reports whether the region is running over a live transport rather than a plain HTTP render.*
+
+- **Authorize before the first emission, and reauthorize before each later one** ([§3.9](3-auth.md#39-live-render-revocation)). The first emission uses ordinary `authorize`. Later emissions use the **un-memoized** `cadre::auth::reauthorize` (or `reauthorize_in` when the region runs under `Target::Global`), because plain `authorize` would reuse the credential and grants memoized when the stream opened (K16). On revocation or expiry the loop terminates and emits a replacement, never the record. Events carry IDs, not payloads to render. The region reloads and re-checks before every emission.
+- **Without a live transport, do not subscribe.** The `if !connected(cx)` guard stops an ordinary HTTP GET from blocking on `sub.next()` after the document has rendered.
+- **Handshake timing.** `RuntimeLayer` sits outside `AuthLayer` and `LimitLayer`, and Topcoat upgrades the runtime WebSocket **before** those layers run on the handshake request. The handshake is not itself an admitted request. Each render request carried over the socket is dispatched through the managed stack with a fresh private frame, and the region's own `authorize`/`reauthorize` calls protect each disclosure.
 - **Tenant-scoped topics.** Subscription keys include the tenant, so an event for org A never reaches a region in org B.
 - After the first emission the response is committed. Failures become in-stream emissions or termination, never a new status ([§4.3](4-forms-data.md#43-error-boundaries-errorlayer-vs-pre-layer-originpolicy)).
 
@@ -335,7 +349,7 @@ A single binary with subcommands such as `serve`, `worker`, `migrate` and `route
 | K21 | Framed keys. Corrupt data is a warned miss. Conditional eviction. Unavailability distinguishable. `None` is a hit. | M3 |
 | K22 | Per-process singleflight. Release on failure or cancel. Invalidation fences. Bounded tiered staleness. | M3 |
 | K23 | Streamed, limited, sniffed, bounded-decode staging. Publish verified objects only. | M3 |
-| K24 | Transactional enqueue. Committed-only, fenced claims. At least once. Idempotent effects. | M3 |
+| K24 | Transactional enqueue. Committed-only claims comparing `(state, generation)`. Worker transitions require `(id, generation, running, lease_until > now)`. Exhausted expired leases go to `dead`. At least once. Idempotent effects. | M3 |
 | K25 | Unique committed tick per `(schedule_id, scheduled_for_utc)` | M3 |
 | K26 | Clock determinism only for listed owners | M3 |
 

@@ -17,7 +17,7 @@ Paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
 
 **Registration order, first to last** (Cadre design obligation):
 
-1. Generated scoped layers, at their virtual-group prefixes, with equal-prefix declarations reversed.
+1. Generated `ManagedAdmissionLayer` at the reserved prefix `/(cadre_managed)` (K01), then generated scoped layers at their longer virtual-group prefixes, with equal-prefix declarations reversed.
 2. `LimitLayer`, path `Some("/")` (Cadre).
 3. `AuthLayer`, path `Some("/")` (Cadre).
 4. `FlashLayer`, path `Some("/")` (Cadre).
@@ -33,6 +33,7 @@ request identity initialization and endpoint/method matching
 → effective OriginPolicy::verify
 → RuntimeLayer → ErrorLayer → TraceLayer
 → CookieLayer → FlashLayer → AuthLayer → LimitLayer
+→ ManagedAdmissionLayer at /(cadre_managed)
 → managed scope layers → leaf layers → handler/page with effective layouts
 ```
 
@@ -41,7 +42,9 @@ Two upstream rules turn the registration order into this execution order (§2, �
 - Pathless layers run outside all path-bound layers, and among themselves the last registered runs first. Registering Trace, Error, Runtime gives Runtime → Error → Trace.
 - Path-bound layers nest from least to most specific prefix, and only ties run last-registered first. The four `/` layers registered Limit, Auth, Flash, Cookie therefore run Cookie → Flash → Auth → Limit. Scope-group prefixes are longer than `/`, so scope layers run inside them.
 
-On **404/405** only pathless layers run (Runtime, Error, Trace). There is no cookie jar, flash, auth frame or limiter.
+On **404/405** only pathless layers run (Runtime, Error, Trace), and only after the router-level `OriginPolicy::verify` succeeds; an origin rejection returns upstream's built-in response before any pathless layer (§2). There is no cookie jar, flash, auth frame or limiter.
+
+`ManagedAdmissionLayer` (Cadre rule, K01) is path-bound at `/(cadre_managed)`. Every managed leaf's registered path starts with that group, and it is shorter than every scope, leaf and layout group, so it runs outside all user scope layers, leaf layers and layouts. It requires the private request frame installed by `AuthLayer`; under a raw `RouterBuilder::build()` of `App::router_builder()` the frame is absent and the layer fails closed before any user code runs. Raw routes registered outside `/(cadre_managed)` are unaffected (K09).
 
 ---
 
@@ -72,7 +75,7 @@ On **404/405** only pathless layers run (Runtime, Error, Trace). There is no coo
 - **Consequences:**
   - An origin rejection never enters `next.run`, so no layer, including Cadre's `ErrorLayer`, sees it. It always gets upstream's built-in response. Early identity failures and the router panic fallback likewise bypass Cadre's error layer (K20).
   - The default policy can allow an unsafe request with missing origin evidence. **Cadre rule:** unsafe cookie-authenticated operations require an explicit CSRF check.
-- **Unmatched requests:** 404 uses `Next::new(&inner.always_layers, Terminal::NotFound)` (`:246`). 405 uses `Terminal::MethodNotAllowed` (`:242`). Only pathless layers run.
+- **Unmatched requests:** 404 uses `Next::new(&inner.always_layers, Terminal::NotFound)` (`:246`). 405 uses `Terminal::MethodNotAllowed` (`:242`). Only pathless layers run, and only when the router's `OriginPolicy::verify` succeeds (`:249-255`).
 
 ---
 
@@ -114,8 +117,10 @@ On **404/405** only pathless layers run (Runtime, Error, Trace). There is no coo
 ## 5. Layouts, virtual groups and override lowering
 
 - `layouts_for_path` (`TR/page.rs:279-290`) keeps layouts where `path.starts_with(layout.path())`, then stable-sorts by path length. Among equal paths, the **earlier** registration is outside (`:272-275`). Topcoat has no layout opt-out.
-- Matched layouts and their context are installed, and the page is wrapped as `PageWithLayouts` (`TR/builder.rs:374-382`).
+- Layout selection and wrapping: `layouts_for_path(&layouts, page.path())` selects the matched layouts, their context is installed, and the page is wrapped as `PageWithLayouts` (`TR/builder.rs:368-381`).
 - `Path::to_matchit_path` strips group segments for the public URL (`TR/path.rs:170-182`). An all-group path normalizes to `/`. `Path::starts_with` compares segment-wise, with groups kept (`TR/path.rs:204`).
+- `Path::join` (`TR/path.rs:211-234`): joining the root path onto either side leaves the other path unchanged (`"/settings"` + `"/"` → `/settings`), and a trailing slash on the left side is dropped when segments follow it (`"/settings/"` + `"/export"` → `/settings/export`). Cadre's scope/leaf path joining uses exactly these semantics ([2 §2.5](2-dsl.md#binding-rules)).
+- Segment validation `validate_segment` (`TR/path.rs:818`) requires a capture `{name}` / `{*name}` to occupy the whole segment, rejects empty segments and checks the closing brace. **Cadre rule:** the macro applies the same rules at expansion before the `matchit` check (C3-15).
 - **Cadre rule (T3)** ([2 §2.7](2-dsl.md#27-lowering-onto-topcoat)):
   1. The page path is the root group, then the scope groups, then a unique leaf group, then one group per element of the **effective** layout chain, then the public path.
   2. Each layout is registered at its page-specific prefix.
@@ -130,7 +135,8 @@ On **404/405** only pathless layers run (Runtime, Error, Trace). There is no coo
 - Endpoints are keyed by the group-stripped path. Duplicates are `assert!`ed: ``duplicate any-method route registered for `…` ``, ``route `…` registers no methods``, and a per-method duplicate check (`TR/builder.rs:425-448`). **Raw duplicates panic.**
 - After registration, every endpoint calls `alias_head_to_get` (`TR/builder.rs:470-472`). That function points HEAD at GET unless an explicit HEAD exists (`TR/endpoint.rs:125-130`).
 - The locked matcher is `matchit` 0.9.2 (`topcoat-router-0.12.1/Cargo.lock:444`).
-- **Cadre rule (C5/K04):** expansion checks stripped literal endpoints and matcher-spelling conflicts across all methods. `App::router_builder()` preflights opaque native identities and returns `Err` instead of panicking. The trailing-slash policy is `Strict`.
+- Topcoat's default trailing-slash policy is `TrailingSlash::Redirect` (`TR/trailing_slash.rs:36-37`, `Strict` at `:43`), set through `RouterBuilder::trailing_slash` (`TR/builder.rs:239`).
+- **Cadre rule (C5/K04):** expansion checks stripped literal endpoints and matcher-spelling conflicts across all methods. `App::router_builder()` preflights opaque native identities and returns `Err` instead of panicking. `cadre::App::build()` installs `TrailingSlash::Strict`; `App::router_builder()` alone leaves Topcoat's `Redirect` default.
 
 ---
 
@@ -138,9 +144,13 @@ On **404/405** only pathless layers run (Runtime, Error, Trace). There is no coo
 
 - `Route::is_current` is `route(cx).id() == self.id()` (`TR/route.rs:86-88`). `route(cx)` (`TR/router.rs:378`) **panics** when no route matched (404/405). `try_route(cx) -> Option<&dyn Route>` is at `TR/router.rs:389`.
 - **Cadre rule (K08):** generated handles share the leaf's `RouteId` with the registered page or route, and implement `is_current` through `try_route(cx)`. A missing match returns `false`.
-- `link_attrs` (`topcoat-runtime-0.12.1/src/link.rs:72`) accepts any `H: AttributeValueViewParts + Send`, so `RouteUrl` from `href()` plugs in directly.
+- `link_attrs(cx, href: impl AttributeValueViewParts, prefetch)` is at `topcoat-runtime-0.12.1/src/link.rs:72`. The `link` component separately requires `H: AttributeValueViewParts + Send` (`link.rs:102`). **Cadre rule:** `RouteUrl` from `href()` and `SignedHref` from `signed()` implement `AttributeValueViewParts + Send`, so both plug into either.
 - Path parameters are read with `path_param_segment(cx, name)` (`TR/path_param.rs:47`) and catch-alls with `path_param_segments(cx, name) -> CatchAllSegments` (`TR/path_param.rs:61`).
-- Body types are `content::multipart::Multipart` (`TR/content/multipart.rs:61`) and `content::Form<T>` (`TR/content/form.rs:59-79`). `AsyncIntoResponse` is declared at `TR/response.rs:87`. `see_other` is at `TR/error/redirect.rs:161`.
+- Body types are `content::multipart::Multipart` (`TR/content/multipart.rs:61`) and `content::Form<T>` (`TR/content/form.rs:57`). `AsyncIntoResponse` is declared at `TR/response.rs:87`. `see_other` is at `TR/error/redirect.rs:161`.
+
+---
+
+- **Feature gates.** The plain `topcoat = "=0.12.1"` pin does not enable `multipart`, `tower` or `sse` by default (`topcoat-0.12.1/Cargo.toml:191`, `:227`, `:232`). `body multipart(..)` requires `topcoat/multipart`; Tower service/layer adapters require `topcoat/tower`; server-sent-event responses require `topcoat/sse`. **Cadre rule:** the proposed Cadre features `multipart`, `tower` and `sse` forward exactly these upstream features, and docs that use them name the feature at the use site.
 
 ---
 
@@ -177,6 +187,7 @@ Path (b) then receives the scope's group-prefix layers and managed admission, an
 - `impl Layer for RuntimeLayer` has `path() -> None` (`topcoat-runtime-0.12.1/src/layer.rs:96-99`). Its doc says "Add it after your application's pathless layers so they receive the rewritten `GET`" (`:41-42`).
 - A rewrite bubbling out of the chain discards that dispatch and redispatches with a fresh context (`TR/router.rs:156-199`, comment at `:186`). The redispatch repeats the origin check and admission.
 - **Cadre rule:** `cadre::App` registers `RuntimeLayer` last, so it runs outermost. Rewrite control errors are passed through untouched.
+- **WebSocket handshake ordering.** `RuntimeLayer` is pathless and runs outside the `/` tier, so its WebSocket upgrade handshake (socket handshake context, `topcoat-runtime-0.12.1/src/layer/socket.rs:116`) is handled **before** `AuthLayer` and `LimitLayer` run for that request. Per-render runs inside the socket are dispatched through the router and do pass the managed layers. **Cadre rule:** the handshake itself is not an admission point; every disclosure on a live stream reauthorizes with the un-memoized `cadre::auth::reauthorize` / `reauthorize_in` ([3. Auth](3-auth.md)).
 
 ---
 
@@ -192,7 +203,7 @@ Path (b) then receives the scope's group-prefix layers and managed admission, an
 
 ## 11. Session rotation and clock
 
-- `rotate(cx) -> Result<Option<Rotation>>` (`TS/session.rs:93-110`), observed order:
+- `async fn rotate(cx: &Cx) -> Result<Option<Rotation>>` (`TS/session.rs:93-110`), observed order:
   1. read the old token (`:94`);
   2. `Token::random()` (`:97`);
   3. build `Rotation { revoked: old.hash(), session }` (`:98-104`);
@@ -211,20 +222,20 @@ Path (b) then receives the scope's group-prefix layers and managed admission, an
 ### Cursor pagination: `toasty::stmt::Page`
 
 - The generated model method `fn paginate(self, per_page: usize) -> toasty::stmt::Paginate<M>` is emitted at `toasty-macros-0.11.0/src/model/expand/query.rs:140`.
-- `Paginate<M>` is declared at `TY/stmt/paginate.rs:46`. `exec(mut self, executor: &mut dyn Executor) -> Result<Page<M::Output>>` is at `:213`.
+- `Paginate<M>` is declared at `TY/stmt/paginate.rs:46`. `async fn exec(mut self, executor: &mut dyn Executor) -> Result<Page<M::Output>>` is at `:213`.
 - `Page<M>` is declared at `TY/stmt/page.rs:28`, with `pub items: Vec<M>` at `:30` and `pub next_cursor: Option<stmt::Value>` at `:36`. Methods include `has_next()` (`:58`) and `next(&self, executor)` (`:85`). The page also exposes `prev_cursor`, `has_prev` and `prev`.
 - A short page may still have a cursor, and a full SQL page can lead to an empty next page. Backward traversal depends on the backend's `backward_pagination` capability.
 - **Cadre rule:** use a positive bounded size and a stable total ordering on an unlimited base query. The HTTP cursor is opaque and bound to tenant, filter, ordering, direction and page size. Numbered admin pages use limit/offset with a separately scoped count. **There is no second generic Cadre `Page<T>`.**
 
 ### Raw SQL: `toasty::sql`
 
-- `toasty::sql::statement(sql)` is at `TY/sql.rs:102` and returns `Result<u64>` affected rows. `toasty::sql::query(sql)` is at `TY/sql.rs:121` and returns `Result<Vec<toasty::stmt::Value>>`. Both use `.bind(v).exec(executor).await`.
+- `toasty::sql::statement(sql)` (`TY/sql.rs:102`) and `toasty::sql::query(sql)` (`TY/sql.rs:121`) construct **builders**; neither returns a result itself. Values are added with `.bind(v)`, and the awaited `.exec(executor).await` yields the result: `Result<u64>` affected rows for a statement builder, `Result<Vec<toasty::stmt::Value>>` for a query builder.
 - Bind syntax: SQLite `?1`, PostgreSQL `$1`, MySQL `?`. DynamoDB has no SQL placeholder capability.
 - **Cadre rule:** use the same `Db`, `Connection` or `Transaction` executor as the surrounding operation.
 
 ### Transactions
 
-- `Db::transaction(&mut self) -> Result<Transaction<'_>>` is at `TY/db.rs:140`.
+- `async fn transaction(&mut self) -> Result<Transaction<'_>>` on `Db` is at `TY/db.rs:140`.
 - `commit(mut self)` (`TY/db/tx.rs:183`) and `rollback(mut self)` (`:199`) consume the transaction. `impl Drop` rolls back an uncommitted transaction (`:219`). Nested transactions use savepoints.
 - **Cadre rule:** `cadre::jobs::enqueue_in(tx: &mut toasty::Transaction<'_>, …)` writes through the business transaction (K24). Never reacquire a pooled connection for an atomic sub-operation.
 
@@ -236,7 +247,7 @@ Path (b) then receives the scope's group-prefix layers and managed admission, an
 
 ### Field types
 
-`Vec<u8>` and `Vec<String>` fields are implemented in `TY/schema/field.rs:172`. `jiff::Timestamp` is behind the `jiff` feature (`TY/schema/jiff.rs:60`) and depends on the **jiff 0.2** line (`toasty-0.11.0/Cargo.toml:51`). Cadre's `Clock::now_utc() -> jiff::Timestamp` must use that same type.
+The `Vec<u8>` byte field is implemented at `TY/schema/field.rs:172-207`, and scalar lists such as `Vec<String>` through `impl_scalar!` at `TY/schema/field.rs:368-384`. `jiff::Timestamp` is behind the `jiff` feature (`TY/schema/jiff.rs:60`) and depends on the **jiff 0.2** line (`jiff = "0.2.23"`, optional, `toasty-0.11.0/Cargo.toml:165-166`). Cadre's `Clock::now_utc() -> jiff::Timestamp` must use that same type.
 
 ### Locking
 
@@ -258,5 +269,7 @@ The typed statement surface has no public `FOR UPDATE SKIP LOCKED`. Row locking 
 ## Not verified here
 
 - Garde, Moka, Governor and the PostgreSQL, DynamoDB and Turso Toasty drivers are not unpacked locally.
+- The OpenAPI generator behaviour cited in [2 §2.9](2-dsl.md#output-3--route-description) was read from the **reference checkout** (`ref/topcoat/crates/topcoat-openapi/src/generate.rs:32`), not from a registry artifact; it has not been checked against a published `topcoat-openapi` release.
+- The WebSocket handshake ordering in §9 is inferred from `RuntimeLayer` being pathless plus the socket handshake context at `topcoat-runtime-0.12.1/src/layer/socket.rs:116`; no request was dispatched.
 - The ledger cites `topcoat-runtime-grammar`'s procedure expansion at `procedure.rs:152` and the shard expansion at `shard.rs:115`. This page cites the narrower lines checked directly.
 - No Cadre code exists, so every **Cadre rule** above is an M0–M2 gate obligation, not an observation.

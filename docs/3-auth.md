@@ -13,8 +13,8 @@ Target toolchain: stable Rust 1.99, Edition 2024, `topcoat = "=0.12.1"`, `toasty
 1. **Fail closed everywhere.** Every page, HTTP route, shard and procedure must have an explicit or inherited `access` expression, or macro expansion fails (C1/K01). If the private admission frame is missing for the matched leaf, the request fails closed before any managed user code runs, layouts included. Guard resolution failures, policy failures and service failures **never** produce an allow.
 2. **Guards are explicit.** A route's `guard` directive chooses the credential transport. Format never chooses a guard, and Cadre never falls back from one transport to another.
 3. **Resolve identity once.** The active credential and principal are resolved at most once per dispatch (K16). Every later accessor reads the request frame synchronously.
-4. **Route access and record policy are separate layers.** An `AccessRule` gates the leaf. A `Policy<R>` decides about one loaded record and returns an unforgeable `Authorized<'r, R, A>` proof. A mutation consumes that proof and re-checks inside its transaction.
-5. **Previews are honest.** `.can(cx)` is a conservative preview. It may need an async grant lookup, it treats request-only evidence as unknown, and it propagates store failures (K07).
+4. **Route access and record policy are separate layers.** An `AccessRule` gates the leaf. `Policy::decide` judges one loaded record and returns a plain `Decision`. Only `cadre::auth::authorize` (or `authorize_in`) mints the unforgeable `Authorized<'r, R, A>` proof, and only after `decide` returned `Allow`. A mutation consumes that proof and re-checks inside its transaction.
+5. **Previews are honest.** `.can(cx)` is a conservative preview of the target's access expression, tenant membership and target-guard identity. It may need an async grant lookup, it treats `SignedUrl` as unknown, it leaves CSRF, quota and body extraction to dispatch, and it propagates store failures (K07, §3.7).
 6. **No raw secrets at rest** (K10). Session, bearer, reset and magic-link tokens are persisted only as SHA-256 hashes. Password hashing is bounded and kept off the async runtime (K11).
 
 ---
@@ -73,6 +73,63 @@ impl<U: Principal> Auth<U> {
 
 Issuance and revocation are store-specific. They must use the same authoritative persistence as these reads, so a revoked credential cannot remain readable through a separate cache. Store records keep typed IDs (`U::Id`, `U::TenantId`) through an explicit codec. Cadre never round-trips them through untyped strings. The store is supplied once, at `cadre::app::AppServices::new(store: Arc<dyn AuthStore<U>>, clock: Arc<dyn Clock>)`.
 
+### Record shapes (provisional)
+
+The three record types are named by the frozen seam. Their contents below are **provisional**: M2 may rename fields, but it may not drop a fact that a rule in this chapter depends on.
+
+```rust
+// cadre::auth — provisional shapes
+pub struct SessionRecord<U: Principal> {
+    pub principal: U,                        // the resolved actor
+    pub expires_at: jiff::Timestamp,         // expired when Clock::now_utc() >= expires_at
+    pub reauth_at: Option<jiff::Timestamp>,  // last recorded reauthentication (RecentAuth)
+    pub csrf_secret: Secret<[u8; 32]>,       // session-bound CSRF key (§3.3)
+}
+
+pub struct BearerRecord<U: Principal> {
+    pub principal: U,
+    pub scopes: HashSet<U::Perm>,                       // K13 token scopes
+    pub tenant_restriction: Option<HashSet<U::TenantId>>, // None = unrestricted
+    pub expires_at: Option<jiff::Timestamp>,
+}
+
+pub struct Grants<U: Principal> {
+    pub member: bool,                        // membership in the requested target
+    pub roles: HashSet<U::Role>,
+    pub perms: HashSet<U::Perm>,
+    pub loaded_at: jiff::Timestamp,          // K13 staleness: deny when now >= loaded_at + max_grant_age
+}
+```
+
+`max_grant_age` is a configured freshness bound for any `Grants` the store serves from a cache or replica. A store that reads the authoritative rows on every call reports `loaded_at = now`. Grants older than the bound count as **missing**, which means deny (K13).
+
+### Session lifecycle (provisional names)
+
+Issuance, rotation and revocation go through managed helpers that use the store's write side and the protocol in §3.10. The names are **provisional**. The behavior is the contract.
+
+| Helper | Effect |
+|---|---|
+| `cadre::auth::session::start_for(cx, &user) -> Result<()>` | Issues a fresh session (fallible randomness, hashed at rest), revokes any pre-login session or guest identity in the same transaction, and stages the cookie (K19). Used after a successful login. |
+| `cadre::auth::session::rotate_for(cx) -> Result<()>` | Rotates the current session on privilege change: commits the replacement and the old-hash revocation together, then stages the new cookie. |
+| `cadre::auth::session::stop_for(cx) -> Result<()>` | Revokes the current session row and stages cookie removal (logout). |
+| `cadre::auth::session::mark_reauthenticated(cx) -> Result<()>` | Records `reauth_at = Clock::now_utc()` after a password re-prompt and rotates, so `RecentAuth(d)` can pass. |
+
+The write side is a store-specific `CredentialIssuer<U>` registered next to the `AuthStore<U>`. It must write to the same authoritative persistence that `session`/`bearer`/`grants` read. `TestApp` uses the same issuer to create fixture credentials ([§4.5](4-forms-data.md#45-zero-docker-testing-cadre-testkit)).
+
+### Signing and flash keys (provisional wiring)
+
+Keys are services on `AppServices`, typed `Secret<…>` and never logged:
+
+```rust
+// provisional builder names
+let services = cadre::app::AppServices::new(store, clock)
+    .with_signing_keys(SigningKeys::new(audience, [(kid, Secret::new(key_bytes))]))  // K27; first kid signs, all verify
+    .with_flash_key(Secret::new(flash_aead_key))                                      // K18 cookie sealing
+    .with(OrderPolicy);
+```
+
+A missing signing or flash key is a **startup error** when any leaf uses `SignedUrl`, `RouteHandle::signed`, or an HTML `body form(...)` with flash. It is never a silent unsigned or unsealed mode. The CSRF token is derived from the session's `csrf_secret` and needs no separate key.
+
 ---
 
 ## 3.3 Guards: explicit transport, no implicit switching
@@ -89,8 +146,22 @@ The rules (C2 inheritance table, [§2](2-dsl.md)):
 - **Format never selects a guard.** A `format Json` leaf under `guard session` still authenticates by session. An API that should accept tokens declares `guard bearer`. There is no "JSON means bearer" heuristic and no "try the cookie, then the header" fallback.
 - If a credential is presented to the selected guard and is invalid, expired or revoked, **authentication fails**. Cadre does not retry with another transport. A credential for a different transport is ignored. For example, a cookie sent to a `guard bearer` leaf counts as "absent".
 - Startup rejects identity-dependent rules (`Authenticated`, `Role`, `Perm`, `RecentAuth`, and `GuestOnly`, which needs a guard able to establish guest status) under an effective `Guard::None`.
+- Startup **also** rejects every **tenant-bound** leaf whose effective guard is `Guard::None`, **independently of its access expression**. Tenant membership needs an identity (§3.5), so `override access AccessRule::Public; override guard none;` beneath an explicitly guarded `tenant` scope is a startup error, not a public tenant page. M1 includes exactly that case.
 
-**CSRF honesty.** Topcoat's origin check runs first, before any layer ([§4.3](4-forms-data.md#43-error-boundaries-errorlayer-vs-pre-layer-originpolicy)). The default `OriginPolicy` can still allow an unsafe request that lacks origin evidence. Cadre therefore does not claim that "OriginPolicy protects sessions". Every unsafe method on a `guard session` leaf needs an explicit CSRF check as part of managed admission. In `.can(cx)` previews that check counts as request-only evidence (§3.7).
+**CSRF honesty.** Topcoat's origin check runs first, before any layer ([§4.3](4-forms-data.md#43-error-boundaries-errorlayer-vs-pre-layer-originpolicy)). The default `OriginPolicy` can still allow an unsafe request that lacks origin evidence. Cadre therefore does not claim that "OriginPolicy protects sessions". Every unsafe method on a `guard session` leaf needs an explicit CSRF check as part of managed admission. That check is a **dispatch check**, not a `.can(cx)` conjunct (§3.7).
+
+### The CSRF contract (frozen)
+
+| Aspect | Contract |
+|---|---|
+| Scope | Every unsafe method (POST, PUT, PATCH, DELETE) on a leaf whose effective guard is `session`. Safe methods and `guard bearer` leaves are not checked. |
+| Token | **Session-bound**: derived from the session's server-side CSRF secret (`SessionRecord::csrf_secret`). It is not a double-submit cookie, so it is invalid under any other session. Rotation (`start_for`, `rotate_for`) changes it. |
+| Verifier | `AuthLayer`, after the session resolves and **before** `LimitLayer`, scope layers and the handler. A missing or invalid token is a **403** in the leaf's effective format. It never becomes an allow or a guest. |
+| `body form(...)` / `form_raw(...)` (URL-encoded) | Token accepted from the `_csrf` field **or** the `X-CSRF-Token` header. Cadre removes the reserved `_csrf` field before DTO decoding. |
+| `body json(...)` / `json_raw(...)` | `X-CSRF-Token` header. |
+| `body multipart(...)` / `raw(...)` | `X-CSRF-Token` header is **required**. A `_csrf` field inside the body is not consulted, so the streaming body is never buffered or pre-read for admission. |
+| View helper | `cadre::forms::csrf_field(cx)?` renders `<input type="hidden" name="_csrf" value="…">` for the current session. It returns `Err` when no session is resolved, so it cannot silently render an empty token. |
+| Tests | `TestClient::call` automatically attaches valid CSRF evidence for `acting_as` clients. `.without_csrf()` returns a client that does not. The rejection path (missing or wrong token) is also tested through raw `send` ([§4.5](4-forms-data.md#45-zero-docker-testing-cadre-testkit)). |
 
 ---
 
@@ -101,15 +172,15 @@ The rules (C2 inheritance table, [§2](2-dsl.md)):
 | Situation | `auth::<U>(cx)` / `auth::user::<U>(cx)` | `auth::try_user::<U>(cx)` |
 |---|---|---|
 | Guard resolved a principal | `Ok(&Auth<U>)` / `Ok(&U)` | `Some(&U)` |
-| No credential on an identity-required route | `Err` (unauthenticated) | `None` |
-| Request frame missing or holding a different `U` | `Err` (**configuration error**, never a guest) | `None` |
-| Resolver/store failure | Propagated `Err` | `None` |
+| No credential on an identity-required route | `Err` (**unauthenticated**: renders 401 or the HTML login redirect) | `None` |
+| Request frame missing or holding a different `U` | `Err` (**configuration error**, renders **500**, never a guest) | `None` |
+| Resolver/store failure | Propagated `Err` (renders **500** with a K20 safe body) | `None` |
 
 `try_user` is the **lossy display accessor**, for something like a "Sign in" vs avatar header in a layout. It must never gate data access. Code that makes an access decision uses `user(cx)?` or a policy proof.
 
 ```rust
 async fn dashboard(cx: &Cx) -> Result<impl View> {
-    let me = cadre::auth::user::<User>(cx)?;   // fails closed; `?` renders 401/redirect
+    let me = cadre::auth::user::<User>(cx)?;   // fails closed: 401/login redirect if unauthenticated, 500 on store/config error
     Ok(view! { <h1>"Hello " (me.display_name())</h1> })
 }
 ```
@@ -167,6 +238,7 @@ The *effective format of the matched leaf* decides how a failure renders. The gu
 |---|---|---|
 | Unauthenticated | 401 | Challenge headers are preserved. HTML session leaves may redirect to login with a K14-validated local return target. |
 | Authenticated but rule denies | 403 | |
+| Missing or invalid CSRF token on an unsafe `guard session` request | 403 | Checked by `AuthLayer` (§3.3) |
 | Tenant membership missing / cross-tenant record | 404 | Hidden |
 | `Policy` returns `Decision::Hide` | 404 | |
 | Quota rejected | 429 | `Retry-After` in ceiling seconds ([§5.2](5-system.md#52-rate-limiting-cadre-limit)) |
@@ -212,6 +284,18 @@ pub struct Authorized<'r, R: Resource, A: Action<R>>(/* private */);
 
 pub async fn authorize<'r, R: Resource, A: Action<R>>(
     cx: &'r Cx, action: A, resource: &'r R,
+) -> Result<Authorized<'r, R, A>>;
+
+pub async fn authorize_in<'r, R: Resource, A: Action<R>>(
+    cx: &'r Cx, tenant: &R::TenantId, action: A, resource: &'r R,
+) -> Result<Authorized<'r, R, A>>;
+
+pub async fn reauthorize<'r, R: Resource, A: Action<R>>(
+    cx: &'r Cx, action: A, resource: &'r R,
+) -> Result<Authorized<'r, R, A>>;
+
+pub async fn reauthorize_in<'r, R: Resource, A: Action<R>>(
+    cx: &'r Cx, tenant: &R::TenantId, action: A, resource: &'r R,
 ) -> Result<Authorized<'r, R, A>>;
 
 pub async fn can<R: Resource, A: Action<R>>(
@@ -260,7 +344,27 @@ impl Policy<Order> for OrderPolicy {
 2. Resolve the actor from the request frame (K16, at most once).
 3. Check **target membership** and **record tenancy**: `resource.tenant_id()` must match the request target. A cross-tenant record is **hidden**.
 4. Check the effective permission `A::PERMISSION` (bearer-narrowed per K13).
-5. Call `decide` and map the result. `Allow` mints the proof. `Deny` maps to **403** and `Hide` to **404**.
+5. Call `decide`, which returns a `Decision`, and map it. On `Allow`, `authorize` mints the proof. `Deny` maps to **403** and `Hide` to **404**.
+
+### Explicit tenant: `authorize_in`
+
+Native shards and procedures sit under `Target::Global` (C7), and so do job runs. There `authorize` would compare a tenant-owned record against a global target and hide it. `authorize_in(cx, &tenant, action, &resource)` is the explicit path for that case:
+
+1. It evaluates the actor's membership and grants against `Target::Tenant(tenant)`, memoized per actor/target in the request frame exactly like a cross-tenant preview (K16). Missing membership is **hidden (404)**.
+2. It requires `resource.tenant_id() == Some(tenant)`. A mismatch is **hidden**.
+3. It then runs steps 4–5 above against that target.
+
+The `tenant` argument is caller-supplied, so it grants nothing by itself: the actor still needs real membership and permission there. On a tenant-bound leaf, use plain `authorize`. The request target already is the tenant.
+
+### Fresh decisions: `reauthorize` / `reauthorize_in`
+
+`authorize` deliberately reuses the request frame (K16). A long-lived `live!` stream runs inside **one** dispatch, so the frame resolved when the stream opened would keep serving stale credentials and grants. `reauthorize` and `reauthorize_in` are the **un-memoized** variants. On every call they:
+
+- re-read the credential through `AuthStore::session` or `AuthStore::bearer` (using the hash captured at stream open) and re-check expiry against a fresh `Clock::now_utc()`;
+- re-read `AuthStore::grants` for the target;
+- then run the same membership, tenancy, permission and `decide` steps over the record the caller just reloaded.
+
+They neither read nor update the request frame's memoized state. A revoked or expired credential is an `Err` (unauthenticated), and the stream terminates on it (§3.9). Use them only for later emissions of a long-lived stream. Ordinary handlers keep `authorize`.
 
 Policies are **synchronous over facts that are already loaded**. Any fallible loading (the order, its line items, the actor's grants) happens before `decide`, so `decide` itself performs no I/O and cannot fail open.
 
@@ -291,22 +395,32 @@ This closes the time-of-check/time-of-use interval between a UI check (or an ear
 ```rust
 // handler, illustrative
 async fn refund(cx: &Cx, org_id: OrgId, order_id: OrderId, input: Validated<RefundForm>) -> Result<impl AsyncIntoResponse + Send> {
-    let order = Order::get_by_id(&mut db(cx)?, &order_id).await?;      // Toasty not-found -> 404
+    let order = orders::load(cx, org_id, order_id).await?;             // scoped by (org_id, order_id); Toasty not-found -> 404
     let proof = cadre::auth::authorize(cx, Refund, &order).await?;     // 403 / 404 / proof
-    let refund_id = billing(cx)?.issue_refund(proof, input).await?;     // transactional re-check
-    Ok(Redirect::see_other(App::org(org_id).orders().show(order_id).href()?))
+    billing(cx)?.issue_refund(proof, input).await?;                    // transactional re-check
+    Ok(topcoat::router::error::see_other(App::org(org_id).orders().show(order_id).resolve(cx)?))
 }
 ```
+
+The load filters by **both** the tenant and the record ID, so a record from another tenant is never read into memory before the tenant check. `authorize` still re-checks tenancy (step 3). `orders::load` and `billing` are application helpers.
 
 ---
 
 ## 3.7 Target-aware `.can(cx)`: zero-query vs async honesty
 
-`cadre::router::RouteHandle` declares `fn can(&self, cx: &Cx) -> impl Future<Output = Result<bool>> + Send`. It evaluates the **target leaf's** registered rule against the **target's tenant** and the **target leaf's selected guard** (K07). The current page's rule is not used. Because the handle owns its target (`App::org(org_id).orders().refund(order_id)`), a control in org A's layout that links into org B is evaluated against org B's grants.
+`cadre::router::RouteHandle` declares `fn can(&self, cx: &Cx) -> impl Future<Output = Result<bool>> + Send`. It evaluates exactly three things for the **target leaf** (K07):
+
+1. the target leaf's registered **access expression**;
+2. **target membership** for the target's tenant, when the target is tenant-bound;
+3. **identity evidence valid for the target leaf's selected guard**.
+
+ The current page's rule is not used. Because the handle owns its target (`App::org(org_id).orders().refund(order_id)`), a control in org A's layout that links into org B is evaluated against org B's grants.
 
 **Why it is async.** The current request frame already holds the principal and the grants for the *current* target. If the handle's target and guard match, the preview finishes without a query. A **different** target may need one more `AuthStore::grants` lookup per distinct actor/target (K16). Repeated same-target previews in one request reuse the frame. Cadre does not promise "zero DB queries" in general. It promises *at most one extra lookup per distinct target*, and failures propagate instead of turning into `false` or `true`.
 
-**Three-valued evaluation.** Request-only evidence is **unknown** in a preview: CSRF token, `SignedUrl` signature, quota headroom, body validity. The preview evaluates the rule tree three-valued, and only a *definitely allowed* result yields `true`:
+**Cross-guard identity is unknown.** If the current request resolved its principal through a different guard than the target's (for example a `guard bearer` page previewing a `guard session` form), that principal is **not** evidence for the target guard. Identity-dependent rules at the target evaluate as unknown, and Cadre never reuses the other guard's credential as proof.
+
+**Three-valued evaluation.** `SignedUrl` is the one rule that depends on request-only evidence, and it is **unknown** in a preview. The preview evaluates the rule tree three-valued, and only a *definitely allowed* result yields `true`:
 
 | Rule at target | Preview |
 |---|---|
@@ -315,6 +429,8 @@ async fn refund(cx: &Cx, org_id: OrgId, order_id: OrderId, input: Validated<Refu
 | `AnyOf([SignedUrl, Perm(p)])`, `p` held | `true` |
 | `AllOf([Perm(p), SignedUrl])` | `false` (unknown) |
 | Store failure | `Err(..)` |
+
+**Dispatch checks are not preview conjuncts.** CSRF (§3.3), `RateLimit` quota and body extraction/validation are **independent dispatch checks**. They are not part of the access expression, so they do not make a preview unknown. A refund button for an eligible session admin previews `true`, and the real submission still has to carry CSRF evidence, pass the quota and decode a valid body. M2 tests both halves: the eligible admin sees the control, and a submission without CSRF evidence is rejected.
 
 **Dispatch decides independently.** A `true` preview is not admission. On the real request, dispatch independently verifies the actual evidence, CSRF, quota, input and resource policy.
 
@@ -340,7 +456,8 @@ Cadre's obligations:
 
 - The POST path keeps its baked URL, method, ID and native context while enforcing the effective managed admission and scoped layers. `ScopedRoute` prefixes only virtual groups. Static public scope prefixes are **not** prepended to the baked URL.
 - Native leaves may not sit under parameterized or tenant-bound scopes, and they reject wire/path overrides and layouts (C7). Startup verifies that the marker is POST-only and keeps its ID.
-- **Sensitive shared reads and writes authorize inside the service, on both paths.** Route admission only covers path 2, so a service like `orders.refund_panel(cx, …)` calls `authorize`/`can` itself, and the inline render goes through the same check.
+- **Sensitive shared reads and writes authorize inside the service, on both paths.** Route admission only covers path 2, so a service like `orders.refund_panel(cx, …)` calls the check itself, and the inline render goes through the same check.
+- **Pick the target explicitly.** On path 1 the enclosing page may be tenant-bound, so plain `authorize` works there. On path 2 the request target is `Target::Global`, so a tenant record must go through `authorize_in(cx, &org_id, action, &record)` (§3.6). A service shared by both paths calls `authorize_in` with the tenant it was given, so both paths make the same decision. Native admission itself stays `access AccessRule::Authenticated;`, and the tenant permission plus the per-record policy run inside `authorize_in`.
 
 ---
 
@@ -349,7 +466,9 @@ Cadre's obligations:
 Topcoat's `live!` regions stream updates over the HTTP response or a WebSocket ([§5.5](5-system.md#55-events-and-the-topcoat-live-bridge-cadre-events)). Admission was decided when the stream opened, but a region can keep running long after that. The contract:
 
 - A running sensitive subscription must **reauthorize before each disclosure**, or **terminate** when its session expires or its credential or grant is revoked.
-- Re-authorization takes a fresh decision path (`authorize`/`can` over freshly loaded facts). It does not reuse the frame from when the stream opened. Rewrites and later socket dispatches count as fresh decisions (K16).
+- Authorize with `authorize` (or `authorize_in`) **before the first emission**. Before **each later emission**, reload the record and call the un-memoized `reauthorize` (or `reauthorize_in`), which re-reads the credential, grants and `Clock::now_utc()` (§3.6). Plain `authorize` inside the same stream would reuse the frame from when the stream opened, so it is not enough there. An `Err` from `reauthorize` ends the subscription.
+- Rewrites and later socket dispatches get a fresh private frame (K16, §3.11).
+- **WebSocket handshake timing.** Topcoat's `RuntimeLayer` sits outside `AuthLayer` and `LimitLayer` ([§4.3](4-forms-data.md#43-error-boundaries-errorlayer-vs-pre-layer-originpolicy)) and upgrades the runtime WebSocket before those layers run on the handshake request. The handshake itself is therefore **not** an admitted request. Each render request carried over the socket is dispatched through the managed stack, including `AuthLayer` and `LimitLayer`, and the region's own `authorize`/`reauthorize` calls are what protect each disclosure.
 - A committed stream cannot gain a new HTTP status, redirect header or cookie. Revocation therefore shows up as termination or a replacement emission (for example "session ended"), never as a late 401.
 
 ---
@@ -394,7 +513,8 @@ Database commit and browser receipt **cannot be atomic**. If cookie delivery fai
 - At most **one** credential and principal resolution per dispatch, stored in the private request frame.
 - Same-target previews and accessors reuse that frame.
 - Cross-tenant previews may cost one more `grants` lookup per distinct actor/target, memoized for the request.
-- Rewrites and later socket dispatches are **fresh** decisions, and nothing carries over from the original request.
+- Rewrites and later socket dispatches are **fresh** decisions. Cadre's **private admission and memoization frame** is created fresh for each dispatch, and no resolved principal, grant set or admission result carries over.
+- Topcoat itself does carry some transport and request inputs across, and Cadre does not hide that. A rewrite keeps the caller-supplied and rewrite values, the original request parts and the client IP. A run over a runtime socket inherits the inputs the handshake permits (the handshake's request parts, including its cookies). The fresh frame re-resolves the credential from those inputs, so a credential revoked since the handshake fails resolution.
 
 ---
 
@@ -404,7 +524,7 @@ Database commit and browser receipt **cannot be atomic**. If cookie delivery fai
 |---|---|---|
 | K01 | Explicit or inherited access on every leaf. A missing admission frame fails closed before user code. | M1/M2 |
 | K06 | Native POST keeps baked identity. Shard operations authorize on both paths. | M0/M2 |
-| K07 | Target-aware, three-valued `.can(cx)`. Failures propagate. Dispatch re-verifies. | M2 |
+| K07 | Target-aware, three-valued `.can(cx)` over access expression, target membership and target-guard identity. Cross-guard identity is unknown. CSRF, quota and body are dispatch checks. Failures propagate. | M2 |
 | K10–K14 | Token hashing, Argon2id admission, dummy verification, bearer intersection, local redirects | M2 |
 | K15 | Only `cadre-auth` mints proofs. Mutations consume an action-specific proof. | M2 (incl. wrong-action compile failure, record/tenant substitution) |
 | K16 | One resolution per dispatch | M2 |
