@@ -1,83 +1,262 @@
 # Verified Topcoat `0.12.1` & Toasty `0.11.0` Seams
 
-*Cadre design · ground truth checked against local source before writing code.*
+*Cadre design · upstream ground truth · DSL: [2. The `router!` DSL](2-dsl.md) · checks: [2b. Diagnostics](2b-diagnostics.md)*
 
-Every claim below was checked directly in Topcoat `0.12.1` (`topcoat-router`, `topcoat-runtime`, `topcoat-runtime-grammar`) and Toasty `0.11.0`. No fork of Topcoat or Toasty is required.
+This page records how Cadre attaches to its two pinned dependencies: `topcoat = "=0.12.1"` and `toasty = "=0.11.0"`, on stable Rust 1.99, Edition 2024.
 
----
+- **Observed** facts were read from the unpacked registry sources and carry a `file:line` anchor.
+- **Cadre rules** are normative design. Nothing on the Cadre side has been implemented or executed.
 
-## 1. Manual Routing Without Scattered Handler Attributes
+Neither upstream needs a fork.
 
-**Verified in:** `topcoat-router/src/builder.rs`, `page.rs`, `route.rs`, `layer.rs`.
-
-- `Router::builder()` accepts explicit `.page(impl Page)`, `.route(impl Route)`, `.layout(impl Layout)`, and `.layer(impl Layer)` calls without calling `.discover()` or `module_router!()`.
-- `Page`, `Route`, `Layout`, and `Layer` are **public traits**, and Topcoat also provides function-backed wrappers (`PageFn`, `RouteFn`, `LayoutFn`, `LayerFn`).
-- **Implication for Cadre:** Handlers stay **plain Rust `async fn`s** with zero `#[page("/...")]`, `#[route("/...")]`, or `#[query_params]` attributes scattered across modules. `cadre::router!` owns the entire surface and implements `Page` / `Route` / `Layout` / `Layer` directly on lightweight generated structs that register into `Router::builder()`.
+Paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`. `TR` = `topcoat-router-0.12.1/src`, `RG` = `topcoat-runtime-grammar-0.12.1/src`, `TS` = `topcoat-session-0.12.1/src`, `TY` = `toasty-0.11.0/src`.
 
 ---
 
-## 2. Mounting `#[shard]` and `#[procedure]` Inside `router!` Scopes (No Silent Auth Bypass)
+## 0. Exact managed layer stack
 
-**Verified in:** `topcoat-runtime/grammar/src/shard.rs`, `procedure.rs`, `topcoat-router/src/builder.rs#L384-L425`.
+**Registration order, first to last** (Cadre design obligation):
 
-- Both `#[shard]` and `#[procedure]` generate a marker value implementing `topcoat::router::Route` with method `POST` and a path baked at macro-expansion time:
-  - Default shard path: `/_topcoat/runtime/shards/<id>` (or explicit `#[shard("/...")]`).
-  - Default procedure path: `/_topcoat/runtime/procedures/<id>` (or explicit `#[procedure("/...")]`).
-- Because that URL (`#url`) is embedded directly into the HTML/JS emitted for the browser (`ShardScope::new(..., #url, ...)` and `ProcedureSurrogate::new(..., #url)`), **Cadre must not alter the served HTTP URL of a shard or procedure**.
-- **The clean seam in `RouterBuilder::build()`:**
-  - Endpoints are keyed by `route.path().to_matchit_path()`, which **strips `(group)` segments**.
-  - Layers are matched by `layers_for_path(&layers, route.path())`, which **keeps `(group)` segments**.
-- **Implication for Cadre:** Mounting `shard orders::search_results;` inside `scope admin { scope orders { ... } }` wraps the marker in a `ScopedRoute<R>` whose:
-  1. `path()` prepends the virtual scope groups—e.g. `/(admin)/(orders)/_topcoat/runtime/shards/<id>`.
-     - Served URL stays `/_topcoat/runtime/shards/<id>` (matches browser JS 100%).
-     - Every layer registered on `/(admin)` and `/(admin)/(orders)` automatically wraps the shard/procedure POST endpoint!
-  2. `context()` merges the scope's `Access`, `RateLimit`, and route context values onto the route.
-  3. `handle()` delegates straight to the inner shard/procedure.
-- **No `.discover()` is called.** Only shards and procedures explicitly placed in `router!` are exposed.
+1. Generated scoped layers, at their virtual-group prefixes, with equal-prefix declarations reversed.
+2. `LimitLayer`, path `Some("/")` (Cadre).
+3. `AuthLayer`, path `Some("/")` (Cadre).
+4. `FlashLayer`, path `Some("/")` (Cadre).
+5. Native `CookieLayer`, path `Some("/")` (Topcoat).
+6. `TraceLayer`, path `None` (Cadre).
+7. `ErrorLayer`, path `None` (Cadre). Topcoat has no `ErrorLayer`.
+8. `RuntimeLayer`, path `None` (Topcoat).
 
----
+**Execution order for an ordinary matched request, outside to inside:**
 
-## 3. O(1) `is_current(cx)` and Native `runtime::link` Compatibility
+```text
+request identity initialization and endpoint/method matching
+→ effective OriginPolicy::verify
+→ RuntimeLayer → ErrorLayer → TraceLayer
+→ CookieLayer → FlashLayer → AuthLayer → LimitLayer
+→ managed scope layers → leaf layers → handler/page with effective layouts
+```
 
-**Verified in:** `topcoat-router/src/route.rs#L86`, `topcoat-runtime/src/link.rs#L72-L107`, `topcoat-router/src/href.rs`.
+Two upstream rules turn the registration order into this execution order (§2, §3):
 
-- `topcoat::runtime::link(href: H, ...)` and `link_attrs(cx, href, prefetch)` accept **any `H: AttributeValueViewParts + Send`**—they are not locked to Topcoat's `href!` macro.
-- Topcoat's `Route::is_current(&self, cx)` checks `route(cx).id() == self.id()`.
-- **Implication for Cadre:**
-  - Each leaf in `router!` owns a shared `RouteId` (allocated once in a `LazyLock<RouteId>` or static). Both the registered Topcoat `Page`/`Route` and the generated frontend handle (`App::admin().orders().index()`) hold that exact `RouteId`, making `.is_current(cx)` an O(1) ID comparison.
-  - Every generated route handle implements `AttributeValueViewParts` and `NodeViewParts`, so it passes directly into `<a href=(url)>`, `<form action=(url)>`, and `runtime::link(href: url, ...)` with percent-encoded path segments and serialized query params.
+- Pathless layers run outside all path-bound layers, and among themselves the last registered runs first. Registering Trace, Error, Runtime gives Runtime → Error → Trace.
+- Path-bound layers nest from least to most specific prefix, and only ties run last-registered first. The four `/` layers registered Limit, Auth, Flash, Cookie therefore run Cookie → Flash → Auth → Limit. Scope-group prefixes are longer than `/`, so scope layers run inside them.
 
----
-
-## 4. Parameter Extraction Without `path_param!` Boilerplate
-
-**Verified in:** `topcoat-router/src/path_param.rs#L20-L61`, `request.rs#L195-L363`.
-
-- Topcoat exposes `path_param_segment(cx, name)` and `path_param_segments(cx, name)` publicly, plus `request::uri(cx)`, `request::headers(cx)`, and `router::content::{Form, Json}`.
-- **Implication for Cadre:** The generated wrapper inside `router!` reads path segments by name, parses them into the declared Rust types (`id: OrderId`, `page?: u32`), deserializes query & body (`form` / `json`), runs `garde` validation, and invokes the user's plain `async fn` handler with typed arguments.
+On **404/405** only pathless layers run (Runtime, Error, Trace). There is no cookie jar, flash, auth frame or limiter.
 
 ---
 
-## 5. Three Critical Topcoat `0.12.1` Gotchas Caught Upfront
+## 1. Manual registration, no discovery
 
-1. **Same-path layer order is LIFO (last-registered runs outermost):**
-   - `builder.rs#L163-L166` & `layer.rs#L173-L185`: `.layer(a).layer(b)` at the same path runs `b` outside `a`.
-   - **Cadre rule:** `router!` reverses same-scope `layer` statements when emitting `.layer(...)` calls so that top-to-bottom in `router!` matches outermost-to-innermost execution order.
-2. **Unused path-scoped layers panic at `RouterBuilder::build()`:**
-   - `builder.rs#L461-L468`: any layer with `Some(path)` (other than `/`) that matches zero routes panics.
-   - **Cadre rule:** `router!` checks at compile time that any scope declaring a `layer` (or `layout`) contains at least one leaf route/page, turning a runtime panic into a compile error.
-3. **`RuntimeLayer` ordering with pathless layers:**
-   - `topcoat-runtime/src/layer.rs#L41-L42` & `demos/admin/src/app.rs#L34-L36`: `RuntimeLayer` must be registered *after* application pathless layers (`CookieLayer`, `TraceLayer`, `AuthLayer`) so it runs outermost—rewriting `X-Topcoat-Runtime: true` POSTs and dispatching WebSocket renders *back through* the full application layer stack.
-   - **Cadre rule:** `cadre::App` installs `RuntimeLayer` automatically in the right slot; users cannot accidentally misorder it.
+- `RouterBuilder::layer` is at `TR/builder.rs:168`, `RouterBuilder::build(self) -> Router` at `TR/builder.rs:338`, and the hosting entry `Router::handle(&self, request)` at `TR/router.rs:74`.
+- `Page`, `Route`, `Layout` and `Layer` are public traits. `RouteFuture<'cx> = Pin<Box<dyn Future<Output = Result<Response>> + Send + 'cx>>` is defined at `TR/route.rs:31`.
+- **Cadre rule:**
+  - `App::router_builder() -> Result<RouterBuilder>` registers generated `Page`/`Route`/`Layout`/`Layer` values explicitly. It never calls `.discover()` (K09).
+  - `cadre::App::builder(App::router_builder()?, services).build()?` appends the managed layers of §0 and then calls the consuming upstream `build()`.
+  - Layer stacks are frozen inside `build()` (`TR/builder.rs:338-490`).
 
 ---
 
-## 6. Toasty `0.11.0` Seams
+## 2. Dispatch and the `OriginPolicy` pre-layer
 
-**Verified in:** `topcoat/demos/admin/src/db.rs`, `demos/admin/src/features/auth.rs`, `examples/toasty-todo/src/main.rs`.
+- `Router::dispatch` (`TR/router.rs:217`) matches the endpoint and method first (`:220-247`). A matched route's shared context is installed between router values and request values (`:236-239`).
+- **The origin check runs before every route and pathless layer** (`TR/router.rs:249-255`):
 
-- `toasty::Db` is cheaply cloneable (`context::<Db>(cx).clone()`) and supports `sqlite::memory:` + `db.push_schema().await?` for instant zero-Docker tests, alongside `toasty::embed_migrations!()` for production.
-- `#[derive(toasty::Model)]` works seamlessly across crates when registered with `Db::builder().models(...)`.
-- **Implication for Cadre:**
-  - Cadre's `auth` crate ships an opinionated Toasty `Session` model (hashed tokens via `topcoat::session`, expiry, rotation) behind an `AuthStore` trait so custom stores remain possible.
-  - Cadre's `testkit` spins up `sqlite::memory:` + `db.push_schema()` + Topcoat's `Router::handle(request)` + `topcoat::mail::MemoryTransport` for sub-millisecond full-stack tests.
+  ```rust
+  let result = match origin_policy(&cx).verify(&cx) {
+      Ok(()) => next.run(&cx, body).await,
+      Err(error) => Err(error.into()),
+  };
+  ```
+
+  The policy is read from context, so a matched route's policy shadows the router's. `OriginPolicy::verify` returns `Result<(), ForbiddenError>` (`TR/origin.rs:125-130`). `OriginPolicy` is declared at `TR/origin.rs:48`, with `Default` at `:198`.
+- **Consequences:**
+  - An origin rejection never enters `next.run`, so no layer, including Cadre's `ErrorLayer`, sees it. It always gets upstream's built-in response. Early identity failures and the router panic fallback likewise bypass Cadre's error layer (K20).
+  - The default policy can allow an unsafe request with missing origin evidence. **Cadre rule:** unsafe cookie-authenticated operations require an explicit CSRF check.
+- **Unmatched requests:** 404 uses `Next::new(&inner.always_layers, Terminal::NotFound)` (`:246`). 405 uses `Terminal::MethodNotAllowed` (`:242`). Only pathless layers run.
+
+---
+
+## 3. Layer selection: specificity first, LIFO only on ties
+
+- `layers_for_path` (`TR/layer.rs:166-185`) keeps layers whose path is `None` or a prefix of the route path, reverses registration order, and then stable-sorts by `path.len() + 1`, with pathless layers counted as 0. So:
+  1. pathless layers wrap path-bound layers;
+  2. shorter (less specific) prefixes run outside longer ones;
+  3. only layers at the **same** path run last-registered first.
+
+  The builder doc states this at `TR/builder.rs:160-167`.
+- `always_layers` (pathless only, reversed) is built at `TR/builder.rs:477-482`.
+- Route layers are resolved against the **grouped** route path, `layers_for_path(&layers, route.path())` (`TR/builder.rs:397`).
+- **Unused-layer panic.** `TR/builder.rs:459-468` asserts `used || path == Path::ROOT`, with the message ``layer with path `{path}` did not match any route, this is likely a mistake``. Layers at `/` are exempt. Group-prefix layers are not.
+- **Cadre rules:**
+  - Same-node DSL layers execute top-to-bottom, so the macro reverses equal-prefix registrations (K05).
+  - C6 rejects dead layers at expansion, so the upstream panic is unreachable for managed layers.
+  - Scope layers are registered at scope-group prefixes, never at static public paths. A layer at static `/admin` would not prefix a grouped page path that begins with `/(…)`.
+
+---
+
+## 4. `CookieLayer` is path `/`, not pathless
+
+- Observed at `topcoat-cookie-0.12.1/src/layer.rs:38-40`:
+
+  ```rust
+  fn path(&self) -> Option<&Path> { Some(Path::new("/")) }
+  ```
+
+  Its `handle` installs a fresh `CookieJarCell` (`:42-44`).
+- **Consequences:**
+  - `CookieLayer` is **not** in `always_layers`, so the jar does not exist on 404/405.
+  - `CookieLayer` runs **inside** every pathless layer, so Trace, Error and Runtime cannot read cookies through it.
+  - Cookie changes made on early error paths need the jar to be writable (K19).
+- **Cadre rule:** Limit, Auth and Flash are also `Some("/")` and are registered before Cookie, so Cookie runs outermost of the `/` tier and they can use the jar. Session refresh, flash consumption and cookie writes are staged on matched requests while the jar is writable.
+
+---
+
+## 5. Layouts, virtual groups and override lowering
+
+- `layouts_for_path` (`TR/page.rs:279-290`) keeps layouts where `path.starts_with(layout.path())`, then stable-sorts by path length. Among equal paths, the **earlier** registration is outside (`:272-275`). Topcoat has no layout opt-out.
+- Matched layouts and their context are installed, and the page is wrapped as `PageWithLayouts` (`TR/builder.rs:374-382`).
+- `Path::to_matchit_path` strips group segments for the public URL (`TR/path.rs:170-182`). An all-group path normalizes to `/`. `Path::starts_with` compares segment-wise, with groups kept (`TR/path.rs:204`).
+- **Cadre rule (T3)** ([2 §2.7](2-dsl.md#27-lowering-onto-topcoat)):
+  1. The page path is the root group, then the scope groups, then a unique leaf group, then one group per element of the **effective** layout chain, then the public path.
+  2. Each layout is registered at its page-specific prefix.
+  3. Scope layers are registered at scope-group prefixes, and leaf layers at the leaf prefix.
+
+  `override layout ui::bare` and `override layout none` therefore drop outer layouts without dropping any ancestor layer. A raw `/` layout is never registered.
+
+---
+
+## 6. Endpoints, duplicates and HEAD
+
+- Endpoints are keyed by the group-stripped path. Duplicates are `assert!`ed: ``duplicate any-method route registered for `…` ``, ``route `…` registers no methods``, and a per-method duplicate check (`TR/builder.rs:425-448`). **Raw duplicates panic.**
+- After registration, every endpoint calls `alias_head_to_get` (`TR/builder.rs:470-472`). That function points HEAD at GET unless an explicit HEAD exists (`TR/endpoint.rs:125-130`).
+- The locked matcher is `matchit` 0.9.2 (`topcoat-router-0.12.1/Cargo.lock:444`).
+- **Cadre rule (C5/K04):** expansion checks stripped literal endpoints and matcher-spelling conflicts across all methods. `App::router_builder()` preflights opaque native identities and returns `Err` instead of panicking. The trailing-slash policy is `Strict`.
+
+---
+
+## 7. `RouteId`, `is_current` and links
+
+- `Route::is_current` is `route(cx).id() == self.id()` (`TR/route.rs:86-88`). `route(cx)` (`TR/router.rs:378`) **panics** when no route matched (404/405). `try_route(cx) -> Option<&dyn Route>` is at `TR/router.rs:389`.
+- **Cadre rule (K08):** generated handles share the leaf's `RouteId` with the registered page or route, and implement `is_current` through `try_route(cx)`. A missing match returns `false`.
+- `link_attrs` (`topcoat-runtime-0.12.1/src/link.rs:72`) accepts any `H: AttributeValueViewParts + Send`, so `RouteUrl` from `href()` plugs in directly.
+- Path parameters are read with `path_param_segment(cx, name)` (`TR/path_param.rs:47`) and catch-alls with `path_param_segments(cx, name) -> CatchAllSegments` (`TR/path_param.rs:61`).
+- Body types are `content::multipart::Multipart` (`TR/content/multipart.rs:61`) and `content::Form<T>` (`TR/content/form.rs:59-79`). `AsyncIntoResponse` is declared at `TR/response.rs:87`. `see_other` is at `TR/error/redirect.rs:161`.
+
+---
+
+## 8. Shard and procedure: two execution paths
+
+**`#[shard]` (`RG/shard.rs`):**
+
+- Default prefix `const SHARD_ROUTE_PREFIX: &str = "/_topcoat/runtime/shards"` (`:19`).
+- **Path (a), inline.** The component face returns `ShardScope::new(…, #url, …)` (`:116-135`, call at `:126`). It runs the handler in the **enclosing page's** `Cx`, layers and context, and its POST wrapper never runs.
+- **Path (b), re-render POST.** An `impl Route` with `Methods::Only(&[Method::POST])` (`:156-166`, at `:164`) is dispatched independently through the router.
+- The stable ID is `static ID: LazyLock<RouteId>` (`:224-225`).
+
+**`#[procedure]` (`RG/procedure.rs`):**
+
+- Prefix `/_topcoat/runtime/procedures` (`:20`).
+- POST-only at `:159`. The surrogate is `ProcedureSurrogate::new(#ident, #url)` at `:197`.
+- `LazyLock` ID at `:212-213`.
+
+**Default suffix.** `EndpointPath::resolve` (`RG/common/endpoint_path.rs:25-33`) formats `{prefix}/{:016x}`, a 16-hex-digit hash of source file, line, column and identifier. A declared static path is preferable when the URL must stay stable across releases.
+
+**Cadre rule (K06), `ScopedRoute<R>`:**
+
+1. `path()` prefixes **only virtual groups**, so the stripped path equals the baked `#url`. Static public scope prefixes are **not** prepended.
+2. `id()` delegates.
+3. `handle()` delegates.
+4. Native context is installed before managed metadata.
+
+Path (b) then receives the scope's group-prefix layers and managed admission, and startup verifies POST-only, ID and URL (C7-04). Path (a) only ever sees the page's admission. **Sensitive shared reads and writes therefore authorize inside the service on both paths.** A running sensitive subscription must reauthorize before disclosure, or terminate on expiry or revocation.
+
+---
+
+## 9. `RuntimeLayer` and the rewrite loop
+
+- `impl Layer for RuntimeLayer` has `path() -> None` (`topcoat-runtime-0.12.1/src/layer.rs:96-99`). Its doc says "Add it after your application's pathless layers so they receive the rewritten `GET`" (`:41-42`).
+- A rewrite bubbling out of the chain discards that dispatch and redispatches with a fresh context (`TR/router.rs:156-199`, comment at `:186`). The redispatch repeats the origin check and admission.
+- **Cadre rule:** `cadre::App` registers `RuntimeLayer` last, so it runs outermost. Rewrite control errors are passed through untouched.
+
+---
+
+## 10. Final response conversion; no upstream `ErrorLayer`
+
+- `respond` (`TR/error.rs:40`) and the private `error_into_response` (`TR/error.rs:55`) perform final conversion after the layer chain. Unrecognized error types become 500.
+- Topcoat performs final response conversion, applies pending headers, then optionally compresses.
+- **Cadre rule (K20):** Cadre's own pathless `ErrorLayer` inspects `Next::run`'s `Result`. A matched error uses the effective format. An unmatched 404/405 negotiates from `Accept`, with HTML as the fallback for an absent or wildcard header.
+- Cadre preserves `Allow`, `Location`, challenges, `Retry-After` and pending cookies.
+- A committed stream cannot acquire a new status, redirect header or cookie.
+
+---
+
+## 11. Session rotation and clock
+
+- `rotate(cx) -> Result<Option<Rotation>>` (`TS/session.rs:93-110`), observed order:
+  1. read the old token (`:94`);
+  2. `Token::random()` (`:97`);
+  3. build `Rotation { revoked: old.hash(), session }` (`:98-104`);
+  4. `token_store(cx).write(cx, token.clone(), lifetime(cx))` (`:105-107`);
+  5. `state(cx).set(Some(token))` (`:108`).
+
+  The doc says the caller must revoke the old record (`:86-89`).
+- Native expiry is `SystemTime::now() + lifetime(cx)` (`TS/session.rs:125-127`). It is hard-coded, with no injection.
+- Token API: `Token::new(bytes: [u8; 32])` (`TS/token.rs:19`), `Token::random()` (`:30`) and `Token::hash(&self) -> TokenHash` (`:67`).
+- **Cadre rule:** the managed protocol uses fallible randomness with `Token::new` and `Token::hash`, and commits the replacement and the revocation together in one Toasty transaction. It then stages the cookie while the jar is writable. Persisted deadlines come from Cadre's `Clock`, and native `Session.expires_at` is not trusted for expiry. A failed delivery can require a fresh login, because a database commit and browser receipt cannot be atomic. Only SHA‑256 token hashes are persisted (K10).
+
+---
+
+## 12. Toasty `0.11.0`
+
+### Cursor pagination: `toasty::stmt::Page`
+
+- The generated model method `fn paginate(self, per_page: usize) -> toasty::stmt::Paginate<M>` is emitted at `toasty-macros-0.11.0/src/model/expand/query.rs:140`.
+- `Paginate<M>` is declared at `TY/stmt/paginate.rs:46`. `exec(mut self, executor: &mut dyn Executor) -> Result<Page<M::Output>>` is at `:213`.
+- `Page<M>` is declared at `TY/stmt/page.rs:28`, with `pub items: Vec<M>` at `:30` and `pub next_cursor: Option<stmt::Value>` at `:36`. Methods include `has_next()` (`:58`) and `next(&self, executor)` (`:85`). The page also exposes `prev_cursor`, `has_prev` and `prev`.
+- A short page may still have a cursor, and a full SQL page can lead to an empty next page. Backward traversal depends on the backend's `backward_pagination` capability.
+- **Cadre rule:** use a positive bounded size and a stable total ordering on an unlimited base query. The HTTP cursor is opaque and bound to tenant, filter, ordering, direction and page size. Numbered admin pages use limit/offset with a separately scoped count. **There is no second generic Cadre `Page<T>`.**
+
+### Raw SQL: `toasty::sql`
+
+- `toasty::sql::statement(sql)` is at `TY/sql.rs:102` and returns `Result<u64>` affected rows. `toasty::sql::query(sql)` is at `TY/sql.rs:121` and returns `Result<Vec<toasty::stmt::Value>>`. Both use `.bind(v).exec(executor).await`.
+- Bind syntax: SQLite `?1`, PostgreSQL `$1`, MySQL `?`. DynamoDB has no SQL placeholder capability.
+- **Cadre rule:** use the same `Db`, `Connection` or `Transaction` executor as the surrounding operation.
+
+### Transactions
+
+- `Db::transaction(&mut self) -> Result<Transaction<'_>>` is at `TY/db.rs:140`.
+- `commit(mut self)` (`TY/db/tx.rs:183`) and `rollback(mut self)` (`:199`) consume the transaction. `impl Drop` rolls back an uncommitted transaction (`:219`). Nested transactions use savepoints.
+- **Cadre rule:** `cadre::jobs::enqueue_in(tx: &mut toasty::Transaction<'_>, …)` writes through the business transaction (K24). Never reacquire a pooled connection for an atomic sub-operation.
+
+### Test database and models
+
+- `Db::push_schema(&self)` is at `TY/db.rs:103`. `DbBuilder::models(&mut self, ModelSet)` is at `TY/db/builder.rs:78`.
+- The in-memory SQLite pool caps at one connection: `max_connections` → `matches!(self, Self::InMemory).then_some(1)` (`toasty-driver-sqlite-0.11.0/src/lib.rs:124-126`).
+- Toasty's `record_not_found` discriminator is `is_record_not_found(&self)` (`toasty-core-0.11.0/src/error/record_not_found.rs:51`). It is the only Toasty error Cadre maps to 404.
+
+### Field types
+
+`Vec<u8>` and `Vec<String>` fields are implemented in `TY/schema/field.rs:172`. `jiff::Timestamp` is behind the `jiff` feature (`TY/schema/jiff.rs:60`) and depends on the **jiff 0.2** line (`toasty-0.11.0/Cargo.toml:51`). Cadre's `Clock::now_utc() -> jiff::Timestamp` must use that same type.
+
+### Locking
+
+The typed statement surface has no public `FOR UPDATE SKIP LOCKED`. Row locking appears only inside the optimistic-update planner (`TY/engine/plan/statement.rs:1338`). Day‑1 SQLite claims use a short immediate writer transaction, a conditional transition and an affected-row check.
+
+---
+
+## 13. Clock ownership summary
+
+| Component | Clock |
+|---|---|
+| `cadre-auth`, signed URLs, flash, scheduler | Injected `Clock`. UTC wall time for stored deadlines, monotonic time for local intervals. Expired at `now >= expires_at`. |
+| `topcoat-session` native expiry | `SystemTime::now()` (`TS/session.rs:125-127`). Cadre ignores it for its own deadlines. |
+| `jiff::Timestamp::now()` | System clock (`jiff-0.2.46/src/timestamp.rs:390`). Never used in Cadre expiry logic. |
+| `topcoat-mail` | Defaults to system time. `.date(SystemTime)` is at `topcoat-mail-0.12.1/src/mail.rs:300`. |
+
+---
+
+## Not verified here
+
+- Garde, Moka, Governor and the PostgreSQL, DynamoDB and Turso Toasty drivers are not unpacked locally.
+- The ledger cites `topcoat-runtime-grammar`'s procedure expansion at `procedure.rs:152` and the shard expansion at `shard.rs:115`. This page cites the narrower lines checked directly.
+- No Cadre code exists, so every **Cadre rule** above is an M0–M2 gate obligation, not an observation.

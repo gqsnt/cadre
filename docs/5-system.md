@@ -2,166 +2,341 @@
 
 *Cadre design · chapter 5 · [index](../README.md) · prev: [4. Forms, Data & Testing](4-forms-data.md) · next: [6. Contracts & Tradeoffs](6-contracts.md)*
 
-Everything a production application needs around Topcoat + Toasty—wired cleanly into `Cx`, config, graceful shutdown, and `TestApp` without reinventing the underlying Rust engines.
+This chapter covers the batteries a production application needs around Topcoat and Toasty, and what each one promises per backend, failure mode and clock. All of these batteries are optional and opt in independently (T6). The proposed default facade features are `router`, `auth`, `forms`, `data` and `app`.
+
+**Status.** This is normative design. Commit `8dfd9da` contains no implementation, manifest or lockfile. The frozen signatures in this chapter are `Clock`, `CacheKey`, `LimitKey`, `RateLimit`, `Job` and `enqueue_in`. Everything else marked *sketch* is an unfrozen illustration. The backing crates `moka`, `fred`, `governor`, `opendal`, `infer`, `figment` and `clap` were **not** inspected for this design. Their integration is unverified until M3/M4.
+
+---
+
+## 5.0 Shared foundation: `Clock` and `Secret<T>`
+
+```rust
+// cadre::core
+pub trait Clock: Send + Sync + 'static {
+    fn now_utc(&self) -> jiff::Timestamp;
+    fn monotonic(&self) -> Duration;
+}
+```
+
+The clock is injected once through `AppServices::new(store, clock)`. Wall time (`now_utc`) is used for **stored** deadlines and scheduled instants. Monotonic time is used for **process-local** intervals. Expiry always means `now >= expires_at`. `jiff` is on the 0.2 line, the same `Timestamp` type that Toasty's `jiff` feature uses.
+
+| Component | Who owns time |
+|---|---|
+| Cadre auth, signed URLs, flash, scheduler | Injected `Clock` |
+| Moka (in-process cache) | Moka's crate-private clock. `TestApp` swaps in a Cadre fake cache for deterministic expiry. |
+| Governor (local limiter) | Cadre monotonic time via a Governor `Clock` adapter, **only where the constructor selects it** |
+| Redis via `fred` | Redis server TTL and server time |
+| Outbox leases (shared deployment) | **Authoritative database time**. A single-process SQLite fixture may inject time. |
+| Storage staging | Cadre owns local staging deadlines. Provider signatures and object expiry are external. |
+
+`cadre::core::Secret<T>` wraps credentials and keys. Its `Debug`/`Display` are redacted, and it never appears in URLs, logs, traces, flash or job diagnostics (K10).
 
 ---
 
 ## 5.1 Cache (`cadre-cache`)
 
-First, keep the boundary crisp:
-- **Per-request deduplication** belongs to Topcoat's built-in `#[memoize]`.
-- **`cadre-cache`** is for **cross-request** caching.
-
-### Typed, versioned cache keys (zero key collisions, safe rolling deploys)
-
-Raw string keys (`"user:42"`) collide silently and crash during rolling deploys when a cached struct changes shape. Cadre uses typed keys with an explicit schema version:
+### Versioned keys
 
 ```rust
+// cadre::cache
 pub trait CacheKey: Send + Sync {
     const NAMESPACE: &'static str;
-    const VERSION: u32 = 1;
+    const VERSION: u32;
     type Value: Serialize + DeserializeOwned + Clone + Send + Sync + 'static;
-
-    fn suffix(&self) -> Cow<'_, str>;
+    fn encode_key(&self, out: &mut Vec<u8>);
     fn ttl(&self) -> Duration;
-    fn tags(&self) -> SmallVec<[Cow<'_, str>; 4]> { SmallVec::new() }
 }
 ```
 
-- Physical wire key: `{env}:{NAMESPACE}:v{VERSION}:{suffix}`.
-- **Deserialization resilience:** If a cached blob fails to deserialize (corrupt or mismatched format), `cadre-cache` logs a `tracing::warn!`, evicts the entry, and treats it as a **cache miss**—never a `500`.
+```rust
+pub struct OrderSummaryKey { pub org: OrgId, pub order: OrderId }
 
-### Stampede protection & negative caching
-- **`cache.get_or_try_insert(&key, || async { ... }).await`** provides **singleflight coalescing**: if 500 concurrent requests miss on the same expired key, only **one** executes the DB loader while the remaining 499 await its result (backed natively by `moka::future::Cache::try_get_with` locally, plus optional stale-while-revalidate `soft_ttl` / `hard_ttl` on Redis).
-- **Negative caching:** `type Value = Option<Product>` explicitly caches `None` with a configurable short `negative_ttl` to prevent cache-penetration attacks on missing IDs.
+impl CacheKey for OrderSummaryKey {
+    const NAMESPACE: &'static str = "order-summary";
+    const VERSION: u32 = 3;                       // bump when Value's shape changes
+    type Value = Option<OrderSummary>;            // cached None is a hit
+    fn encode_key(&self, out: &mut Vec<u8>) { /* length-framed org, order */ }
+    fn ttl(&self) -> Duration { Duration::from_secs(300) }
+}
+```
 
-### Backends & invalidation
-| Backend | Crate | When to use |
-|---|---|---|
-| **`MemoryCache`** | `moka` | Single-node apps & `TestApp`. Always bounded by max capacity + TinyLFU eviction (never unbounded `HashMap` OOM). |
-| **`RedisCache`** | `fred` | Multi-node apps. Compact binary serialization (`postcard`) or JSON, connection pooling, env prefixing. |
-| **`TieredCache`** | `moka` (L1) + `fred` (L2) | Ultra-low latency reads with short L1 TTL + Redis Pub/Sub invalidation broadcast across nodes. |
+**Framing (K21).** The stored key is a length-framed tuple of *(environment, `NAMESPACE`, `VERSION`, tenant where applicable, `encode_key` bytes)*. During a rolling deploy, old and new binaries with different `VERSION`s read disjoint keys, so neither decodes the other's shape.
 
-- **Tag invalidation without `SCAN`/`KEYS *`:** Tags use lightweight monotonic **generation counters** (e.g. `tag:org:42 -> gen 7`) folded into lookup keys or an indexed invalidation set, so `cache.invalidate_tag("org:42").await` is O(1) and safe on huge Redis instances.
+**Decode corruption is a warned miss.** Bytes that fail to decode are logged with a warning and treated as a miss. Eviction is **conditional on the observed entry** (compare-and-delete), so a newer, valid fill is never removed. A failed eviction **cannot** turn corruption into a 500. **Backend unavailability stays distinguishable** from a miss: callers see an error (or a configured bypass), not a silent recompute storm.
+
+**`None` is a value.** With `Value = Option<T>`, a cached `None` is a **hit** (negative caching), and `ttl()` bounds it.
+
+### Singleflight (K22)
+
+Within **one process and one shared cache instance**, overlapping misses for the same key *and generation* share **one active loader**:
+
+- If the loader fails or its future is dropped, waiters are released and the next caller **may retry**. A failure is not cached unless the loader returned it as a value.
+- **Invalidation fences stale fills.** A loader started before an invalidation is not allowed to publish after it (see generations below).
+- **Distributed singleflight is not promised.** N processes may run N loaders. A cross-process lock protocol would need separate qualification.
+
+### O(1) tag invalidation via generations
+
+*Sketch, unfrozen API.* Each tag (for example `org:7:orders`) has a monotonically increasing **generation counter**:
+
+- `invalidate_tag(tag)` increments one counter, an **O(1)** write that does not depend on how many entries carry the tag.
+- Each entry records the generations of its tags at fill time. A read compares them with the current counters, and a mismatch is a miss. Read cost is O(tags on that entry), not O(entries under the tag).
+- A fill whose captured generation is older than the current one is discarded. This is the fence that K22 refers to.
+- Stale entries are not deleted eagerly. They age out by TTL or eviction.
+
+### Per-backend guarantees
+
+| Backend | Expiry clock | Singleflight | Invalidation visibility | Unavailability |
+|---|---|---|---|---|
+| In-process (Moka) | Moka native. Not `TestClock`. | Per process (K22) | Immediate in-process | n/a |
+| Redis via `fred` | Redis server TTL | Per process only | Immediate for subsequent reads. Generations stored in Redis. | Distinguishable error |
+| Tiered L1 (Moka) + L2 (Redis) | L1 local, L2 server | Per process | **Bounded stale window** on L1. Peers see the bump once their L1 entry expires or their generation check refreshes. | L2 error surfaces. L1 hits continue. |
+| Test fake | `TestClock` | Per instance | Immediate | Injectable |
+
+The tiered stale window is a configured bound and must be documented next to each use. Tiering never promises immediate cross-node invalidation.
 
 ---
 
 ## 5.2 Rate limiting (`cadre-limit`)
 
-Wired directly into the `limit` directive of `cadre::router!`:
-
 ```rust
-POST sign_in(input: LoginForm) "/login" => auth::sign_in {
-    body form(input);
-    limit RateLimit::per_min(10).burst(3).by(LimitKey::Ip);
+// cadre::limit
+pub enum LimitKey { Ip, UserOrIp, ApiToken }
+pub struct RateLimit(/* private */);
+
+impl RateLimit {
+    pub fn per_min(count: NonZeroU32) -> Self;
+    pub fn burst(self, count: NonZeroU32) -> Self;
+    pub fn by(self, key: LimitKey) -> Self;
+    pub fn both(first: Self, second: Self) -> Self;
 }
 ```
 
-- **Engines:** **`governor`** (GCRA algorithm, zero external dependency, single-node & `TestApp`) or **Redis atomic GCRA Lua script** (`fred`) for multi-node deployments behind the same `RateLimiter` trait.
-- **Keying (`LimitKey`):**
-  - `LimitKey::Ip` — reads Topcoat's `client_ip(cx)` (safely ignores spoofed `X-Forwarded-For` unless `TrustedProxies` is configured!).
-  - `LimitKey::UserOrIp` — keys by authenticated `Principal::id()` when signed in, falling back to `Ip` for anonymous requests (prevents shared office NATs from locking out signed-in users).
-  - `LimitKey::ApiToken` — per bearer token.
-  - `LimitKey::Custom(fn(&Cx) -> Option<String>)` — e.g. per tenant ID or normalized login email.
-- **HTTP compliance:** Attaches standard `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, and `Retry-After` headers. Exceeded limits return `RateLimitError` → `ErrorLayer` renders `429 Too Many Requests` in `Html` or RFC 9457 `Json`.
-- **Testable without `sleep`:** Uses Cadre's injectable `Clock`.
-
----
-
-## 5.3 File storage & media (`cadre-storage`)
-
-Topcoat's `asset!` handles compile-time static assets. `cadre-storage` handles **runtime user uploads** via **Apache `opendal`**:
-
-- **Named disks:** Configure `local` (`Fs`), `s3` (AWS S3 / Cloudflare R2 / MinIO), `gcs`, or `memory` (`TestApp`) from config, injected into `Cx`.
-- **Upload safety built in:**
-  1. **Streaming upload:** Reads Topcoat's `Multipart` field stream directly into storage/temp buffer with a hard byte cap—never loads unbounded uploads into RAM.
-  2. **Magic-byte verification (`infer`):** Never trusts the client's `Content-Type` header or filename extension; inspects actual leading bytes against an explicit policy (`UploadPolicy::images().max_bytes(5 * MB)`).
-  3. **Safe opaque keys:** Generates collision-free ULID/UUIDv7 object keys with verified extensions—zero path traversal or overwrite vulnerabilities.
-  4. **Presigned URLs:** `storage.presign_read(key, Duration::from_mins(15))` and `presign_write(...)` for direct-to-S3 uploads when desired.
-  5. **Image processing (opt-in `image` / `fast_image_resize`):** Always runs on `spawn_blocking` or inside a background job (never blocks HTTP workers), strips EXIF metadata by default (privacy!), and emits WebP/AVIF variants.
-
----
-
-## 5.4 Background jobs, transactional outbox & scheduler (`cadre-jobs`)
-
-### Solving the dual-write bug: Transactional Outbox by default
-Pushing a job to Redis *outside* your DB transaction causes two classic production bugs: either the DB rolls back and a ghost email fires, or Redis fails after commit and the job is lost forever.
-
-Cadre provides a **Toasty-backed Transactional Outbox** as its default zero-extra-infra queue (with optional **`apalis` / Redis** backend when throughput demands it):
-
-```rust
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SendOrderReceipt {
-    pub order_id: u64,
-}
-
-impl cadre::jobs::Job for SendOrderReceipt {
-    const NAME: &'static str = "orders.send_receipt";
-    const MAX_RETRIES: u32 = 5;
-
-    fn unique_key(&self) -> Option<String> {
-        Some(format!("receipt:{}", self.order_id)) // idempotent dedup!
-    }
-
-    async fn run(self, cx: &Cx) -> cadre::Result<()> {
-        // Exact same `Cx` services as HTTP handlers: Db, Mailer, Storage, Cache!
-        let order = Order::get_by_id(&mut db(cx), &self.order_id).await?;
-        mail::send_receipt(cx, &order).await
+```text
+scope api {
+    guard bearer;
+    limit RateLimit::per_min(nz!(600)).by(LimitKey::ApiToken);
+    POST import(input: ImportDto) "/import" => api::import {
+        body json(input);
+        override limit RateLimit::both(
+            RateLimit::per_min(nz!(10)).by(LimitKey::ApiToken),
+            RateLimit::per_min(nz!(100)).by(LimitKey::Ip),
+        );
     }
 }
 ```
 
-- **Atomic enqueue:** `cadre::jobs::enqueue_in(tx, SendOrderReceipt { order_id }).await?` writes into the `cadre_jobs` Toasty table inside the **same DB transaction**.
-- **Reliability:** Exponential backoff + jitter, per-job timeout, idempotency via `unique_key`, stale-lock heartbeat recovery (if a worker crashes mid-job), and a **Dead-Letter Queue (DLQ)** table preserving failed payloads + error traces for inspection/replay.
-- **Deployment modes:**
-  - **Embedded (default for small/medium apps):** `app serve` runs HTTP + background worker pool in one single binary.
-  - **Split:** `app serve --no-workers` + dedicated `app worker --queues default,mail --concurrency 16`.
+*`nz!` stands for any `NonZeroU32` construction.*
 
-### Cron scheduler with distributed lease locking
-```rust
-cadre::jobs::Schedule::new()
-    .job("0 * * * *", PruneExpiredSessions)
-    .job("0 8 * * *", SendDailyDigest)
+**Semantics.**
+
+- `per_min(n)` defaults to an **IP** bucket with a **burst of one**. Use `.burst(...)` and `.by(...)` to adjust.
+- Bucket identity includes the **quota identity**, the **target tenant** where applicable, and the **typed subject**. Two routes with identical numbers do not share a bucket by accident.
+- `limit` is implicitly disabled at the root and inherited after that. A bare nested `limit` over an explicit inherited one is an error. Use `override limit …` or `override limit none`. `both(a, b)` is an explicit value and has no implicit parent operand.
+- **Fail closed.** If a required key is unavailable (for example `ApiToken` with no token) or the limiter is unavailable, dispatch does not happen.
+- Rejection returns **429** with `Retry-After` in **ceiling seconds**. `ErrorLayer` preserves that header.
+- **Composed quotas** run in declaration order. If a later quota rejects, an earlier debit **may stand**, and there is no rollback.
+
+**Position in the stack.** `LimitLayer` runs **inside** `AuthLayer`, so `UserOrIp` can see the resolved user. A consequence is that a login-attempt limit that protects **credential resolution itself** needs a **separate pre-auth admission**, because route `limit` runs after the guard has already resolved. A quota derived from the body runs after bounded extraction.
+
+**Backends and clocks.**
+
+| Backend | Time source | Determinism |
+|---|---|---|
+| Local Governor | Cadre monotonic via adapter | Deterministic under `TestClock` **only if** both the production and fixture constructors actually select the adapter |
+| Redis (distributed) | Redis server time | Not controlled by `TestClock`. Needs its own integration gate. |
+
+---
+
+## 5.3 Storage (`cadre-storage`)
+
+*Sketch. The OpenDAL adapter, `infer` sniffing and image re-encoding are unverified integrations.* Named disks (`"uploads"`, `"public"`) map to backends such as local FS or S3-compatible stores through an OpenDAL operator.
+
+### Ingest pipeline (K23)
+
+```text
+multipart field (topcoat Multipart, streaming)
+  → enforce total + per-object byte limits while streaming
+  → write to PRIVATE staging key (never the public path)
+  → sniff leading bytes (infer) — declared Content-Type and extension are hints only
+  → validate against the allowed format set
+  → bounded decode (pixel/dimension/frame limits) for images
+  → derive variants
+  → publish the verified object/version; delete staging
 ```
-Every scheduled tick acquires a short lease row (DB) or lease key (Redis) keyed by `(job_name, scheduled_window)` so running 3 instances of your binary **never runs the same cron job 3 times**.
+
+- **Streaming, never buffering the whole body.** Limits are enforced while bytes arrive, so an oversized upload is cut off at the limit. It is never fully read before being rejected.
+- **Cleanup.** Incomplete or rejected writes are removed from staging. Staging deadlines use Cadre's `Clock` so that a sweeper can collect orphans.
+- **Publish only verified objects.** Only the object that passed validation, at the version that was validated, becomes addressable.
+- **Direct provider uploads** (presigned PUT) require the **same finalization step**: the object lands in staging, and the server-side verify-and-publish runs before anything references it.
+
+### EXIF-stripped image variants
+
+Variants (thumbnails, resized renditions) are **re-encoded from decoded pixels**, not copied byte for byte. Metadata such as EXIF GPS location and device serials is therefore not carried into published variants. Orientation is applied to the pixels before re-encoding. Whether the **original** is published at all is a per-disk policy. Publishing it requires an explicit opt-in, and by default the original is also re-encoded or kept private.
+
+**Clock boundary.** Provider signature validity, object expiry and provider-side lifecycle rules are external clocks, and they need independent tests (K26).
 
 ---
 
-## 5.5 Typed domain events & Topcoat `live!` bridge (`cadre-events`)
+## 5.4 Background jobs, transactional outbox & scheduler
 
-A thin typed `EventBus` in `Cx`:
-- **Single-node:** `tokio::sync::broadcast` (zero external infra).
-- **Multi-node (opt-in):** Redis Pub/Sub (`fred`) or PostgreSQL `LISTEN/NOTIFY`.
+### Frozen surface
 
-**Direct Topcoat synergy:** Because Topcoat already has `live!` / `emit!` and WebSocket `runtime::connected(cx)`, a connected shard or page can subscribe to typed domain events (`events::subscribe::<OrderUpdated>(cx)`) and stream fresh server-rendered HTML directly to browsers—no separate Reverb/Socket.IO server required.
+```rust
+// cadre::jobs
+pub trait Job: Serialize + DeserializeOwned + Send + 'static {
+    const NAME: &'static str;
+    const VERSION: u32;
+    fn run(self, cx: &Cx, delivery: Delivery)
+        -> impl Future<Output = Result<()>> + Send;
+}
+
+pub async fn enqueue_in<J: Job>(
+    tx: &mut toasty::Transaction<'_>,
+    job: J,
+    options: EnqueueOptions,
+) -> Result<JobId>;
+```
+
+`Delivery` carries the stable job ID and the attempt number. Retry, queue and uniqueness settings belong to `EnqueueOptions` or registry configuration, not to the job type. `NAME` and `VERSION` identify the payload schema across deploys.
+
+### Transactional outbox (K24, T5)
+
+`enqueue_in` inserts the job row **through the supplied business transaction**. The default queue is a Toasty outbox with a qualified **SQLite** adapter.
+
+```rust
+let mut tx = db.transaction().await?;
+let refund_id = record_refund(&mut tx, &proof, &input).await?;
+cadre::jobs::enqueue_in(&mut tx, NotifyRefund { refund_id }, EnqueueOptions::default()).await?;
+tx.commit().await?;      // job becomes claimable only now
+```
+
+- If the outer transaction rolls back, **no deliverable job** is left. Inside a savepoint, visibility still depends on the outer commit.
+- Workers claim **only committed rows**.
+
+### Fenced claims
+
+Each job row carries `(id, generation, state, lease_until)`. Every transition is a **conditional update** that checks the job ID, generation, state and lease validity, and it requires **exactly one affected row**:
+
+| Transition | Condition | Effect |
+|---|---|---|
+| claim | `(state = ready AND due) OR (state = running AND lease_until <= now)` | `state = running`, `generation += 1`, `lease_until = now + L` |
+| renew | `generation = g AND state = running AND lease valid` | extend lease |
+| ack | `generation = g AND state = running` | `state = done` |
+| retry | `generation = g AND state = running` | `state = ready`, backoff, attempt + 1 |
+| dead-letter | `generation = g`, attempts exhausted | `state = dead` |
+
+A worker whose lease expired holds a stale generation. Its ack, renew or retry matches zero rows and is rejected. This is the fence.
+
+**Day-1 SQLite claim algorithm.** A short **immediate writer transaction** performs the conditional transition and the affected-row check and commits the new claim generation. The inspected typed Toasty surface exposes **no public `FOR UPDATE SKIP LOCKED`**. PostgreSQL, Redis and other claim protocols each require separate qualification (T5, M4).
+
+**Lease time.** A shared deployment uses **authoritative database time** for `now`. A single-process SQLite fixture may inject `TestClock`.
+
+### At-least-once and idempotency
+
+Delivery is **at least once**. Any external effect, such as sending mail or calling a payment provider, uses a **stable idempotency key** derived from `Delivery`'s job ID (stable across attempts) or a **transactional inbox** on the receiving side. Workers receive **explicit service authority**. They have no ambient request principal, and delayed sensitive work **reauthorizes** against current grants before acting.
+
+### Crash and replay traces
+
+| Crash point | Committed state | Outcome |
+|---|---|---|
+| Before business `tx.commit()` | Nothing | No job and no side effect |
+| After commit, before any claim | `ready` | A worker claims it later |
+| After claim commit, before the external call | `running`, lease L | The lease expires and the job is reclaimed (gen+1). The first attempt never acted. |
+| After the external call, before ack | `running`, stale lease | Reclaimed and **re-run**. The idempotency key de-duplicates at the provider or inbox. |
+| Ack races a reclaim | Old worker holds gen g, new worker holds g+1 | The old ack matches 0 rows and is rejected. The new attempt runs idempotently. |
+| Attempts exhausted | `dead` | Kept for inspection. Diagnostics are redacted (K10). |
+
+M3 must reproduce each row, including the failure, cancellation, retry and recovery cases.
+
+### Durable cron leases (K25)
+
+A schedule tick is persisted as a **unique `(schedule_id, scheduled_for_utc)` row**, and the job is enqueued **in the same transaction**:
+
+- Several schedulers may race. The unique constraint lets exactly one tick commit. A lease decides who tries, and the constraint decides who succeeds.
+- **Lease expiry or a process restart cannot create a second committed tick** for the same instant.
+- One tick may still have multiple *delivery attempts* under K24.
+- `scheduled_for_utc` comes from the schedule and the injected `Clock::now_utc`. In a shared deployment, lease time is database time.
 
 ---
 
-## 5.6 App shell, config, observability & CLI (`cadre-app`)
+## 5.5 Events and the Topcoat `live!` bridge (`cadre-events`)
 
-One cohesive entrypoint that wires Topcoat, Toasty, and every chosen Cadre crate without hiding them:
+*Sketch, unfrozen API.* `cadre-events` provides **ephemeral** notifications: an in-process typed bus, with an optional distributed fan-out adapter.
 
-### 1. Layered typed config (`figment`)
-- Precedence: defaults → `cadre.toml` → `cadre.{env}.toml` → `CADRE__*` environment variables (plus `.env` in dev).
-- Sensitive values wrapped in `Secret<String>` (redacted in `Debug`/`Display`/logs, matching Concord's invariant).
-- **Fail fast at startup:** Missing required secrets, invalid URLs, or bad cookie keys exit immediately with a single human-readable error listing every misconfigured key.
+- **Not durable.** A subscriber that is offline misses events. Anything that must happen goes through the job outbox (§5.4), and the outbox can publish an event *after* commit.
+- **Publish after commit.** Publishing inside a transaction that later rolls back would announce something that never happened. The bridge therefore publishes from committed state, either from the job or after `commit()` returns.
 
-### 2. Observability (`tracing`)
-- Structured JSON logs in production, compact colored logs in dev.
-- `TraceLayer` assigns a `RequestId` (ULID, honoring trusted incoming `x-request-id`), attaches a tracing span with `route = descriptor.name`, `method`, `status`, `latency_ms`, and `user_id` (never PII, tokens, or raw bodies).
+### Bridge to `live!`
 
-### 3. Health probes & graceful shutdown
-- Built-in `/healthz` (process alive) and `/readyz` (verifies `Db` + optional `Cache` connectivity; returns `503` while shutting down).
-- On `SIGTERM`/`SIGINT`: marks `/readyz` unhealthy → stops accepting new connections → drains in-flight HTTP requests & WebSockets (up to shutdown timeout) → finishes active jobs cleanly → flushes `tracing` & closes pools.
+Topcoat's `live!` macro marks a page region whose async body calls `emit!` repeatedly. Each emission replaces the region, over the HTTP response or over a WebSocket when the page or shard requests one. The page waits for the **first** emission and renders it with the document. Cadre's bridge subscribes the region to a topic:
 
-### 4. Unified single-binary CLI (`clap`)
-Every Cadre application binary ships with one consistent CLI out of the box:
+```rust
+view! {
+    (live! {
+        emit! { (order_status(&order)) }?;                // first emission: ready immediately
+        let mut sub = events(cx)?.subscribe::<OrderChanged>(org_id);   // sketch
+        while let Some(ev) = sub.next().await {
+            let order = reload(cx, ev.order_id).await?;
+            cadre::auth::authorize(cx, ViewOrder, &order).await?;           // reauthorize before disclosure
+            emit! { (order_status(&order)) }?;
+        }
+        emit! { <p>"Updates ended."</p> }
+    })
+}
+```
 
-| Command | What it does |
-|---|---|
-| `app serve` | Starts Topcoat HTTP server (+ embedded workers/scheduler unless `--no-workers`). |
-| `app worker` | Runs background job workers and/or cron scheduler only. |
-| `app migrate [status\|apply\|generate]` | Delegates to Toasty migrations using the app's real config. |
-| `app seed [name]` | Runs registered `Seeder`s (refuses to run in `production` without `--force`). |
-| `app routes [--json]` | Prints `App::describe()`: `METHOD \| PATH \| KIND \| ACCESS \| LIMIT \| FORMAT`. |
-| `app check` | Pre-deploy gate: validates config, DB connection, pending migrations, and storage disk reachability. |
+- **Reauthorize before each disclosure, and terminate on expiry or revocation** ([§3.9](3-auth.md#39-live-render-revocation)). Events carry IDs, not payloads to render. The region reloads and re-checks before every emission.
+- **Tenant-scoped topics.** Subscription keys include the tenant, so an event for org A never reaches a region in org B.
+- After the first emission the response is committed. Failures become in-stream emissions or termination, never a new status ([§4.3](4-forms-data.md#43-error-boundaries-errorlayer-vs-pre-layer-originpolicy)).
+
+---
+
+## 5.6 App shell: config, secrets, observability, health, shutdown, CLI (`cadre-app`)
+
+### Construction (frozen)
+
+```rust
+let services = cadre::app::AppServices::new(store, clock)   // Arc<dyn AuthStore<U>>, Arc<dyn Clock>
+    .with(OrderPolicy)
+    .with(cache)
+    .with(limiter);
+let router = cadre::App::builder(App::router_builder()?, services).build()?;
+// direct hosting: router.handle(request)
+```
+
+Services are looked up by concrete type at runtime. A missing required service is a startup or request error, never a silent default.
+
+### Layered config (`figment`, sketch)
+
+Typed config is merged in this order: defaults → file (`cadre.toml`) → environment-specific file → environment variables. Secret fields are typed `Secret<String>` and are redacted in every dump. Startup validates the whole config and fails before binding the socket.
+
+### Observability (`tracing`)
+
+`TraceLayer` sits inside `ErrorLayer` and outside the cookie, auth and limit layers. Request IDs are generated, or validated if one arrives at a trusted boundary, and shown in K20 error bodies as the correlation ID. URLs are logged with secrets redacted, including signed-URL `sig` and tokens.
+
+### Health and readiness
+
+Health and readiness endpoints are **declared in `router!`** like any other leaf (K09), with explicit `access` and typically `limit` settings. There is no hidden auto-mounted route. Readiness checks database connectivity and required backends. HEAD aliasing and runtime transport are documented separately.
+
+### Graceful shutdown
+
+On SIGTERM: stop accepting connections, mark readiness as failing, let in-flight requests drain to a configured deadline, and stop job workers from claiming. Running jobs either finish and ack, or simply stop renewing. An expired lease is then reclaimed (§5.4 crash table), so shutdown never loses a committed job. Open `live!` streams terminate.
+
+### CLI (`clap`, sketch)
+
+A single binary with subcommands such as `serve`, `worker`, `migrate` and `routes` (prints `RouteDescriptor`s from `App::describe(&router)`). Per the release gates, **no CLI flag is accepted solely from a documentation example**. The subcommand set becomes contractual only once an executable gate passes.
+
+---
+
+## 5.7 Contracts this chapter owns
+
+| ID | Summary | Gate |
+|---|---|---|
+| K21 | Framed keys. Corrupt data is a warned miss. Conditional eviction. Unavailability distinguishable. `None` is a hit. | M3 |
+| K22 | Per-process singleflight. Release on failure or cancel. Invalidation fences. Bounded tiered staleness. | M3 |
+| K23 | Streamed, limited, sniffed, bounded-decode staging. Publish verified objects only. | M3 |
+| K24 | Transactional enqueue. Committed-only, fenced claims. At least once. Idempotent effects. | M3 |
+| K25 | Unique committed tick per `(schedule_id, scheduled_for_utc)` | M3 |
+| K26 | Clock determinism only for listed owners | M3 |
+
+Production backends (Redis, PostgreSQL claims, object stores, live transport) need separate qualification at M4. None of these contracts has passed a gate yet.

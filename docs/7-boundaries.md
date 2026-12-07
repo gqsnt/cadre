@@ -1,134 +1,183 @@
-# 7. Complete Capability & Boundary Matrix (Laravel → Cadre)
+# 7. Boundaries: Laravel → Cadre Ownership Matrix
 
-*Cadre design · chapter 7 · [index](../README.md) · prev: [6. Contracts & Tradeoffs](6-contracts.md)*
+*Cadre design · chapter 7 · [index](../README.md) · prev: [6. Contracts](6-contracts.md) · next: [8. Reference App](8-reference-app.md)*
 
-Every concept and integration from Laravel (Architecture, The Basics, Digging Deeper, Security, Database & ORM—plus Laravel Rust's additions), mapped to its **exact owner** in the Cadre + Topcoat + Toasty + Tokio stack.
+This chapter assigns every Laravel-class capability to **exactly one primary owner** in the Cadre + Topcoat `0.12.1` + Toasty `0.11.0` + Rust stack. The upstream facts that set those boundaries come first. They were read from the pinned registry sources. Cadre rows are **normative design**.
 
 ---
 
-## Ownership buckets
+## Ownership tags
 
 | Tag | Meaning | Rule |
 |---|---|---|
-| **`Topcoat`** | Owned by Topcoat `0.12.1`. | Use directly. Never re-implement or hide. |
-| **`Toasty`** | Owned by Toasty `0.11.0`. | Use directly. Never wrap `Model` or `Db` away. |
-| **`Tokio / Rust`** | Owned by Tokio runtime, Rust stdlib, or Cargo. | Do not invent PHP-style framework wrappers for language features. |
-| **`Cadre wrapper`** | Thin Cadre trait + `Cx`/config/`TestApp` seam over a known Rust crate. | Engine stays external and reachable via a door down. |
-| **`Full Cadre`** | Original Cadre crate or proc-macro. | Only where no Rust crate solves the Topcoat + Toasty integration cleanly. |
-| **`External (direct)`** | Use a best-in-class Rust crate directly in app code. | **Zero Cadre wrapper.** Wrapping it would only add indirection and lock-in. |
+| **`Topcoat`** | Owned by Topcoat 0.12.1 | Use directly. Never re-implement or hide. |
+| **`Toasty`** | Owned by Toasty 0.11.0 | Use directly. Never wrap `Db` or `Model` away. |
+| **`Rust`** | Rust language, std, Tokio, Cargo | No framework wrapper for language features. |
+| **`Cadre wrapper`** | Thin Cadre seam over a named engine crate | The engine stays reachable. |
+| **`Full Cadre`** | Original Cadre design | Only where no crate solves the Topcoat + Toasty integration. |
+| **`External`** | A crate used directly in app code | No Cadre wrapper. |
+| **`Rejected`** | Deliberately absent | Replaced by plain Rust. |
 
 ---
 
-## 1. Architecture Concepts
+## 7.1 Request lifecycle facts
 
-| Laravel concept | Owner | How it is handled | Why this boundary |
+**Managed registration order** (first to last), installed by `cadre::App::builder(App::router_builder()?, services).build()?`:
+
+1. Generated scoped layers, with equal-prefix declarations reversed.
+2. `LimitLayer`, `AuthLayer`, `FlashLayer` and native `CookieLayer`, with path `Some("/")`.
+3. `TraceLayer`, `ErrorLayer` and `RuntimeLayer`, with path `None`.
+
+Topcoat supplies `CookieLayer` and `RuntimeLayer`. The Cadre layers are design obligations.
+
+**Ordinary matched request, outside to inside:**
+
+```text
+request identity initialization and endpoint/method matching
+→ effective OriginPolicy::verify
+→ RuntimeLayer → ErrorLayer → TraceLayer
+→ CookieLayer → FlashLayer → AuthLayer → LimitLayer
+→ managed scope layers → leaf layers → handler/page with effective layouts
+```
+
+- **Origin comes first.** A matched route's `OriginPolicy` can shadow the router policy. Rejection produces upstream `ForbiddenError` before `Next::run`. The default policy can allow an unsafe request that has no origin evidence, so **unsafe cookie-authenticated operations require an explicit CSRF check**. Early identity failures, origin failures and the router panic fallback bypass Cadre's `ErrorLayer`.
+- **Layer order has two rules.** Pathless layers wrap path-bound layers. Among matching prefixes, the least specific runs first; only ties run last-registered first. On 404/405, only pathless layers run (after origin verification passes), and the native `CookieLayer` provides no cookie jar on those paths.
+- **Runtime is outermost.** A rewrite redispatches with fresh request state, including origin and admission. Topcoat does the final response conversion, applies pending headers, then optionally compresses. Matched errors use the leaf's effective format. Unmatched 404/405 negotiate from `Accept`, with HTML as the fallback. A committed stream cannot gain a new status, redirect or cookie.
+- **Shards have two entry paths.** The inline render runs in the enclosing page's `Cx`, and the POST wrapper never runs. The re-render POST is dispatched independently. Baked URLs live under `/_topcoat/runtime/shards/` and `/_topcoat/runtime/procedures/`. `ScopedRoute` prefixes **only virtual groups**.
+- **Session rotation.** Native `rotate` writes the new token, and the application must revoke the old row. Cadre's managed protocol commits the replacement and the revocation together, then stages the cookie while the jar is writable.
+
+## 7.2 Toasty facts
+
+| Subject | Fact | Cadre boundary |
+|---|---|---|
+| Cursor pages | `paginate(self, per_page: usize)` → `toasty::stmt::Paginate<M>`; `exec(&mut dyn Executor)` → `Result<toasty::stmt::Page<M::Output>>` with `items`, `next_cursor`, `prev_cursor`, `has_next`, `has_prev`, `next`, `prev` | Cadre adds only opaque cursor transport bound to tenant, filter, ordering, direction and size. **There is no second `Page<T>`.** |
+| Raw SQL | `toasty::sql::statement(sql).bind(v).exec(executor)` → `Result<u64>`; `toasty::sql::query(sql).bind(v).exec(executor)` → `Result<Vec<toasty::stmt::Value>>` | Use the same `Db`/`Connection`/`Transaction`. Placeholders: SQLite `?1`, PostgreSQL `$1`, MySQL `?`. DynamoDB has none. |
+| Transactions | `Db::transaction(&mut self)` → `toasty::Result<Transaction<'_>>`; commit/rollback consume it; uncommitted rolls back; nested = savepoints | `enqueue_in(&mut tx, job, options)` uses the supplied transaction. Never reacquire a pooled connection mid-operation. |
+| Locking | No public `FOR UPDATE SKIP LOCKED` | Day‑1 SQLite claims use a short immediate writer transaction plus conditional transition. |
+| Not found | Toasty's record-not-found discriminator | The only database error that becomes 404. |
+
+## 7.3 Clock ownership
+
+| Component | Rule |
+|---|---|
+| `cadre-auth`, signed URLs, flash, scheduler | Read `cadre::core::Clock` (`now_utc` for stored deadlines, `monotonic` for elapsed time). Expiry at `now >= expires_at`. |
+| `topcoat-session`, Jiff `Timestamp::now()` | Read system time natively. Cadre compares *its own* persisted deadlines through `Clock`. |
+| `topcoat-mail` | Message date defaults to system time; pass `.date(SystemTime)` for determinism. |
+| Moka | Private native clock; `TestApp` uses a Cadre fake for deterministic cache expiry. |
+| Governor | A local limiter may adapt `Clock::monotonic`; constructors must actually select the adapter. |
+| Redis (`fred`), tiered caches | Redis owns server TTL and limiter time. `TestClock` controls only the fake. |
+| Outbox, storage, providers | Shared deployments use database time for leases; external clocks need their own tests. |
+
+---
+
+## 7.4 The matrix
+
+### A. Architecture
+
+| # | Laravel | Owner | Cadre handling |
 |---|---|---|---|
-| **Request Lifecycle** | **`Topcoat`** + **`Full Cadre`** | Topcoat's `Router` → `RuntimeLayer` → pathless Cadre layers (`TraceLayer`, `ErrorLayer`, `CookieLayer`, `SecurityHeadersLayer`, `FlashLayer`, `AuthLayer`, `LimitLayer`) → scoped layers → handler/layout. | Topcoat owns HTTP dispatch; Cadre owns the deterministic layer stack order ([seams.md](seams.md#5-three-critical-topcoat-0121-gotchas-caught-upfront)). |
-| **Service Container / DI** | **`Topcoat`** (`Cx`) + **`Tokio / Rust`** | Typed request-scoped/shared values live in Topcoat's `Cx` (`RouterBuilder::with` / `context::<T>(cx)` / `#[memoize]`). Static dependencies are plain Rust constructors. | Rust does not need a reflection-based runtime container. `Cx` + traits give compile-time DI with zero magic. |
-| **Service Providers / Bootstrapping** | **`Full Cadre`** (`cadre-app`) | Explicit `AppBuilder` chaining `.db(...)`, `.auth(...)`, `.storage(...)`, `.cache(...)`, `.jobs(...)`, `.router(...)`. | Explicit, traceable startup order; zero hidden boot side effects. |
-| **Facades** | **Rejected (`Tokio / Rust`)** | Plain functions taking `cx: &Cx` (`cadre::auth::user(cx)`, `cadre::db(cx)`, `cadre::cache::get(cx, &key)`). | Global static state hurts testability and hides dependencies. Passing `cx: &Cx` is already universal in Topcoat. |
-| **Contracts (Interfaces)** | **`Full Cadre`** (`cadre-core`) | Small, clean traits (`AuthStore`, `AccessRule`, `Policy`, `CacheStore`, `RateLimiter`, `JobQueue`, `Clock`). | Every Cadre service is swappable with a plain Rust impl and fakeable in `TestApp`. |
+| 1 | Request lifecycle | `Topcoat` + `Full Cadre` | The order in [7.1](#71-request-lifecycle-facts); Cadre owns only its managed layers |
+| 2 | Service container | `Topcoat` | `Cx` typed lookup; `AppServices::with(service)` registers values |
+| 3 | Service providers | `Full Cadre` (`cadre-app`) | `cadre::App::builder(routes, AppServices::new(store, clock))` → `build()` |
+| 4 | Facades | `Rejected` | Plain functions taking `cx: &Cx` (`cadre::auth::user::<U>(cx)`) |
+| 5 | Contracts | `Full Cadre` (`cadre-core`, `cadre-auth`) | Small traits: `Clock`, `Principal`, `Resource`, `Action<R>`, `Policy<R>`, `AuthStore<U>`, `CacheKey`, `Job` |
 
----
+### B. The basics
 
-## 2. The Basics
-
-| Laravel concept | Owner | How it is handled | Why this boundary |
+| # | Laravel | Owner | Cadre handling |
 |---|---|---|---|
-| **Routing & Route Groups** | **`Full Cadre`** (`cadre-router`) over **`Topcoat`** | Single-tree `cadre::router!` compiling to Topcoat's manual `Router::builder()` (`CadrePage`, `CadreRoute`, `ScopedRoute`). Never `.discover()`. (`subrouter!`/`mount` deferred to Phase 2+.) | Topcoat's manual router is the engine; Cadre adds tree locality, compile-time checks, and 3-way codegen ([2-dsl.md](2-dsl.md)). |
-| **Middleware** | **`Topcoat`** + **`Cadre wrapper`** | Topcoat's `Layer` trait + `tower` (`TowerLayer`) for ecosystem middleware (`tower-http` CORS/timeout), ordered top-to-bottom by `router!`. | Topcoat already has `Layer` + Tower interop. No new middleware trait needed. |
-| **CSRF Protection** | **`Topcoat`** | Topcoat's built-in `OriginPolicy` blocks cross-origin state-changing requests and WebSockets before layers run. | Modern Fetch Metadata / `Origin` verification is already built into Topcoat—no legacy synchronizer token needed. |
-| **Controllers / Handlers** | **`Tokio / Rust`** | Plain `async fn(cx: &Cx, ...)` functions organized in normal Rust modules. | Zero controller base classes or scattered derive attributes. |
-| **Requests & Content Parsing** | **`Topcoat`** + **`Full Cadre`** | Topcoat reads `Body`, `Form`, `Json`, `Multipart`, `headers`, `client_ip`, `BodyLimit`. `router!` wires typed `path`/`query`/`body`/`header`/`cookie` extraction into handler args. | Reuses Topcoat's HTTP extractors; `router!` eliminates manual glue. |
-| **Responses & Compression** | **`Topcoat`** | Topcoat's `IntoResponse`, `AsyncIntoResponse`, `SeeOther`, `Sse`, `WebSocketUpgrade`, and built-in `compression` feature (gzip/br/zstd). | Already first-class in Topcoat `0.12.1`. |
-| **Views, Components & Reactivity** | **`Topcoat`** | `view!`, `#[component]`, `#[layout]`, `$(...)` signals, `#[shard]`, `#[procedure]`, `live!`, `suspense`, `error_boundary`, `topcoat ui`, Tailwind, `asset!`, fonts, icons. | Topcoat's core superpower. Never wrap or obscure it. |
-| **URL Generation & Active Links** | **`Full Cadre`** (`cadre-router`) | Generated typed handles (`App::admin().orders().index().page(2)`) implementing Topcoat `AttributeValueViewParts` + O(1) `RouteId` `.is_current(cx)` + `.can(cx)`. | Extends Topcoat's `runtime::link` with typed queries, form methods, and unified permission checks. |
-| **Session Transport & Cookies** | **`Topcoat`** | `topcoat::cookie` (`CookieLayer`, signed/private `cookie_store`) and `topcoat::session` (32-byte random token, `__Host-` cookie, SHA-256 `TokenHash`, `start`/`stop`/`refresh`/`rotate`). | Topcoat owns the crypto & cookie mechanics; `cadre-auth` adds storage & lifecycle policy. |
-| **Flash Messages & Old Input** | **`Full Cadre`** (`cadre-forms`) | `FlashLayer` over Topcoat `cookie_store` (pre-stream read/clear, sensitive-field stripping, 4 KB cache spill). | Solves PRG form UX safely around Topcoat's cookie-seal rule ([4-forms-data.md](4-forms-data.md)). |
-| **Validation** | **`Cadre wrapper`** (`garde`) + **`Full Cadre`** | `garde::Validate` for sync multi-field rules + `AsyncValidate` / `FieldErrors` for DB rules, automatically invoked by `router!` `body form`/`json`. | Never reinvent validation DSLs; `garde` is idiomatic Rust and pairs cleanly with raw input structs. |
-| **Error Handling** | **`Full Cadre`** (`cadre-forms`) over **`Topcoat`** | Pathless `ErrorLayer` intercepting all errors before Topcoat's terminal 500 fallback; negotiates branded HTML vs RFC 9457 JSON and redacts prod 500s. | Bridges Topcoat's fixed built-in error downcast list to full app/domain error handling. |
-| **Logging & Tracing** | **`Cadre wrapper`** (`tracing`, `tracing-subscriber`) | `cadre-app` configures JSON/pretty output, `TraceLayer` request spans, `RequestId` (ULID), and route-name tagging from `App::describe()`. | Standard Rust observability stack; Cadre just removes 80 lines of repetitive setup. |
+| 6 | Routing & groups | `Full Cadre` (`cadre-router`) | One `router!` tree → `App::router_builder()`; scopes, parameterized scopes. **No `subrouter!`/`mount` on Day 1** (Phase 2+) |
+| 7 | Route model binding | `Rejected` | Typed path captures + explicit `load` + `authorize` |
+| 8 | Middleware | `Topcoat` | Topcoat `Layer` + Tower interop; `layer Expr;` orders them top-to-bottom (K05) |
+| 9 | CSRF | `Topcoat` + `Full Cadre` | Topcoat `OriginPolicy::verify` runs first; its default can admit missing evidence, so Cadre adds an explicit CSRF check on unsafe cookie-authenticated leaves |
+| 10 | Controllers | `Rust` | Plain `async fn(cx: &Cx, …)` in modules |
+| 11 | Requests / input | `Topcoat` + `Full Cadre` | Topcoat decoders; `router!` binds path/query/header/cookie/body |
+| 12 | Responses | `Topcoat` | `AsyncIntoResponse`, `see_other`, SSE, compression |
+| 13 | Views / Blade | `Topcoat` | `view!`, `#[component]`, layouts |
+| 14 | Livewire-style reactivity | `Topcoat` | `#[shard]`, `#[procedure]`, signals; Cadre only wraps admission (K06) |
+| 15 | URL generation | `Full Cadre` | Path-only handles: `href()`, `resolve(cx)`, query setters |
+| 16 | Active links | `Full Cadre` | `is_current(cx)` O(1) `RouteId` (K08) with `runtime::link` |
+| 17 | Session transport | `Topcoat` | `topcoat::session` tokens, `TokenHash`, `rotate` |
+| 18 | Cookies | `Topcoat` | Native `CookieLayer` (registered by `cadre::App`), signed/private stores |
+| 19 | Flash / old input | `Full Cadre` (`cadre-forms`) | `FlashLayer`; allowlisted, sensitive-stripped, recipient-bound (K18, K19) |
+| 20 | Validation | `Cadre wrapper` (`garde`) | `body form`/`json` → `Validated<T>`; DB rules are explicit service checks. **No `AsyncValidate`** (T4) |
+| 21 | Error handling | `Full Cadre` | `ErrorLayer`: HTML or RFC 9457; redacted 500 (K20); upstream boundary for origin/panic |
+| 22 | Logging & tracing | `Cadre wrapper` (`tracing`) | `TraceLayer`, `RequestId`, route name from `RouteDescriptor` |
+| 23 | Health checks | `Full Cadre` | Declared leaves only (K09) |
 
----
+### C. Digging deeper
 
-## 3. Digging Deeper
-
-| Laravel concept | Owner | How it is handled | Why this boundary |
+| # | Laravel | Owner | Cadre handling |
 |---|---|---|---|
-| **Artisan CLI** | **`Cadre wrapper`** (`clap`) | `cadre-app` provides `serve`, `worker`, `migrate`, `seed`, `routes`, `check` plus user-extensible subcommands. | Single-binary Rust ops UX without inventing a custom arg parser. |
-| **Broadcasting / Real-Time** | **`Topcoat`** + **`Cadre wrapper`** (`cadre-events`) | Topcoat `live!`/`emit!` + WebSockets (`runtime::connected`) + SSE, fed by `cadre-events` (`tokio::sync::broadcast` single-node, `fred` Pub/Sub or PG `LISTEN/NOTIFY` multi-node). | Topcoat already pushes live HTML over WS; Cadre only supplies the typed pub/sub bus. |
-| **Cache** | **`Cadre wrapper`** (`moka`, `fred`, `postcard`) | Typed versioned `CacheKey`, singleflight coalescing, O(1) tag counters, resilient decode, `MemoryCache` / `RedisCache` / `TieredCache` ([5-system.md](5-system.md#51-cache-cadre-cache)). | `moka` and `fred` are best-in-class engines; Cadre adds type safety, versioning, and `TestApp` parity. |
-| **Collections & String/Path Helpers** | **`Tokio / Rust`** (+ **`External (direct)`**) | Rust `Iterator`, `str`, `std::path::Path`, `itertools` when needed. | PHP needed `Collection`/`Str`; Rust's stdlib is already superior. |
-| **Concurrency / Async** | **`Tokio / Rust`** | `tokio::join!`, `tokio::try_join!`, `tokio::select!`, `tokio::task::spawn_blocking`, `JoinSet`. | Never wrap Tokio's own primitives. |
-| **Context (Request/Log Metadata)** | **`Topcoat`** (`Cx`) + **`Cadre wrapper`** (`tracing`) | Topcoat `Cx` carries typed values; `TraceLayer` attaches `RequestId`, route name, and `user_id` to tracing spans. | Already native to Topcoat + `tracing`. |
-| **Events & Listeners** | **`Cadre wrapper`** (`cadre-events`) | Typed `EventBus` for decoupled in-process/distributed notifications; async side effects that must not be lost use `cadre-jobs` transactional outbox. | Distinguishes ephemeral pub/sub (events) from guaranteed delivery (outbox jobs). |
-| **File Storage & Media** | **`Cadre wrapper`** (`opendal`, `infer`, `image`) | Named `opendal` disks (`local`, `s3`/R2, `gcs`, `memory`) in `Cx` + streaming upload cap, magic-byte MIME verification, opaque ULID keys, presigned URLs, EXIF-stripped thumbnails. | Apache OpenDAL already solved multi-cloud storage; Cadre adds upload security and `Cx`/`TestApp` wiring. |
-| **HTTP Client** | **`External (direct)`** (**`concord`** / `reqwest`) | Use **`concord`** (typed declarative API clients) or `reqwest` directly in app code. | **Do not wrap inside Cadre!** Concord already owns this problem cleanly. |
-| **Localization (i18n)** | **`Topcoat`** | Topcoat's `l10n` + `l10n-fluent` (`messages!`, `t!`, `negotiate`, `l10n-number`, `l10n-datetime`). `cadre-forms` resolves validation keys through it automatically. | Already first-class in Topcoat `0.12.1`. |
-| **Mail** | **`Topcoat`** + **`Full Cadre`** (`cadre-jobs`) | Topcoat's `topcoat::mail` renders HTML emails with `view!` + `SmtpTransport`/`FileTransport`/`MemoryTransport`. Queued sending runs via `cadre-jobs`; optional HTTP API transports (Resend/SES) plug into Topcoat's `Transport` trait. | Reuses Topcoat's mailer directly; Cadre adds queued outbox delivery and optional API transports. |
-| **Notifications (Multi-channel)** | **`Full Cadre`** *(opt-in Phase 3)* | Optional `cadre-notify` trait dispatching across `topcoat::mail`, webhooks/Slack, and Toasty in-app `Notification` table via `cadre-jobs`. | Clean opt-in layer once `mail` + `jobs` + `data` are solid; not needed in M0–M2. |
-| **Package / Plugin Development** | **`Tokio / Rust`** | Normal Cargo crates exporting `Toasty` models, `Policy` impls, plain handler modules, and `topcoat::view` components wired into the app's root `router!`. (`subrouter!`/`mount` deferred to Phase 2+.) | Cargo gives clean Rust modularity with zero runtime plugin loader complexity. |
-| **Processes** | **`Tokio / Rust`** | `tokio::process::Command`. | Zero reason to wrap Tokio's process API. |
-| **Queues & Background Jobs** | **`Full Cadre`** (Toasty Outbox) + **`Cadre wrapper`** (`apalis` / `fred`) | Default Toasty Transactional Outbox (atomic with DB tx, retries/backoff, `unique_key`, DLQ, embedded or split worker) + optional `apalis`/Redis backend. | Solves dual-write bugs out of the box with zero extra infra while keeping a high-scale door open. |
-| **Durable Workflows** *(Laravel Rust)* | **`External (direct)`** (e.g. `restate-sdk` / Temporal) | Use `cadre-jobs` for normal multi-step/retried background work; use a dedicated durable execution engine (`restate-sdk` or Temporal) if you need multi-week checkpointed state machines. | Honest boundary: building a reliable durable workflow engine is its own product, not a glue crate. |
-| **Rate Limiting** | **`Cadre wrapper`** (`governor`, `fred`) | `LimitLayer` wired into `router!` `limit` directive (`Ip`, `UserOrIp`, `ApiToken`, `Custom` keys + RFC `RateLimit-*` / `Retry-After` headers). | `governor` is rock-solid; Cadre integrates it into `router!`, `Clock`, and `ErrorLayer`. |
-| **Task Scheduling (Cron)** | **`Cadre wrapper`** (`cron` / `jiff`) + **`Full Cadre`** | Code-declared `Schedule` with distributed lease locking (DB row or Redis lease) so multi-instance deploys never duplicate runs. | Lightweight and shares the exact same worker/outbox runtime. |
-| **Asset Bundling / CSS** | **`Topcoat`** | Topcoat `asset!`, `tailwind` (zero Node), `fontsource`, `iconify`, `topcoat ui`. | Completely solved by Topcoat. |
-| **Configuration** | **`Cadre wrapper`** (`figment`) | Layered `cadre.toml` + `cadre.{env}.toml` + `CADRE__*` env + `.env` (dev) into typed structs with `Secret<T>` redaction and fail-fast startup validation. | `figment` is proven; Cadre adds `Secret<T>` hygiene and standardized conventions. |
-| **Date & Time** | **`External (direct)`** (`jiff`) + **`Full Cadre`** (`Clock`) | Use `jiff` directly (already aligned with Topcoat `l10n-datetime` and Toasty); read current time from Cadre's injectable `Clock` when test determinism matters. | Avoids `chrono`/`time` split by standardizing on `jiff` like Topcoat. |
+| 24 | Artisan | `Cadre wrapper` (`clap`) | `app routes` over `App::describe(&router)`; other subcommands gated in M3/M4 |
+| 25 | Broadcasting | `Topcoat` + `Cadre wrapper` (`cadre-events`) | Topcoat live transport; running sensitive subscriptions reauthorize |
+| 26 | Cache | `Cadre wrapper` (`moka`, `fred`) | `CacheKey` with namespace/version/tenant (K21, K22) |
+| 27 | Collections / Str | `Rust` | Iterators, `str`, `itertools` |
+| 28 | Concurrency | `Rust` | `tokio::join!`, `JoinSet`, `spawn_blocking` |
+| 29 | Context | `Topcoat` | `Cx` |
+| 30 | Events & listeners | `Cadre wrapper` (`cadre-events`) | Ephemeral only; durable side effects use the outbox |
+| 31 | File storage | `Cadre wrapper` (`opendal`) | Named disks, private staging, verified publication (K23) |
+| 32 | HTTP client | `External` | `concord` or `reqwest` directly |
+| 33 | Localization | `Topcoat` | Topcoat l10n |
+| 34 | Mail | `Topcoat` | `topcoat-mail`; queued sends via a `Job` |
+| 35 | Notifications | `Full Cadre` (opt-in, later) | Built on mail + jobs, not Day 1 |
+| 36 | Packages | `Rust` | Crates export models, policies, handlers and views, all wired into the one root tree |
+| 37 | Processes | `Rust` | `tokio::process::Command` |
+| 38 | Queues | `Full Cadre` (`cadre-jobs`) | Transactional Toasty outbox, `enqueue_in(&mut tx, …)`, at-least-once (K24, T5) |
+| 39 | Rate limiting | `Cadre wrapper` (`governor`, `fred`) | `limit RateLimit::per_min(n).by(LimitKey::…)`; 429 + `Retry-After` |
+| 40 | Scheduling | `Full Cadre` | Unique `(schedule_id, scheduled_for_utc)` tick in one transaction (K25) |
+| 41 | Assets / CSS | `Topcoat` | `asset!`, Tailwind |
+| 42 | Configuration | `Cadre wrapper` (`figment`) | Typed config with `Secret<T>` redaction |
+| 43 | Date & time | `External` (`jiff` 0.2) + `Full Cadre` (`Clock`) | `jiff::Timestamp`; read now via `Clock` where Cadre owns the deadline ([7.3](#73-clock-ownership)) |
+| 44 | Durable workflows | `External` | A dedicated engine; the outbox is not a workflow engine |
 
----
+### D. Security
 
-## 4. Security
-
-| Laravel concept | Owner | How it is handled | Why this boundary |
+| # | Laravel | Owner | Cadre handling |
 |---|---|---|---|
-| **Authentication (Sessions)** | **`Full Cadre`** (`cadre-auth`) over **`Topcoat`** + **`Toasty`** | Multi-guard `AuthLayer`, Toasty `Session` model, fixation-safe `sign_in`, `rotate`, throttled sliding expiry, `RecentAuth` sudo mode, safe `?next=` redirect. | Topcoat provides cookie tokens; Cadre provides the full auth system. |
-| **Authorization (Roles, Perms, Policies)** | **`Full Cadre`** (`cadre-auth`) | Typed `Principal` (`Role`/`Perm` enums), `AccessRule` algebra in `router!`, front `.can(cx)` parity, `TenantLayer`, `Policy<R>` (`Allow`/`Deny`/`Hide`), unforgeable `Auth<U>` & `Authorized<R, A>` proofs. | Core Cadre differentiator—stronger than Laravel's string gates. |
-| **API Tokens (Sanctum)** | **`Full Cadre`** (`cadre-auth`) over **`Toasty`** | Prefixed bearer tokens (`cdr_live_...`), SHA-256 hash storage, `user.perms ∩ token.scopes` narrowing, expiry, debounced `last_used_at`. | Reuses the exact same `Principal` & `Access` model as sessions. |
-| **OAuth2 / OIDC Social Login (Socialite)** | **`Cadre wrapper`** (`oauth2`, `openidconnect`) | Opt-in `cadre-auth` `oidc` feature handling PKCE (`S256`) + encrypted `state`/`nonce` cookie via Topcoat `cookie_store`. | Never hand-roll OAuth/OIDC protocol math. |
-| **OAuth2 Server (Passport)** | **`External (direct)`** (e.g. `oxide-auth` / external IdP like Keycloak/Auth0) | Out of scope for Cadre core. | Full OAuth2 authorization server RFC compliance is a specialized product. |
-| **Password Hashing** | **`Cadre wrapper`** (`argon2`) | Argon2id (OWASP params) inside `tokio::task::spawn_blocking`, constant-time dummy verify on unknown user, automatic `needs_rehash` detection. | Standard Rust crypto crate wrapped with async/timing safety. |
-| **Email Verification & Password Reset** | **`Full Cadre`** (`cadre-auth`) | Single-use SHA-256-hashed short-TTL token flows + signed URLs + Topcoat `mail` templates + `RecentAuth` / session revocation on reset. | Tightly integrated with `Session`, `Principal`, `Mailer`, and `router!`. |
-| **Signed URLs** | **`Full Cadre`** (`cadre-router` + `cadre-auth`, using `hmac`/`sha2`) | Route handle `.signed(cx, ttl)` appends HMAC-SHA256 signature + expiry; verified via `access SignedUrl;` in `router!` with constant-time compare (`subtle`). | Huge ergonomic win for email verification, unsubscribe, and private downloads—zero DB token table needed for stateless links! |
-| **Encryption at Rest (`Crypt`)** | **`Cadre wrapper`** (`chacha20poly1305` / `zeroize`) | Opt-in `cadre::crypto::Cipher` (XChaCha20-Poly1305, key rotation support via key ID prefix) for encrypting sensitive DB fields (e.g. third-party OAuth refresh tokens). | Note: cookies are already encrypted by Topcoat `cookie::Key`; this covers DB/application payloads. |
-| **CORS & Security Headers** | **`Cadre wrapper`** (`tower-http::cors`) + **`Full Cadre`** (`SecurityHeadersLayer`) | `tower-http` `CorsLayer` via Topcoat's `tower` feature; `SecurityHeadersLayer` sets safe defaults (`X-Content-Type-Options: nosniff`, `Referrer-Policy`, `X-Frame-Options`, optional `HSTS` & nonce-based `CSP`). | Eliminates boilerplate security misconfigurations. |
-| **Trusted Proxies** | **`Topcoat`** | `RouterBuilder::trusted_proxies(TrustedProxies::new()...)` configured from `cadre-app` config. | Already built into Topcoat `0.12.1`. |
+| 45 | Authentication | `Full Cadre` (`cadre-auth`) | `Guard::{None, Session, Bearer}`, `AuthStore<U>` (session/bearer/grants), `Auth<U>` |
+| 46 | Authorization | `Full Cadre` | `AccessRule` per leaf; ZST `Action<R>` + `Policy<R>::decide` → `Authorized<'r, R, A>` (K15) |
+| 47 | Multi-tenancy | `Full Cadre` | `tenant org_id;` on a parameterized scope; membership is independent of `access` |
+| 48 | API tokens | `Full Cadre` | Bearer = permissions only, intersected with grants and scopes (K13) |
+| 49 | Social login | `Cadre wrapper` (`openidconnect`) | Opt-in, PKCE, state via Topcoat cookies |
+| 50 | OAuth server | `External` | Dedicated IdP |
+| 51 | Password hashing | `Cadre wrapper` (`argon2`) | Argon2id via `spawn_blocking`, bounded (K11, K12) |
+| 52 | Signed URLs | `Full Cadre` | `access AccessRule::SignedUrl;` + `handle.signed(cx, ttl)`; safe reads only (K27) |
+| 53 | Trusted proxies | `Topcoat` | Topcoat router configuration |
 
----
+### E. Database
 
-## 5. Database & ORM
-
-| Laravel concept | Owner | How it is handled | Why this boundary |
+| # | Laravel | Owner | Cadre handling |
 |---|---|---|---|
-| **Connections & Pooling** | **`Toasty`** | `toasty::Db::builder().models(...).connect(url)` configured by `cadre-app` and stored in `Cx`. | Toasty owns drivers and pooling across SQLite, Postgres, MySQL, DynamoDB. |
-| **Models & Relationships** | **`Toasty`** | `#[derive(toasty::Model)]`, `#[key]`, `#[auto]`, `#[unique]`, `#[index]`, `#[has_many]`, `#[belongs_to]`, `#[has_one]`, `.include(...)` eager loading. | Core Toasty domain—never wrap away. |
-| **Query Builder** | **`Toasty`** | Generated typed Toasty query builders (`Order::filter_by_...`, `.order_by(...)`, `.limit(...)`). | Native to Toasty. |
-| **Migrations** | **`Toasty`** + **`Cadre wrapper`** (`cadre-app` CLI) | `toasty::embed_migrations!()` + `toasty-cli` exposed through `app migrate [status|apply|generate]`. | Zero custom migration engine; just unified CLI/config wiring. |
-| **Transactions** | **`Toasty`** + **`Full Cadre`** (`cadre-data`) | `toasty::Db::transaction()` plus `cadre::data::transaction(cx, async |tx| ...)` helper that integrates cleanly with `cadre::jobs::enqueue_in(tx, ...)`. | Keeps Toasty's `Transaction` visible while enabling atomic outbox writes. |
-| **Pagination** | **`Full Cadre`** (`cadre-data`) | `CursorPage<T>` (keyset `limit + 1`, zero `COUNT(*)`) and `Page<T>` (offset, clamped max `per_page`) + `topcoat ui` paginator wired to `router!` handles. | Not provided by Toasty; directly bridges DB to Topcoat UI and JSON APIs. |
-| **Seeding & Factories** | **`Full Cadre`** (`cadre-data` + `cadre-testkit`) | `trait Seeder` (run by `app seed`, prod-guarded) and composable `Factory` traits for dev & `TestApp`. | Not provided by Toasty; essential for fast testing and dev onboarding. |
-| **API Resources / DTO Serialization** | **`External (direct)`** (`serde` + `From<Model>`) | Plain Rust DTO structs with `#[derive(Serialize)]` + explicit `From<Order> for OrderDto`. | Rust structs + `From` are cleaner, faster, and safer than Eloquent JSON Resource wrappers (prevents accidental secret field leaks like `password_hash`!). |
-| **Casts / Accessors / Mutators** | **`Toasty`** + **`Tokio / Rust`** | Typed Rust fields/enums on Toasty models + normal `impl Model` methods. | Rust already has methods and strong types—no magic `__get`/`__set` hooks. |
-| **Soft Deletes & Timestamps** | **`Full Cadre`** *(convention, not magic)* | Explicit `created_at`/`updated_at`/`deleted_at: Option<Timestamp>` fields + small helper traits (no hidden global query mutation that surprises developers!). | Global implicit query scopes cause subtle admin/audit bugs; explicit helpers (`Order::active()`) stay readable. |
-| **Model Observers / Lifecycle Hooks** | **Rejected (`Tokio / Rust`)** | Explicit domain service functions (`orders::create(cx, ...)`) calling `transaction` + `jobs::enqueue_in` + `events::publish`. | Implicit ORM save callbacks create invisible spooky-action-at-a-distance; explicit Rust service functions + transactional outbox are vastly easier to debug and test. |
-| **Raw SQL Escape Hatch** | **`External (direct)`** (`sqlx` pool alongside Toasty, when needed) | For complex analytical/CTE queries Toasty doesn't model, open a read-only/shared `sqlx` pool in `Cx` directly. | Honest door down—never force analytical SQL through an ORM. |
-| **Full-Text Search (Scout)** | **`External (direct)`** (`meilisearch-sdk`, `tantivy`, or Postgres FTS) | Call directly from domain services, indexed asynchronously via `cadre-jobs` outbox. | Search engines differ wildly; wrapping them creates lowest-common-denominator limits. |
-| **Redis (Direct Commands / Streams)** | **`External (direct)`** (`fred`) | `cadre-cache`/`cadre-limit` expose their underlying `fred` client via `Cx` when configured. | Door down: users can run arbitrary Redis commands/Lua scripts directly. |
+| 54 | Connections | `Toasty` | `toasty::Db::builder().models(toasty::models!(…)).connect(url)`; registered via `AppServices::with` |
+| 55 | Models & relations | `Toasty` | `#[derive(toasty::Model)]`, `#[key]`, `#[auto]`, `#[index]`, `#[belongs_to]` |
+| 56 | Query builder | `Toasty` | Generated `get_by_id`, filters |
+| 57 | Pagination | `Toasty` + `Full Cadre` (`cadre-data`) | `paginate(per_page)` → `toasty::stmt::Page`; Cadre adds only cursor transport |
+| 58 | Transactions | `Toasty` | `Db::transaction`; the outbox enqueues through it |
+| 59 | Raw SQL | `Toasty` | `toasty::sql::statement` / `toasty::sql::query` on the same executor |
+| 60 | Migrations | `Toasty` | Toasty `migration` feature, own gate (M4); `TestApp` uses `push_schema` |
+| 61 | Seeders / factories | `Full Cadre` (`cadre-data`, `cadre-testkit`) | Fixtures and data conventions |
+| 62 | API resources | `Rust` (`serde`) | DTO structs + `From<Model>` |
+| 63 | Casts / accessors | `Rust` | Typed fields and methods |
+| 64 | Soft deletes, timestamps | `Full Cadre` (convention) | Explicit fields; **no** hidden global scopes |
+| 65 | Model observers | `Rejected` | Explicit service functions |
+| 66 | Full-text search | `External` | Search engine called from services, indexed via jobs |
 
 ---
 
-## 6. Summary Count — Keeping Cadre Lean
+## 7.5 Summary
 
-Out of **~55 Laravel-class capabilities**:
-- **~14** are already solved directly by **`Topcoat`** (views, signals, shards, procedures, cookies, session tokens, CSRF, compression, mail, Fluent l10n, assets, Tailwind, `topcoat ui`, OpenAPI/sitemap primitives, trusted proxies).
-- **~6** are already solved directly by **`Toasty`** (models, relations, queries, drivers, pooling, transactions, migrations).
-- **~8** are already solved better by **`Tokio / Rust`** or **`External (direct)`** (iterators, concurrency, processes, HTTP client via **`concord`**, DTOs via `serde`, dates via `jiff`, search, durable workflows, raw SQL).
-- **~13** are thin **`Cadre wrapper`** seams over best-in-class Rust crates (`garde`, `argon2`, `oauth2`/`openidconnect`, `moka`/`fred`, `governor`, `opendal`/`infer`/`image`, `chacha20poly1305`, `tower-http`, `figment`, `tracing`, `clap`, `apalis`).
-- Only **~14** are true **`Full Cadre`** original design—and they cluster tightly into **4 high-leverage pieces**:
-  1. **`router!` + `SignedUrl`** (single tree + 3 outputs + compile-time checks + HMAC signed URLs; `subrouter!`/`mount` deferred to Phase 2+)
-  2. **`cadre-auth`** (multi-guard `AuthLayer`, Toasty sessions/tokens, RBAC + token narrowing, `Policy<R>` + unforgeable proofs)
-  3. **`cadre-forms` + `cadre-data`** (`FlashLayer`, `ErrorLayer`, `Page`/`CursorPage`, Toasty transactional outbox + lease cron)
-  4. **`cadre-testkit`** (`TestApp` + `TestClock` + `Factory`)
+66 rows, roughly the ~55 Laravel capability classes once sub-items are split. Primary owners:
 
-Everything else stays out of Cadre's core—zero bloat, zero wheel-reinvention, maximum quality.
+| Owner | Rows |
+|---|---|
+| `Topcoat` | 1\*, 2, 8, 9\*, 12, 13, 14, 17, 18, 25\*, 29, 33, 34, 41, 53 |
+| `Toasty` | 54, 55, 56, 57\*, 58, 59, 60 |
+| `Rust` / `External` | 10, 27, 28, 32, 36, 37, 43\*, 44, 50, 62, 63, 66 |
+| `Cadre wrapper` | 20, 22, 24, 26, 30, 31, 39, 42, 49, 51 |
+| `Full Cadre` | 3, 5, 6, 11\*, 15, 16, 19, 21, 23, 35, 38, 40, 45, 46, 47, 48, 52, 61, 64 |
+| `Rejected` | 4, 7, 65 |
+
+\* shared ownership: the row is listed under its primary owner, and the handling column names the split.
+
+Full Cadre clusters into four pieces: **`router!`** (tree, handles, describe, `SignedUrl`), **`cadre-auth`** (guards, grants, policies, proofs), **`cadre-forms` + `cadre-data`** (validation, flash, errors, cursor transport, outbox), and **`cadre-testkit`** (`TestApp`, `TestClock`).

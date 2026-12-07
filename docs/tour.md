@@ -1,160 +1,142 @@
 # Cadre in ten minutes
 
-*Cadre design · read this first · [index](../README.md) · why: [1. Why](1-why.md) · verified seams: [Seams](seams.md)*
+*Cadre design · tour · [index](../README.md) · next: [1. Why](1-why.md)*
 
-Code first, one idea at a time.
+This tour is code first and introduces one idea per section. Every snippet is **normative design**: Cadre has no implementation yet. The identifiers match the Canonical Specification Ledger and the chapters it links to. The complete, self-contained version of this code is [8. Reference App: Backroom](8-reference-app.md).
+
+Pins: stable Rust 1.99, Edition 2024, `topcoat = "=0.12.1"`, `toasty = "=0.11.0"`.
 
 ---
 
-## 1. Your app is a tree. Write it as one.
+## 1. Your app is one tree
 
 ```rust
-use cadre::{
-    auth::{Access, Authenticated, BearerToken, Public},
-    body::{form, json},
-    format::Json,
-    limit::RateLimit,
-    router,
-};
-use topcoat::cookie::CookieLayer;
+use cadre::{auth::AccessRule, limit::{LimitKey, RateLimit}, router};
 
 router! {
     pub router App {
-        layer CookieLayer::new();
-        layer cadre::trace::TraceLayer;
-        layout ui::root;
+        principal Actor;
 
-        part pagination(page?: u32, per_page?: u32) {
-            query { page; per_page; }
-        }
-
-        scope public {
-            access Public;
+        scope site {
+            guard session;
+            access AccessRule::Public;
+            layout layouts::shell;
 
             PAGE home() "/" => pages::home;
-            PAGE login(next?: String) "/login" => auth::login_page {
-                query { next; }
-            }
-            POST sign_in(input: LoginForm) "/login" => auth::sign_in {
-                body form(input);
-                limit RateLimit::per_min(10);
-            }
         }
 
-        scope admin {
-            access Authenticated;
-            layout ui::admin_shell;
-
-            PAGE dashboard() "/dashboard" => admin::dashboard;
+        scope org(org_id: OrgId) {
+            path "/orgs/{org_id}";
+            tenant org_id;
+            guard session;
+            access AccessRule::Authenticated;
+            layout layouts::shell;
 
             scope orders {
                 path "/orders";
+                access AccessRule::Perm(Perm::OrdersRead);
 
-                PAGE index(status?: OrderStatus, ..pagination) "/" => orders::index {
-                    query { status; }
-                }
-                PAGE show(id: u64) "/{id}" => orders::show;
-                POST refund(id: u64, input: RefundForm) "/{id}/refund" => orders::refund {
-                    access Perm::BillingRefund;
+                PAGE index(filter: OrderFilter) "/" => pages::orders_index { query(filter); }
+                PAGE show(order_id: OrderId) "/{order_id}" => pages::order_show;
+
+                POST refund(order_id: OrderId, input: RefundForm) "/{order_id}/refund" => pages::refund {
                     body form(input);
+                    on_invalid App::org(org_id).orders().show(order_id);
+                    access AccessRule::Perm(Perm::BillingRefund);
+                    limit RateLimit::per_min(WRITES_PER_MIN).by(LimitKey::UserOrIp);
                 }
-
-                shard     orders::search_results;
-                procedure orders::bulk_archive { access Perm::OrdersWrite; }
-            }
-        }
-
-        scope api {
-            path "/api/v1";
-            format Json;
-            access BearerToken;
-            limit RateLimit::per_min(120);
-
-            GET  list_orders(status?: OrderStatus, ..pagination) "/orders" -> Page<OrderDto> => api::orders::list {
-                query { status; }
-            }
-            POST create_order(input: CreateOrder) "/orders" -> OrderDto => api::orders::create {
-                access Perm::OrdersWrite;
-                body json(input);
             }
         }
     }
 }
 ```
 
-Read only the scopes and route lines. That is the whole application—pages, APIs, shards, procedures, layouts, layers, permissions, and rate limits—in one place.
+- `principal Actor;` appears once, at the root, and binds the tree's `U: Principal`.
+- `scope org(org_id: OrgId)` is a **parameterized scope**. The capture is declared once, appears once in the handle chain (`App::org(org_id)`), and once in each handler's arguments.
+- `tenant org_id;` binds the target tenant. It requires authenticated membership *apart from* `access`, so no `override access` can erase it.
+- Child `access` **conjoins** with the parent's. `refund` needs membership ∧ `Authenticated` ∧ `Perm(OrdersRead)` ∧ `Perm(BillingRefund)`.
+- **Guards are explicit**: `guard session;`, `guard bearer;` or `guard none;`. The format never picks a guard.
+- A leaf with no effective `access` does not compile (C1).
 
-- **Shared downward:** `scope admin` sets `access Authenticated` and `layout ui::admin_shell` once; every route underneath inherits them.
-- **Shared sideways:** `part pagination(...)` bundles reusable inputs and wire placement; `..pagination` expands them onto any route.
-- **Fail-closed:** Leaving out `access` on a route, shard, or procedure with no inherited `access` is a **compile error**.
-- **Plain Rust underneath:** `CookieLayer`, `Authenticated`, `Perm::BillingRefund`, `RateLimit`, `form`, `json`, and `orders::show` are ordinary Rust items. The macro owns the tree and nothing else.
+There is one tree on Day 1. `subrouter!` and `mount` are deferred to Phase 2+ (T2). The full grammar and the inheritance table are in [2-dsl.md](2-dsl.md); compile-time diagnostics are in [2b-diagnostics.md](2b-diagnostics.md).
 
----
-
-## 2. Handlers stay plain Rust functions
-
-No `#[page("/...")]`, no `#[route(POST "/...")]`, no `#[query_params]`. Your handlers only receive `cx: &Cx` and the typed inputs declared in `router!`:
+## 2. Handlers are plain functions
 
 ```rust
-use cadre::data::Page;
-use topcoat::{Result, context::Cx, view::{View, view}};
-
-pub async fn index(
-    cx: &Cx,
-    status: Option<OrderStatus>,
-    page: Option<u32>,
-    per_page: Option<u32>,
-) -> Result<impl View> {
-    let orders: Page<Order> = Order::list_filtered(cx, status, page, per_page).await?;
-    Ok(view! {
-        orders_table(orders: &orders)
-    })
+pub async fn order_show(cx: &Cx, org_id: OrgId, order_id: OrderId) -> Result<impl View> {
+    let order = orders::load(cx, org_id, order_id).await?;
+    let proof = authorize(cx, ViewOrder, &order).await?;
+    Ok(views::order_detail(cx, org_id, proof.resource()))
 }
 ```
 
-If you rename `/orders` to `/sales/orders` or change `id: u64` to `id: OrderId`, you edit **one line** in `router!`. Every handler signature, link, form action, and test updates—or fails to compile until it does.
+The arguments are `&Cx`, then the scope captures from outer to inner, then the leaf inputs in declaration order (T1). A `PAGE` returns `Result<impl topcoat::view::View>`. An untyped HTTP route returns `Result<impl AsyncIntoResponse + Send>`. A typed route `-> O` must be `Json` and returns `Result<O>`. Handlers have no route attributes. To read the user, call `cadre::auth::user::<Actor>(cx)?`.
 
----
-
-## 3. One tree, three outputs
-
-From `router! { pub router App { ... } }`, Cadre generates three coordinated APIs:
-
-### A. Backend Router (Topcoat manual `Router`)
+## 3. Validated input is a type: `Validated<T>`
 
 ```rust
-let router: topcoat::router::Router = App::router();
+#[derive(Debug, Deserialize, garde::Validate)]
+pub struct RefundForm {
+    #[garde(range(min = 1))] pub amount_cents: i64,
+    #[garde(length(min = 3, max = 500))] pub reason: String,
+}
+
+pub async fn refund(cx: &Cx, org_id: OrgId, order_id: OrderId, input: Validated<RefundForm>)
+    -> Result<impl AsyncIntoResponse + Send> { /* … */ }
 ```
 
-Compiles straight to Topcoat's manual `Router::builder()`—never `.discover()`. Same-scope layers execute top-to-bottom as written, and `RuntimeLayer` is installed automatically by `cadre::App`.
+`body form(input)` / `body json(input)` decode the wire DTO and run `garde::Validate<Context = ()>`. Only then does the handler get `Validated<RefundForm>`. The proof derefs to `&T` and has `into_inner()`. It has no public constructor, `Deserialize`, `From<T>` or `DerefMut`. Checks that need the database are explicit service calls under the transaction. Cadre has no async validation trait (T4). This is the **two-boundary rule** from [1-why.md](1-why.md#13-the-two-boundary-validation-rule).
 
-### B. Frontend Handles (URLs, forms, active nav & UI permission checks)
-
-Every scope and leaf generates a typed handle you call directly inside Topcoat `view!` and `runtime::link`:
+## 4. Actions are ZST markers and `Policy::decide` is synchronous
 
 ```rust
-use topcoat::{runtime::link, view::{class, view}};
+#[derive(Clone, Copy)] pub struct RefundOrder;
 
-let orders_url = App::admin().orders().index().status(OrderStatus::Open).page(2);
-let active = orders_url.is_current(cx); // O(1) RouteId check
+impl Action<OrderRecord> for RefundOrder {
+    type Actor = Actor;
+    type Policy = OrderPolicy;
+    const PERMISSION: Perm = Perm::BillingRefund;
+}
+
+impl Policy<OrderRecord> for OrderPolicy {
+    type Actor = Actor;
+    type Action = RefundOrder;
+    fn decide(&self, _actor: &Actor, _action: RefundOrder, order: &OrderRecord) -> Decision {
+        if order.status == "archived" { Decision::Hide } else if order.status == "refunded" { Decision::Deny } else { Decision::Allow }
+    }
+}
+```
+
+`authorize(cx, RefundOrder, &order).await?` resolves the actor and checks target membership, record tenancy and `PERMISSION`. Only then does it call `decide`. `Allow` mints `Authorized<'_, OrderRecord, RefundOrder>`. `Deny` becomes 403 and `Hide` becomes 404, and cross-tenant records are always hidden. The mutation consumes the proof:
+
+```rust
+pub async fn issue_refund(proof: Authorized<'_, OrderRecord, RefundOrder>, input: Validated<RefundForm>) -> Result<RefundId>;
+```
+
+The mutation gets no second record and no target ID. Passing a `ViewOrder` proof is a compile error. The write reloads the record by the proof's IDs and requires exactly one changed row. See [3-auth.md](3-auth.md).
+
+## 5. One tree, three outputs
+
+```rust
+let routes: topcoat::router::RouterBuilder = App::router_builder()?;          // 1. backend
+let refund = App::org(org_id).orders().refund(order_id);                      // 2. handles
+let table: Vec<cadre::router::RouteDescriptor> = App::describe(&router);      // 3. utilities
+```
+
+1. **`App::router_builder()`** is the hand-off to upstream. It returns a Topcoat `RouterBuilder` with the managed tree registered and native marker identities preflighted. You may add raw Topcoat routes to it; they are your policy boundary.
+2. **Handles hold path data only.** Constructors take path arguments at the scope or leaf that declares them. Query fields have consuming setters. `query(filter)` generates one setter named `filter`.
+3. **`App::describe(&router)`** reads the materialized registrations. `app routes`, sitemaps and the optional OpenAPI bridge build on it.
+
+## 6. Handles in views
+
+```rust
+let refund = App::org(org_id).orders().refund(order.id);
 
 view! {
-    link(
-        href: orders_url,
-        attrs: attributes! { class=(class!("nav-link", "active" if active)) },
-        "Open orders"
-    )
-}
-```
+    link(href: App::org(org_id).orders().index().filter(OrderFilter::default()).href()?, "All orders")
 
-And **front-side permission checks** run the exact same rule the backend enforces:
-
-```rust
-let refund = App::admin().orders().refund(order.id);
-
-if refund.can(cx).await? {
-    view! {
-        <form method=(refund.method()) action=(refund.href())>
+    if refund.can(cx).await? && cadre::auth::can(cx, RefundOrder, order).await? {
+        <form method=(refund.method().as_str()) action=(refund.href()?)>
             <input name="reason" required="">
             <button type="submit">"Refund"</button>
         </form>
@@ -162,180 +144,54 @@ if refund.can(cx).await? {
 }
 ```
 
-No duplicated role checks in templates. Change `access Perm::BillingRefund` in `router!`, and both the button visibility and the `POST` guard update together.
+`href()` returns an encoded `RouteUrl` for Topcoat `runtime::link`. `is_current(cx)` is an O(1) `RouteId` comparison. `.can(cx)` previews the leaf's registered rule, tenant and guard. It is `true` only when the request is *definitely* allowed. `auth::can` adds the record policy. Dispatch rechecks everything (K07). For a safe read link, call `App::receipts().show(id).signed(cx, ttl)?`; the leaf must declare `access AccessRule::SignedUrl;`.
 
-### C. Route Utilities (`App::describe()`)
+## 7. Natives stay in the tree
 
 ```rust
-// CLI: `cargo run -- routes`
-// Prints: METHOD | PATH | KIND | ACCESS | LIMIT | FORMAT
-for entry in App::describe() {
-    println!("{:<6} {:<24} {:?} {:?}", entry.method, entry.path, entry.kind, entry.access);
+scope live {
+    guard session;
+    access AccessRule::Authenticated;
+
+    shard search::order_results;
+    procedure bulk::archive_orders { access AccessRule::Perm(Perm::OrdersArchive); }
 }
 ```
 
-The same manifest feeds startup audits, automatic OpenAPI 3.1 generation (no repeated `Operation::new()` boilerplate), sitemaps, and typed `TestApp` calls.
+Topcoat bakes each `#[shard]`/`#[procedure]` POST URL under `/_topcoat/runtime/…`. Cadre keeps that URL and its ID, and wraps the endpoint in its scope's admission and layers. Natives cannot sit under a parameterized or tenant-bound scope (C7). A shard's inline render runs inside its page and skips the POST wrapper, so sensitive shard reads authorize inside the service (K06).
 
----
-
-## 4. Shards and procedures stay inside the tree
-
-In raw Topcoat, `#[shard]` and `#[procedure]` register `POST` endpoints that bypass page/layout guards. In Cadre, `.discover()` is never called:
+## 8. Wiring
 
 ```rust
-scope orders {
-    path "/orders";
-    access Authenticated;
-
-    shard     orders::search_results;
-    procedure orders::bulk_archive { access Perm::OrdersWrite; }
-}
+let services = AppServices::new(store, clock).with(db).with(OrderPolicy).with(OrderViewPolicy);
+let router = cadre::App::builder(App::router_builder()?, services).build()?;
 ```
 
-Cadre wraps each shard/procedure in a `ScopedRoute` that prepends Topcoat's virtual group segments (`/(admin)/(orders)/_topcoat/runtime/shards/...`):
-- The served URL matches the URL Topcoat baked into the browser JS (zero breakage).
-- Every layer on `admin` and `orders` wraps the `POST` endpoint automatically.
-- `AuthLayer` enforces `Authenticated` / `Perm::OrdersWrite` before the shard or procedure body runs.
+`AppServices::new(store: Arc<dyn AuthStore<U>>, clock: Arc<dyn Clock>)` takes the two required services. `.with(service)` adds any `Send + Sync + 'static` value, including policies. `build()` installs `LimitLayer`, `AuthLayer`, `FlashLayer`, Topcoat's `CookieLayer`, `TraceLayer`, `ErrorLayer` and `RuntimeLayer`, then returns a `topcoat::router::Router`.
 
----
-
-## 5. Resource policies and compile-time capability proofs
-
-Route-level `access` checks who may call an endpoint. For record-level ownership or domain rules, implement `Policy<R>`:
+## 9. Tests go through the real router
 
 ```rust
-use cadre::auth::{Auth, Policy, authorize, can};
-
-pub enum OrderAction { View, Refund }
-
-pub struct OrderPolicy;
-
-impl Policy<Order> for OrderPolicy {
-    type Action = OrderAction;
-
-    fn allows(&self, actor: &User, action: OrderAction, order: &Order) -> bool {
-        match action {
-            OrderAction::View => actor.is_admin() || order.customer_id == actor.id,
-            OrderAction::Refund => actor.has_perm(Perm::BillingRefund) && order.is_refundable(),
-        }
-    }
-}
-```
-
-Inside a handler or domain function, `authorize` returns an **unforgeable proof token** (`Authorized<Order, OrderAction>`), so sensitive service methods require proof in their Rust signature:
-
-```rust
-pub async fn refund(cx: &Cx, id: u64, input: Validated<RefundForm>) -> Result<SeeOther> {
-    let order = Order::get_by_id(&mut db(cx), &id).await.ok_or_not_found()?;
-    let proof = authorize(cx, &OrderPolicy, OrderAction::Refund, &order).await?;
-
-    billing::issue_refund(cx, &proof, &order, &input.reason).await?;
-    flash(cx, Toast::success("Refund issued"))?;
-    Ok(see_other(App::admin().orders().show(id).resolve(cx)))
-}
-```
-
-And in `view!`: `if can(cx, &OrderPolicy, OrderAction::Refund, &order).await? { ... }`.
-
----
-
-## 6. Forms, `garde` validation, flash & honest Toasty models
-
-Cadre keeps **untrusted HTTP inputs** and **Toasty DB models** strictly separate ([1. Why §1.3](1-why.md#13-validation-newtypes-and-the-database-boundary)):
-
-```rust
-use garde::Validate;
-use serde::Deserialize;
-
-// 1. Untrusted HTTP input: raw types + garde -> collects ALL field errors, keeps old input.
-#[derive(Debug, Deserialize, Validate)]
-pub struct SignupForm {
-    #[garde(email)]
-    pub email: String,
-    #[garde(length(min = 12))]
-    pub password: String,
-    #[garde(matches(password))]
-    pub password_confirm: String,
-}
-
-// 2. Toasty DB model: honest structural types -> fast reads, never crashes on legacy rows.
-#[derive(Debug, toasty::Model)]
-pub struct User {
-    #[key]
-    #[auto]
-    pub id: u64,
-    #[unique]
-    pub email: String,
-    pub password_hash: String,
-}
-```
-
-When `body form(input)` fails validation on a browser route:
-- `cadre-forms` flashes the structured field errors + old input (excluding `#[sensitive]` fields like passwords!) into a signed cookie (`topcoat::cookie::cookie_store`) and redirects back (`303 See Other`).
-- On `scope api { format Json; }`, the exact same `garde::Report` renders as an **RFC 9457 Problem Details** `422 Unprocessable Entity` JSON response automatically.
-- At true security/protocol sinks (e.g. sending mail), parse once into a real validated type (`topcoat::mail::Mailbox::new(&user.email)?`).
-
----
-
-## 7. Full-stack tests in milliseconds, zero Docker
-
-Like Concord's `concord::fake`, `cadre::testkit` runs your real router, real layers, real Toasty schema (in-memory SQLite), and real mail templates—with zero network and zero Docker:
-
-```rust
-use cadre::testkit::TestApp;
-
 #[tokio::test]
-async fn non_billing_user_cannot_refund_order() {
-    let app = TestApp::new(App::router())
-        .with_sqlite_memory(toasty::models!(crate::*))
-        .await;
-
-    let user = app.factory(UserFactory::member()).create().await;
-    let order = app.factory(OrderFactory::paid(&user)).create().await;
-
-    let res = app
-        .acting_as(&user)
-        .call(App::admin().orders().refund(order.id, RefundForm { reason: "oops".into() }))
-        .await;
-
+async fn staff_cannot_refund() -> cadre::Result<()> {
+    let app = TestApp::new(App::router_builder()?, toasty::models!(crate::*), services()).await?;
+    let client = app.acting_as(&staff).await?;
+    let res = client.call(App::org(org).orders().refund(order).with_body(form)).await?;
     assert_eq!(res.status(), 403);
-    assert!(app.mailbox().is_empty());
+    Ok(())
 }
 ```
 
----
+`TestApp` creates an isolated SQLite database, calls `push_schema`, installs `TestClock`, and goes through the production build path. `acting_as` issues a real credential, and `acting_as_token(&secret)` uses a bearer token. `handle.with_body(dto)` builds a `TypedRequest` from the wire DTO, and bodyless leaves use `handle.request()`. Use `send` for raw, malformed requests. These tests do not prove production migrations or distributed behavior. `TestResponse` accessor names (`status`, `header`) are provisional; see [8.12](8-reference-app.md#812-tests--srctestsrs).
 
-## 8. Batteries & one binary (`cadre::App`)
+## 10. Doors down
 
-Opt-in crates wire battle-tested Rust engines into Topcoat's `Cx` and graceful shutdown:
-
-```rust
-#[tokio::main]
-async fn main() -> cadre::Result<()> {
-    cadre::App::from_env()?
-        .db(db::connect().await?, db::MIGRATIONS)
-        .auth::<User>(cadre::auth::ToastySessions)
-        .storage(cadre::storage::from_config()?)   // Apache OpenDAL (local / S3 / R2 / GCS)
-        .cache(cadre::cache::moka_default())       // moka or Redis (fred)
-        .jobs(jobs::registry())                    // background worker + cron
-        .router(App::router())
-        .run_cli()                                 // `serve`, `migrate`, `seed`, `worker`, `routes`
-        .await
-}
-```
-
----
-
-## 9. When it does not fit (Doors down)
-
-Every layer steps cleanly down to plain Topcoat, Toasty, or Rust—never a fork:
-
-| You need | You write |
+| Need | Door |
 |---|---|
-| Custom Topcoat middleware / Tower service | `layer MyLayer;` or `layer TowerLayer::new(...)` directly in `router!` |
-| Hand-crafted Topcoat `RouterBuilder` tweaks | `App::router_builder().trusted_proxies(...).build()` |
-| Custom session / token storage (Redis, JWT) | Implement `cadre::auth::AuthStore` |
-| Direct Toasty queries & transactions | `let mut db = cadre::db(cx);` — it is plain `toasty::Db` |
-| Direct OpenDAL / Moka / Governor access | `cadre::storage::operator(cx)` / `context::<T>(cx)` |
-| Escape validation on one raw endpoint | `body raw(body);` (hands you `topcoat::router::Body`) |
-| Skip `cadre::App` CLI and host on Cloudflare Workers | Call `App::router().handle(req)` directly |
+| Something `router!` cannot express | Add raw Topcoat routes to `App::router_builder()?` |
+| A response the typed path cannot give | `impl AsyncIntoResponse + Send` |
+| A query Toasty does not model | `toasty::sql::statement` / `toasty::sql::query` on the same executor |
+| Cursor pages | `paginate(per_page)` → `toasty::stmt::Page`, mapped to your own DTO |
+| Unvalidated input | `body form_raw` / `json_raw` / `multipart` / `raw` |
+
+Next: [1. Why](1-why.md) explains the reasons; [6. Contracts](6-contracts.md) lists what must be proven.
