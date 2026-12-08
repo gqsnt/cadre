@@ -36,7 +36,6 @@
 //!     .param::<OrderId>("order_id")
 //!     .get();
 //!
-//! // Swapped `(OrderId, OrgId)` must not compile:
 //! let _ = show.url((OrderId(2), OrgId(1)));
 //! ```
 //!
@@ -81,18 +80,67 @@
 //! let _ = see_other(&url);
 //! ```
 //!
-//! 5. Wiring a handler with mismatched parameter types fails to compile:
+//! 5. Putting a `POST` `RouteUrl<Post>` into `<a href=(...)>` fails to compile:
 //!
 //! ```compile_fail
 //! use cadre_route::Scope;
-//! use topcoat::{Result, context::Cx, router::{Body, response::Response}};
+//! use topcoat::{context::Cx, view::{BoxView, ViewExt, view}};
 //!
-//! async fn wrong_handler(_cx: &Cx, _id: String, _body: Body) -> Result<Response> {
-//!     unreachable!()
+//! fn bad_link(cx: &Cx) -> BoxView<'_> {
+//!     let refund = Scope::root().lit("refund").post().url_static();
+//!     view! { <a href=(refund)>"Refund"</a> }.boxed()
+//! }
+//! ```
+//!
+//! 6. Wiring a handler with mismatched parameter types fails to compile:
+//!
+//! ```compile_fail
+//! use cadre_route::Scope;
+//! use topcoat::{Result, context::Cx};
+//!
+//! async fn wrong_handler(_cx: &Cx, _id: String) -> Result<&'static str> {
+//!     Ok("ok")
 //! }
 //!
 //! let endpoint = Scope::root().lit("orders").param::<u64>("order_id").get();
 //! let _ = endpoint.route(wrong_handler);
+//! ```
+//!
+//! 7. Passing `Body` to a safe (`GET`) route or a `Page` fails to compile:
+//!
+//! ```compile_fail
+//! use cadre_route::Scope;
+//! use topcoat::{Result, context::Cx, router::Body};
+//!
+//! async fn get_with_body(_cx: &Cx, _body: Body) -> Result<&'static str> {
+//!     Ok("ok")
+//! }
+//!
+//! let endpoint = Scope::root().lit("health").get();
+//! let _ = endpoint.route(get_with_body);
+//! ```
+//!
+//! 8. Forgetting the 1-tuple trailing comma in a struct field produces a guided error:
+//!
+//! ```compile_fail
+//! use cadre_route::{Endpoint, Get};
+//! struct Bad {
+//!     index: Endpoint<Get, u64>,
+//! }
+//! ```
+//!
+//! 9. Chaining a 7th capture fails with a guided arity-cap diagnostic:
+//!
+//! ```compile_fail
+//! use cadre_route::Scope;
+//! let _ = Scope::root()
+//!     .param::<u64>("a")
+//!     .param::<u64>("b")
+//!     .param::<u64>("c")
+//!     .param::<u64>("d")
+//!     .param::<u64>("e")
+//!     .param::<u64>("f")
+//!     .param::<u64>("g");
 //! ```
 
 mod codec;
@@ -102,10 +150,12 @@ mod scope;
 mod url;
 
 pub use codec::UrlError;
-pub use method::{Delete, Get, Head, MethodMarker, Options, Patch, Post, Put};
+pub use method::{
+    BodyMode, Delete, Get, Head, MethodMarker, NoBody, Options, Patch, Post, Put, WithBody,
+};
 pub use params::{ParamSegment, Params, PushParam};
 pub use scope::{
-    Endpoint, PageBinding, PageHandler, PageHandlerWith, RouteBinding, RouteHandler,
-    RouteHandlerWith, Scope,
+    Endpoint, Mountable, PageBinding, PageHandler, PageHandlerWith, RouteBinding, RouteHandler,
+    RouteHandlerWith, RouterBuilderExt, Scope, UnmountedEndpoint, UnmountedEndpoints,
 };
-pub use url::RouteUrl;
+pub use url::{FormAction, FormAttrs, RouteUrl};

@@ -45,6 +45,7 @@ impl std::error::Error for UrlError {}
 /// (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`, excluding `.` and `..`), so:
 /// - Topcoat `(group)` segments, `{param}` braces, `/`, `?`, `#`, `%`, and whitespace are rejected immediately at `.lit(...)`.
 /// - Browsers transmit the literal verbatim without percent-encoding drift against `matchit`.
+#[track_caller]
 pub(crate) fn validate_literal_segment(seg: &str) {
     assert!(
         !seg.is_empty(),
@@ -61,6 +62,7 @@ pub(crate) fn validate_literal_segment(seg: &str) {
 }
 
 /// Validates a capture name passed to `Scope::param`.
+#[track_caller]
 pub(crate) fn validate_param_name(name: &str) {
     assert!(
         !name.is_empty(),

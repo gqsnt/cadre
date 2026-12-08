@@ -9,20 +9,24 @@ use topcoat::{
         Method,
         error::{SeeOther, see_other},
     },
-    view::{AttributeValueViewParts, PartsWriter},
+    view::{
+        Attribute, AttributeKey, AttributeValue, AttributeValueViewParts, AttributeViewParts,
+        Attributes, PartsWriter,
+    },
 };
 
-use crate::method::{Get, MethodMarker};
+use crate::method::{Get, MethodMarker, Post};
 
 /// A concrete, percent-encoded origin-relative URL bound from an [`Endpoint`](crate::Endpoint).
 ///
-/// Only `RouteUrl<Get>` exposes [`see_other`](RouteUrl::see_other), `AsRef<str>`,
-/// and `Display`, so redirecting to a `POST` (or other non-GET) endpoint is a
+/// Only `RouteUrl<Get>` implements [`see_other`](RouteUrl::see_other), `AsRef<str>`,
+/// `Display`, and Topcoat's [`AttributeValueViewParts`] (for `<a href=(url)>`), so
+/// redirecting or linking directly to a `POST` (or other non-GET) endpoint is a
 /// compile error.
 ///
-/// Note: Topcoat's `view!` macro uses one unified [`AttributeValueViewParts`] trait
-/// for both `<a href=(...)>` and `<form action=(...)>`, so `AttributeValueViewParts`
-/// is implemented for all `RouteUrl<M>` to keep `<form action=(post_url)>` ergonomic.
+/// For HTML forms, use [`form_attrs`](RouteUrl::form_attrs) (`<form (url.form_attrs())>`)
+/// to emit both `method` and `action` atomically, or [`action`](RouteUrl::action)
+/// (`<form method="post" action=(url.action())>`).
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct RouteUrl<M: MethodMarker> {
     path: String,
@@ -74,11 +78,148 @@ impl<M: MethodMarker> RouteUrl<M> {
     }
 }
 
+/// An explicit `<form action=...>` attribute value produced by [`RouteUrl::action`].
+///
+/// Separating `FormAction` from `RouteUrl<Post>` ensures `<a href=(post_url)>` fails
+/// to compile while keeping `<form method="post" action=(post_url.action())>` clear.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FormAction {
+    path: String,
+}
+
+impl FormAction {
+    /// The underlying percent-encoded action path.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.path
+    }
+}
+
+impl AttributeValueViewParts for FormAction {
+    fn attribute_present(&self) -> bool {
+        true
+    }
+
+    fn into_view_parts(self, cx: &Cx, parts: &mut PartsWriter<'_>) {
+        self.path.into_view_parts(cx, parts);
+    }
+}
+
+impl AttributeValueViewParts for &FormAction {
+    fn attribute_present(&self) -> bool {
+        true
+    }
+
+    fn into_view_parts(self, cx: &Cx, parts: &mut PartsWriter<'_>) {
+        self.path.as_str().into_view_parts(cx, parts);
+    }
+}
+
+/// Atomic `<form (url.form_attrs())>` attributes emitting both `method` and `action`
+/// from one typed `RouteUrl<Get>` or `RouteUrl<Post>`.
+///
+/// Makes it impossible for a `<form>`'s `method` attribute to drift from its endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FormAttrs {
+    method: &'static str,
+    action: String,
+}
+
+impl FormAttrs {
+    /// The HTML form method (`"get"` or `"post"`).
+    #[must_use]
+    pub fn method(&self) -> &'static str {
+        self.method
+    }
+
+    /// The percent-encoded form action path.
+    #[must_use]
+    pub fn action(&self) -> &str {
+        &self.action
+    }
+}
+
+impl AttributeViewParts for FormAttrs {
+    fn into_view_parts(self, cx: &Cx, parts: &mut PartsWriter<'_>) {
+        Attribute::new("method", self.method).into_view_parts(cx, parts);
+        Attribute::new("action", self.action).into_view_parts(cx, parts);
+    }
+}
+
+impl AttributeViewParts for &FormAttrs {
+    fn into_view_parts(self, cx: &Cx, parts: &mut PartsWriter<'_>) {
+        Attribute::new("method", self.method).into_view_parts(cx, parts);
+        Attribute::new("action", self.action.as_str()).into_view_parts(cx, parts);
+    }
+}
+
+impl IntoIterator for FormAttrs {
+    type Item = (AttributeKey, AttributeValue);
+    type IntoIter = <Attributes as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let cx = Cx::new();
+        let mut attrs = Attributes::with_capacity(2);
+        attrs.insert(&cx, "method", self.method);
+        attrs.insert(&cx, "action", self.action);
+        attrs.into_iter()
+    }
+}
+
+impl IntoIterator for &FormAttrs {
+    type Item = (AttributeKey, AttributeValue);
+    type IntoIter = <Attributes as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let cx = Cx::new();
+        let mut attrs = Attributes::with_capacity(2);
+        attrs.insert(&cx, "method", self.method);
+        attrs.insert(&cx, "action", self.action.as_str());
+        attrs.into_iter()
+    }
+}
+
 impl RouteUrl<Get> {
     /// Builds a `303 See Other` redirect to this GET endpoint.
     #[must_use]
     pub fn see_other(&self) -> SeeOther {
         see_other(&self.path)
+    }
+
+    /// Returns an explicit [`FormAction`] for `<form method="get" action=(url.action())>`.
+    #[must_use]
+    pub fn action(&self) -> FormAction {
+        FormAction {
+            path: self.path.clone(),
+        }
+    }
+
+    /// Returns atomic `method="get" action="..."` attributes for `<form (url.form_attrs())>`.
+    #[must_use]
+    pub fn form_attrs(&self) -> FormAttrs {
+        FormAttrs {
+            method: "get",
+            action: self.path.clone(),
+        }
+    }
+}
+
+impl RouteUrl<Post> {
+    /// Returns an explicit [`FormAction`] for `<form method="post" action=(url.action())>`.
+    #[must_use]
+    pub fn action(&self) -> FormAction {
+        FormAction {
+            path: self.path.clone(),
+        }
+    }
+
+    /// Returns atomic `method="post" action="..."` attributes for `<form (url.form_attrs())>`.
+    #[must_use]
+    pub fn form_attrs(&self) -> FormAttrs {
+        FormAttrs {
+            method: "post",
+            action: self.path.clone(),
+        }
     }
 }
 
@@ -94,7 +235,7 @@ impl fmt::Display for RouteUrl<Get> {
     }
 }
 
-impl<M: MethodMarker> AttributeValueViewParts for RouteUrl<M> {
+impl AttributeValueViewParts for RouteUrl<Get> {
     fn attribute_present(&self) -> bool {
         true
     }
@@ -104,7 +245,7 @@ impl<M: MethodMarker> AttributeValueViewParts for RouteUrl<M> {
     }
 }
 
-impl<M: MethodMarker> AttributeValueViewParts for &RouteUrl<M> {
+impl AttributeValueViewParts for &RouteUrl<Get> {
     fn attribute_present(&self) -> bool {
         true
     }

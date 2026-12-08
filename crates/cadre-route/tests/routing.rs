@@ -1,6 +1,9 @@
 use std::{fmt, str::FromStr};
 
-use cadre_route::{Endpoint, Get, Post, Scope, UrlError};
+use cadre_route::{
+    Delete, Endpoint, Get, Head, MethodMarker, Mountable, Options, Patch, Post, Put,
+    RouterBuilderExt, Scope, UrlError,
+};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use topcoat::{
@@ -8,14 +11,10 @@ use topcoat::{
     context::{Cx, try_context},
     router::{
         Body, Layer, LayerFuture, Layout, Next, Path, Router, RouterBuilder, TrailingSlash,
-        response::Response,
+        error::SeeOther, response::Response,
     },
     view::{BoxView, Child, ViewExt, view},
 };
-
-fn text(body: impl Into<String>) -> Response {
-    Response::new(Body::from(body.into()))
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OrgId(u64);
@@ -70,6 +69,23 @@ async fn body_string(res: Response) -> String {
 }
 
 #[test]
+fn method_safe_classification_matches_rfc_9110() {
+    const {
+        assert!(Get::IS_SAFE);
+        assert!(Head::IS_SAFE);
+        assert!(Options::IS_SAFE);
+        assert!(!Post::IS_SAFE);
+        assert!(!Put::IS_SAFE);
+        assert!(!Patch::IS_SAFE);
+        assert!(!Delete::IS_SAFE);
+    }
+
+    let root = Scope::root();
+    assert!(root.get().is_safe());
+    assert!(!root.post().is_safe());
+}
+
+#[test]
 fn root_url_static_is_slash_and_special_chars_encode_safely() {
     let root = Scope::root().get();
     assert_eq!(root.url_static().as_str(), "/");
@@ -82,7 +98,6 @@ fn root_url_static_is_slash_and_special_chars_encode_safely() {
         "/files/caf%C3%A9%2F%E6%97%A5%E6%9C%AC%3Fa%3D1%23frag%2520%20"
     );
 
-    // Forbidden segments rejected at URL build time.
     assert!(matches!(
         item.url(String::new()),
         Err(UrlError::ForbiddenSegment { name: "slug", .. })
@@ -96,7 +111,6 @@ fn root_url_static_is_slash_and_special_chars_encode_safely() {
         Err(UrlError::ForbiddenSegment { name: "slug", .. })
     ));
 
-    // Round-trip validation rejects domain-invalid IDs before minting a broken URL.
     let org = Scope::root().lit("orgs").param::<OrgId>("org_id").get();
     assert!(matches!(
         org.url(OrgId(0)),
@@ -134,27 +148,28 @@ fn literal_segment_with_non_ascii_panics_early() {
 
 #[tokio::test]
 async fn arities_zero_through_six_and_special_chars_round_trip() {
-    let ep0 = Scope::root().get();
-    let ep1 = Scope::root().lit("s1").param::<String>("a").get();
-    let ep2 = Scope::root()
+    let root = Scope::root();
+    let ep0 = root.get();
+    let ep1 = root.lit("s1").param::<String>("a").get();
+    let ep2 = root
         .lit("s2")
         .param::<OrgId>("org_id")
         .param::<OrderId>("order_id")
         .get();
-    let ep3 = Scope::root()
+    let ep3 = root
         .lit("s3")
         .param::<u32>("a")
         .param::<u32>("b")
         .param::<u32>("c")
         .get();
-    let ep4 = Scope::root()
+    let ep4 = root
         .lit("s4")
         .param::<u32>("a")
         .param::<u32>("b")
         .param::<u32>("c")
         .param::<u32>("d")
         .get();
-    let ep5 = Scope::root()
+    let ep5 = root
         .lit("s5")
         .param::<u32>("a")
         .param::<u32>("b")
@@ -162,7 +177,7 @@ async fn arities_zero_through_six_and_special_chars_round_trip() {
         .param::<u32>("d")
         .param::<u32>("e")
         .get();
-    let ep6 = Scope::root()
+    let ep6 = root
         .lit("s6")
         .param::<u32>("a")
         .param::<u32>("b")
@@ -172,45 +187,39 @@ async fn arities_zero_through_six_and_special_chars_round_trip() {
         .param::<u32>("f")
         .get();
 
-    async fn h0(_cx: &Cx, _body: Body) -> Result<Response> {
-        Ok(text("root"))
+    // Safe GET handlers omit `Body` and return `Result<impl AsyncIntoResponse>` directly!
+    async fn h0(_cx: &Cx) -> Result<&'static str> {
+        Ok("root")
     }
-    async fn h1(_cx: &Cx, slug: String, _body: Body) -> Result<Response> {
-        Ok(text(slug))
+    async fn h1(_cx: &Cx, slug: String) -> Result<String> {
+        Ok(slug)
     }
-    async fn h2(_cx: &Cx, (org, order): (OrgId, OrderId), _body: Body) -> Result<Response> {
-        Ok(text(format!("{org}:{order}")))
+    async fn h2(_cx: &Cx, (org, order): (OrgId, OrderId)) -> Result<String> {
+        Ok(format!("{org}:{order}"))
     }
-    async fn h3(_cx: &Cx, (a, b, c): (u32, u32, u32), _body: Body) -> Result<Response> {
-        Ok(text(format!("{a},{b},{c}")))
+    async fn h3(_cx: &Cx, (a, b, c): (u32, u32, u32)) -> Result<String> {
+        Ok(format!("{a},{b},{c}"))
     }
-    async fn h4(_cx: &Cx, (a, b, c, d): (u32, u32, u32, u32), _body: Body) -> Result<Response> {
-        Ok(text(format!("{a},{b},{c},{d}")))
+    async fn h4(_cx: &Cx, (a, b, c, d): (u32, u32, u32, u32)) -> Result<String> {
+        Ok(format!("{a},{b},{c},{d}"))
     }
-    async fn h5(
-        _cx: &Cx,
-        (a, b, c, d, e): (u32, u32, u32, u32, u32),
-        _body: Body,
-    ) -> Result<Response> {
-        Ok(text(format!("{a},{b},{c},{d},{e}")))
+    async fn h5(_cx: &Cx, (a, b, c, d, e): (u32, u32, u32, u32, u32)) -> Result<String> {
+        Ok(format!("{a},{b},{c},{d},{e}"))
     }
-    async fn h6(
-        _cx: &Cx,
-        (a, b, c, d, e, f): (u32, u32, u32, u32, u32, u32),
-        _body: Body,
-    ) -> Result<Response> {
-        Ok(text(format!("{a},{b},{c},{d},{e},{f}")))
+    async fn h6(_cx: &Cx, (a, b, c, d, e, f): (u32, u32, u32, u32, u32, u32)) -> Result<String> {
+        Ok(format!("{a},{b},{c},{d},{e},{f}"))
     }
 
-    let mut b = Router::builder();
-    b = ep0.register_route(b, h0);
-    b = ep1.register_route(b, h1);
-    b = ep2.register_route(b, h2);
-    b = ep3.register_route(b, h3);
-    b = ep4.register_route(b, h4);
-    b = ep5.register_route(b, h5);
-    b = ep6.register_route(b, h6);
-    let router = b.build();
+    let router = Router::builder()
+        .mount(ep0.route(h0))
+        .mount(ep1.route(h1))
+        .mount(ep2.route(h2))
+        .mount(ep3.route(h3))
+        .mount(ep4.route(h4))
+        .mount(ep5.route(h5))
+        .mount(ep6.route(h6))
+        .build();
+    root.assert_all_mounted(&router);
 
     let r0 = router
         .handle(
@@ -290,22 +299,24 @@ async fn arities_zero_through_six_and_special_chars_round_trip() {
 
 #[tokio::test]
 async fn strict_wire_decoding_rejects_malformed_percent_invalid_utf8_dot_and_overflow() {
-    let ep_str = Scope::root().lit("s").param::<String>("slug").get();
-    let ep_id = Scope::root().lit("o").param::<OrgId>("org_id").get();
+    let root = Scope::root();
+    let ep_str = root.lit("s").param::<String>("slug").get();
+    let ep_id = root.lit("o").param::<OrgId>("org_id").get();
 
-    async fn echo_str(_cx: &Cx, slug: String, _body: Body) -> Result<Response> {
-        Ok(text(slug))
+    async fn echo_str(_cx: &Cx, slug: String) -> Result<String> {
+        Ok(slug)
     }
-    async fn echo_id(_cx: &Cx, org_id: OrgId, _body: Body) -> Result<Response> {
-        Ok(text(org_id.to_string()))
+    async fn echo_id(_cx: &Cx, org_id: OrgId) -> Result<String> {
+        Ok(org_id.to_string())
     }
 
-    let mut b = Router::builder().trailing_slash(TrailingSlash::Serve);
-    b = ep_str.register_route(b, echo_str);
-    b = ep_id.register_route(b, echo_id);
-    let router = b.build();
+    let router = Router::builder()
+        .trailing_slash(TrailingSlash::Serve)
+        .mount(ep_str.route(echo_str))
+        .mount(ep_id.route(echo_id))
+        .build();
+    root.assert_all_mounted(&router);
 
-    // TrailingSlash::Serve still extracts cleanly.
     let ok_trailing = router
         .handle(
             Request::builder()
@@ -319,7 +330,6 @@ async fn strict_wire_decoding_rejects_malformed_percent_invalid_utf8_dot_and_ove
     assert_eq!(ok_trailing.status(), StatusCode::OK);
     assert_eq!(body_string(ok_trailing).await, "42");
 
-    // All malformed / forbidden inputs must fail closed with 400 Bad Request.
     for bad_uri in [
         "http://localhost/s/%ZZ",
         "http://localhost/s/%2",
@@ -365,27 +375,25 @@ impl OrdersRoutes {
             refund: one.lit("refund").post(),
         }
     }
+}
 
-    fn mount(&self, mut builder: RouterBuilder) -> RouterBuilder {
-        builder = self
-            .index
-            .register_page_with(builder, self.clone(), orders_index_page);
-        builder = self
-            .show
-            .register_page_with(builder, self.clone(), order_show_page);
-        builder = self
-            .refund
-            .register_route_with(builder, self.clone(), order_refund_post);
+impl Mountable for &OrdersRoutes {
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
         builder
+            .mount(self.index.page_with(self.clone(), orders_index_page))
+            .mount(self.show.page_with(self.clone(), order_show_page))
+            .mount(self.refund.route_with(self.clone(), order_refund_post))
     }
 }
 
-fn orders_index_page(cx: &Cx, org_id: OrgId, routes: OrdersRoutes, _body: Body) -> BoxView<'_> {
+fn orders_index_page(cx: &Cx, org_id: OrgId, routes: OrdersRoutes) -> BoxView<'_> {
     let show_url = routes.show.url((org_id, OrderId(9))).unwrap();
+    let search_form = routes.index.url(org_id).unwrap().form_attrs();
     let current = routes.index.is_current(cx);
     view! {
         <main data-current=(current.to_string())>
             <a href=(show_url)>"Order 9"</a>
+            <form (search_form)><button type="submit">"Filter"</button></form>
         </main>
     }
     .boxed()
@@ -395,14 +403,20 @@ fn order_show_page(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
-    _body: Body,
 ) -> BoxView<'_> {
     let refund_url = routes.refund.url((org_id, order_id)).unwrap();
+    let refund_form = refund_url.form_attrs();
+    let refund_action = refund_url.action();
     let current = routes.show.is_current(cx);
     view! {
-        <form method="post" action=(refund_url) data-current=(current.to_string())>
-            <button type="submit">"Refund"</button>
-        </form>
+        <section data-current=(current.to_string())>
+            <form (refund_form)>
+                <button type="submit">"Refund"</button>
+            </form>
+            <form method="post" action=(refund_action)>
+                <button type="submit">"Refund Explicit"</button>
+            </form>
+        </section>
     }
     .boxed()
 }
@@ -412,15 +426,10 @@ async fn order_refund_post(
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
     _body: Body,
-) -> Result<Response> {
+) -> Result<SeeOther> {
     assert!(routes.refund.is_current(cx));
     assert!(!routes.show.is_current(cx));
-    Err(routes
-        .show
-        .url((org_id, order_id))
-        .unwrap()
-        .see_other()
-        .into())
+    Ok(routes.show.url((org_id, order_id))?.see_other())
 }
 
 struct CheckIsCurrentOnUnmatchedLayer {
@@ -434,7 +443,6 @@ impl Layer for CheckIsCurrentOnUnmatchedLayer {
 
     fn handle<'a>(&'a self, cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {
         Box::pin(async move {
-            // Must never panic on 404/405 dispatches.
             let is_cur = self.watched.is_current(cx);
             let mut res = next.run(cx, body).await?;
             res.headers_mut().insert(
@@ -447,29 +455,27 @@ impl Layer for CheckIsCurrentOnUnmatchedLayer {
 }
 
 #[tokio::test]
-async fn double_mounted_subrouter_isolates_route_ids_links_and_redirects() {
-    let primary_scope = Scope::root().lit("orgs").param::<OrgId>("org_id");
-    let legacy_scope = Scope::root()
-        .lit("legacy")
-        .lit("orgs")
-        .param::<OrgId>("org_id");
+async fn double_mounted_subrouter_isolates_route_ids_links_forms_and_redirects() {
+    let root = Scope::root();
+    let primary_scope = root.lit("orgs").param::<OrgId>("org_id");
+    let legacy_scope = root.lit("legacy").lit("orgs").param::<OrgId>("org_id");
 
     let primary = OrdersRoutes::under(&primary_scope);
     let legacy = OrdersRoutes::under(&legacy_scope);
 
-    // Every mounted occurrence owns a distinct RouteId.
     assert_ne!(primary.index.id(), legacy.index.id());
     assert_ne!(primary.show.id(), legacy.show.id());
     assert_ne!(primary.refund.id(), legacy.refund.id());
 
-    let mut b = Router::builder().layer(CheckIsCurrentOnUnmatchedLayer {
-        watched: primary.index.clone(),
-    });
-    b = primary.mount(b);
-    b = legacy.mount(b);
-    let router = b.build();
+    let router = Router::builder()
+        .layer(CheckIsCurrentOnUnmatchedLayer {
+            watched: primary.index.clone(),
+        })
+        .mount(&primary)
+        .mount(&legacy)
+        .build();
+    root.assert_all_mounted(&router);
 
-    // Primary index renders primary show link and sets x-watched-current=true.
     let res = router
         .handle(
             primary
@@ -485,30 +491,29 @@ async fn double_mounted_subrouter_isolates_route_ids_links_and_redirects() {
     assert_eq!(res.headers()["x-watched-current"], "true");
     let html = body_string(res).await;
     assert!(html.contains("href=\"/orgs/7/orders/9\""), "got: {html}");
+    assert!(html.contains("method=\"get\""), "got: {html}");
+    assert!(html.contains("action=\"/orgs/7/orders\""), "got: {html}");
     assert!(html.contains("data-current=\"true\""), "got: {html}");
 
-    // Legacy index renders legacy show link and sets x-watched-current=false.
-    let res = router
+    let show_res = router
         .handle(
             legacy
-                .index
-                .url(OrgId(7))
+                .show
+                .url((OrgId(7), OrderId(9)))
                 .unwrap()
                 .request("http://localhost")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(res.headers()["x-watched-current"], "false");
-    let html = body_string(res).await;
+    assert_eq!(show_res.status(), StatusCode::OK);
+    let show_html = body_string(show_res).await;
+    assert!(show_html.contains("method=\"post\""), "got: {show_html}");
     assert!(
-        html.contains("href=\"/legacy/orgs/7/orders/9\""),
-        "got: {html}"
+        show_html.contains("action=\"/legacy/orgs/7/orders/9/refund\""),
+        "got: {show_html}"
     );
-    assert!(html.contains("data-current=\"true\""), "got: {html}");
 
-    // Legacy refund redirects to legacy show (NOT primary show!).
     let res = router
         .handle(
             legacy
@@ -524,7 +529,6 @@ async fn double_mounted_subrouter_isolates_route_ids_links_and_redirects() {
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     assert_eq!(res.headers()[header::LOCATION], "/legacy/orgs/7/orders/9");
 
-    // 404 and 405 dispatches do not panic in is_current(cx).
     let res_404 = router
         .handle(
             Request::builder()
@@ -550,6 +554,32 @@ async fn double_mounted_subrouter_isolates_route_ids_links_and_redirects() {
     assert_eq!(res_405.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
 
+#[test]
+fn verify_mounted_reports_forgotten_endpoint_with_method_pattern_and_caller_location() {
+    let root = Scope::root();
+    let mounted = root.lit("mounted").get();
+    let _forgotten = root.lit("forgotten").param::<OrgId>("org_id").post();
+
+    async fn ok_handler(_cx: &Cx) -> Result<&'static str> {
+        Ok("ok")
+    }
+
+    let router = Router::builder().mount(mounted.route(ok_handler)).build();
+    let err = root
+        .verify_mounted(&router)
+        .expect_err("forgotten endpoint must be caught");
+    assert_eq!(err.endpoints().len(), 1);
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("POST /forgotten/{org_id}"),
+        "got: {rendered}"
+    );
+    assert!(
+        rendered.contains("routing.rs:"),
+        "expected caller file:line in diagnostic, got: {rendered}"
+    );
+}
+
 struct SlotOmittingLayout;
 
 impl Layout for SlotOmittingLayout {
@@ -558,7 +588,6 @@ impl Layout for SlotOmittingLayout {
     }
 
     fn render<'a>(&'a self, cx: &'a Cx, _slot: Child<'a>) -> BoxView<'a> {
-        // Deliberately omit `slot` to prove invalid page captures still fail 400 BEFORE layouts!
         view! { <div class="layout-only">"omitted slot"</div> }.boxed()
     }
 }
@@ -566,7 +595,8 @@ impl Layout for SlotOmittingLayout {
 #[tokio::test]
 async fn invalid_page_capture_returns_400_before_slot_omitting_layout_and_does_not_affect_sibling_post()
  {
-    let one = Scope::root()
+    let root = Scope::root();
+    let one = root
         .lit("orgs")
         .param::<OrgId>("org_id")
         .lit("orders")
@@ -574,23 +604,20 @@ async fn invalid_page_capture_returns_400_before_slot_omitting_layout_and_does_n
     let show = one.get();
     let update = one.post();
 
-    fn show_page(cx: &Cx, (org, order): (OrgId, OrderId), _body: Body) -> BoxView<'_> {
+    fn show_page(cx: &Cx, (org, order): (OrgId, OrderId)) -> BoxView<'_> {
         view! { <p>(format!("{org}:{order}"))</p> }.boxed()
     }
-    async fn update_post(
-        _cx: &Cx,
-        (org, order): (OrgId, OrderId),
-        _body: Body,
-    ) -> Result<Response> {
-        Ok(text(format!("updated {org}:{order}")))
+    async fn update_post(_cx: &Cx, (org, order): (OrgId, OrderId), _body: Body) -> Result<String> {
+        Ok(format!("updated {org}:{order}"))
     }
 
-    let mut b = Router::builder().layout(SlotOmittingLayout);
-    b = show.register_page(b, show_page);
-    b = update.register_route(b, update_post);
-    let router = b.build();
+    let router = Router::builder()
+        .layout(SlotOmittingLayout)
+        .mount(show.page(show_page))
+        .mount(update.route(update_post))
+        .build();
+    root.assert_all_mounted(&router);
 
-    // Valid GET renders the slot-omitting layout (200).
     let ok = router
         .handle(
             show.url((OrgId(1), OrderId(2)))
@@ -603,7 +630,6 @@ async fn invalid_page_capture_returns_400_before_slot_omitting_layout_and_does_n
     assert_eq!(ok.status(), StatusCode::OK);
     assert!(body_string(ok).await.contains("omitted slot"));
 
-    // Invalid GET capture MUST return 400 BEFORE SlotOmittingLayout runs!
     let bad = router
         .handle(
             Request::builder()
@@ -616,7 +642,6 @@ async fn invalid_page_capture_returns_400_before_slot_omitting_layout_and_does_n
         .await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
-    // Sibling POST on the exact same path is unaffected by PageExtractLayer.
     let post_ok = router
         .handle(
             update
@@ -634,15 +659,15 @@ async fn invalid_page_capture_returns_400_before_slot_omitting_layout_and_does_n
 
 #[tokio::test]
 async fn cross_route_extract_fails_closed_with_500() {
-    let ep_a = Scope::root().lit("a").param::<u64>("id").get();
-    let ep_b = Scope::root().lit("b").param::<u64>("id").get();
+    let root = Scope::root();
+    let ep_a = root.lit("a").param::<u64>("id").get();
+    let ep_b = root.lit("b").param::<u64>("id").get();
 
     async fn misusing_handler(
         cx: &Cx,
         _id: u64,
         other: Endpoint<Get, (u64,)>,
-        _body: Body,
-    ) -> Result<Response> {
+    ) -> Result<&'static str> {
         let err = other
             .extract(cx)
             .expect_err("extracting another endpoint must fail closed");
@@ -652,14 +677,15 @@ async fn cross_route_extract_fails_closed_with_500() {
         Err(err)
     }
 
-    async fn b_handler(_cx: &Cx, id: u64, _body: Body) -> Result<Response> {
-        Ok(text(id.to_string()))
+    async fn b_handler(_cx: &Cx, id: u64) -> Result<String> {
+        Ok(id.to_string())
     }
 
-    let mut b = Router::builder();
-    b = ep_a.register_route_with(b, ep_b.clone(), misusing_handler);
-    b = ep_b.register_route(b, b_handler);
-    let router = b.build();
+    let router = Router::builder()
+        .mount(ep_a.route_with(ep_b.clone(), misusing_handler))
+        .mount(ep_b.route(b_handler))
+        .build();
+    root.assert_all_mounted(&router);
 
     let res = router
         .handle(
@@ -698,28 +724,24 @@ impl Layer for ReadPolicyLayer {
 
 #[tokio::test]
 async fn metadata_with_is_readable_in_layers_and_enumerable_without_dispatch() {
-    let public_page = Scope::root().lit("public").get();
-    let member_post = Scope::root().lit("member").post();
+    let root = Scope::root();
+    let public_page = root.lit("public").get();
+    let member_post = root.lit("member").post();
 
-    fn pub_view(cx: &Cx, _body: Body) -> BoxView<'_> {
+    fn pub_view(cx: &Cx) -> BoxView<'_> {
         view! { <p>"ok"</p> }.boxed()
     }
-    async fn mem_post(_cx: &Cx, _body: Body) -> Result<Response> {
-        Ok(text("ok"))
+    async fn mem_post(_cx: &Cx, _body: Body) -> Result<&'static str> {
+        Ok("ok")
     }
 
-    let mut b = Router::builder().layer(ReadPolicyLayer);
-    b = public_page
-        .page(pub_view)
-        .with(PolicyMeta("public"))
-        .register(b);
-    b = member_post
-        .route(mem_post)
-        .with(PolicyMeta("member"))
-        .register(b);
-    let router = b.build();
+    let router = Router::builder()
+        .layer(ReadPolicyLayer)
+        .mount(public_page.page(pub_view).with(PolicyMeta("public")))
+        .mount(member_post.route(mem_post).with(PolicyMeta("member")))
+        .build();
+    root.assert_all_mounted(&router);
 
-    // Forward seam for Module #2: enumerate metadata without dispatching a request.
     let mut seen: Vec<(String, Option<PolicyMeta>)> = router
         .routes()
         .map(|r| {
@@ -738,7 +760,6 @@ async fn metadata_with_is_readable_in_layers_and_enumerable_without_dispatch() {
         ]
     );
 
-    // And readable in a raw Topcoat Layer at request time.
     let res = router
         .handle(
             public_page
@@ -789,23 +810,16 @@ async fn scope_extract_prefix_supports_tenancy_layers_and_fails_closed() {
         }
     }
 
-    let orgs = Scope::root().lit("orgs").param::<OrgId>("org_id");
+    let root = Scope::root();
+    let orgs = root.lit("orgs").param::<OrgId>("org_id");
     let show = orgs.lit("orders").param::<OrderId>("order_id").get();
-    let outside = Scope::root().lit("health").get();
+    let outside = root.lit("health").get();
 
-    async fn show_handler(
-        _cx: &Cx,
-        (org, order): (OrgId, OrderId),
-        _body: Body,
-    ) -> Result<Response> {
-        Ok(text(format!("{org}:{order}")))
+    async fn show_handler(_cx: &Cx, (org, order): (OrgId, OrderId)) -> Result<String> {
+        Ok(format!("{org}:{order}"))
     }
 
-    async fn misuse_prefix_outside(
-        cx: &Cx,
-        orgs: Scope<(OrgId,)>,
-        _body: Body,
-    ) -> Result<Response> {
+    async fn misuse_prefix_outside(cx: &Cx, orgs: Scope<(OrgId,)>) -> Result<&'static str> {
         let err = orgs
             .extract_prefix(cx)
             .expect_err("extract_prefix outside scope must fail closed");
@@ -813,28 +827,27 @@ async fn scope_extract_prefix_supports_tenancy_layers_and_fails_closed() {
         Err(err)
     }
 
-    // Generic user helper bounded only on public `RouteHandler<P>` (no internal AsyncFn traits needed).
-    fn register_generic<M, P, H>(
+    fn mount_generic<M, P, H>(
         builder: RouterBuilder,
         ep: &Endpoint<M, P>,
         handler: H,
     ) -> RouterBuilder
     where
-        M: cadre_route::MethodMarker,
+        M: MethodMarker,
         P: cadre_route::Params,
-        H: cadre_route::RouteHandler<P>,
+        H: cadre_route::RouteHandler<M::BodyMode, P>,
     {
-        ep.route(handler).register(builder)
+        builder.mount(ep.route(handler))
     }
 
-    let mut b = Router::builder().layer(TenantLayer {
-        scope: orgs.clone(),
-    });
-    b = register_generic(b, &show, show_handler);
-    b = outside.register_route_with(b, orgs.clone(), misuse_prefix_outside);
-    let router = b.build();
+    let b = Router::builder()
+        .layer(TenantLayer {
+            scope: orgs.clone(),
+        })
+        .mount(outside.route_with(orgs.clone(), misuse_prefix_outside));
+    let router = mount_generic(b, &show, show_handler).build();
+    root.assert_all_mounted(&router);
 
-    // Valid descendant route receives strictly extracted OrgId in prefix layer.
     let ok = router
         .handle(
             show.url((OrgId(42), OrderId(9)))
@@ -848,7 +861,6 @@ async fn scope_extract_prefix_supports_tenancy_layers_and_fails_closed() {
     assert_eq!(ok.headers()["x-tenant-org"], "42");
     assert_eq!(body_string(ok).await, "42:9");
 
-    // Malformed prefix capture fails closed with 400 in TenantLayer before handler runs.
     for bad in [
         "http://localhost/orgs/%FF/orders/9",
         "http://localhost/orgs/0/orders/9",
@@ -866,7 +878,6 @@ async fn scope_extract_prefix_supports_tenancy_layers_and_fails_closed() {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST, "bad={bad}");
     }
 
-    // Calling extract_prefix on a route outside the scope fails closed with 500.
     let outside_res = router
         .handle(
             outside

@@ -29,6 +29,11 @@ pub trait ParamSegment: Display + FromStr + Clone + Send + Sync + 'static {}
 impl<T> ParamSegment for T where T: Display + FromStr + Clone + Send + Sync + 'static {}
 
 /// An ordered sequence of typed path parameters carried by a `Scope<P>` or `Endpoint<M, P>`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid `cadre-route` parameter tuple",
+    label = "expected `()`, a 1-tuple `(T,)`, or a flat tuple `(A, B, ...)` of up to 6 `ParamSegment` types",
+    note = "for a single path parameter, write the 1-tuple `(OrgId,)` in type position (call sites still pass bare `org_id`)"
+)]
 pub trait Params: sealed::Sealed + Send + Sync + 'static {
     /// The ergonomic value type accepted by [`Endpoint::url`](crate::Endpoint::url)
     /// and returned by [`Endpoint::extract`](crate::Endpoint::extract).
@@ -48,6 +53,11 @@ pub trait Params: sealed::Sealed + Send + Sync + 'static {
 }
 
 /// Appends one typed capture `T` to a parameter list `Self`.
+#[diagnostic::on_unimplemented(
+    message = "cannot append path parameter `{T}` to `{Self}`",
+    label = "`cadre-route` supports at most 6 typed path captures per route",
+    note = "check that `{T}` implements `Display + FromStr + Clone + Send + Sync + 'static` and that this scope has fewer than 6 captures"
+)]
 pub trait PushParam<T: ParamSegment>: Params {
     type Output: Params;
 }

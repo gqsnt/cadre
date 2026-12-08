@@ -22,7 +22,7 @@ use topcoat::{
     router::{
         Body,
         content::{Form, Json},
-        error::{bad_request, forbidden, not_found, unauthorized},
+        error::{SeeOther, bad_request, forbidden, not_found, unauthorized},
         request::{FromRequest, headers},
         response::{IntoResponse, Response},
     },
@@ -166,7 +166,7 @@ fn problem_response(status: StatusCode, code: &str, detail: &str) -> Result<Resp
         .body(Body::from(serde_json::to_vec(&body)?))?)
 }
 
-pub fn home(cx: &Cx, _body: Body) -> BoxView<'_> {
+pub fn home(cx: &Cx) -> BoxView<'_> {
     view! {
         let mut db = context::<AppDb>(cx).0.clone();
         let current = resolve_session(cx, &mut db).await?;
@@ -237,7 +237,7 @@ pub async fn login(cx: &Cx, routes: AppRoutes, body: Body) -> Result<Response> {
     routes.home.url_static().see_other().into_response(cx)
 }
 
-pub async fn logout(cx: &Cx, routes: AppRoutes, body: Body) -> Result<Response> {
+pub async fn logout(cx: &Cx, routes: AppRoutes, body: Body) -> Result<SeeOther> {
     let mut db = context::<AppDb>(cx).0.clone();
     let (session, _) = require_session(cx, &mut db).await?;
 
@@ -285,10 +285,10 @@ pub async fn logout(cx: &Cx, routes: AppRoutes, body: Body) -> Result<Response> 
         .build();
     cookies(cx).add(expired);
 
-    routes.home.url_static().see_other().into_response(cx)
+    Ok(routes.home.url_static().see_other())
 }
 
-pub fn orders_index(cx: &Cx, org_id: OrgId, routes: OrdersRoutes, _body: Body) -> BoxView<'_> {
+pub fn orders_index(cx: &Cx, org_id: OrgId, routes: OrdersRoutes) -> BoxView<'_> {
     view! {
         let mut db = context::<AppDb>(cx).0.clone();
         let (_, user) = require_session(cx, &mut db).await?;
@@ -327,7 +327,6 @@ pub fn order_show(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
-    _body: Body,
 ) -> BoxView<'_> {
     view! {
         let mut db = context::<AppDb>(cx).0.clone();
@@ -347,14 +346,14 @@ pub fn order_show(
 
         let can_refund = membership.role == Role::Admin && order.status == OrderStatus::Paid;
         let csrf = session.csrf_token;
-        let action_url = routes.refund_form.url((org_id, order_id))?;
+        let refund_form = routes.refund_form.url((org_id, order_id))?.form_attrs();
 
         <html>
             <body>
                 <h1>(order.reference)</h1>
                 <p>(order.total_cents) " cents - " (order.status.label())</p>
                 if can_refund {
-                    <form method="post" action=(action_url)>
+                    <form (refund_form)>
                         <input type="hidden" name="_csrf" value=(csrf)>
                         <input name="amount_cents" type="number" min="1">
                         <input name="reason" type="text">

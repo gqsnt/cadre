@@ -2,10 +2,10 @@
 //!
 //! Notice `OrdersRoutes` has ZERO knowledge of `AppRoutes` or its mount prefix,
 //! so it mounts cleanly under both `/orgs/{org_id}` and `/legacy/orgs/{org_id}`
-//! with isolated `RouteId`s, links, and `303 See Other` redirects.
+//! with isolated `RouteId`s, links, forms, and `303 See Other` redirects.
 
-use cadre_route::{Endpoint, Get, Post, Scope};
-use topcoat::router::RouterBuilder;
+use cadre_route::{Endpoint, Get, Mountable, Post, RouterBuilderExt, Scope, UnmountedEndpoints};
+use topcoat::router::{Router, RouterBuilder};
 
 use crate::{
     handlers,
@@ -31,27 +31,24 @@ impl OrdersRoutes {
             refund_form: one.lit("refund").post(),
         }
     }
+}
 
-    #[must_use]
-    pub fn mount(&self, mut builder: RouterBuilder) -> RouterBuilder {
-        builder = self
-            .index
-            .register_page_with(builder, self.clone(), handlers::orders_index);
-        builder = self
-            .show
-            .register_page_with(builder, self.clone(), handlers::order_show);
-        builder = self.refund_form.register_route_with(
-            builder,
-            self.clone(),
-            handlers::order_refund_form,
-        );
+impl Mountable for &OrdersRoutes {
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
         builder
+            .mount(self.index.page_with(self.clone(), handlers::orders_index))
+            .mount(self.show.page_with(self.clone(), handlers::order_show))
+            .mount(
+                self.refund_form
+                    .route_with(self.clone(), handlers::order_refund_form),
+            )
     }
 }
 
 /// Complete typed route tree for Backroom.
 #[derive(Clone, Debug)]
 pub struct AppRoutes {
+    root: Scope,
     pub home: Endpoint<Get>,
     pub login: Endpoint<Post>,
     pub logout: Endpoint<Post>,
@@ -87,23 +84,30 @@ impl AppRoutes {
             orders: OrdersRoutes::under(&orgs),
             legacy_orders: OrdersRoutes::under(&legacy_orgs),
             api_refund_json: api_order.lit("refunds").post(),
+            root,
         }
     }
 
-    #[must_use]
-    pub fn mount(&self, mut builder: RouterBuilder) -> RouterBuilder {
-        builder = self.home.register_page(builder, handlers::home);
-        builder = self
-            .login
-            .register_route_with(builder, self.clone(), handlers::login);
-        builder = self
-            .logout
-            .register_route_with(builder, self.clone(), handlers::logout);
-        builder = self.orders.mount(builder);
-        builder = self.legacy_orders.mount(builder);
-        builder = self
-            .api_refund_json
-            .register_route(builder, handlers::api_refund_json);
+    /// Verifies that every endpoint defined in `AppRoutes` was actually mounted on `router`.
+    pub fn verify_mounted(&self, router: &Router) -> Result<(), UnmountedEndpoints> {
+        self.root.verify_mounted(router)
+    }
+
+    /// Panics at startup if any endpoint defined in `AppRoutes` was forgotten when building `router`.
+    #[track_caller]
+    pub fn assert_all_mounted(&self, router: &Router) {
+        self.root.assert_all_mounted(router);
+    }
+}
+
+impl Mountable for &AppRoutes {
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
         builder
+            .mount(self.home.page(handlers::home))
+            .mount(self.login.route_with(self.clone(), handlers::login))
+            .mount(self.logout.route_with(self.clone(), handlers::logout))
+            .mount(&self.orders)
+            .mount(&self.legacy_orders)
+            .mount(self.api_refund_json.route(handlers::api_refund_json))
     }
 }

@@ -1,21 +1,32 @@
 //! Composable typed path prefixes (`Scope<P>`), per-mount handles (`Endpoint<M, P>`),
-//! and native Topcoat 0.12.1 `Route` / `Page` registration adapters.
+//! fluent Topcoat `RouterBuilderExt::mount`, startup mount verification, and native
+//! Topcoat `0.12.1` `Route` / `Page` adapters.
 
-use std::{any::Any, future::Future, marker::PhantomData, sync::Arc};
+use std::{
+    any::Any,
+    collections::HashSet,
+    fmt,
+    future::Future,
+    marker::PhantomData,
+    panic::Location,
+    sync::{Arc, Mutex},
+};
 
 use topcoat::{
     Error, Result,
     context::{ContextMap, Cx, try_context},
     router::{
         Body, Layer, LayerFuture, Method, Methods, Next, Page, Path, PathBuf, Route, RouteFuture,
-        RouteId, RouterBuilder, request::uri, response::Response, try_route,
+        RouteId, Router, RouterBuilder, request::uri, response::AsyncIntoResponse, try_route,
     },
     view::BoxView,
 };
 
 use crate::{
     codec::{UrlError, validate_literal_segment, validate_param_name},
-    method::{Delete, Get, Head, MethodMarker, Options, Patch, Post, Put},
+    method::{
+        BodyMode, Delete, Get, Head, MethodMarker, NoBody, Options, Patch, Post, Put, WithBody,
+    },
     params::{ParamSegment, Params, PushParam},
     url::RouteUrl,
 };
@@ -26,16 +37,75 @@ enum Segment {
     Param(&'static str),
 }
 
+/// Record of one endpoint defined under a [`Scope::root`] tree, used by
+/// [`Scope::verify_mounted`] to catch endpoints that were defined (and possibly
+/// linked to) but forgotten when building the [`Router`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmountedEndpoint {
+    pub id: RouteId,
+    pub method: Method,
+    pub pattern: String,
+    pub defined_at: &'static Location<'static>,
+}
+
+impl fmt::Display for UnmountedEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} {} (defined at {}:{}:{})",
+            self.method,
+            self.pattern,
+            self.defined_at.file(),
+            self.defined_at.line(),
+            self.defined_at.column()
+        )
+    }
+}
+
+/// Error returned by [`Scope::verify_mounted`] when one or more endpoints defined
+/// under the scope tree were never mounted on the built [`Router`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmountedEndpoints {
+    endpoints: Vec<UnmountedEndpoint>,
+}
+
+impl UnmountedEndpoints {
+    /// All endpoints defined under the scope tree that are missing from the router.
+    #[must_use]
+    pub fn endpoints(&self) -> &[UnmountedEndpoint] {
+        &self.endpoints
+    }
+}
+
+impl fmt::Display for UnmountedEndpoints {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "{} defined endpoint(s) were never mounted on the router:",
+            self.endpoints.len()
+        )?;
+        for ep in &self.endpoints {
+            writeln!(f, "  - {ep}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for UnmountedEndpoints {}
+
+type EndpointRegistry = Arc<Mutex<Vec<UnmountedEndpoint>>>;
+
 #[derive(Debug)]
 struct ScopeInner {
     path: PathBuf,
     segments: Box<[Segment]>,
     param_names: Box<[&'static str]>,
     param_indices: Box<[usize]>,
+    registry: EndpointRegistry,
 }
 
 impl ScopeInner {
-    fn from_segments(segments: Vec<Segment>) -> Self {
+    fn from_segments(segments: Vec<Segment>, registry: EndpointRegistry) -> Self {
         let pattern = render_pattern(&segments);
         let path = Path::from_str(&pattern)
             .expect("validated Scope segments always form a valid Topcoat Path")
@@ -60,6 +130,7 @@ impl ScopeInner {
             segments: segments.into_boxed_slice(),
             param_names,
             param_indices,
+            registry,
         }
     }
 
@@ -72,9 +143,11 @@ impl ScopeInner {
 /// An immutable, cloneable typed path prefix under construction.
 ///
 /// Build prefixes with [`Scope::root`], [`Scope::lit`], and [`Scope::param`],
-/// finalize endpoints with [`Scope::get`], [`Scope::post`], etc., or attach
+/// finalize endpoints with [`Scope::get`], [`Scope::post`], etc., attach
 /// prefix-scoped Topcoat [`Layer`]s / [`Layout`](topcoat::router::Layout)s via
-/// [`Scope::path`] and [`Scope::extract_prefix`].
+/// [`Scope::path`] and [`Scope::extract_prefix`], and verify every defined
+/// endpoint was actually mounted via [`Scope::verify_mounted`] or
+/// [`Scope::assert_all_mounted`].
 #[derive(Debug)]
 pub struct Scope<P: Params = ()> {
     inner: Arc<ScopeInner>,
@@ -91,11 +164,14 @@ impl<P: Params> Clone for Scope<P> {
 }
 
 impl Scope<()> {
-    /// Creates the root prefix (`/`).
+    /// Creates a fresh root prefix (`/`) with its own startup mount-verification registry.
     #[must_use]
     pub fn root() -> Self {
         Self {
-            inner: Arc::new(ScopeInner::from_segments(Vec::new())),
+            inner: Arc::new(ScopeInner::from_segments(
+                Vec::new(),
+                Arc::new(Mutex::new(Vec::new())),
+            )),
             _params: PhantomData,
         }
     }
@@ -106,6 +182,41 @@ impl<P: Params> Scope<P> {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+
+    /// Verifies that every [`Endpoint`] created from this scope's root tree was
+    /// registered on `router`, returning an error listing each missing endpoint
+    /// with its HTTP method, path pattern, and `file:line` definition site.
+    pub fn verify_mounted(&self, router: &Router) -> std::result::Result<(), UnmountedEndpoints> {
+        let mounted: HashSet<RouteId> = router.routes().map(|r| r.id()).collect();
+        let defined = self
+            .inner
+            .registry
+            .lock()
+            .expect("endpoint registry mutex poisoned");
+        let missing: Vec<UnmountedEndpoint> = defined
+            .iter()
+            .filter(|ep| !mounted.contains(&ep.id))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(UnmountedEndpoints { endpoints: missing })
+        }
+    }
+
+    /// Panics if any [`Endpoint`] created from this scope's root tree was never
+    /// registered on `router`.
+    ///
+    /// # Panics
+    ///
+    /// Panics with the list of unmounted endpoints (method, pattern, and defining `file:line`).
+    #[track_caller]
+    pub fn assert_all_mounted(&self, router: &Router) {
+        if let Err(err) = self.verify_mounted(router) {
+            panic!("{err}");
+        }
     }
 
     /// Extracts and strictly validates this scope's prefix captures for any
@@ -168,15 +279,19 @@ impl<P: Params> Scope<P> {
     ///
     /// # Panics
     ///
-    /// Panics if `segment` is empty, `.`, `..`, or contains any byte outside
-    /// RFC 3986 ASCII unreserved characters (`A-Za-z0-9-._~`).
+    /// Panics at the caller's line if `segment` is empty, `.`, `..`, or contains
+    /// any byte outside RFC 3986 ASCII unreserved characters (`A-Za-z0-9-._~`).
     #[must_use]
+    #[track_caller]
     pub fn lit(&self, segment: &'static str) -> Self {
         validate_literal_segment(segment);
         let mut segments = self.inner.segments.to_vec();
         segments.push(Segment::Literal(segment));
         Self {
-            inner: Arc::new(ScopeInner::from_segments(segments)),
+            inner: Arc::new(ScopeInner::from_segments(
+                segments,
+                Arc::clone(&self.inner.registry),
+            )),
             _params: PhantomData,
         }
     }
@@ -185,9 +300,10 @@ impl<P: Params> Scope<P> {
     ///
     /// # Panics
     ///
-    /// Panics if `name` is not a valid ASCII identifier or duplicates an
-    /// earlier parameter name in this scope.
+    /// Panics at the caller's line if `name` is not a valid ASCII identifier or
+    /// duplicates an earlier parameter name in this scope.
     #[must_use]
+    #[track_caller]
     pub fn param<T: ParamSegment>(&self, name: &'static str) -> Scope<P::Output>
     where
         P: PushParam<T>,
@@ -204,60 +320,83 @@ impl<P: Params> Scope<P> {
         let mut segments = self.inner.segments.to_vec();
         segments.push(Segment::Param(name));
         Scope {
-            inner: Arc::new(ScopeInner::from_segments(segments)),
+            inner: Arc::new(ScopeInner::from_segments(
+                segments,
+                Arc::clone(&self.inner.registry),
+            )),
             _params: PhantomData,
         }
     }
 
     /// Finalizes a `GET` endpoint with a fresh Topcoat [`RouteId`].
     #[must_use]
+    #[track_caller]
     pub fn get(&self) -> Endpoint<Get, P> {
         self.endpoint()
     }
 
     /// Finalizes a `POST` endpoint with a fresh Topcoat [`RouteId`].
     #[must_use]
+    #[track_caller]
     pub fn post(&self) -> Endpoint<Post, P> {
         self.endpoint()
     }
 
     /// Finalizes a `PUT` endpoint with a fresh Topcoat [`RouteId`].
     #[must_use]
+    #[track_caller]
     pub fn put(&self) -> Endpoint<Put, P> {
         self.endpoint()
     }
 
     /// Finalizes a `PATCH` endpoint with a fresh Topcoat [`RouteId`].
     #[must_use]
+    #[track_caller]
     pub fn patch(&self) -> Endpoint<Patch, P> {
         self.endpoint()
     }
 
     /// Finalizes a `DELETE` endpoint with a fresh Topcoat [`RouteId`].
     #[must_use]
+    #[track_caller]
     pub fn delete(&self) -> Endpoint<Delete, P> {
         self.endpoint()
     }
 
     /// Finalizes a `HEAD` endpoint with a fresh Topcoat [`RouteId`].
     #[must_use]
+    #[track_caller]
     pub fn head(&self) -> Endpoint<Head, P> {
         self.endpoint()
     }
 
     /// Finalizes an `OPTIONS` endpoint with a fresh Topcoat [`RouteId`].
     #[must_use]
+    #[track_caller]
     pub fn options(&self) -> Endpoint<Options, P> {
         self.endpoint()
     }
 
+    #[track_caller]
     fn endpoint<M: MethodMarker>(&self) -> Endpoint<M, P> {
         debug_assert_eq!(self.inner.param_names.len(), P::ARITY);
         debug_assert_eq!(self.inner.param_indices.len(), P::ARITY);
 
+        let id = RouteId::new();
+        self.inner
+            .registry
+            .lock()
+            .expect("endpoint registry mutex poisoned")
+            .push(UnmountedEndpoint {
+                id,
+                method: M::METHOD,
+                pattern: self.inner.display_path().to_owned(),
+                defined_at: Location::caller(),
+            });
+
         Endpoint {
             inner: Arc::new(EndpointInner {
-                id: RouteId::new(),
+                id,
                 scope: Arc::clone(&self.inner),
             }),
             _marker: PhantomData,
@@ -334,6 +473,12 @@ impl<M: MethodMarker, P: Params> Endpoint<M, P> {
     #[must_use]
     pub fn method(&self) -> Method {
         M::METHOD
+    }
+
+    /// Whether this endpoint's HTTP method is safe per RFC 9110 (`GET`/`HEAD`/`OPTIONS`).
+    #[must_use]
+    pub const fn is_safe(&self) -> bool {
+        M::IS_SAFE
     }
 
     /// The validated Topcoat [`Path`] pattern registered on the router.
@@ -429,14 +574,20 @@ impl<M: MethodMarker, P: Params> Endpoint<M, P> {
         P::decode(&self.inner.scope.param_names, &raw_captures)
     }
 
-    /// Creates a route binding for an ordinary async handler borrowing `cx: &Cx`.
+    /// Creates a route binding for an ordinary async handler returning `Result<impl AsyncIntoResponse>`.
     ///
-    /// - 0 captures: `async fn(&Cx, Body) -> Result<Response>`
-    /// - 1 capture:  `async fn(&Cx, A, Body) -> Result<Response>`
-    /// - 2+ captures: `async fn(&Cx, (A, B, ...), Body) -> Result<Response>`
+    /// Safe methods (`GET`/`HEAD`/`OPTIONS`) omit `Body`:
+    /// - 0 captures: `async fn(&Cx) -> Result<impl AsyncIntoResponse>`
+    /// - 1 capture:  `async fn(&Cx, A) -> Result<impl AsyncIntoResponse>`
+    /// - 2+ captures: `async fn(&Cx, (A, B, ...)) -> Result<impl AsyncIntoResponse>`
+    ///
+    /// Unsafe methods (`POST`/`PUT`/`PATCH`/`DELETE`) receive `Body`:
+    /// - 0 captures: `async fn(&Cx, Body) -> Result<impl AsyncIntoResponse>`
+    /// - 1 capture:  `async fn(&Cx, A, Body) -> Result<impl AsyncIntoResponse>`
+    /// - 2+ captures: `async fn(&Cx, (A, B, ...), Body) -> Result<impl AsyncIntoResponse>`
     pub fn route<H>(&self, handler: H) -> RouteBinding<M, P, ()>
     where
-        H: RouteHandler<P>,
+        H: RouteHandler<M::BodyMode, P>,
     {
         let endpoint = self.clone();
         RouteBinding {
@@ -450,13 +601,11 @@ impl<M: MethodMarker, P: Params> Endpoint<M, P> {
     /// Creates a route binding that also passes per-mount state `S` (e.g. `OrdersRoutes`)
     /// into the handler, guaranteeing at compile time that the mount's handles are supplied.
     ///
-    /// - 0 captures: `async fn(&Cx, S, Body) -> Result<Response>`
-    /// - 1 capture:  `async fn(&Cx, A, S, Body) -> Result<Response>`
-    /// - 2+ captures: `async fn(&Cx, (A, B, ...), S, Body) -> Result<Response>`
+    /// Safe methods omit `Body`; unsafe methods receive `Body` as the final parameter.
     pub fn route_with<S, H>(&self, state: S, handler: H) -> RouteBinding<M, P, S>
     where
         S: Clone + Send + Sync + 'static,
-        H: RouteHandlerWith<P, S>,
+        H: RouteHandlerWith<M::BodyMode, P, S>,
     {
         let endpoint = self.clone();
         RouteBinding {
@@ -466,38 +615,14 @@ impl<M: MethodMarker, P: Params> Endpoint<M, P> {
             handler: Arc::new(move |cx, params, st, body| handler.call(cx, params, st, body)),
         }
     }
-
-    /// Registers a route handler directly onto a Topcoat [`RouterBuilder`].
-    #[must_use]
-    pub fn register_route<H>(&self, builder: RouterBuilder, handler: H) -> RouterBuilder
-    where
-        H: RouteHandler<P>,
-    {
-        self.route(handler).register(builder)
-    }
-
-    /// Registers a route handler with per-mount state `S` onto a Topcoat [`RouterBuilder`].
-    #[must_use]
-    pub fn register_route_with<S, H>(
-        &self,
-        builder: RouterBuilder,
-        state: S,
-        handler: H,
-    ) -> RouterBuilder
-    where
-        S: Clone + Send + Sync + 'static,
-        H: RouteHandlerWith<P, S>,
-    {
-        self.route_with(state, handler).register(builder)
-    }
 }
 
 impl<P: Params> Endpoint<Get, P> {
-    /// Creates a page binding for a Topcoat view handler.
+    /// Creates a page binding for a Topcoat view handler (no `Body` parameter).
     ///
-    /// - 0 captures: `fn(&Cx, Body) -> BoxView<'_>`
-    /// - 1 capture:  `fn(&Cx, A, Body) -> BoxView<'_>`
-    /// - 2+ captures: `fn(&Cx, (A, B, ...), Body) -> BoxView<'_>`
+    /// - 0 captures: `fn(&Cx) -> BoxView<'_>`
+    /// - 1 capture:  `fn(&Cx, A) -> BoxView<'_>`
+    /// - 2+ captures: `fn(&Cx, (A, B, ...)) -> BoxView<'_>`
     pub fn page<H>(&self, render: H) -> PageBinding<P, ()>
     where
         H: PageHandler<P>,
@@ -506,15 +631,15 @@ impl<P: Params> Endpoint<Get, P> {
             endpoint: self.clone(),
             state: (),
             context: ContextMap::new(),
-            render: Arc::new(move |cx, params, (), body| render.render(cx, params, body)),
+            render: Arc::new(move |cx, params, ()| render.render(cx, params)),
         }
     }
 
     /// Creates a page binding that also passes per-mount state `S` into the page renderer.
     ///
-    /// - 0 captures: `fn(&Cx, S, Body) -> BoxView<'_>`
-    /// - 1 capture:  `fn(&Cx, A, S, Body) -> BoxView<'_>`
-    /// - 2+ captures: `fn(&Cx, (A, B, ...), S, Body) -> BoxView<'_>`
+    /// - 0 captures: `fn(&Cx, S) -> BoxView<'_>`
+    /// - 1 capture:  `fn(&Cx, A, S) -> BoxView<'_>`
+    /// - 2+ captures: `fn(&Cx, (A, B, ...), S) -> BoxView<'_>`
     pub fn page_with<S, H>(&self, state: S, render: H) -> PageBinding<P, S>
     where
         S: Clone + Send + Sync + 'static,
@@ -524,70 +649,85 @@ impl<P: Params> Endpoint<Get, P> {
             endpoint: self.clone(),
             state,
             context: ContextMap::new(),
-            render: Arc::new(move |cx, params, st, body| render.render(cx, params, st, body)),
+            render: Arc::new(move |cx, params, st| render.render(cx, params, st)),
         }
-    }
-
-    /// Registers a page renderer directly onto a Topcoat [`RouterBuilder`].
-    #[must_use]
-    pub fn register_page<H>(&self, builder: RouterBuilder, render: H) -> RouterBuilder
-    where
-        H: PageHandler<P>,
-    {
-        self.page(render).register(builder)
-    }
-
-    /// Registers a page renderer with per-mount state `S` onto a Topcoat [`RouterBuilder`].
-    #[must_use]
-    pub fn register_page_with<S, H>(
-        &self,
-        builder: RouterBuilder,
-        state: S,
-        render: H,
-    ) -> RouterBuilder
-    where
-        S: Clone + Send + Sync + 'static,
-        H: PageHandlerWith<P, S>,
-    {
-        self.page_with(state, render).register(builder)
     }
 }
 
-// --- Zero-ceremony HRTB handler traits (stable Rust, no 'static future bound) ---
+// --- Zero-ceremony HRTB handler traits (stable Rust, Result<impl AsyncIntoResponse>) ---
 
-/// An async route handler accepting typed parameters `P::Value` (omitted when `P = ()`).
-pub trait RouteHandler<P: Params>: Send + Sync + 'static {
+/// An async route handler accepting typed parameters `P::Value` (omitted when `P = ()`),
+/// omitting `Body` for safe methods (`NoBody`) and accepting `Body` for unsafe methods (`WithBody`).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not match the expected `cadre-route` handler signature for `{P}` ({B})",
+    label = "check parameter tuple `{P}`, whether this method takes `Body` (`POST`/`PUT`/`PATCH`/`DELETE` do; `GET`/`HEAD`/`OPTIONS` do not), and that the return type is `topcoat::Result<impl AsyncIntoResponse>`"
+)]
+pub trait RouteHandler<B: BodyMode, P: Params>: Send + Sync + 'static {
     fn call<'cx>(&self, cx: &'cx Cx, params: P::Value, body: Body) -> RouteFuture<'cx>;
 }
 
-/// An async route handler accepting typed parameters `P::Value` (omitted when `P = ()`)
-/// plus per-mount state `S`.
-pub trait RouteHandlerWith<P: Params, S>: Send + Sync + 'static {
+/// An async route handler accepting typed parameters `P::Value` (omitted when `P = ()`),
+/// per-mount state `S`, and (for unsafe methods) `Body`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not match the expected stateful `cadre-route` handler signature for `{P}`, state `{S}` ({B})",
+    label = "expected `async fn(&Cx, [params], state, [body]) -> topcoat::Result<impl AsyncIntoResponse>` (safe methods omit `Body`)"
+)]
+pub trait RouteHandlerWith<B: BodyMode, P: Params, S>: Send + Sync + 'static {
     fn call<'cx>(&self, cx: &'cx Cx, params: P::Value, state: S, body: Body) -> RouteFuture<'cx>;
 }
 
-/// A Topcoat page renderer accepting typed parameters `P::Value` (omitted when `P = ()`).
+/// A Topcoat page renderer accepting typed parameters `P::Value` (omitted when `P = ()`, no `Body`).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not match the expected `cadre-route` page signature for `{P}`",
+    label = "expected `fn(&Cx) -> BoxView<'_>` (0 params), `fn(&Cx, A) -> BoxView<'_>` (1 param), or `fn(&Cx, (A, B, ...)) -> BoxView<'_>` (pages take no `Body`)"
+)]
 pub trait PageHandler<P: Params>: Send + Sync + 'static {
-    fn render<'a>(&self, cx: &'a Cx, params: P::Value, body: Body) -> BoxView<'a>;
+    fn render<'a>(&self, cx: &'a Cx, params: P::Value) -> BoxView<'a>;
 }
 
-/// A Topcoat page renderer accepting typed parameters `P::Value` (omitted when `P = ()`)
+/// A Topcoat page renderer accepting typed parameters `P::Value` (omitted when `P = ()`, no `Body`)
 /// plus per-mount state `S`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not match the expected stateful `cadre-route` page signature for `{P}`, state `{S}`",
+    label = "expected `fn(&Cx, [params], state) -> BoxView<'_>` (pages take no `Body`)"
+)]
 pub trait PageHandlerWith<P: Params, S>: Send + Sync + 'static {
-    fn render<'a>(&self, cx: &'a Cx, params: P::Value, state: S, body: Body) -> BoxView<'a>;
+    fn render<'a>(&self, cx: &'a Cx, params: P::Value, state: S) -> BoxView<'a>;
 }
 
-/// Helper trait bridging higher-ranked `async fn(&Cx, ...) -> Result<Response>` into `RouteFuture`.
+// Helper traits bridging higher-ranked `async fn(&Cx, ...) -> Result<R>` into `RouteFuture`.
+pub trait AsyncFn1<'cx>: Send + Sync + 'static {
+    type Output: AsyncIntoResponse + Send;
+    type Future: Future<Output = Result<Self::Output>> + Send + 'cx;
+    fn invoke(&self, cx: &'cx Cx) -> Self::Future;
+}
+
+impl<'cx, F, Fut, R> AsyncFn1<'cx> for F
+where
+    F: Fn(&'cx Cx) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<R>> + Send + 'cx,
+    R: AsyncIntoResponse + Send,
+{
+    type Output = R;
+    type Future = Fut;
+    fn invoke(&self, cx: &'cx Cx) -> Self::Future {
+        (self)(cx)
+    }
+}
+
 pub trait AsyncFn2<'cx, B>: Send + Sync + 'static {
-    type Future: Future<Output = Result<Response>> + Send + 'cx;
+    type Output: AsyncIntoResponse + Send;
+    type Future: Future<Output = Result<Self::Output>> + Send + 'cx;
     fn invoke(&self, cx: &'cx Cx, b: B) -> Self::Future;
 }
 
-impl<'cx, F, Fut, B> AsyncFn2<'cx, B> for F
+impl<'cx, F, Fut, B, R> AsyncFn2<'cx, B> for F
 where
     F: Fn(&'cx Cx, B) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<Response>> + Send + 'cx,
+    Fut: Future<Output = Result<R>> + Send + 'cx,
+    R: AsyncIntoResponse + Send,
 {
+    type Output = R;
     type Future = Fut;
     fn invoke(&self, cx: &'cx Cx, b: B) -> Self::Future {
         (self)(cx, b)
@@ -595,15 +735,18 @@ where
 }
 
 pub trait AsyncFn3<'cx, B, C>: Send + Sync + 'static {
-    type Future: Future<Output = Result<Response>> + Send + 'cx;
+    type Output: AsyncIntoResponse + Send;
+    type Future: Future<Output = Result<Self::Output>> + Send + 'cx;
     fn invoke(&self, cx: &'cx Cx, b: B, c: C) -> Self::Future;
 }
 
-impl<'cx, F, Fut, B, C> AsyncFn3<'cx, B, C> for F
+impl<'cx, F, Fut, B, C, R> AsyncFn3<'cx, B, C> for F
 where
     F: Fn(&'cx Cx, B, C) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<Response>> + Send + 'cx,
+    Fut: Future<Output = Result<R>> + Send + 'cx,
+    R: AsyncIntoResponse + Send,
 {
+    type Output = R;
     type Future = Fut;
     fn invoke(&self, cx: &'cx Cx, b: B, c: C) -> Self::Future {
         (self)(cx, b, c)
@@ -611,63 +754,106 @@ where
 }
 
 pub trait AsyncFn4<'cx, B, C, D>: Send + Sync + 'static {
-    type Future: Future<Output = Result<Response>> + Send + 'cx;
+    type Output: AsyncIntoResponse + Send;
+    type Future: Future<Output = Result<Self::Output>> + Send + 'cx;
     fn invoke(&self, cx: &'cx Cx, b: B, c: C, d: D) -> Self::Future;
 }
 
-impl<'cx, F, Fut, B, C, D> AsyncFn4<'cx, B, C, D> for F
+impl<'cx, F, Fut, B, C, D, R> AsyncFn4<'cx, B, C, D> for F
 where
     F: Fn(&'cx Cx, B, C, D) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<Response>> + Send + 'cx,
+    Fut: Future<Output = Result<R>> + Send + 'cx,
+    R: AsyncIntoResponse + Send,
 {
+    type Output = R;
     type Future = Fut;
     fn invoke(&self, cx: &'cx Cx, b: B, c: C, d: D) -> Self::Future {
         (self)(cx, b, c, d)
     }
 }
 
-// 0-capture handlers omit `()` from their signature.
-impl<F> RouteHandler<()> for F
+// --- 0-capture handlers (omit `()`) ---
+
+impl<F> RouteHandler<NoBody, ()> for F
+where
+    F: for<'cx> AsyncFn1<'cx>,
+{
+    fn call<'cx>(&self, cx: &'cx Cx, (): (), _body: Body) -> RouteFuture<'cx> {
+        let fut = self.invoke(cx);
+        Box::pin(async move { fut.await?.async_into_response(cx).await })
+    }
+}
+
+impl<F> RouteHandler<WithBody, ()> for F
 where
     F: for<'cx> AsyncFn2<'cx, Body>,
 {
     fn call<'cx>(&self, cx: &'cx Cx, (): (), body: Body) -> RouteFuture<'cx> {
-        Box::pin(self.invoke(cx, body))
+        let fut = self.invoke(cx, body);
+        Box::pin(async move { fut.await?.async_into_response(cx).await })
     }
 }
 
-impl<S, F> RouteHandlerWith<(), S> for F
+impl<S, F> RouteHandlerWith<NoBody, (), S> for F
+where
+    S: Send + 'static,
+    F: for<'cx> AsyncFn2<'cx, S>,
+{
+    fn call<'cx>(&self, cx: &'cx Cx, (): (), state: S, _body: Body) -> RouteFuture<'cx> {
+        let fut = self.invoke(cx, state);
+        Box::pin(async move { fut.await?.async_into_response(cx).await })
+    }
+}
+
+impl<S, F> RouteHandlerWith<WithBody, (), S> for F
 where
     S: Send + 'static,
     F: for<'cx> AsyncFn3<'cx, S, Body>,
 {
     fn call<'cx>(&self, cx: &'cx Cx, (): (), state: S, body: Body) -> RouteFuture<'cx> {
-        Box::pin(self.invoke(cx, state, body))
+        let fut = self.invoke(cx, state, body);
+        Box::pin(async move { fut.await?.async_into_response(cx).await })
     }
 }
 
 impl<F> PageHandler<()> for F
 where
-    F: for<'a> Fn(&'a Cx, Body) -> BoxView<'a> + Send + Sync + 'static,
+    F: for<'a> Fn(&'a Cx) -> BoxView<'a> + Send + Sync + 'static,
 {
-    fn render<'a>(&self, cx: &'a Cx, (): (), body: Body) -> BoxView<'a> {
-        (self)(cx, body)
+    fn render<'a>(&self, cx: &'a Cx, (): ()) -> BoxView<'a> {
+        (self)(cx)
     }
 }
 
 impl<S, F> PageHandlerWith<(), S> for F
 where
-    F: for<'a> Fn(&'a Cx, S, Body) -> BoxView<'a> + Send + Sync + 'static,
+    F: for<'a> Fn(&'a Cx, S) -> BoxView<'a> + Send + Sync + 'static,
 {
-    fn render<'a>(&self, cx: &'a Cx, (): (), state: S, body: Body) -> BoxView<'a> {
-        (self)(cx, state, body)
+    fn render<'a>(&self, cx: &'a Cx, (): (), state: S) -> BoxView<'a> {
+        (self)(cx, state)
     }
 }
 
-// 1..=6 capture handlers receive `P::Value` (bare `A` for 1 capture, flat tuple for 2..=6).
+// --- 1..=6 capture handlers receive `P::Value` (bare `A` for 1 capture, flat tuple for 2..=6) ---
+
 macro_rules! impl_nonempty_handlers {
     ($($T:ident),+) => {
-        impl<$($T: ParamSegment),+, F> RouteHandler<($($T,)+)> for F
+        impl<$($T: ParamSegment),+, F> RouteHandler<NoBody, ($($T,)+)> for F
+        where
+            F: for<'cx> AsyncFn2<'cx, <($($T,)+) as Params>::Value>,
+        {
+            fn call<'cx>(
+                &self,
+                cx: &'cx Cx,
+                params: <($($T,)+) as Params>::Value,
+                _body: Body,
+            ) -> RouteFuture<'cx> {
+                let fut = self.invoke(cx, params);
+                Box::pin(async move { fut.await?.async_into_response(cx).await })
+            }
+        }
+
+        impl<$($T: ParamSegment),+, F> RouteHandler<WithBody, ($($T,)+)> for F
         where
             F: for<'cx> AsyncFn3<'cx, <($($T,)+) as Params>::Value, Body>,
         {
@@ -677,11 +863,29 @@ macro_rules! impl_nonempty_handlers {
                 params: <($($T,)+) as Params>::Value,
                 body: Body,
             ) -> RouteFuture<'cx> {
-                Box::pin(self.invoke(cx, params, body))
+                let fut = self.invoke(cx, params, body);
+                Box::pin(async move { fut.await?.async_into_response(cx).await })
             }
         }
 
-        impl<$($T: ParamSegment),+, S, F> RouteHandlerWith<($($T,)+), S> for F
+        impl<$($T: ParamSegment),+, S, F> RouteHandlerWith<NoBody, ($($T,)+), S> for F
+        where
+            S: Send + 'static,
+            F: for<'cx> AsyncFn3<'cx, <($($T,)+) as Params>::Value, S>,
+        {
+            fn call<'cx>(
+                &self,
+                cx: &'cx Cx,
+                params: <($($T,)+) as Params>::Value,
+                state: S,
+                _body: Body,
+            ) -> RouteFuture<'cx> {
+                let fut = self.invoke(cx, params, state);
+                Box::pin(async move { fut.await?.async_into_response(cx).await })
+            }
+        }
+
+        impl<$($T: ParamSegment),+, S, F> RouteHandlerWith<WithBody, ($($T,)+), S> for F
         where
             S: Send + 'static,
             F: for<'cx> AsyncFn4<'cx, <($($T,)+) as Params>::Value, S, Body>,
@@ -693,13 +897,14 @@ macro_rules! impl_nonempty_handlers {
                 state: S,
                 body: Body,
             ) -> RouteFuture<'cx> {
-                Box::pin(self.invoke(cx, params, state, body))
+                let fut = self.invoke(cx, params, state, body);
+                Box::pin(async move { fut.await?.async_into_response(cx).await })
             }
         }
 
         impl<$($T: ParamSegment),+, F> PageHandler<($($T,)+)> for F
         where
-            F: for<'a> Fn(&'a Cx, <($($T,)+) as Params>::Value, Body) -> BoxView<'a>
+            F: for<'a> Fn(&'a Cx, <($($T,)+) as Params>::Value) -> BoxView<'a>
                 + Send
                 + Sync
                 + 'static,
@@ -708,15 +913,14 @@ macro_rules! impl_nonempty_handlers {
                 &self,
                 cx: &'a Cx,
                 params: <($($T,)+) as Params>::Value,
-                body: Body,
             ) -> BoxView<'a> {
-                (self)(cx, params, body)
+                (self)(cx, params)
             }
         }
 
         impl<$($T: ParamSegment),+, S, F> PageHandlerWith<($($T,)+), S> for F
         where
-            F: for<'a> Fn(&'a Cx, <($($T,)+) as Params>::Value, S, Body) -> BoxView<'a>
+            F: for<'a> Fn(&'a Cx, <($($T,)+) as Params>::Value, S) -> BoxView<'a>
                 + Send
                 + Sync
                 + 'static,
@@ -726,9 +930,8 @@ macro_rules! impl_nonempty_handlers {
                 cx: &'a Cx,
                 params: <($($T,)+) as Params>::Value,
                 state: S,
-                body: Body,
             ) -> BoxView<'a> {
-                (self)(cx, params, state, body)
+                (self)(cx, params, state)
             }
         }
     };
@@ -741,6 +944,28 @@ impl_nonempty_handlers!(A, B, C, D);
 impl_nonempty_handlers!(A, B, C, D, E);
 impl_nonempty_handlers!(A, B, C, D, E, G);
 
+// --- Fluent RouterBuilder extension trait & Mountable ---
+
+/// Any route binding, page binding, or user subrouter group that mounts onto a Topcoat [`RouterBuilder`].
+pub trait Mountable {
+    /// Registers this item (and any supporting extraction layers) onto `builder`.
+    #[must_use]
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder;
+}
+
+/// Extension trait adding fluent `.mount(...)` to Topcoat's native [`RouterBuilder`].
+pub trait RouterBuilderExt {
+    /// Mounts a [`RouteBinding`], [`PageBinding`], or user-defined [`Mountable`] subrouter.
+    #[must_use]
+    fn mount(self, item: impl Mountable) -> RouterBuilder;
+}
+
+impl RouterBuilderExt for RouterBuilder {
+    fn mount(self, item: impl Mountable) -> RouterBuilder {
+        item.mount_into(self)
+    }
+}
+
 // --- Native Topcoat Route / Page bindings & adapters ---
 
 type BoxedRouteHandler<V, S> =
@@ -750,7 +975,7 @@ type BoxedRouteHandler<V, S> =
 ///
 /// Attach route-level metadata with [`.with(value)`](Self::with) (readable from
 /// layers via `topcoat::context::try_context` and from `Router::routes()`), then
-/// call [`.register(builder)`](Self::register).
+/// mount with [`RouterBuilderExt::mount`].
 pub struct RouteBinding<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> {
     endpoint: Endpoint<M, P>,
     state: S,
@@ -765,10 +990,12 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteBinding<
         self.context.insert(value);
         self
     }
+}
 
-    /// Registers this route on `builder`.
-    #[must_use]
-    pub fn register(self, builder: RouterBuilder) -> RouterBuilder {
+impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> Mountable
+    for RouteBinding<M, P, S>
+{
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
         builder.route(RouteAdapter {
             endpoint: self.endpoint,
             state: self.state,
@@ -819,7 +1046,7 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> Route for Rou
     }
 }
 
-type BoxedPageRenderer<V, S> = Arc<dyn for<'a> Fn(&'a Cx, V, S, Body) -> BoxView<'a> + Send + Sync>;
+type BoxedPageRenderer<V, S> = Arc<dyn for<'a> Fn(&'a Cx, V, S) -> BoxView<'a> + Send + Sync>;
 
 /// Private request-context carrier populated by `PageExtractLayer` before layouts run.
 struct ExtractedParams<P: Params> {
@@ -829,9 +1056,9 @@ struct ExtractedParams<P: Params> {
 
 /// A pending page registration returned by [`Endpoint::page`] / [`Endpoint::page_with`].
 ///
-/// When `P::ARITY > 0`, [`register`](Self::register) also installs a `RouteId`-gated
-/// extraction layer at the page's path so invalid captures return `400 Bad Request`
-/// **before** any Topcoat layout or page begins rendering.
+/// When `P::ARITY > 0`, mounting also installs a `RouteId`-gated extraction layer
+/// at the page's path so invalid captures return `400 Bad Request` **before** any
+/// Topcoat layout or page begins rendering.
 pub struct PageBinding<P: Params, S: Clone + Send + Sync + 'static> {
     endpoint: Endpoint<Get, P>,
     state: S,
@@ -846,10 +1073,10 @@ impl<P: Params, S: Clone + Send + Sync + 'static> PageBinding<P, S> {
         self.context.insert(value);
         self
     }
+}
 
-    /// Registers this page (and its pre-layout extraction layer when `P::ARITY > 0`) on `builder`.
-    #[must_use]
-    pub fn register(self, mut builder: RouterBuilder) -> RouterBuilder {
+impl<P: Params, S: Clone + Send + Sync + 'static> Mountable for PageBinding<P, S> {
+    fn mount_into(self, mut builder: RouterBuilder) -> RouterBuilder {
         if P::ARITY > 0 {
             builder = builder.layer(PageExtractLayer {
                 endpoint: self.endpoint.clone(),
@@ -913,7 +1140,7 @@ impl<P: Params, S: Clone + Send + Sync + 'static> Page for PageAdapter<P, S> {
         self.context.clone()
     }
 
-    fn render<'a>(&'a self, cx: &'a Cx, body: Body) -> BoxView<'a> {
+    fn render<'a>(&'a self, cx: &'a Cx, _body: Body) -> BoxView<'a> {
         let params = if P::ARITY == 0 {
             P::decode(&[], &[]).expect("0-arity decode is infallible")
         } else {
@@ -922,6 +1149,6 @@ impl<P: Params, S: Clone + Send + Sync + 'static> Page for PageAdapter<P, S> {
                 .expect("PageExtractLayer always runs before PageAdapter::render");
             extracted.params.clone()
         };
-        (self.render)(cx, params, self.state.clone(), body)
+        (self.render)(cx, params, self.state.clone())
     }
 }
