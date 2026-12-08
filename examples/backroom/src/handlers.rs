@@ -225,24 +225,11 @@ pub async fn order_refund_form(
     }
 
     let mut db = context::<AppDb>(cx).0.clone();
-    let initial_order = Order::filter(Order::fields().org_id().eq(org_id))
-        .filter(Order::fields().id().eq(order_id))
-        .exec(&mut db)
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(not_found)?;
-
-    let proof = AppAuth::authorize(cx, RefundOrder, &initial_order)?;
-
     let mut tx = db
         .transaction_builder()
         .mode(TransactionMode::Immediate)
         .begin()
         .await?;
-
-    // Authoritative in-transaction recheck of session + membership + RefundOrder rule.
-    proof.recheck(&mut tx).await?;
 
     let live_order = Order::filter(Order::fields().org_id().eq(org_id))
         .filter(Order::fields().id().eq(order_id))
@@ -252,13 +239,8 @@ pub async fn order_refund_form(
         .next()
         .ok_or_else(not_found)?;
 
-    if live_order.version != initial_order.version || live_order.status != OrderStatus::Paid {
-        return problem_response(
-            StatusCode::CONFLICT,
-            "order_conflict",
-            "Order changed before refund could commit",
-        );
-    }
+    // Authoritative 1-step in-transaction check of live session + live membership + live order.
+    let proof = AppAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &live_order).await?;
 
     let prior_refunds = Refund::filter(Refund::fields().org_id().eq(org_id))
         .filter(Refund::fields().order_id().eq(order_id))
@@ -351,24 +333,11 @@ pub async fn api_refund_json(
     }
 
     let mut db = context::<AppDb>(cx).0.clone();
-    let initial_order = Order::filter(Order::fields().org_id().eq(org_id))
-        .filter(Order::fields().id().eq(order_id))
-        .exec(&mut db)
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(not_found)?;
-
-    let proof = AppAuth::authorize(cx, RefundOrder, &initial_order)?;
-
     let mut tx = db
         .transaction_builder()
         .mode(TransactionMode::Immediate)
         .begin()
         .await?;
-
-    // Authoritative in-transaction recheck of bearer token + scopes + membership + RefundOrder rule.
-    proof.recheck(&mut tx).await?;
 
     let live_order = Order::filter(Order::fields().org_id().eq(org_id))
         .filter(Order::fields().id().eq(order_id))
@@ -378,13 +347,8 @@ pub async fn api_refund_json(
         .next()
         .ok_or_else(not_found)?;
 
-    if live_order.status != OrderStatus::Paid {
-        return problem_response(
-            StatusCode::CONFLICT,
-            "order_conflict",
-            "Order is not refundable",
-        );
-    }
+    // Authoritative 1-step in-transaction check of live bearer + scopes + live membership + live order.
+    let proof = AppAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &live_order).await?;
 
     let prior_refunds = Refund::filter(Refund::fields().org_id().eq(org_id))
         .filter(Refund::fields().order_id().eq(order_id))

@@ -7,11 +7,13 @@ use std::{
     sync::Arc,
 };
 
-use cadre_route::{Endpoint, MethodMarker, PageBinding, ParamSegment, Params, RouteBinding, Scope};
+use cadre_route::{
+    Endpoint, MethodMarker, Mountable, PageBinding, ParamSegment, Params, RouteBinding, Scope,
+};
 use topcoat::{
     Result,
     context::Cx,
-    router::{Path, PathBuf, RouteId, Router},
+    router::{Path, PathBuf, RouteId, Router, RouterBuilder},
 };
 
 /// Explicit credential transport for a route.
@@ -189,23 +191,115 @@ impl RoutePolicy {
 /// [`RouteBinding`] or [`PageBinding`] without repeating the endpoint handle.
 pub trait BindingPolicyExt: Sized {
     /// Attaches an explicit [`Guard`] and [`Access`] policy to this route or page.
+    ///
+    /// # Panics
+    ///
+    /// Panics at the caller's line if a [`RoutePolicy`] is already attached to this
+    /// binding (preventing silent policy overwrites).
     #[must_use]
+    #[track_caller]
     fn protected(self, guard: Guard, access: Access) -> Self;
 }
 
 impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> BindingPolicyExt
     for RouteBinding<M, P, S>
 {
+    #[track_caller]
     fn protected(self, guard: Guard, access: Access) -> Self {
+        assert!(
+            !self.contains_context::<RoutePolicy>(),
+            "RoutePolicy already attached to route `{}` (cannot silently overwrite an existing policy)",
+            display_path(self.endpoint().path()),
+        );
         let policy = RoutePolicy::for_endpoint(self.endpoint(), guard, access);
         self.with(policy)
     }
 }
 
 impl<P: Params, S: Clone + Send + Sync + 'static> BindingPolicyExt for PageBinding<P, S> {
+    #[track_caller]
     fn protected(self, guard: Guard, access: Access) -> Self {
+        assert!(
+            !self.contains_context::<RoutePolicy>(),
+            "RoutePolicy already attached to page `{}` (cannot silently overwrite an existing policy)",
+            display_path(self.endpoint().path()),
+        );
         let policy = RoutePolicy::for_endpoint(self.endpoint(), guard, access);
         self.with(policy)
+    }
+}
+
+fn display_path(path: &Path) -> &str {
+    let s = path.as_str();
+    if s.is_empty() { "/" } else { s }
+}
+
+type BoxedMountFn = Box<dyn FnOnce(RouterBuilder) -> RouterBuilder>;
+
+/// Mount-time policy group applying one [`Guard`] + [`Access`] rule to every route or page
+/// mounted inside it, eliminating repetitive per-route `.protected(...)` calls in subrouters.
+///
+/// Declare it directly inside a subrouter's [`Mountable::mount_into`] implementation so the
+/// protection policy stays locally visible next to its children:
+///
+/// ```ignore
+/// builder.mount(
+///     PolicyGroup::new(Guard::Session, Access::tenant(&self.tenant))
+///         .mount(self.index.page_with(self.clone(), handlers::orders_index))
+///         .mount(self.show.page_with(self.clone(), handlers::order_show))
+///         .mount(self.refund_form.route_with(self.clone(), handlers::order_refund_form)),
+/// )
+/// ```
+///
+/// Passing a binding that already has a [`RoutePolicy`] attached panics loudly at startup
+/// rather than silently overwriting the policy.
+pub struct PolicyGroup {
+    guard: Guard,
+    access: Access,
+    mounts: Vec<BoxedMountFn>,
+}
+
+impl fmt::Debug for PolicyGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolicyGroup")
+            .field("guard", &self.guard)
+            .field("access", &self.access)
+            .field("route_count", &self.mounts.len())
+            .finish()
+    }
+}
+
+impl PolicyGroup {
+    /// Starts a new mount group sharing one [`Guard`] and [`Access`] policy.
+    #[must_use]
+    pub fn new(guard: Guard, access: Access) -> Self {
+        Self {
+            guard,
+            access,
+            mounts: Vec::new(),
+        }
+    }
+
+    /// Registers a `cadre-route` [`RouteBinding`] or [`PageBinding`] under this group's policy.
+    ///
+    /// # Panics
+    ///
+    /// Panics at the caller's line if `binding` already has a [`RoutePolicy`] attached.
+    #[must_use]
+    #[track_caller]
+    pub fn mount<B: BindingPolicyExt + Mountable + 'static>(mut self, binding: B) -> Self {
+        let protected = binding.protected(self.guard, self.access.clone());
+        self.mounts.push(Box::new(move |b| protected.mount_into(b)));
+        self
+    }
+}
+
+impl Mountable for PolicyGroup {
+    fn mount_into(self, mut builder: RouterBuilder) -> RouterBuilder {
+        for mount in self.mounts {
+            builder = mount(builder);
+        }
+        builder
     }
 }
 

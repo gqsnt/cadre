@@ -1,18 +1,25 @@
 //! Pure synchronous domain authorization (`Action`, `TenantAction`, `Decision`)
-//! and unforgeable request/transaction proofs (`Proof`, `TenantProof`).
+//! and unforgeable authorization proofs:
+//!
+//! - [`Proof`] / [`TenantProof`]: minted **only** inside an open database transaction
+//!   by [`Auth::authorize_in_tx`](crate::Auth::authorize_in_tx) /
+//!   [`Auth::authorize_tenant_in_tx`](crate::Auth::authorize_tenant_in_tx), proving
+//!   live credential, live membership, and live resource checks already ran inside `tx`.
+//! - [`ReadProof`] / [`TenantReadProof`]: minted for non-mutating (`WRITES == false`)
+//!   read handlers by [`Auth::authorize_read`](crate::Auth::authorize_read) /
+//!   [`Auth::authorize_tenant_read`](crate::Auth::authorize_tenant_read). Distinct
+//!   types from [`Proof`] / [`TenantProof`] so a write service accepting `Proof`
+//!   cannot accept a non-transactional read check at compile time.
 
-use std::sync::Arc;
+use std::marker::PhantomData;
 
 use topcoat::{
     Error, Result,
     context::Cx,
-    router::error::{forbidden, not_found, unauthorized},
+    router::error::{forbidden, not_found},
 };
 
-use crate::{
-    backend::{AuthBackend, AuthRecheck, Resource},
-    layer::{AuthFrame, AuthInner, ResolvedCredential},
-};
+use crate::backend::{AuthBackend, Resource};
 
 /// Synchronous authorization verdict returned by [`Action::decide`] and [`TenantAction::decide`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,9 +43,11 @@ pub enum CredentialGrant<'a, G> {
 
 /// Record-level domain authorization rule (pure, synchronous, zero I/O, independently unit-testable).
 ///
-/// `WRITES` defaults to `true`: minting a write proof during a safe HTTP method
-/// (`GET`, `HEAD`, `OPTIONS`) fails closed with `500 Internal Server Error`.
-/// Read-only actions explicitly set `const WRITES: bool = false;`.
+/// `WRITES` defaults to `true`:
+/// - Minting a write proof during a safe HTTP method (`GET`, `HEAD`, `OPTIONS`) fails closed (`500`).
+/// - Calling [`Auth::authorize_read`](crate::Auth::authorize_read) with a `WRITES = true` action
+///   fails closed (`500`), directing callers to [`Auth::authorize_in_tx`](crate::Auth::authorize_in_tx).
+/// - Read-only actions explicitly set `const WRITES: bool = false;`.
 pub trait Action<B: AuthBackend, R: Resource<TenantId = B::TenantId>>:
     Copy + Send + Sync + 'static
 {
@@ -58,9 +67,9 @@ pub trait Action<B: AuthBackend, R: Resource<TenantId = B::TenantId>>:
 /// Tenant-level authorization rule for record creation or collection reads where no
 /// individual record exists yet.
 ///
-/// `WRITES` defaults to `true` (matching [`Action::WRITES`]): minting a tenant proof
-/// during a safe HTTP method (`GET`, `HEAD`, `OPTIONS`) fails closed with `500`.
-/// Read-only collection actions explicitly set `const WRITES: bool = false;`.
+/// `WRITES` defaults to `true` (matching [`Action::WRITES`]):
+/// - Minting a write proof during a safe HTTP method (`GET`, `HEAD`, `OPTIONS`) fails closed (`500`).
+/// - Read-only collection actions explicitly set `const WRITES: bool = false;`.
 pub trait TenantAction<B: AuthBackend>: Copy + Send + Sync + 'static {
     /// Whether this tenant action mutates state. Defaults to `true` (fail-safe against mutations on GET).
     const WRITES: bool = true;
@@ -74,39 +83,37 @@ pub trait TenantAction<B: AuthBackend>: Copy + Send + Sync + 'static {
     ) -> Decision;
 }
 
-/// Unforgeable record-level authorization proof minted exclusively by [`Auth::authorize`](crate::Auth::authorize).
+/// Unforgeable, authoritative in-transaction record proof minted **exclusively** by
+/// [`Auth::authorize_in_tx`](crate::Auth::authorize_in_tx).
 ///
-/// Mutation services accept `proof: Proof<'_, B, R, A>` instead of raw records/IDs
-/// and call [`proof.recheck(&mut tx).await?`](Self::recheck) inside their open
-/// write transaction to close the TOCTOU revocation/demotion window.
+/// Holding a `Proof<'_, B, R, A>` guarantees at compile time that:
+/// 1. The credential (session or bearer) was re-verified live inside the write transaction.
+/// 2. Route-bound tenant membership was reloaded live inside the write transaction.
+/// 3. The One-Target Rule matched `resource.tenant_id()` against the route tenant.
+/// 4. `A::decide` returned [`Decision::Allow`] against the **live** user, membership, grant, and `resource`.
+///
+/// Mutation services accept `proof: Proof<'_, B, R, A>` — there is no separate `.recheck()` step to forget.
 pub struct Proof<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> {
     cx: &'r Cx,
-    inner: Arc<AuthInner<B>>,
-    frame: &'r AuthFrame<B>,
-    user: &'r B::User,
-    route_tenant: Option<&'r B::TenantId>,
+    user: B::User,
+    membership: Option<B::Membership>,
     resource: &'r R,
-    action: A,
+    _action: PhantomData<A>,
 }
 
 impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> Proof<'r, B, R, A> {
     pub(crate) fn new(
         cx: &'r Cx,
-        inner: Arc<AuthInner<B>>,
-        frame: &'r AuthFrame<B>,
-        user: &'r B::User,
-        route_tenant: Option<&'r B::TenantId>,
+        user: B::User,
+        membership: Option<B::Membership>,
         resource: &'r R,
-        action: A,
     ) -> Self {
         Self {
             cx,
-            inner,
-            frame,
             user,
-            route_tenant,
+            membership,
             resource,
-            action,
+            _action: PhantomData,
         }
     }
 
@@ -116,16 +123,22 @@ impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> P
         self.cx
     }
 
-    /// The authorized record reference.
+    /// The live authorized record reference evaluated inside `tx`.
     #[must_use]
     pub fn resource(&self) -> &'r R {
         self.resource
     }
 
-    /// The authenticated user who held this proof when it was minted.
+    /// The live authenticated user reloaded inside `tx`.
     #[must_use]
-    pub fn user(&self) -> &'r B::User {
-        self.user
+    pub fn user(&self) -> &B::User {
+        &self.user
+    }
+
+    /// The live route-bound tenant membership reloaded inside `tx` (`None` on non-tenant routes).
+    #[must_use]
+    pub fn membership(&self) -> Option<&B::Membership> {
+        self.membership.as_ref()
     }
 
     /// The resource's tenant ID (guaranteed to match the route's tenant on tenant-bound routes).
@@ -133,105 +146,33 @@ impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> P
     pub fn tenant_id(&self) -> Option<&'r B::TenantId> {
         self.resource.tenant_id()
     }
-
-    /// Authoritatively re-verifies the live credential (expiry + revocation), reloads
-    /// route-bound tenant membership inside `tx`, and re-runs `A::decide` against the live state.
-    ///
-    /// Uses the exact same membership input rule as [`Auth::authorize`](crate::Auth::authorize):
-    /// on tenant-bound routes, membership is reloaded for the route tenant (`404` if missing);
-    /// on non-tenant routes (`Access::Authenticated`), `membership` is `None`.
-    /// Also observes same-request session transitions (`Auth::rotate` rechecks the new session;
-    /// `Auth::logout` fails closed with `401`).
-    ///
-    /// Because `B: AuthRecheck<Tx>` is only implemented for your transaction type
-    /// (e.g. `toasty::Transaction<'_>`), calling `recheck` outside an open
-    /// transaction is a compile-time error.
-    pub async fn recheck<Tx: ?Sized>(&self, tx: &mut Tx) -> Result<()>
-    where
-        B: AuthRecheck<Tx>,
-    {
-        let resolved = self.frame.current_resolved().ok_or_else(unauthorized)?;
-        let now = self.inner.clock.now_utc();
-        let (live_user, live_grant) = match &resolved.credential {
-            ResolvedCredential::Session { token_hash, .. } => {
-                let rec = self
-                    .inner
-                    .backend
-                    .recheck_session_in_tx(tx, token_hash)
-                    .await?
-                    .ok_or_else(unauthorized)?;
-                if rec.revoked_at.is_some() || now >= rec.expires_at {
-                    return Err(unauthorized().into());
-                }
-                (rec.user, LiveGrant::Session)
-            }
-            ResolvedCredential::Bearer { token_hash, .. } => {
-                let rec = self
-                    .inner
-                    .backend
-                    .recheck_bearer_in_tx(tx, token_hash)
-                    .await?
-                    .ok_or_else(unauthorized)?;
-                if rec.revoked_at.is_some() || rec.expires_at.is_some_and(|exp| now >= exp) {
-                    return Err(unauthorized().into());
-                }
-                (rec.user, LiveGrant::Bearer(rec.grant))
-            }
-        };
-
-        let live_membership = match self.route_tenant {
-            Some(tid) => {
-                let m = self
-                    .inner
-                    .backend
-                    .load_membership_in_tx(tx, tid, &live_user)
-                    .await?
-                    .ok_or_else(not_found)?;
-                Some(m)
-            }
-            None => None,
-        };
-
-        let grant_ref = match &live_grant {
-            LiveGrant::Session => CredentialGrant::Session,
-            LiveGrant::Bearer(g) => CredentialGrant::Bearer(g),
-        };
-        decision_to_result(self.action.decide(
-            &live_user,
-            live_membership.as_ref(),
-            grant_ref,
-            self.resource,
-        ))
-    }
 }
 
-/// Unforgeable tenant-level authorization proof minted exclusively by
-/// [`Auth::authorize_tenant`](crate::Auth::authorize_tenant).
+/// Unforgeable, authoritative in-transaction tenant proof minted **exclusively** by
+/// [`Auth::authorize_tenant_in_tx`](crate::Auth::authorize_tenant_in_tx).
+///
+/// Use for tenant-scoped mutations (e.g. `CreateOrder`) where no individual record exists yet.
 pub struct TenantProof<'r, B: AuthBackend, A: TenantAction<B>> {
     cx: &'r Cx,
-    inner: Arc<AuthInner<B>>,
-    frame: &'r AuthFrame<B>,
-    user: &'r B::User,
+    user: B::User,
+    membership: B::Membership,
     tenant_id: &'r B::TenantId,
-    action: A,
+    _action: PhantomData<A>,
 }
 
 impl<'r, B: AuthBackend, A: TenantAction<B>> TenantProof<'r, B, A> {
     pub(crate) fn new(
         cx: &'r Cx,
-        inner: Arc<AuthInner<B>>,
-        frame: &'r AuthFrame<B>,
-        user: &'r B::User,
+        user: B::User,
+        membership: B::Membership,
         tenant_id: &'r B::TenantId,
-        action: A,
     ) -> Self {
         Self {
             cx,
-            inner,
-            frame,
             user,
+            membership,
             tenant_id,
-            action,
+            _action: PhantomData,
         }
     }
 
@@ -247,64 +188,130 @@ impl<'r, B: AuthBackend, A: TenantAction<B>> TenantProof<'r, B, A> {
         self.tenant_id
     }
 
-    /// The authenticated user who held this proof when it was minted.
+    /// The live authenticated user reloaded inside `tx`.
+    #[must_use]
+    pub fn user(&self) -> &B::User {
+        &self.user
+    }
+
+    /// The live tenant membership reloaded inside `tx`.
+    #[must_use]
+    pub fn membership(&self) -> &B::Membership {
+        &self.membership
+    }
+}
+
+/// Unforgeable read-only record proof minted exclusively by
+/// [`Auth::authorize_read`](crate::Auth::authorize_read) for actions with `WRITES == false`.
+///
+/// Deliberately a distinct type from [`Proof`] so mutation services accepting `Proof`
+/// reject non-transactional read checks at compile time.
+pub struct ReadProof<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> {
+    cx: &'r Cx,
+    user: &'r B::User,
+    membership: Option<&'r B::Membership>,
+    resource: &'r R,
+    _action: PhantomData<A>,
+}
+
+impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>>
+    ReadProof<'r, B, R, A>
+{
+    pub(crate) fn new(
+        cx: &'r Cx,
+        user: &'r B::User,
+        membership: Option<&'r B::Membership>,
+        resource: &'r R,
+    ) -> Self {
+        Self {
+            cx,
+            user,
+            membership,
+            resource,
+            _action: PhantomData,
+        }
+    }
+
+    /// The request [`Cx`] from which this read proof was minted.
+    #[must_use]
+    pub fn cx(&self) -> &'r Cx {
+        self.cx
+    }
+
+    /// The authorized record reference.
+    #[must_use]
+    pub fn resource(&self) -> &'r R {
+        self.resource
+    }
+
+    /// The authenticated user from request admission.
     #[must_use]
     pub fn user(&self) -> &'r B::User {
         self.user
     }
 
-    /// Authoritatively re-verifies the live credential and tenant membership inside `tx`.
-    pub async fn recheck<Tx: ?Sized>(&self, tx: &mut Tx) -> Result<()>
-    where
-        B: AuthRecheck<Tx>,
-    {
-        let resolved = self.frame.current_resolved().ok_or_else(unauthorized)?;
-        let now = self.inner.clock.now_utc();
-        let (live_user, live_grant) = match &resolved.credential {
-            ResolvedCredential::Session { token_hash, .. } => {
-                let rec = self
-                    .inner
-                    .backend
-                    .recheck_session_in_tx(tx, token_hash)
-                    .await?
-                    .ok_or_else(unauthorized)?;
-                if rec.revoked_at.is_some() || now >= rec.expires_at {
-                    return Err(unauthorized().into());
-                }
-                (rec.user, LiveGrant::Session)
-            }
-            ResolvedCredential::Bearer { token_hash, .. } => {
-                let rec = self
-                    .inner
-                    .backend
-                    .recheck_bearer_in_tx(tx, token_hash)
-                    .await?
-                    .ok_or_else(unauthorized)?;
-                if rec.revoked_at.is_some() || rec.expires_at.is_some_and(|exp| now >= exp) {
-                    return Err(unauthorized().into());
-                }
-                (rec.user, LiveGrant::Bearer(rec.grant))
-            }
-        };
+    /// The route-bound tenant membership from request admission (`None` on non-tenant routes).
+    #[must_use]
+    pub fn membership(&self) -> Option<&'r B::Membership> {
+        self.membership
+    }
 
-        let live_membership = self
-            .inner
-            .backend
-            .load_membership_in_tx(tx, self.tenant_id, &live_user)
-            .await?
-            .ok_or_else(not_found)?;
-
-        let grant_ref = match &live_grant {
-            LiveGrant::Session => CredentialGrant::Session,
-            LiveGrant::Bearer(g) => CredentialGrant::Bearer(g),
-        };
-        decision_to_result(self.action.decide(&live_user, &live_membership, grant_ref))
+    /// The resource's tenant ID.
+    #[must_use]
+    pub fn tenant_id(&self) -> Option<&'r B::TenantId> {
+        self.resource.tenant_id()
     }
 }
 
-enum LiveGrant<G> {
-    Session,
-    Bearer(G),
+/// Unforgeable read-only tenant proof minted exclusively by
+/// [`Auth::authorize_tenant_read`](crate::Auth::authorize_tenant_read) for actions with `WRITES == false`.
+pub struct TenantReadProof<'r, B: AuthBackend, A: TenantAction<B>> {
+    cx: &'r Cx,
+    user: &'r B::User,
+    membership: &'r B::Membership,
+    tenant_id: &'r B::TenantId,
+    _action: PhantomData<A>,
+}
+
+impl<'r, B: AuthBackend, A: TenantAction<B>> TenantReadProof<'r, B, A> {
+    pub(crate) fn new(
+        cx: &'r Cx,
+        user: &'r B::User,
+        membership: &'r B::Membership,
+        tenant_id: &'r B::TenantId,
+    ) -> Self {
+        Self {
+            cx,
+            user,
+            membership,
+            tenant_id,
+            _action: PhantomData,
+        }
+    }
+
+    /// The request [`Cx`] from which this read proof was minted.
+    #[must_use]
+    pub fn cx(&self) -> &'r Cx {
+        self.cx
+    }
+
+    /// The verified tenant ID.
+    #[must_use]
+    pub fn tenant_id(&self) -> &'r B::TenantId {
+        self.tenant_id
+    }
+
+    /// The authenticated user from request admission.
+    #[must_use]
+    pub fn user(&self) -> &'r B::User {
+        self.user
+    }
+
+    /// The tenant membership from request admission.
+    #[must_use]
+    pub fn membership(&self) -> &'r B::Membership {
+        self.membership
+    }
 }
 
 pub(crate) fn decision_to_result(decision: Decision) -> Result<()> {
@@ -319,6 +326,15 @@ pub(crate) fn check_write_on_safe_method(writes: bool, is_safe: bool) -> Result<
     if writes && is_safe {
         return Err(Error::msg(
             "refused to mint a write authorization proof during a safe (GET/HEAD/OPTIONS) request",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_read_only_action(writes: bool) -> Result<()> {
+    if writes {
+        return Err(Error::msg(
+            "mutating action (`WRITES = true`) cannot use `authorize_read`; use `authorize_in_tx(cx, &mut tx, action, &live_resource)` inside a write transaction",
         ));
     }
     Ok(())

@@ -762,9 +762,8 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
         st: RaceState,
         _body: Body,
     ) -> Result<&'static str> {
-        let proof = AppAuth::authorize(cx, RefundOrder, &st.order)?;
-
-        // Independent SQLite connection B revokes session OR demotes admin -> staff!
+        // Request already passed AuthLayer admission as Admin; now independent SQLite
+        // connection B revokes the session OR demotes Admin -> Staff mid-flight BEFORE tx begins!
         let mut conn_b = st.db_b.connection().await?;
         match mode.as_str() {
             "revoke" => {
@@ -793,8 +792,8 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
             .begin()
             .await?;
 
-        // Must fail closed before any refund or outbox row is written!
-        proof.recheck(&mut tx).await?;
+        // Single-step authorize_in_tx must fail closed before any refund row is written!
+        let proof = AppAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &st.order).await?;
 
         Refund::create()
             .org_id(org_id)

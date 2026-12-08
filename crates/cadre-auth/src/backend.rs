@@ -76,8 +76,8 @@ pub enum RotateOutcome {
     StaleOrRevoked,
 }
 
-/// Domain entity that can be authorized via [`Auth::authorize`](crate::Auth::authorize)
-/// and [`Auth::can`](crate::Auth::can).
+/// Domain entity that can be authorized via [`Auth::authorize_in_tx`](crate::Auth::authorize_in_tx),
+/// [`Auth::authorize_read`](crate::Auth::authorize_read), and [`Auth::can`](crate::Auth::can).
 ///
 /// Returning `Some(&tenant_id)` enforces the One-Target Rule: on any tenant-bound
 /// route, authorizing a record belonging to a different tenant fails closed with `404`.

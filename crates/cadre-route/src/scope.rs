@@ -990,6 +990,12 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteBinding<
         &self.endpoint
     }
 
+    /// Returns `true` if this binding already has a context entry of type `T`.
+    #[must_use]
+    pub fn contains_context<T: Any + Send + Sync>(&self) -> bool {
+        self.context.get::<T>().is_some()
+    }
+
     /// Attaches a value to this route's Topcoat route context (for metadata / Module #2 layers).
     #[must_use]
     pub fn with<T: Any + Send + Sync>(mut self, value: T) -> Self {
@@ -1077,6 +1083,12 @@ impl<P: Params, S: Clone + Send + Sync + 'static> PageBinding<P, S> {
     #[must_use]
     pub fn endpoint(&self) -> &Endpoint<Get, P> {
         &self.endpoint
+    }
+
+    /// Returns `true` if this page binding already has a context entry of type `T`.
+    #[must_use]
+    pub fn contains_context<T: Any + Send + Sync>(&self) -> bool {
+        self.context.get::<T>().is_some()
     }
 
     /// Attaches a value to this page's Topcoat route context (for metadata / Module #2 layers).

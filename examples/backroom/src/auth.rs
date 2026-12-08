@@ -38,8 +38,8 @@ impl Resource for Order {
 ///
 /// Single source of truth used by:
 /// - `order_show` (`AppAuth::can(cx, RefundOrder, &order)?`)
-/// - `order_refund_form` (`AppAuth::authorize(cx, RefundOrder, &order)?` + `proof.recheck(&mut tx)`)
-/// - `api_refund_json` (`AppAuth::authorize(cx, RefundOrder, &order)?` + `proof.recheck(&mut tx)`)
+/// - `order_refund_form` (`AppAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &live_order).await?`)
+/// - `api_refund_json` (`AppAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &live_order).await?`)
 #[derive(Debug, Clone, Copy)]
 pub struct RefundOrder;
 

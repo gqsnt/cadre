@@ -5,7 +5,7 @@
 //! so it mounts cleanly under both `/orgs/{org_id}` and `/legacy/orgs/{org_id}`
 //! with isolated `RouteId`s, tenant membership checks, links, forms, and redirects.
 
-use cadre_auth::{Access, BindingPolicyExt, Guard, TenantScope};
+use cadre_auth::{Access, BindingPolicyExt, Guard, PolicyGroup, TenantScope};
 use cadre_route::{Endpoint, Get, Mountable, Post, RouterBuilderExt, Scope, UnmountedEndpoints};
 use topcoat::router::{Router, RouterBuilder};
 
@@ -39,22 +39,15 @@ impl OrdersRoutes {
 
 impl Mountable for &OrdersRoutes {
     fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
-        builder
-            .mount(
-                self.index
-                    .page_with(self.clone(), handlers::orders_index)
-                    .protected(Guard::Session, Access::tenant(&self.tenant)),
-            )
-            .mount(
-                self.show
-                    .page_with(self.clone(), handlers::order_show)
-                    .protected(Guard::Session, Access::tenant(&self.tenant)),
-            )
-            .mount(
-                self.refund_form
-                    .route_with(self.clone(), handlers::order_refund_form)
-                    .protected(Guard::Session, Access::tenant(&self.tenant)),
-            )
+        builder.mount(
+            PolicyGroup::new(Guard::Session, Access::tenant(&self.tenant))
+                .mount(self.index.page_with(self.clone(), handlers::orders_index))
+                .mount(self.show.page_with(self.clone(), handlers::order_show))
+                .mount(
+                    self.refund_form
+                        .route_with(self.clone(), handlers::order_refund_form),
+                ),
+        )
     }
 }
 

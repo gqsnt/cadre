@@ -3,8 +3,8 @@ use tokio::sync::Mutex;
 
 use cadre_auth::{
     Access, Action, Auth, AuthBackend, AuthRecheck, BearerHash, BearerRecord, BindingPolicyExt,
-    CredentialGrant, Decision, Guard, NewSession, PolicyError, Profile, Resource, RotateOutcome,
-    SessionRecord, TenantAction, TenantScope, TestClock, token_hash_hex,
+    CredentialGrant, Decision, Guard, NewSession, PolicyError, PolicyGroup, Profile, Resource,
+    RotateOutcome, SessionRecord, TenantAction, TenantScope, TestClock, token_hash_hex,
 };
 use cadre_route::{RouterBuilderExt, Scope};
 use http::{Method, Request, StatusCode, header};
@@ -262,6 +262,26 @@ impl Action<MemBackend, Order> for RefundOrder {
 }
 
 #[derive(Clone, Copy)]
+struct ViewOrder;
+
+impl Action<MemBackend, Order> for ViewOrder {
+    const WRITES: bool = false;
+
+    fn decide(
+        self,
+        _user: &TestUser,
+        membership: Option<&Role>,
+        _grant: CredentialGrant<'_, BearerScopes>,
+        _order: &Order,
+    ) -> Decision {
+        match membership {
+            Some(_) => Decision::Allow,
+            None => Decision::Hide,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct ListOrders;
 
 impl TenantAction<MemBackend> for ListOrders {
@@ -392,6 +412,32 @@ fn pure_action_unit_test_needs_no_router_or_tokio() {
         RefundOrder.decide(&user, None, CredentialGrant::Session, &paid),
         Decision::Hide
     );
+}
+
+#[test]
+#[should_panic(expected = "RoutePolicy already attached")]
+fn double_protected_leaf_panics() {
+    let root = Scope::root();
+    let ep = root.lit("dup").get();
+    async fn ok(_cx: &Cx) -> Result<&'static str> {
+        Ok("ok")
+    }
+    let _ = ep
+        .route(ok)
+        .protected(Guard::None, Access::Public)
+        .protected(Guard::Session, Access::Authenticated);
+}
+
+#[test]
+#[should_panic(expected = "RoutePolicy already attached")]
+fn policy_group_rejects_already_protected_binding() {
+    let root = Scope::root();
+    let ep = root.lit("dup-group").get();
+    async fn ok(_cx: &Cx) -> Result<&'static str> {
+        Ok("ok")
+    }
+    let _ = PolicyGroup::new(Guard::Session, Access::Authenticated)
+        .mount(ep.route(ok).protected(Guard::None, Access::Public));
 }
 
 #[test]
@@ -556,7 +602,9 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
     let ep_bearer = orgs.lit("api").post();
     let ep_bad_get_write = orgs.lit("bad-write").get();
     let ep_bad_get_tenant_write = orgs.lit("bad-tenant-write").get();
+    let ep_bad_read_on_write = orgs.lit("bad-read-on-write").post();
     let ep_get_tenant_read = orgs.lit("list-orders").get();
+    let ep_create_order = orgs.lit("orders").post();
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -596,10 +644,12 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
 
     fn show_page(cx: &Cx, (org_id, _order_id): (OrgId, OrderId)) -> BoxView<'_> {
         let order = Order { org_id, paid: true };
+        let _read_proof = TestAuth::authorize_read(cx, ViewOrder, &order).unwrap();
         let can_refund = TestAuth::can(cx, RefundOrder, &order).unwrap();
+        let can_create = TestAuth::can_tenant(cx, CreateOrder).unwrap();
         let csrf = TestAuth::csrf_field(cx).unwrap();
         view! {
-            <form data-can=(can_refund.to_string())>
+            <form data-can=(can_refund.to_string()) data-create=(can_create.to_string())>
                 (csrf)
             </form>
         }
@@ -609,13 +659,20 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
     async fn refund_post(
         cx: &Cx,
         (org_id, _order_id): (OrgId, OrderId),
+        backend: MemBackend,
         body: Body,
     ) -> Result<String> {
         // `_csrf` was already verified and stripped so `deny_unknown_fields` succeeds!
         let Form(input) = Form::<StrictRefundForm>::from_request(cx, body).await?;
         let order = Order { org_id, paid: true };
-        let _proof = TestAuth::authorize(cx, RefundOrder, &order)?;
-        Ok(format!("refunded {}", input.amount))
+        let mut guard = backend.state.lock().await;
+        let mut tx = FakeTx(&mut guard);
+        let proof = TestAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &order).await?;
+        Ok(format!(
+            "refunded {} by {}",
+            input.amount,
+            proof.user().name
+        ))
     }
 
     async fn json_csrf_post(cx: &Cx, body: Body) -> Result<String> {
@@ -623,28 +680,70 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
         Ok(p.note)
     }
 
-    async fn bearer_post(cx: &Cx, _org_id: OrgId, _body: Body) -> Result<String> {
-        let proof = TestAuth::authorize_tenant(cx, ListOrders)?;
-        Ok(format!("bearer:{}", proof.user().name))
+    async fn bearer_post(
+        cx: &Cx,
+        _org_id: OrgId,
+        backend: MemBackend,
+        _body: Body,
+    ) -> Result<String> {
+        let mut guard = backend.state.lock().await;
+        let mut tx = FakeTx(&mut guard);
+        let proof = TestAuth::authorize_tenant_in_tx(cx, &mut tx, CreateOrder).await?;
+        Ok(format!(
+            "bearer:{}:{:?}",
+            proof.user().name,
+            proof.membership()
+        ))
     }
 
-    async fn bad_get_write(cx: &Cx, org_id: OrgId) -> Result<&'static str> {
+    async fn bad_get_write(cx: &Cx, org_id: OrgId, backend: MemBackend) -> Result<&'static str> {
         let order = Order { org_id, paid: true };
+        let mut guard = backend.state.lock().await;
+        let mut tx = FakeTx(&mut guard);
         // Minting WRITES=true proof on GET must fail closed with 500!
-        let _proof = TestAuth::authorize(cx, RefundOrder, &order)?;
+        let _proof = TestAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &order).await?;
         Ok("never")
     }
 
-    async fn bad_get_tenant_write(cx: &Cx, _org_id: OrgId) -> Result<&'static str> {
+    async fn bad_get_tenant_write(
+        cx: &Cx,
+        _org_id: OrgId,
+        backend: MemBackend,
+    ) -> Result<&'static str> {
+        let mut guard = backend.state.lock().await;
+        let mut tx = FakeTx(&mut guard);
         // TenantAction::WRITES defaults to true, so CreateOrder on GET must fail closed 500!
-        let _proof = TestAuth::authorize_tenant(cx, CreateOrder)?;
+        let _proof = TestAuth::authorize_tenant_in_tx(cx, &mut tx, CreateOrder).await?;
+        Ok("never")
+    }
+
+    async fn bad_read_on_write(cx: &Cx, org_id: OrgId, _body: Body) -> Result<&'static str> {
+        let order = Order { org_id, paid: true };
+        // Calling authorize_read on WRITES=true RefundOrder must fail closed 500!
+        let _proof = TestAuth::authorize_read(cx, RefundOrder, &order)?;
         Ok("never")
     }
 
     async fn get_tenant_read(cx: &Cx, _org_id: OrgId) -> Result<String> {
-        // ListOrders sets `const WRITES: bool = false`, so GET succeeds.
-        let proof = TestAuth::authorize_tenant(cx, ListOrders)?;
+        // ListOrders sets `const WRITES: bool = false`, so authorize_tenant_read succeeds on GET.
+        let proof = TestAuth::authorize_tenant_read(cx, ListOrders)?;
         Ok(format!("list:{}", proof.tenant_id()))
+    }
+
+    async fn create_order_post(
+        cx: &Cx,
+        _org_id: OrgId,
+        backend: MemBackend,
+        _body: Body,
+    ) -> Result<String> {
+        let mut guard = backend.state.lock().await;
+        let mut tx = FakeTx(&mut guard);
+        let proof = TestAuth::authorize_tenant_in_tx(cx, &mut tx, CreateOrder).await?;
+        Ok(format!(
+            "created:{}:{:?}",
+            proof.tenant_id(),
+            proof.membership()
+        ))
     }
 
     let router = Router::builder()
@@ -661,49 +760,25 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
                 .protected(Guard::None, Access::Public),
         )
         .mount(
-            ep_rotate
-                .route(rotate_post)
-                .protected(Guard::Session, Access::Authenticated),
+            PolicyGroup::new(Guard::Session, Access::Authenticated)
+                .mount(ep_rotate.route(rotate_post))
+                .mount(ep_logout.route(logout_post))
+                .mount(ep_json_csrf.route(json_csrf_post)),
         )
         .mount(
-            ep_logout
-                .route(logout_post)
-                .protected(Guard::Session, Access::Authenticated),
-        )
-        .mount(
-            ep_show
-                .page(show_page)
-                .protected(Guard::Session, Access::tenant(&tenant)),
-        )
-        .mount(
-            ep_refund
-                .route(refund_post)
-                .protected(Guard::Session, Access::tenant(&tenant)),
-        )
-        .mount(
-            ep_json_csrf
-                .route(json_csrf_post)
-                .protected(Guard::Session, Access::Authenticated),
+            PolicyGroup::new(Guard::Session, Access::tenant(&tenant))
+                .mount(ep_show.page(show_page))
+                .mount(ep_refund.route_with(backend.clone(), refund_post))
+                .mount(ep_bad_get_write.route_with(backend.clone(), bad_get_write))
+                .mount(ep_bad_get_tenant_write.route_with(backend.clone(), bad_get_tenant_write))
+                .mount(ep_bad_read_on_write.route(bad_read_on_write))
+                .mount(ep_get_tenant_read.route(get_tenant_read))
+                .mount(ep_create_order.route_with(backend.clone(), create_order_post)),
         )
         .mount(
             ep_bearer
-                .route(bearer_post)
+                .route_with(backend.clone(), bearer_post)
                 .protected(Guard::Bearer, Access::tenant(&tenant)),
-        )
-        .mount(
-            ep_bad_get_write
-                .route(bad_get_write)
-                .protected(Guard::Session, Access::tenant(&tenant)),
-        )
-        .mount(
-            ep_bad_get_tenant_write
-                .route(bad_get_tenant_write)
-                .protected(Guard::Session, Access::tenant(&tenant)),
-        )
-        .mount(
-            ep_get_tenant_read
-                .route(get_tenant_read)
-                .protected(Guard::Session, Access::tenant(&tenant)),
         )
         .build();
 
@@ -804,6 +879,7 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
     assert_eq!(show_res.status(), StatusCode::OK);
     let html = body_string(show_res).await;
     assert!(html.contains("data-can=\"true\""), "got: {html}");
+    assert!(html.contains("data-create=\"true\""), "got: {html}");
     let csrf = extract_hidden_csrf(&html);
 
     // 6. Write proofs (both Action and TenantAction default WRITES=true) on GET fail closed 500!
@@ -847,6 +923,39 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
     assert_eq!(ok_tenant_read.status(), StatusCode::OK);
     assert_eq!(body_string(ok_tenant_read).await, "list:1");
 
+    // Calling authorize_read on WRITES=true RefundOrder fails closed with 500!
+    let bad_read_write = router
+        .handle(
+            ep_bad_read_on_write
+                .url(OrgId(1))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bad_read_write.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // authorize_tenant_in_tx succeeds on POST and returns live membership!
+    let ok_create = router
+        .handle(
+            ep_create_order
+                .url(OrgId(1))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ok_create.status(), StatusCode::OK);
+    assert_eq!(body_string(ok_create).await, "created:1:Admin");
+
     // 7. CSRF checks: missing / wrong / duplicate -> 403; valid form strips `_csrf` for deny_unknown_fields!
     for bad_form in [
         "amount=10",
@@ -883,7 +992,7 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
         )
         .await;
     assert_eq!(ok_refund.status(), StatusCode::OK);
-    assert_eq!(body_string(ok_refund).await, "refunded 500");
+    assert_eq!(body_string(ok_refund).await, "refunded 500 by User1");
 
     // htmx/fetch client sending BOTH X-CSRF-Token header AND hidden _csrf form field
     // still gets `_csrf` stripped so `#[serde(deny_unknown_fields)]` succeeds!
@@ -902,7 +1011,7 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
         )
         .await;
     assert_eq!(htmx_both_refund.status(), StatusCode::OK);
-    assert_eq!(body_string(htmx_both_refund).await, "refunded 750");
+    assert_eq!(body_string(htmx_both_refund).await, "refunded 750 by User1");
 
     // Oversized urlencoded body triggers 413 Payload Too Large!
     let huge = format!("_csrf={csrf}&amount={}", "9".repeat(1024));
@@ -973,7 +1082,7 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
             )
             .await;
         assert_eq!(bearer_ok.status(), StatusCode::OK, "auth={valid_auth}");
-        assert_eq!(body_string(bearer_ok).await, "bearer:Ada");
+        assert_eq!(body_string(bearer_ok).await, "bearer:Ada:Admin");
     }
 
     for invalid_auth in [
@@ -1140,13 +1249,20 @@ async fn one_target_cross_tenant_and_recheck_catch_revocation_demotion_and_scope
     let ep_cross = orgs.lit("cross").post();
     let ep_recheck = orgs.lit("recheck").param::<String>("mode").post();
 
-    async fn cross_handler(cx: &Cx, _org_id: OrgId, _body: Body) -> Result<&'static str> {
+    async fn cross_handler(
+        cx: &Cx,
+        _org_id: OrgId,
+        backend: MemBackend,
+        _body: Body,
+    ) -> Result<&'static str> {
         // Handler tries to authorize an order belonging to OrgId(99) under /orgs/1 -> must fail 404!
         let foreign = Order {
             org_id: OrgId(99),
             paid: true,
         };
-        let _proof = TestAuth::authorize(cx, RefundOrder, &foreign)?;
+        let mut guard = backend.state.lock().await;
+        let mut tx = FakeTx(&mut guard);
+        let _proof = TestAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &foreign).await?;
         Ok("never")
     }
 
@@ -1156,11 +1272,9 @@ async fn one_target_cross_tenant_and_recheck_catch_revocation_demotion_and_scope
         backend: MemBackend,
         _body: Body,
     ) -> Result<&'static str> {
-        let order = Order { org_id, paid: true };
-        let proof = TestAuth::authorize(cx, RefundOrder, &order)?;
-
-        // Mutate state AFTER proof minted and BEFORE recheck(&mut tx)!
+        // Mutate state AFTER AuthLayer admission and BEFORE single-step authorize_in_tx!
         let mut guard = backend.state.lock().await;
+        let mut live_order = Order { org_id, paid: true };
         match mode.as_str() {
             "demote" => {
                 guard.memberships.insert((org_id, 1), Role::Staff);
@@ -1183,24 +1297,23 @@ async fn one_target_cross_tenant_and_recheck_catch_revocation_demotion_and_scope
                     .unwrap()
                     .revoked_at = Some(Timestamp::now());
             }
+            "already-refunded" => {
+                live_order.paid = false;
+            }
             _ => {}
         }
         let mut tx = FakeTx(&mut guard);
-        proof.recheck(&mut tx).await?;
+        let proof = TestAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &live_order).await?;
+        assert_eq!(proof.membership(), Some(&Role::Admin));
         Ok("committed")
     }
 
     let router = Router::builder()
         .mount(&auth)
         .mount(
-            ep_cross
-                .route(cross_handler)
-                .protected(Guard::Bearer, Access::tenant(&tenant)),
-        )
-        .mount(
-            ep_recheck
-                .route_with(backend.clone(), recheck_handler)
-                .protected(Guard::Bearer, Access::tenant(&tenant)),
+            PolicyGroup::new(Guard::Bearer, Access::tenant(&tenant))
+                .mount(ep_cross.route_with(backend.clone(), cross_handler))
+                .mount(ep_recheck.route_with(backend.clone(), recheck_handler)),
         )
         .build();
     root.assert_all_mounted(&router);
@@ -1221,13 +1334,15 @@ async fn one_target_cross_tenant_and_recheck_catch_revocation_demotion_and_scope
         .await;
     assert_eq!(cross_res.status(), StatusCode::NOT_FOUND);
 
-    // Recheck catches demotion (403), membership removal (404), bearer narrowing (403), and revocation (401)!
+    // authorize_in_tx catches demotion (403), membership removal (404), bearer narrowing (403),
+    // revocation (401), AND live resource state change (403)!
     for (mode, expected) in [
         ("ok", StatusCode::OK),
         ("demote", StatusCode::FORBIDDEN),
         ("remove-member", StatusCode::NOT_FOUND),
         ("narrow-bearer", StatusCode::FORBIDDEN),
         ("revoke-bearer", StatusCode::UNAUTHORIZED),
+        ("already-refunded", StatusCode::FORBIDDEN),
     ] {
         // Reset state before each case
         {
@@ -1293,7 +1408,7 @@ async fn proof_recheck_matches_authorize_on_non_tenant_superadmin_route() {
             org_id: OrgId(1),
             paid: true,
         };
-        let proof = TestAuth::authorize(cx, SuperadminForceRefund, &order)?;
+        assert!(TestAuth::can(cx, SuperadminForceRefund, &order)?);
 
         let mut guard = backend.state.lock().await;
         if mode == "demote-superadmin" {
@@ -1305,8 +1420,9 @@ async fn proof_recheck_matches_authorize_on_non_tenant_superadmin_route() {
                 .is_superadmin = false;
         }
         let mut tx = FakeTx(&mut guard);
-        // Must pass `None` membership (matching `authorize`) instead of 404!
-        proof.recheck(&mut tx).await?;
+        // Must pass `None` membership (matching `can` on non-tenant routes) instead of 404!
+        let proof = TestAuth::authorize_in_tx(cx, &mut tx, SuperadminForceRefund, &order).await?;
+        assert!(proof.membership().is_none());
         Ok("superadmin-refunded")
     }
 
@@ -1389,7 +1505,6 @@ async fn same_request_session_transitions_update_frame_and_reject_double_transit
     ) -> Result<String> {
         let old_csrf = TestAuth::csrf_token(cx)?.to_owned();
         let order = Order { org_id, paid: true };
-        let proof = TestAuth::authorize(cx, RefundOrder, &order)?;
 
         TestAuth::rotate(cx).await?;
 
@@ -1397,10 +1512,10 @@ async fn same_request_session_transitions_update_frame_and_reject_double_transit
         let new_csrf = TestAuth::csrf_token(cx)?.to_owned();
         assert_ne!(old_csrf, new_csrf);
 
-        // Same-request proof.recheck(&mut tx) MUST check the new rotated session hash and succeed!
+        // Same-request authorize_in_tx MUST check the new rotated session hash and succeed!
         let mut guard = backend.state.lock().await;
         let mut tx = FakeTx(&mut guard);
-        proof.recheck(&mut tx).await?;
+        let _proof = TestAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &order).await?;
         Ok(new_csrf)
     }
 
@@ -1411,7 +1526,6 @@ async fn same_request_session_transitions_update_frame_and_reject_double_transit
         _body: Body,
     ) -> Result<&'static str> {
         let order = Order { org_id, paid: true };
-        let proof = TestAuth::authorize(cx, RefundOrder, &order)?;
         TestAuth::logout(cx).await?;
 
         assert!(TestAuth::try_user(cx).is_none());
@@ -1421,8 +1535,8 @@ async fn same_request_session_transitions_update_frame_and_reject_double_transit
 
         let mut guard = backend.state.lock().await;
         let mut tx = FakeTx(&mut guard);
-        // Recheck after logout in the same request must fail closed 401!
-        proof.recheck(&mut tx).await?;
+        // authorize_in_tx after logout in the same request must fail closed 401!
+        let _proof = TestAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &order).await?;
         Ok("never")
     }
 

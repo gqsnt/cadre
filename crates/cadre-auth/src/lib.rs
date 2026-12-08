@@ -1,6 +1,7 @@
 //! Plain-Rust authentication, multi-tenancy, constant-time CSRF, deny-by-default
-//! route policies, and unforgeable transactional authorization proofs over
-//! `cadre-route` + Topcoat `0.12.1` — with zero proc macros and zero ORM dependency.
+//! route policies (`PolicyGroup` & `.protected`), and unforgeable single-step
+//! transactional authorization proofs over `cadre-route` + Topcoat `0.12.1` —
+//! with zero proc macros and zero ORM dependency.
 //!
 //! # Compile-time guarantees
 //!
@@ -11,7 +12,7 @@
 //! let _: Profile = Profile::default();
 //! ```
 //!
-//! 2. `Proof` has a private constructor — application code cannot forge an authorization proof:
+//! 2. `Proof` has private fields — application code cannot forge an authorization proof:
 //!
 //! ```compile_fail
 //! use cadre_auth::{Action, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Proof, Resource, RotateOutcome, SessionRecord};
@@ -49,12 +50,12 @@
 //! }
 //! ```
 //!
-//! 3. Calling `proof.recheck(&mut wrong_type)` outside a valid `AuthRecheck<Tx>` transaction fails to compile:
+//! 3. Calling `Auth::authorize_in_tx(cx, &mut wrong_type, ...)` outside a valid `AuthRecheck<Tx>` transaction fails to compile:
 //!
 //! ```compile_fail
-//! use cadre_auth::{Action, AuthBackend, AuthRecheck, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Proof, Resource, RotateOutcome, SessionRecord};
+//! use cadre_auth::{Action, Auth, AuthBackend, AuthRecheck, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Resource, RotateOutcome, SessionRecord};
 //! use jiff::Timestamp;
-//! use topcoat::{Result, session::TokenHash};
+//! use topcoat::{Result, context::Cx, session::TokenHash};
 //!
 //! struct RealTx<'t>(&'t mut u64);
 //! struct NotATx;
@@ -89,9 +90,47 @@
 //!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
 //! }
 //!
-//! async fn wrong_executor(proof: Proof<'_, Backend, Item, EditItem>) -> Result<()> {
+//! async fn wrong_executor(cx: &Cx, item: &Item) -> Result<()> {
 //!     let mut bad = NotATx;
-//!     proof.recheck(&mut bad).await
+//!     let _proof = Auth::<Backend>::authorize_in_tx(cx, &mut bad, EditItem, item).await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! 4. A mutation service accepting `Proof` rejects a non-transactional `ReadProof` at compile time:
+//!
+//! ```compile_fail
+//! use cadre_auth::{Action, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Proof, ReadProof, Resource, RotateOutcome, SessionRecord};
+//! use jiff::Timestamp;
+//! use topcoat::{Result, session::TokenHash};
+//!
+//! struct Backend;
+//! impl AuthBackend for Backend {
+//!     type User = u64;
+//!     type TenantId = u64;
+//!     type Membership = ();
+//!     type BearerGrant = ();
+//!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
+//!     async fn create_session(&self, _: NewSession<'_, u64>) -> Result<()> { Ok(()) }
+//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
+//!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
+//! }
+//! struct Item(u64);
+//! impl Resource for Item {
+//!     type TenantId = u64;
+//!     fn tenant_id(&self) -> Option<&u64> { Some(&self.0) }
+//! }
+//! #[derive(Clone, Copy)]
+//! struct ViewItem;
+//! impl Action<Backend, Item> for ViewItem {
+//!     const WRITES: bool = false;
+//!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
+//! }
+//! fn requires_tx_proof(_proof: Proof<'_, Backend, Item, ViewItem>) {}
+//! fn pass_read_proof(read: ReadProof<'_, Backend, Item, ViewItem>) {
+//!     requires_tx_proof(read);
 //! }
 //! ```
 
@@ -103,14 +142,17 @@ mod policy;
 mod profile;
 mod token;
 
-pub use action::{Action, CredentialGrant, Decision, Proof, TenantAction, TenantProof};
+pub use action::{
+    Action, CredentialGrant, Decision, Proof, ReadProof, TenantAction, TenantProof, TenantReadProof,
+};
 pub use backend::{
     AuthBackend, AuthRecheck, BearerRecord, NewSession, Resource, RotateOutcome, SessionRecord,
 };
 pub use clock::{Clock, SystemClock, TestClock};
 pub use layer::{Auth, AuthLayer};
 pub use policy::{
-    Access, BindingPolicyExt, Guard, PolicyError, PolicyErrors, RoutePolicy, TenantScope,
+    Access, BindingPolicyExt, Guard, PolicyError, PolicyErrors, PolicyGroup, RoutePolicy,
+    TenantScope,
 };
 pub use profile::Profile;
 pub use token::{
