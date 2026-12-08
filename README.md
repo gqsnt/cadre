@@ -2,62 +2,46 @@
 
 **The application frame around [Topcoat](https://github.com/tokio-rs/topcoat) and [Toasty](https://github.com/tokio-rs/toasty).**
 
-One tree says who may reach what. Proofs say who may touch which record. Nothing is discovered, and nothing is forked.
+> **Start here:** Read **[docs/0-north-star.md](docs/0-north-star.md)** first. It defines Cadre's governing qualities, veto questions, engineering budgets, and our **Raw → Modular Refinement → Macros Last** methodology.
 
-```rust
-cadre::router! {
-    pub router App {
-        principal Actor;
-        guard session;
+## Direction & Methodology
 
-        scope org(org_id: OrgId) {
-            path "/orgs/{org_id}";
-            tenant org_id;
-            access rule::authenticated();
+Cadre is being built from real Rust code upward—not frozen from a macro spec downward:
 
-            mount orders => crate::orders::OrdersRouter;
-        }
-    }
-}
+1. **Raw vertical slice first (M0 baseline):** Build Backroom's core end-to-end flow as plain, flat, ~300-line Rust directly on `topcoat = "=0.12.1"` + `toasty = "=0.11.0"` + `tokio` + `garde` with **zero Cadre abstractions**, so every real borrow, transaction, error, and security seam is visible in daylight.
+2. **One module, one boundary at a time:** Carve each abstraction directly from real pain in the raw code—defining clearly what complexity it absorbs, what stays raw Topcoat/Toasty, and refining until it is boring, simple, readable, and desirable.
+3. **No `router!` / `subrouter!` proc macros for now:** Routing and typed handles start in ordinary, `rustfmt`/`rust-analyzer`-friendly Rust. Macros are deferred until every underlying module has landed and earned whether (and exactly where) codegen belongs.
+4. **Stay lean at the seams:** Expose Topcoat and Toasty directly. Prefer plain-Rust recipes over wrapping external engines (`moka`, `fred`, `opendal`, `figment`, `clap`).
 
-pub async fn show(cx: &Cx, org_id: OrgId, order_id: OrderId) -> Result<impl View> {
-    let order = orders::find(cx, org_id, order_id).await?;
-    let order = authorize_owned(cx, ViewOrder, order).await?;   // Granted<Order, ViewOrder>
-    Ok(views::order_page(cx, order))
-}
-
-let router = App::build(services(db, clock, Profile::from_env(), origin, site)?)?;
-```
-
-- **One tree, mounted not discovered.** `cadre::router!` plus first-class `cadre::subrouter!` / `mount`. Every leaf has an access rule, checked **at compile time, across crates**. One inheritance rule: *lists add, values set once, every replacement is spelled `override`.*
-- **Three outputs.** `App::build(services)?` gives a `topcoat::router::Router`. Typed handles give `href`, `can`, `can_for`, `see_other` and `signed`. `App::describe(&router)` gives the route table. `App::user(cx)?` gives `&Actor`, with no turbofish.
-- **Actions decide.** `Action<R>` carries its own `decide`. There is no `Policy` trait. Proofs come in three shapes: `Authorized` (borrowed, for writes, with `recheck(&mut tx)`), `Granted<R, A>` (owned, moves into views), and `TenantProof` (lists and creates). Composable `rule::*` combinators read like English: `rule::role(Role::Admin) & rule::recent_auth(d)`.
-- **Validated by type.** Every whole DTO decoded by `router!` is `Validated<T>` unless spelled `_raw`. Models use `toasty::Embed` typed IDs and enums directly, so there is no record copy.
-- **Safe by default.** `Profile` (`Production` / `Development` / `Test`) with `__Host-` cookies and no default, `HeadersLayer`, `cors`, an explicit `body_limit` for raw bodies, and `B-SVC-*` startup checks.
-- **Batteries.** Cursor pagination with `Paged<F>`, a transactional outbox, jobs with `JobCx`, rate limits, live regions, graceful shutdown, and `TestApp::<App>` on in-memory SQLite.
-- **Seven packages by M2:** `cadre-core`, `cadre-auth`, `cadre-web`, `cadre-data`, `cadre-macros`, `cadre-testkit`, and the `cadre` facade.
-
-Stable Rust 1.99, Edition 2024, `topcoat = "=0.12.1"`, `toasty = "=0.11.0"`.
+Target toolchain: stable Rust 1.99, Edition 2024, `topcoat = "=0.12.1"`, `toasty = "=0.11.0"`.
 
 ## Documents
 
-Read them in this order:
+### Active Constitution & Ground Truth
 
-| # | Document | Covers |
+| # | Document | Role |
 |---|---|---|
-| Start | [docs/tour.md](docs/tour.md) | Ten-minute, code-first tour |
-| **Rules** | [**docs/rules.md**](docs/rules.md) | **The rules: every C / B / S rule you cannot guess** |
-| 1 | [docs/1-why.md](docs/1-why.md) | Philosophy, strict boundaries, the two-boundary validation rule, R1–R10 |
-| 2 | [docs/2-dsl.md](docs/2-dsl.md) | `router!` / `subrouter!` grammar, `mount`, the inheritance table, signed URLs, three outputs, C1–C8 |
-| 2b | [docs/2b-diagnostics.md](docs/2b-diagnostics.md) | Diagnostics catalog: expansion, startup (`B-SVC-*`) and request phase |
-| 3 | [docs/3-auth.md](docs/3-auth.md) | Guards, `rule::*`, `Action::decide`, `Authorized` / `Granted` / `TenantProof`, CSRF, sessions, `Profile`, `HeadersLayer`, CORS |
-| 4 | [docs/4-forms-data.md](docs/4-forms-data.md) | `Validated<T>`, flash and cookies, `ErrorLayer`, Toasty integration, `Paged<F>`, transactions, `TestApp` |
-| 5 | [docs/5-system.md](docs/5-system.md) | Cache, limits, storage, jobs with `JobCx`, outbox and scheduler, live regions, shutdown, CLI |
-| 6 | [docs/6-contracts.md](docs/6-contracts.md) | Frozen K01–K27, T1–T6, the 7-package crate map and doc map, milestones M0–M4, locked decisions |
-| 7 | [docs/7-boundaries.md](docs/7-boundaries.md) | Upstream lifecycle, Toasty and clock facts, and the Laravel → Cadre ownership matrix |
-| 8 | [docs/8-reference-app.md](docs/8-reference-app.md) | Backroom: the complete multi-tenant reference app and M2 acceptance suite |
-| Ref | [docs/seams.md](docs/seams.md) | Upstream seams verified in Topcoat 0.12.1 and Toasty 0.11.0 |
+| **0** | [**docs/0-north-star.md**](docs/0-north-star.md) | **Governing North Star, veto questions, behavioral gates, budgets & Raw-First methodology** |
+| **Ref** | [**docs/seams.md**](docs/seams.md) | **Verified upstream seams observed directly in Topcoat `0.12.1` and Toasty `0.11.0` sources** |
+
+### V2 Pre-Code Design Exploration (Working Hypotheses — Not Frozen)
+
+The chapters below preserve our deeply audited V2 exploration (`7693440`). Treat every API, contract ID (`K01–K27`), and DSL sketch here as a **hypothesis catalog** to challenge, simplify, or discard against the raw M0 baseline.
+
+| # | Document | Covers | Status |
+|---|---|---|---|
+| Tour | [docs/tour.md](docs/tour.md) | V2 tour sketch | Hypothesis |
+| Rules | [docs/rules.md](docs/rules.md) | Failure-mode ladder (`C / B / T / S`) | Hypothesis |
+| 1 | [docs/1-why.md](docs/1-why.md) | Philosophy, boundaries, two-boundary validation | Hypothesis |
+| 2 | [docs/2-dsl.md](docs/2-dsl.md) | `router!` / `subrouter!` DSL exploration | **Deferred** (plain Rust first) |
+| 2b | [docs/2b-diagnostics.md](docs/2b-diagnostics.md) | DSL diagnostics catalog | **Deferred** (plain Rust first) |
+| 3 | [docs/3-auth.md](docs/3-auth.md) | Guards, `rule::*`, `Action::decide`, proofs, CSRF, sessions, CORS | Hypothesis |
+| 4 | [docs/4-forms-data.md](docs/4-forms-data.md) | `Validated<T>`, flash, errors, Toasty pagination/tx, `TestApp` | Hypothesis |
+| 5 | [docs/5-system.md](docs/5-system.md) | Limits, outbox/jobs, shutdown (`Supervisor`), optional battery sketches | Hypothesis (trim wrappers) |
+| 6 | [docs/6-contracts.md](docs/6-contracts.md) | V2 contract register (`K01–K27`), crate map, M0–M4 gates | Hypothesis (unfrozen until M0) |
+| 7 | [docs/7-boundaries.md](docs/7-boundaries.md) | Upstream lifecycle/clock facts & Laravel → Cadre ownership matrix | Hypothesis (trim Tier-3 wrappers) |
+| 8 | [docs/8-reference-app.md](docs/8-reference-app.md) | Backroom reference domain & acceptance scenarios | Target vertical slice for M0 |
 
 ## Status
 
-**Pre-code.** This repository holds 13 Markdown design documents and nothing else: no crates, no `.rs` files, no `Cargo.toml`. Every Cadre signature and contract is **normative design**. It becomes a claim only when its milestone gate in [6.4](docs/6-contracts.md#64-milestones-m0m4) passes. `subrouter!` and `mount` are part of the Day 1 design.
+**Pre-code, entering M0 (Raw Baseline).** This repository currently contains Markdown design documents (`0` `.rs` files, no `Cargo.toml`). Nothing is frozen until M0's raw, zero-abstraction Topcoat + Toasty Backroom slice compiles and runs.

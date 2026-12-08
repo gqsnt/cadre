@@ -1,6 +1,9 @@
 # 2. The `router!` DSL
 
-*Cadre design · chapter 2 · [index](../README.md) · [diagnostics](2b-diagnostics.md) · [upstream seams](seams.md)*
+*Cadre design · chapter 2 · [index](../README.md) · [North Star](0-north-star.md) · [diagnostics](2b-diagnostics.md) · [upstream seams](seams.md)*
+
+> [!NOTE]
+> **Status — Deferred V2 Exploration.** Per [0. North Star](0-north-star.md#01-how-we-build-cadre-raw--modular-refinement--macros-last), `router!` and `subrouter!` proc macros are deferred while Cadre builds its core modules raw-first in ordinary Rust. This chapter is preserved as design research to revisit only once the plain-Rust modules have landed and earned whether a macro belongs.
 
 `router!` names an application tree. `subrouter!` names a fragment that the application can mount from another module or crate. Both use the same declarations for routes, authorization and wire inputs. This is the contract for a pre-code design targeting stable Rust 1.99, Edition 2024, `topcoat = "=0.12.1"`, `toasty = "=0.11.0"`, `matchit = "=0.9.2"` and `http = "1"`. Cadre signatures and diagnostic outcomes below are implementation requirements.
 

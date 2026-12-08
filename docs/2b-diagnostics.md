@@ -1,6 +1,9 @@
 # 2b. Diagnostics catalog
 
-*Cadre design · chapter 2b · [index](../README.md) · grammar and semantics: [2. The `router!` DSL](2-dsl.md) · upstream: [seams](seams.md)*
+*Cadre design · chapter 2b · [index](../README.md) · [North Star](0-north-star.md) · grammar and semantics: [2. The `router!` DSL](2-dsl.md) · upstream: [seams](seams.md)*
+
+> [!NOTE]
+> **Status — Deferred V2 Exploration.** Because `router!` / `subrouter!` proc macros are deferred ([0. North Star](0-north-star.md#01-how-we-build-cadre-raw--modular-refinement--macros-last)), this catalog is preserved as reference material for diagnostic standards (span precision, remedies in messages, `trybuild` readability) rather than an active Day-1 macro requirement.
 
 For the quick-reference table of compile-time (C), build/startup (B) and silent (S) rules, see [rules.md](rules.md). The [C1–C8 phase matrix](2-dsl.md#c1c8-phase-matrix) explains which checks cross a mount at compile time.
 

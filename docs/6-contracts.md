@@ -1,6 +1,9 @@
 # 6. Contracts, Tradeoffs, Crate Map & Milestones
 
-*Cadre design · chapter 6 · [index](../README.md) · prev: [5. System Services](5-system.md) · next: [7. Boundaries](7-boundaries.md)*
+*Cadre design · chapter 6 · [index](../README.md) · [North Star](0-north-star.md) · prev: [5. System Services](5-system.md) · next: [7. Boundaries](7-boundaries.md)*
+
+> [!NOTE]
+> **Status — Working Hypotheses (Unfrozen).** Per [0. North Star](0-north-star.md), `K01–K27` and the V2 crate/milestone tables below are **working hypotheses**, not frozen commitments. Every abstraction must earn its place against M0's raw, zero-abstraction Topcoat + Toasty baseline, and `router!` / `subrouter!` macros are deferred until the plain-Rust modules have landed.
 
 This chapter holds the frozen contract register, the tradeoffs, the workspace and document maps, the locked decisions and the release gates. Every K contract is a **normative acceptance condition**. None has an executable gate yet: the repository contains Markdown only. Use future or contractual language for Cadre behavior until the named milestone passes.
 
