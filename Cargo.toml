@@ -1,5 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/cadre-route",
+    "examples/backroom",
     "examples/backroom-raw",
 ]

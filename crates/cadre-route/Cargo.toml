@@ -1,0 +1,14 @@
+[package]
+name = "cadre-route"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+http = "1"
+topcoat = { version = "=0.12.1", default-features = false, features = ["router", "view"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

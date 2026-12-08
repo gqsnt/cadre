@@ -164,6 +164,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "backroom"
+version = "0.1.0"
+dependencies = [
+ "cadre-route",
+ "garde",
+ "hex",
+ "http",
+ "http-body-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toasty",
+ "toasty-core",
+ "tokio",
+ "topcoat",
+]
+
+[[package]]
 name = "backroom-raw"
 version = "0.1.0"
 dependencies = [
@@ -381,6 +401,16 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
+name = "cadre-route"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "http-body-util",
+ "tokio",
+ "topcoat",
+]
 
 [[package]]
 name = "castaway"
