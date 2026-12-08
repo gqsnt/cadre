@@ -1001,7 +1001,9 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
         );
     }
 
-    // 9. Rotation revokes old cookie and issues a fresh one; reusing old cookie gets 401 with NO Set-Cookie.
+    // 9. Rotation revokes old cookie and issues a fresh one:
+    //    - On a protected route, reusing old cookie gets 401 with NO Set-Cookie.
+    //    - On a safe Access::Public route (`GET /`), old cookie degrades to Guest with NO Set-Cookie.
     let rot_res = router
         .handle(
             ep_rotate
@@ -1018,7 +1020,21 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
     let new_cookie = extract_cookie_pair(&rot_res, "__Host-app").unwrap();
     assert_ne!(new_cookie, cookie);
 
-    let old_rejected = router
+    let old_on_protected = router
+        .handle(
+            ep_show
+                .url((OrgId(1), OrderId(5)))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(old_on_protected.status(), StatusCode::UNAUTHORIZED);
+    assert!(set_cookie_headers(&old_on_protected).is_empty());
+
+    let old_on_public = router
         .handle(
             ep_home
                 .url_static()
@@ -1028,12 +1044,28 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(old_rejected.status(), StatusCode::UNAUTHORIZED);
-    assert!(set_cookie_headers(&old_rejected).is_empty());
+    assert_eq!(old_on_public.status(), StatusCode::OK);
+    assert!(set_cookie_headers(&old_on_public).is_empty());
+    assert!(body_string(old_on_public).await.contains("Guest"));
 
     // 10. TestClock expiry boundary: `now == expires_at` expires session!
+    //     Protected route -> 401 (no Set-Cookie); safe public route -> Guest (no Set-Cookie).
     clock.advance(SignedDuration::from_hours(1));
-    let expired_res = router
+    let expired_protected = router
+        .handle(
+            ep_show
+                .url((OrgId(1), OrderId(5)))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::COOKIE, &new_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(expired_protected.status(), StatusCode::UNAUTHORIZED);
+    assert!(set_cookie_headers(&expired_protected).is_empty());
+
+    let expired_public = router
         .handle(
             ep_home
                 .url_static()
@@ -1043,8 +1075,9 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(expired_res.status(), StatusCode::UNAUTHORIZED);
-    assert!(set_cookie_headers(&expired_res).is_empty());
+    assert_eq!(expired_public.status(), StatusCode::OK);
+    assert!(set_cookie_headers(&expired_public).is_empty());
+    assert!(body_string(expired_public).await.contains("Guest"));
 
     // Rewind clock slightly so new_cookie is live again, then test logout revokes & expires cookie!
     clock.advance(SignedDuration::from_mins(-5));

@@ -658,8 +658,10 @@ async fn logout_stale_cookie_and_test_clock_expiry_fail_closed() {
             .any(|v| v.to_str().unwrap().contains("Max-Age=0"))
     );
 
-    // Reusing the revoked session cookie returns 401 with NO Set-Cookie header.
-    let stale_res = router
+    // Reusing the revoked session cookie:
+    // - On safe public homepage (`GET /`) -> renders Guest (200) with NO Set-Cookie deletion!
+    // - On protected tenant route (`/orgs/{org_id}/orders`) -> fails closed 401 with NO Set-Cookie!
+    let stale_public = router
         .handle(
             routes
                 .home
@@ -670,9 +672,33 @@ async fn logout_stale_cookie_and_test_clock_expiry_fail_closed() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(stale_res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(stale_public.status(), StatusCode::OK);
     assert_eq!(
-        stale_res
+        stale_public
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .count(),
+        0
+    );
+    assert!(body_string(stale_public).await.contains("Guest"));
+
+    let stale_protected = router
+        .handle(
+            routes
+                .orders
+                .index
+                .url(s.org.id)
+                .unwrap()
+                .request(ORIGIN)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(stale_protected.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        stale_protected
             .headers()
             .get_all(header::SET_COOKIE)
             .iter()

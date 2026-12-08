@@ -588,28 +588,32 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
 
             // Step 4: Resolve credential strictly per Guard (no cross-transport fallback).
             let now = self.inner.clock.now_utc();
+            let public_safe_session = matches!(policy.access(), Access::Public) && policy.is_safe();
             let resolved = match policy.guard() {
                 Guard::None => None,
                 Guard::Session => match extract_raw_session_token(cx, &self.inner.cookie_name)? {
                     None => None,
                     Some(token) => {
                         let token_hash = token.hash();
-                        let rec = self
-                            .inner
-                            .backend
-                            .load_session(&token_hash)
-                            .await?
-                            .ok_or_else(unauthorized)?;
-                        if rec.revoked_at.is_some() || now >= rec.expires_at {
-                            return Err(unauthorized().into());
+                        match self.inner.backend.load_session(&token_hash).await? {
+                            Some(rec) if rec.revoked_at.is_none() && now < rec.expires_at => {
+                                Some(ResolvedAuth {
+                                    user: rec.user,
+                                    credential: ResolvedCredential::Session {
+                                        token_hash,
+                                        csrf_token: rec.csrf_token,
+                                    },
+                                })
+                            }
+                            _ if public_safe_session => {
+                                // Well-formed but expired/revoked/unknown session on a safe
+                                // public page degrades to Guest without deleting the cookie
+                                // (preserving concurrent rotation safety while keeping public
+                                // pages accessible for returning users).
+                                None
+                            }
+                            _ => return Err(unauthorized().into()),
                         }
-                        Some(ResolvedAuth {
-                            user: rec.user,
-                            credential: ResolvedCredential::Session {
-                                token_hash,
-                                csrf_token: rec.csrf_token,
-                            },
-                        })
                     }
                 },
                 Guard::Bearer => match extract_raw_bearer_token(cx)? {
