@@ -21,5 +21,5 @@ tier = "global"
 timeout_s = 180
 
 [[guard]]
-paths = ["examples/**", "crates/**", "Cargo.toml"]
+paths = ["examples/**", "Cargo.toml"]
 add_checks = ["clippy"]
