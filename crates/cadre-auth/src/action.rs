@@ -11,7 +11,7 @@ use topcoat::{
 
 use crate::{
     backend::{AuthBackend, AuthRecheck, Resource},
-    layer::{AuthInner, ResolvedAuth, ResolvedCredential},
+    layer::{AuthFrame, AuthInner, ResolvedCredential},
 };
 
 /// Synchronous authorization verdict returned by [`Action::decide`] and [`TenantAction::decide`].
@@ -55,11 +55,15 @@ pub trait Action<B: AuthBackend, R: Resource<TenantId = B::TenantId>>:
     ) -> Decision;
 }
 
-/// Tenant-level authorization rule for collection reads or record creation where no
+/// Tenant-level authorization rule for record creation or collection reads where no
 /// individual record exists yet.
+///
+/// `WRITES` defaults to `true` (matching [`Action::WRITES`]): minting a tenant proof
+/// during a safe HTTP method (`GET`, `HEAD`, `OPTIONS`) fails closed with `500`.
+/// Read-only collection actions explicitly set `const WRITES: bool = false;`.
 pub trait TenantAction<B: AuthBackend>: Copy + Send + Sync + 'static {
-    /// Whether this tenant action mutates state (defaults to `false` for collection reads).
-    const WRITES: bool = false;
+    /// Whether this tenant action mutates state. Defaults to `true` (fail-safe against mutations on GET).
+    const WRITES: bool = true;
 
     /// Pure decision over already-loaded actor, tenant membership, and credential grant.
     fn decide(
@@ -78,7 +82,9 @@ pub trait TenantAction<B: AuthBackend>: Copy + Send + Sync + 'static {
 pub struct Proof<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> {
     cx: &'r Cx,
     inner: Arc<AuthInner<B>>,
-    resolved: &'r ResolvedAuth<B>,
+    frame: &'r AuthFrame<B>,
+    user: &'r B::User,
+    route_tenant: Option<&'r B::TenantId>,
     resource: &'r R,
     action: A,
 }
@@ -87,14 +93,18 @@ impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> P
     pub(crate) fn new(
         cx: &'r Cx,
         inner: Arc<AuthInner<B>>,
-        resolved: &'r ResolvedAuth<B>,
+        frame: &'r AuthFrame<B>,
+        user: &'r B::User,
+        route_tenant: Option<&'r B::TenantId>,
         resource: &'r R,
         action: A,
     ) -> Self {
         Self {
             cx,
             inner,
-            resolved,
+            frame,
+            user,
+            route_tenant,
             resource,
             action,
         }
@@ -112,10 +122,10 @@ impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> P
         self.resource
     }
 
-    /// The authenticated user who holds this proof.
+    /// The authenticated user who held this proof when it was minted.
     #[must_use]
     pub fn user(&self) -> &'r B::User {
-        self.resolved.user()
+        self.user
     }
 
     /// The resource's tenant ID (guaranteed to match the route's tenant on tenant-bound routes).
@@ -125,7 +135,13 @@ impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> P
     }
 
     /// Authoritatively re-verifies the live credential (expiry + revocation), reloads
-    /// tenant membership inside `tx`, and re-runs `A::decide` against the live state.
+    /// route-bound tenant membership inside `tx`, and re-runs `A::decide` against the live state.
+    ///
+    /// Uses the exact same membership input rule as [`Auth::authorize`](crate::Auth::authorize):
+    /// on tenant-bound routes, membership is reloaded for the route tenant (`404` if missing);
+    /// on non-tenant routes (`Access::Authenticated`), `membership` is `None`.
+    /// Also observes same-request session transitions (`Auth::rotate` rechecks the new session;
+    /// `Auth::logout` fails closed with `401`).
     ///
     /// Because `B: AuthRecheck<Tx>` is only implemented for your transaction type
     /// (e.g. `toasty::Transaction<'_>`), calling `recheck` outside an open
@@ -134,8 +150,9 @@ impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> P
     where
         B: AuthRecheck<Tx>,
     {
+        let resolved = self.frame.current_resolved().ok_or_else(unauthorized)?;
         let now = self.inner.clock.now_utc();
-        let (live_user, live_grant) = match &self.resolved.credential {
+        let (live_user, live_grant) = match &resolved.credential {
             ResolvedCredential::Session { token_hash, .. } => {
                 let rec = self
                     .inner
@@ -162,7 +179,7 @@ impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> P
             }
         };
 
-        let live_membership = match self.resource.tenant_id() {
+        let live_membership = match self.route_tenant {
             Some(tid) => {
                 let m = self
                     .inner
@@ -193,7 +210,8 @@ impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> P
 pub struct TenantProof<'r, B: AuthBackend, A: TenantAction<B>> {
     cx: &'r Cx,
     inner: Arc<AuthInner<B>>,
-    resolved: &'r ResolvedAuth<B>,
+    frame: &'r AuthFrame<B>,
+    user: &'r B::User,
     tenant_id: &'r B::TenantId,
     action: A,
 }
@@ -202,14 +220,16 @@ impl<'r, B: AuthBackend, A: TenantAction<B>> TenantProof<'r, B, A> {
     pub(crate) fn new(
         cx: &'r Cx,
         inner: Arc<AuthInner<B>>,
-        resolved: &'r ResolvedAuth<B>,
+        frame: &'r AuthFrame<B>,
+        user: &'r B::User,
         tenant_id: &'r B::TenantId,
         action: A,
     ) -> Self {
         Self {
             cx,
             inner,
-            resolved,
+            frame,
+            user,
             tenant_id,
             action,
         }
@@ -227,10 +247,10 @@ impl<'r, B: AuthBackend, A: TenantAction<B>> TenantProof<'r, B, A> {
         self.tenant_id
     }
 
-    /// The authenticated user who holds this proof.
+    /// The authenticated user who held this proof when it was minted.
     #[must_use]
     pub fn user(&self) -> &'r B::User {
-        self.resolved.user()
+        self.user
     }
 
     /// Authoritatively re-verifies the live credential and tenant membership inside `tx`.
@@ -238,8 +258,9 @@ impl<'r, B: AuthBackend, A: TenantAction<B>> TenantProof<'r, B, A> {
     where
         B: AuthRecheck<Tx>,
     {
+        let resolved = self.frame.current_resolved().ok_or_else(unauthorized)?;
         let now = self.inner.clock.now_utc();
-        let (live_user, live_grant) = match &self.resolved.credential {
+        let (live_user, live_grant) = match &resolved.credential {
             ResolvedCredential::Session { token_hash, .. } => {
                 let rec = self
                     .inner

@@ -23,7 +23,9 @@ impl Profile {
     ///
     /// # Panics
     ///
-    /// Panics if `base` is empty or already starts with `__Host-` or `cadre_dev_`.
+    /// Panics if `base` is empty, already starts with `__Host-` or `cadre_dev_`,
+    /// or contains characters outside ASCII `[A-Za-z0-9_-]` (which would be
+    /// invalid RFC 6265 cookie names or percent-encoded by `CookieLayer`).
     #[must_use]
     #[track_caller]
     pub fn cookie_name(self, base: &str) -> String {
@@ -34,6 +36,11 @@ impl Profile {
         assert!(
             !base.starts_with("__Host-") && !base.starts_with("cadre_dev_"),
             "pass the bare base name to Profile::cookie_name (got \"{base}\"); Profile adds the prefix"
+        );
+        assert!(
+            base.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+            "Profile::cookie_name base must contain only ASCII letters, digits, `_`, or `-` (got \"{base}\")"
         );
         match self {
             Self::Production | Self::Test => format!("__Host-{base}"),

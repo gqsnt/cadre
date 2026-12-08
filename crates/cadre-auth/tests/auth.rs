@@ -68,6 +68,17 @@ impl FromStr for OrderId {
 struct TestUser {
     id: u64,
     name: String,
+    is_superadmin: bool,
+}
+
+impl TestUser {
+    fn normal(id: u64, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            is_superadmin: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +265,8 @@ impl Action<MemBackend, Order> for RefundOrder {
 struct ListOrders;
 
 impl TenantAction<MemBackend> for ListOrders {
+    const WRITES: bool = false;
+
     fn decide(
         self,
         _user: &TestUser,
@@ -261,6 +274,46 @@ impl TenantAction<MemBackend> for ListOrders {
         _grant: CredentialGrant<'_, BearerScopes>,
     ) -> Decision {
         Decision::Allow
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CreateOrder;
+
+impl TenantAction<MemBackend> for CreateOrder {
+    // WRITES defaults to `true` (fail-safe against mutations on GET).
+    fn decide(
+        self,
+        _user: &TestUser,
+        membership: &Role,
+        _grant: CredentialGrant<'_, BearerScopes>,
+    ) -> Decision {
+        match membership {
+            Role::Admin => Decision::Allow,
+            Role::Staff => Decision::Deny,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SuperadminForceRefund;
+
+impl Action<MemBackend, Order> for SuperadminForceRefund {
+    fn decide(
+        self,
+        user: &TestUser,
+        membership: Option<&Role>,
+        _grant: CredentialGrant<'_, BearerScopes>,
+        order: &Order,
+    ) -> Decision {
+        if !order.paid {
+            return Decision::Deny;
+        }
+        if user.is_superadmin && membership.is_none() {
+            Decision::Allow
+        } else {
+            Decision::Deny
+        }
     }
 }
 
@@ -299,10 +352,7 @@ fn extract_hidden_csrf(html: &str) -> String {
 
 #[test]
 fn pure_action_unit_test_needs_no_router_or_tokio() {
-    let user = TestUser {
-        id: 1,
-        name: "Ada".into(),
-    };
+    let user = TestUser::normal(1, "Ada");
     let paid = Order {
         org_id: OrgId(1),
         paid: true,
@@ -344,6 +394,18 @@ fn pure_action_unit_test_needs_no_router_or_tokio() {
     );
 }
 
+#[test]
+#[should_panic(expected = "ASCII letters, digits, `_`, or `-`")]
+fn cookie_name_rejects_spaces() {
+    let _ = Profile::Production.cookie_name("backroom session");
+}
+
+#[test]
+#[should_panic(expected = "ASCII letters, digits, `_`, or `-`")]
+fn cookie_name_rejects_semicolons() {
+    let _ = Profile::Test.cookie_name("bad;name");
+}
+
 #[tokio::test]
 async fn deny_by_default_catches_missing_and_invalid_policies_at_startup_and_runtime() {
     let backend = MemBackend::default();
@@ -352,14 +414,29 @@ async fn deny_by_default_catches_missing_and_invalid_policies_at_startup_and_run
     let root = Scope::root();
     let unprotected = root.lit("forgot").get();
     let bad_guard = root.lit("bad-guard").get();
+    let unsafe_public_session = root.lit("signup").post();
     let wrong_tenant_scope = root.lit("str").param::<String>("slug");
     let wrong_tenant_ep = wrong_tenant_scope.lit("items").get();
     let wrong_tenant = TenantScope::new(&wrong_tenant_scope);
+    let orgs = root.lit("orgs").param::<OrgId>("org_id");
+    let org_tenant = TenantScope::new(&orgs);
+    let misaligned_ep = root
+        .lit("legacy")
+        .lit("orgs")
+        .param::<OrgId>("org_id")
+        .lit("orders")
+        .get();
 
     async fn ok_0(_cx: &Cx) -> Result<&'static str> {
         Ok("ok")
     }
+    async fn ok_0_post(_cx: &Cx, _body: Body) -> Result<&'static str> {
+        Ok("ok")
+    }
     async fn ok_1(_cx: &Cx, _s: String) -> Result<&'static str> {
+        Ok("ok")
+    }
+    async fn ok_org(_cx: &Cx, _o: OrgId) -> Result<&'static str> {
         Ok("ok")
     }
 
@@ -372,16 +449,26 @@ async fn deny_by_default_catches_missing_and_invalid_policies_at_startup_and_run
                 .protected(Guard::None, Access::Authenticated),
         )
         .mount(
+            unsafe_public_session
+                .route(ok_0_post)
+                .protected(Guard::Session, Access::Public),
+        )
+        .mount(
             wrong_tenant_ep
                 .route(ok_1)
                 .protected(Guard::Session, Access::tenant(&wrong_tenant)),
+        )
+        .mount(
+            misaligned_ep
+                .route(ok_org)
+                .protected(Guard::Session, Access::tenant(&org_tenant)),
         )
         .build();
 
     let errs = auth
         .verify_policies(&router)
-        .expect_err("all 3 policy violations must be reported");
-    assert_eq!(errs.errors().len(), 3, "got: {errs}");
+        .expect_err("all 5 policy violations must be reported");
+    assert_eq!(errs.errors().len(), 5, "got: {errs}");
     assert!(
         errs.errors()
             .iter()
@@ -390,9 +477,19 @@ async fn deny_by_default_catches_missing_and_invalid_policies_at_startup_and_run
     assert!(errs.errors().iter().any(
         |e| matches!(e, PolicyError::GuardNoneRequiresPublic { path } if path == "/bad-guard")
     ));
+    assert!(
+        errs.errors().iter().any(
+            |e| matches!(e, PolicyError::UnsafePublicSessionRoute { path } if path == "/signup")
+        )
+    );
     assert!(errs.errors().iter().any(
         |e| matches!(e, PolicyError::TenantTypeMismatch { path, .. } if path == "/str/{slug}/items")
     ));
+    assert!(errs.errors().iter().any(|e| matches!(
+        e,
+        PolicyError::TenantPrefixMismatch { path, scope_prefix }
+            if path == "/legacy/orgs/{org_id}/orders" && scope_prefix == "/orgs/{org_id}"
+    )));
 
     // Even if startup verification is skipped, AuthLayer fails closed with 500 at runtime!
     let res = router
@@ -425,10 +522,7 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
     backend.state.lock().await.bearers.insert(
         BearerHash::from_raw("tok_live").to_hex(),
         BearerRecord {
-            user: TestUser {
-                id: 1,
-                name: "Ada".into(),
-            },
+            user: TestUser::normal(1, "Ada"),
             grant: BearerScopes { can_refund: true },
             expires_at: None,
             revoked_at: None,
@@ -461,6 +555,8 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
     let ep_json_csrf = root.lit("json-action").post();
     let ep_bearer = orgs.lit("api").post();
     let ep_bad_get_write = orgs.lit("bad-write").get();
+    let ep_bad_get_tenant_write = orgs.lit("bad-tenant-write").get();
+    let ep_get_tenant_read = orgs.lit("list-orders").get();
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -483,10 +579,7 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
     async fn login_post(cx: &Cx, body: Body) -> Result<&'static str> {
         let bytes = body.collect().await.unwrap().to_bytes();
         let id: u64 = String::from_utf8(bytes.to_vec()).unwrap().parse().unwrap();
-        let user = TestUser {
-            id,
-            name: format!("User{id}"),
-        };
+        let user = TestUser::normal(id, format!("User{id}"));
         TestAuth::login(cx, &user).await?;
         Ok("logged-in")
     }
@@ -542,6 +635,18 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
         Ok("never")
     }
 
+    async fn bad_get_tenant_write(cx: &Cx, _org_id: OrgId) -> Result<&'static str> {
+        // TenantAction::WRITES defaults to true, so CreateOrder on GET must fail closed 500!
+        let _proof = TestAuth::authorize_tenant(cx, CreateOrder)?;
+        Ok("never")
+    }
+
+    async fn get_tenant_read(cx: &Cx, _org_id: OrgId) -> Result<String> {
+        // ListOrders sets `const WRITES: bool = false`, so GET succeeds.
+        let proof = TestAuth::authorize_tenant(cx, ListOrders)?;
+        Ok(format!("list:{}", proof.tenant_id()))
+    }
+
     let router = Router::builder()
         .with(BodyLimit::max(512))
         .mount(&auth)
@@ -588,6 +693,16 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
         .mount(
             ep_bad_get_write
                 .route(bad_get_write)
+                .protected(Guard::Session, Access::tenant(&tenant)),
+        )
+        .mount(
+            ep_bad_get_tenant_write
+                .route(bad_get_tenant_write)
+                .protected(Guard::Session, Access::tenant(&tenant)),
+        )
+        .mount(
+            ep_get_tenant_read
+                .route(get_tenant_read)
                 .protected(Guard::Session, Access::tenant(&tenant)),
         )
         .build();
@@ -691,7 +806,7 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
     assert!(html.contains("data-can=\"true\""), "got: {html}");
     let csrf = extract_hidden_csrf(&html);
 
-    // 6. Write proof on GET fails closed with 500!
+    // 6. Write proofs (both Action and TenantAction default WRITES=true) on GET fail closed 500!
     let bad_write = router
         .handle(
             ep_bad_get_write
@@ -704,6 +819,33 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
         )
         .await;
     assert_eq!(bad_write.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let bad_tenant_write = router
+        .handle(
+            ep_bad_get_tenant_write
+                .url(OrgId(1))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bad_tenant_write.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let ok_tenant_read = router
+        .handle(
+            ep_get_tenant_read
+                .url(OrgId(1))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ok_tenant_read.status(), StatusCode::OK);
+    assert_eq!(body_string(ok_tenant_read).await, "list:1");
 
     // 7. CSRF checks: missing / wrong / duplicate -> 403; valid form strips `_csrf` for deny_unknown_fields!
     for bad_form in [
@@ -742,6 +884,25 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
         .await;
     assert_eq!(ok_refund.status(), StatusCode::OK);
     assert_eq!(body_string(ok_refund).await, "refunded 500");
+
+    // htmx/fetch client sending BOTH X-CSRF-Token header AND hidden _csrf form field
+    // still gets `_csrf` stripped so `#[serde(deny_unknown_fields)]` succeeds!
+    let htmx_both_refund = router
+        .handle(
+            ep_refund
+                .url((OrgId(1), OrderId(5)))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}&amount=750")))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(htmx_both_refund.status(), StatusCode::OK);
+    assert_eq!(body_string(htmx_both_refund).await, "refunded 750");
 
     // Oversized urlencoded body triggers 413 Payload Too Large!
     let huge = format!("_csrf={csrf}&amount={}", "9".repeat(1024));
@@ -792,20 +953,53 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
         .await;
     assert_eq!(cookie_on_bearer.status(), StatusCode::UNAUTHORIZED);
 
-    let bearer_ok = router
-        .handle(
-            ep_bearer
-                .url(OrgId(1))
-                .unwrap()
-                .request("https://app.test")
-                .header(header::ORIGIN, "https://app.test")
-                .header(header::AUTHORIZATION, "Bearer tok_live")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(bearer_ok.status(), StatusCode::OK);
-    assert_eq!(body_string(bearer_ok).await, "bearer:Ada");
+    // RFC 9110 case-insensitive Bearer scheme + flexible spaces work; extra trailing tokens fail 401!
+    for valid_auth in [
+        "Bearer tok_live",
+        "bearer tok_live",
+        "BEARER   tok_live",
+        "Bearer\ttok_live",
+    ] {
+        let bearer_ok = router
+            .handle(
+                ep_bearer
+                    .url(OrgId(1))
+                    .unwrap()
+                    .request("https://app.test")
+                    .header(header::ORIGIN, "https://app.test")
+                    .header(header::AUTHORIZATION, valid_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(bearer_ok.status(), StatusCode::OK, "auth={valid_auth}");
+        assert_eq!(body_string(bearer_ok).await, "bearer:Ada");
+    }
+
+    for invalid_auth in [
+        "Bearer ",
+        "Bearer tok_live extra",
+        "Basic tok_live",
+        "Bearer",
+    ] {
+        let bearer_bad = router
+            .handle(
+                ep_bearer
+                    .url(OrgId(1))
+                    .unwrap()
+                    .request("https://app.test")
+                    .header(header::ORIGIN, "https://app.test")
+                    .header(header::AUTHORIZATION, invalid_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            bearer_bad.status(),
+            StatusCode::UNAUTHORIZED,
+            "auth={invalid_auth}"
+        );
+    }
 
     // 9. Rotation revokes old cookie and issues a fresh one; reusing old cookie gets 401 with NO Set-Cookie.
     let rot_res = router
@@ -897,10 +1091,7 @@ async fn one_target_cross_tenant_and_recheck_catch_revocation_demotion_and_scope
     backend.state.lock().await.bearers.insert(
         BearerHash::from_raw("tok_race").to_hex(),
         BearerRecord {
-            user: TestUser {
-                id: 1,
-                name: "Ada".into(),
-            },
+            user: TestUser::normal(1, "Ada"),
             grant: BearerScopes { can_refund: true },
             expires_at: None,
             revoked_at: None,
@@ -1030,4 +1221,313 @@ async fn one_target_cross_tenant_and_recheck_catch_revocation_demotion_and_scope
             .await;
         assert_eq!(res.status(), expected, "mode={mode}");
     }
+}
+
+#[tokio::test]
+async fn proof_recheck_matches_authorize_on_non_tenant_superadmin_route() {
+    let backend = MemBackend::default();
+    // Superadmin has NO membership in OrgId(1), while Order::tenant_id() is Some(OrgId(1)).
+    let superadmin = TestUser {
+        id: 99,
+        name: "Root".into(),
+        is_superadmin: true,
+    };
+    backend.state.lock().await.bearers.insert(
+        BearerHash::from_raw("tok_root").to_hex(),
+        BearerRecord {
+            user: superadmin,
+            grant: BearerScopes { can_refund: true },
+            expires_at: None,
+            revoked_at: None,
+        },
+    );
+
+    let auth = TestAuth::new(backend.clone(), Profile::Test, "app");
+    let root = Scope::root();
+    let ep_admin_refund = root
+        .lit("admin")
+        .lit("orders")
+        .param::<String>("mode")
+        .post();
+
+    async fn admin_refund(
+        cx: &Cx,
+        mode: String,
+        backend: MemBackend,
+        _body: Body,
+    ) -> Result<&'static str> {
+        let order = Order {
+            org_id: OrgId(1),
+            paid: true,
+        };
+        let proof = TestAuth::authorize(cx, SuperadminForceRefund, &order)?;
+
+        let mut guard = backend.state.lock().await;
+        if mode == "demote-superadmin" {
+            guard
+                .bearers
+                .get_mut(&BearerHash::from_raw("tok_root").to_hex())
+                .unwrap()
+                .user
+                .is_superadmin = false;
+        }
+        let mut tx = FakeTx(&mut guard);
+        // Must pass `None` membership (matching `authorize`) instead of 404!
+        proof.recheck(&mut tx).await?;
+        Ok("superadmin-refunded")
+    }
+
+    let router = Router::builder()
+        .mount(&auth)
+        .mount(
+            ep_admin_refund
+                .route_with(backend.clone(), admin_refund)
+                .protected(Guard::Bearer, Access::Authenticated),
+        )
+        .build();
+    root.assert_all_mounted(&router);
+    auth.assert_policies_valid(&router);
+
+    let ok = router
+        .handle(
+            ep_admin_refund
+                .url("ok".to_owned())
+                .unwrap()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::AUTHORIZATION, "Bearer tok_root")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(body_string(ok).await, "superadmin-refunded");
+
+    // Mid-flight superadmin revocation still fails closed with 403 inside recheck!
+    let demoted = router
+        .handle(
+            ep_admin_refund
+                .url("demote-superadmin".to_owned())
+                .unwrap()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::AUTHORIZATION, "Bearer tok_root")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(demoted.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn same_request_session_transitions_update_frame_and_reject_double_transition() {
+    let backend = MemBackend::default();
+    backend
+        .state
+        .lock()
+        .await
+        .memberships
+        .insert((OrgId(1), 1), Role::Admin);
+    let auth = TestAuth::new(backend.clone(), Profile::Test, "app");
+
+    let root = Scope::root();
+    let orgs = root.lit("orgs").param::<OrgId>("org_id");
+    let tenant = TenantScope::new(&orgs);
+
+    let ep_login_render = root.lit("login-render").post();
+    let ep_rotate_recheck = orgs.lit("rotate-and-recheck").post();
+    let ep_logout_check = orgs.lit("logout-and-check").post();
+    let ep_double_rotate = root.lit("double-rotate").post();
+    let ep_echo = root.lit("echo").post();
+
+    async fn login_render(cx: &Cx, _body: Body) -> Result<String> {
+        let user = TestUser::normal(1, "Ada");
+        TestAuth::login(cx, &user).await?;
+        let active = TestAuth::user(cx)?;
+        let csrf = TestAuth::csrf_token(cx)?;
+        Ok(format!("{}:{csrf}", active.name))
+    }
+
+    async fn rotate_recheck(
+        cx: &Cx,
+        org_id: OrgId,
+        backend: MemBackend,
+        _body: Body,
+    ) -> Result<String> {
+        let old_csrf = TestAuth::csrf_token(cx)?.to_owned();
+        let order = Order { org_id, paid: true };
+        let proof = TestAuth::authorize(cx, RefundOrder, &order)?;
+
+        TestAuth::rotate(cx).await?;
+
+        // Same-request CSRF token MUST reflect the new rotated session!
+        let new_csrf = TestAuth::csrf_token(cx)?.to_owned();
+        assert_ne!(old_csrf, new_csrf);
+
+        // Same-request proof.recheck(&mut tx) MUST check the new rotated session hash and succeed!
+        let mut guard = backend.state.lock().await;
+        let mut tx = FakeTx(&mut guard);
+        proof.recheck(&mut tx).await?;
+        Ok(new_csrf)
+    }
+
+    async fn logout_check(
+        cx: &Cx,
+        org_id: OrgId,
+        backend: MemBackend,
+        _body: Body,
+    ) -> Result<&'static str> {
+        let order = Order { org_id, paid: true };
+        let proof = TestAuth::authorize(cx, RefundOrder, &order)?;
+        TestAuth::logout(cx).await?;
+
+        assert!(TestAuth::try_user(cx).is_none());
+        assert!(TestAuth::user(cx).is_err());
+        assert!(TestAuth::csrf_token(cx).is_err());
+        assert!(TestAuth::membership(cx).is_err());
+
+        let mut guard = backend.state.lock().await;
+        let mut tx = FakeTx(&mut guard);
+        // Recheck after logout in the same request must fail closed 401!
+        proof.recheck(&mut tx).await?;
+        Ok("never")
+    }
+
+    async fn double_rotate(cx: &Cx, _body: Body) -> Result<&'static str> {
+        TestAuth::rotate(cx).await?;
+        TestAuth::rotate(cx).await?;
+        Ok("never")
+    }
+
+    async fn echo_ok(_cx: &Cx, _body: Body) -> Result<&'static str> {
+        Ok("echo-ok")
+    }
+
+    let router = Router::builder()
+        .mount(&auth)
+        .mount(
+            ep_login_render
+                .route(login_render)
+                .protected(Guard::None, Access::Public),
+        )
+        .mount(
+            ep_rotate_recheck
+                .route_with(backend.clone(), rotate_recheck)
+                .protected(Guard::Session, Access::tenant(&tenant)),
+        )
+        .mount(
+            ep_logout_check
+                .route_with(backend.clone(), logout_check)
+                .protected(Guard::Session, Access::tenant(&tenant)),
+        )
+        .mount(
+            ep_double_rotate
+                .route(double_rotate)
+                .protected(Guard::Session, Access::Authenticated),
+        )
+        .mount(
+            ep_echo
+                .route(echo_ok)
+                .protected(Guard::Session, Access::Authenticated),
+        )
+        .build();
+    root.assert_all_mounted(&router);
+    auth.assert_policies_valid(&router);
+
+    // 1. Login updates frame immediately -> same-request user & CSRF work on next POST!
+    let login_res = router
+        .handle(
+            ep_login_render
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(login_res.status(), StatusCode::OK);
+    let cookie1 = extract_cookie_pair(&login_res, "__Host-app").unwrap();
+    let login_body = body_string(login_res).await;
+    let (who, csrf1) = login_body.split_once(':').unwrap();
+    assert_eq!(who, "Ada");
+
+    // 2. Rotate updates frame immediately -> same-request recheck succeeds AND returned new CSRF works!
+    let rot_res = router
+        .handle(
+            ep_rotate_recheck
+                .url(OrgId(1))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::COOKIE, &cookie1)
+                .header("x-csrf-token", csrf1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(rot_res.status(), StatusCode::OK);
+    let cookie2 = extract_cookie_pair(&rot_res, "__Host-app").unwrap();
+    let csrf2 = body_string(rot_res).await;
+
+    let echo_res = router
+        .handle(
+            ep_echo
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::COOKIE, &cookie2)
+                .header("x-csrf-token", &csrf2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(echo_res.status(), StatusCode::OK);
+
+    // 3. Logout clears frame immediately -> same-request recheck fails closed 401!
+    let logout_res = router
+        .handle(
+            ep_logout_check
+                .url(OrgId(1))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::COOKIE, &cookie2)
+                .header("x-csrf-token", &csrf2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(logout_res.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Double session transition in a single request fails closed 500!
+    let login2 = router
+        .handle(
+            ep_login_render
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let cookie3 = extract_cookie_pair(&login2, "__Host-app").unwrap();
+    let (_, csrf3) = body_string(login2)
+        .await
+        .split_once(':')
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .unwrap();
+
+    let dbl_res = router
+        .handle(
+            ep_double_rotate
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::COOKIE, &cookie3)
+                .header("x-csrf-token", &csrf3)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(dbl_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }

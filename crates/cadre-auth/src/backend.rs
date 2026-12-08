@@ -93,7 +93,7 @@ pub trait Resource: Send + Sync + 'static {
 ///
 /// Pair with [`AuthRecheck`] to support authoritative in-transaction `proof.recheck(&mut tx)`.
 pub trait AuthBackend: Send + Sync + 'static {
-    type User: Send + Sync + 'static;
+    type User: Clone + Send + Sync + 'static;
     type TenantId: Clone + Eq + Hash + Send + Sync + 'static;
     type Membership: Send + Sync + 'static;
     type BearerGrant: Send + Sync + 'static;

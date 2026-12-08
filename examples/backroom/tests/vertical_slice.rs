@@ -743,7 +743,7 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
         match mode.as_str() {
             "revoke" => {
                 toasty::sql::statement("UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2")
-                    .bind(Timestamp::now().to_string())
+                    .bind(format!("{:.9}", Timestamp::now()))
                     .bind(st.admin_id.as_i64()?)
                     .exec(&mut conn_b)
                     .await?;
@@ -928,4 +928,127 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
             .is_empty(),
         "no refund may commit after concurrent revocation or demotion"
     );
+}
+
+#[tokio::test]
+async fn subsecond_sqlite_session_rotation_works_inside_final_second() {
+    let mut db = connect_memory().await.unwrap();
+    let s = seed(&mut db).await;
+
+    // Session created at T09:00:00.500000000Z with 1h TTL -> stored expires_at is
+    // "2026-12-09T10:00:00.500000000Z" (Toasty SQLite {:.9} format).
+    let t0 = "2026-12-09T09:00:00.500000000Z"
+        .parse::<Timestamp>()
+        .unwrap();
+    let clock = TestClock::new(t0);
+    let auth = AppAuth::new(
+        BackroomAuth::new(db.clone()),
+        Profile::Test,
+        SESSION_COOKIE_BASE,
+    )
+    .with_clock(clock.clone())
+    .with_session_ttl(SignedDuration::from_hours(1));
+
+    let root = Scope::root();
+    let ep_login = root.lit("login").post();
+    let ep_rotate = root.lit("rotate").post();
+    let ep_whoami = root.lit("whoami").get();
+
+    async fn do_login(cx: &Cx, user: User, _body: Body) -> Result<String> {
+        AppAuth::login(cx, &user).await?;
+        Ok(AppAuth::csrf_token(cx)?.to_owned())
+    }
+    async fn do_rotate(cx: &Cx, _body: Body) -> Result<String> {
+        AppAuth::rotate(cx).await?;
+        Ok(AppAuth::csrf_token(cx)?.to_owned())
+    }
+    async fn do_whoami(cx: &Cx) -> Result<String> {
+        Ok(AppAuth::user(cx)?.name.clone())
+    }
+
+    let router = Router::builder()
+        .mount(&auth)
+        .mount(
+            ep_login
+                .route_with(s.admin.clone(), do_login)
+                .protected(Guard::None, Access::Public),
+        )
+        .mount(
+            ep_rotate
+                .route(do_rotate)
+                .protected(Guard::Session, Access::Authenticated),
+        )
+        .mount(
+            ep_whoami
+                .route(do_whoami)
+                .protected(Guard::Session, Access::Authenticated),
+        )
+        .build();
+    root.assert_all_mounted(&router);
+    auth.assert_policies_valid(&router);
+
+    let login_res = router
+        .handle(
+            ep_login
+                .url_static()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(login_res.status(), StatusCode::OK);
+    let cookie1 = extract_cookie_pair(&login_res, SESSION_COOKIE).unwrap();
+    let csrf1 = body_string(login_res).await;
+
+    // Advance to exact whole second 500ms BEFORE expiry ("2026-12-09T10:00:00Z").
+    // With unformatted `now.to_string()`, '.' < 'Z' made SQLite `expires_at > ?1` false!
+    clock.set("2026-12-09T10:00:00Z".parse::<Timestamp>().unwrap());
+
+    let rot_res = router
+        .handle(
+            ep_rotate
+                .url_static()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, &cookie1)
+                .header("x-csrf-token", &csrf1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        rot_res.status(),
+        StatusCode::OK,
+        "rotation 500ms before sub-second expiry must succeed"
+    );
+    let cookie2 = extract_cookie_pair(&rot_res, SESSION_COOKIE).unwrap();
+    assert_ne!(cookie1, cookie2);
+
+    let who = router
+        .handle(
+            ep_whoami
+                .url_static()
+                .request(ORIGIN)
+                .header(header::COOKIE, &cookie2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(who.status(), StatusCode::OK);
+    assert_eq!(body_string(who).await, "Ada Admin");
+
+    // Advance exactly 1h from rotation time (2026-12-09T11:00:00Z) -> rotated session expires cleanly.
+    clock.set("2026-12-09T11:00:00Z".parse::<Timestamp>().unwrap());
+    let expired = router
+        .handle(
+            ep_whoami
+                .url_static()
+                .request(ORIGIN)
+                .header(header::COOKIE, &cookie2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
 }

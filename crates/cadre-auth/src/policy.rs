@@ -11,7 +11,7 @@ use cadre_route::{Endpoint, MethodMarker, PageBinding, ParamSegment, Params, Rou
 use topcoat::{
     Result,
     context::Cx,
-    router::{RouteId, Router},
+    router::{Path, PathBuf, RouteId, Router},
 };
 
 /// Explicit credential transport for a route.
@@ -32,20 +32,20 @@ pub enum Guard {
 type TenantExtractFn = Arc<dyn Fn(&Cx) -> Result<Box<dyn Any + Send + Sync>> + Send + Sync>;
 
 /// Erased handle to a tenant-parameterized [`Scope<(T,)>`], capturing strict
-/// wire decoding (`Scope::extract_prefix`) and the tenant key's [`TypeId`] for
-/// startup verification.
+/// wire decoding (`Scope::extract_prefix`), the prefix [`PathBuf`], and the
+/// tenant key's [`TypeId`] for startup verification.
 #[derive(Clone)]
 pub struct TenantScope {
     type_id: TypeId,
     type_label: &'static str,
-    prefix: String,
+    prefix: PathBuf,
     extract: TenantExtractFn,
 }
 
 impl fmt::Debug for TenantScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TenantScope")
-            .field("prefix", &self.prefix)
+            .field("prefix", &self.display_prefix())
             .field("tenant_type", &self.type_label)
             .finish()
     }
@@ -56,12 +56,7 @@ impl TenantScope {
     #[must_use]
     pub fn new<T: ParamSegment>(scope: &Scope<(T,)>) -> Self {
         let owned = scope.clone();
-        let raw_prefix = owned.path().as_str();
-        let prefix = if raw_prefix.is_empty() {
-            "/".to_owned()
-        } else {
-            raw_prefix.to_owned()
-        };
+        let prefix = owned.path().to_owned();
         Self {
             type_id: TypeId::of::<T>(),
             type_label: type_name::<T>(),
@@ -81,12 +76,21 @@ impl TenantScope {
         self.type_label
     }
 
+    pub(crate) fn prefix(&self) -> &Path {
+        &self.prefix
+    }
+
+    pub(crate) fn display_prefix(&self) -> &str {
+        let s = self.prefix.as_str();
+        if s.is_empty() { "/" } else { s }
+    }
+
     pub(crate) fn extract_typed<T: 'static>(&self, cx: &Cx) -> Result<T> {
         let boxed = (self.extract)(cx)?;
         boxed.downcast::<T>().map(|b| *b).map_err(|_| {
             topcoat::Error::msg(format!(
                 "tenant type mismatch on prefix `{}`: policy registered `{}`, backend expects `{}`",
-                self.prefix,
+                self.display_prefix(),
                 self.type_label,
                 type_name::<T>(),
             ))
@@ -218,12 +222,17 @@ pub enum PolicyError {
     },
     /// `Guard::None` was paired with `Access::Authenticated` or `Access::Tenant`.
     GuardNoneRequiresPublic { path: String },
+    /// `Guard::Session` + `Access::Public` was mounted on an unsafe HTTP method
+    /// (`POST`/`PUT`/`PATCH`/`DELETE`), where guests cannot hold a session CSRF token.
+    UnsafePublicSessionRoute { path: String },
     /// A `TenantScope` was built with a capture type other than `B::TenantId`.
     TenantTypeMismatch {
         path: String,
         found: &'static str,
         expected: &'static str,
     },
+    /// A route with `Access::Tenant(scope)` is not mounted under `scope`'s path prefix.
+    TenantPrefixMismatch { path: String, scope_prefix: String },
 }
 
 impl fmt::Display for PolicyError {
@@ -247,6 +256,10 @@ impl fmt::Display for PolicyError {
                 f,
                 "route `{path}` uses `Guard::None` with non-public access (use `Guard::Session` or `Guard::Bearer`)"
             ),
+            Self::UnsafePublicSessionRoute { path } => write!(
+                f,
+                "route `{path}` uses `Guard::Session` + `Access::Public` on an unsafe HTTP method (guests have no session CSRF token; use `Guard::None` for public forms or `Access::Authenticated`)"
+            ),
             Self::TenantTypeMismatch {
                 path,
                 found,
@@ -254,6 +267,10 @@ impl fmt::Display for PolicyError {
             } => write!(
                 f,
                 "route `{path}` binds tenant type `{found}`, but AuthBackend expects `{expected}`"
+            ),
+            Self::TenantPrefixMismatch { path, scope_prefix } => write!(
+                f,
+                "route `{path}` binds `TenantScope` `{scope_prefix}`, which is not a prefix of `{path}`"
             ),
         }
     }
@@ -317,14 +334,27 @@ pub(crate) fn verify_router_policies<TenantId: 'static>(
             errors.push(PolicyError::GuardNoneRequiresPublic { path: path.clone() });
         }
 
-        if let Access::Tenant(scope) = policy.access()
-            && scope.type_id() != expected_tid
+        if !policy.is_safe()
+            && policy.guard() == Guard::Session
+            && matches!(policy.access(), Access::Public)
         {
-            errors.push(PolicyError::TenantTypeMismatch {
-                path,
-                found: scope.type_label(),
-                expected: expected_label,
-            });
+            errors.push(PolicyError::UnsafePublicSessionRoute { path: path.clone() });
+        }
+
+        if let Access::Tenant(scope) = policy.access() {
+            if scope.type_id() != expected_tid {
+                errors.push(PolicyError::TenantTypeMismatch {
+                    path: path.clone(),
+                    found: scope.type_label(),
+                    expected: expected_label,
+                });
+            }
+            if !registered.path().starts_with(scope.prefix()) {
+                errors.push(PolicyError::TenantPrefixMismatch {
+                    path,
+                    scope_prefix: scope.display_prefix().to_owned(),
+                });
+            }
         }
     }
 
