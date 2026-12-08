@@ -164,9 +164,10 @@ pub async fn index(cx: &Cx, org_id: OrgId, q: Validated<Paged<OrderFilter>>) -> 
 
 pub async fn show(cx: &Cx, org_id: OrgId, order_id: OrderId) -> Result<impl View> {
     let order = orders::find(cx, org_id, order_id).await?;
-    let can_refund = App::org(org_id).orders().refund(order_id).can_for(cx, RefundOrder, &order).await?;
+    let nav = OrdersRouter::nav(cx)?;
+    let can_refund = nav.refund(order_id).can_for(cx, RefundOrder, &order).await?;
     let order = authorize_owned(cx, ViewOrder, order).await?;       // Granted<Order, ViewOrder>
-    Ok(views::order_detail(cx, order, can_refund))                  // the proof moves into the view
+    Ok(views::order_detail(cx, nav, order, can_refund))             // the proof moves into the view
 }
 
 pub async fn refund(cx: &Cx, org_id: OrgId, order_id: OrderId, input: Validated<RefundForm>)
@@ -205,11 +206,11 @@ pub struct OrderFilter {
 ## 7. Handles in views
 
 ```rust
-pub fn order_detail(cx: &Cx, order: Granted<Order, ViewOrder>, can_refund: bool) -> impl View + '_ {
-    let refund = App::org(order.org_id).orders().refund(order.id);
+pub fn order_detail(cx: &Cx, orders: OrdersNav, order: Granted<Order, ViewOrder>, can_refund: bool) -> impl View + '_ {
+    let refund = orders.refund(order.id);
 
     view! {
-        link(href: App::org(order.org_id).orders().index().q(Paged::default()).href()?, "All orders")
+        link(href: orders.index().q(Paged::default()).href()?, "All orders")
 
         if can_refund {
             <form method=(refund.method().as_str()) action=(refund.href()?)>
@@ -279,7 +280,8 @@ let db = toasty::Db::builder()
     .connect(&config::database_url()?)
     .await?;
 let profile = Profile::from_env();
-let router = App::build(services(db, Arc::new(cadre::core::SystemClock), profile, config::origin(&profile)?, config::site()?)?)?;
+let origin = config::origin(&profile)?;
+let router = App::build(services(db, Arc::new(cadre::core::SystemClock), profile, origin, config::site()?)?)?;
 ```
 
 `AppServices::new` takes the five required services positionally. Everything else has a default (local limiter over `clock`, `Problem::default_mapper()`). `App::build(services)?` checks the services against the tree before serving: a `limit` with no limiter, `signed_url()` with no keys, `on_invalid` with no flash key, missing framework models, or a non-HTTPS `Production` origin all refuse to start (`B-SVC-*`). It installs the layer stack, including `HeadersLayer` (`nosniff`, `frame-ancestors 'none'`, `no-store` on authenticated pages), and returns a `topcoat::router::Router`. `Profile` has no default, and an unset environment means `Production`.

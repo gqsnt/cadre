@@ -262,13 +262,16 @@ A worker is **not** an HTTP dispatch. There is no session, no bearer token, no a
 
 ### The pre-send deadline guard
 
-`Delivery::ensure_before_deadline(&self, cx: &JobCx) -> Result<()>` returns `JobError::dead_letter("idempotency_window_expired")` when `now >= deadline_utc`, and `Ok(())` when there is no deadline or it has not passed. Call it at the **provider-call boundary**: after every database load and render, with no `await` between the check and the provider request.
+`Delivery::ensure_before_deadline(&self, cx: &JobCx) -> Result<()>` returns `JobError::dead_letter("idempotency_window_expired")` when `now >= deadline_utc`, and `Ok(())` when there is no deadline or it has not passed. Call it inside the **provider adapter at the actual dispatch boundary**—after every database load, render, connection checkout, semaphore wait, or OAuth token refresh, with no `await` remaining before writing the irreversible outbound request.
 
 ```rust
-// mail::send_refund_receipt
-let message = render_receipt(cx, refund_id).await?;       // all loads and rendering first
-delivery.ensure_before_deadline(cx)?;                     // last check, then straight to the provider
-provider.send(message, delivery.idempotency_key()).await?;
+// Inside the mail provider adapter (called by mail::send_refund_receipt after loads & rendering):
+pub async fn send_idempotent(cx: &JobCx, delivery: &Delivery, key: &str, msg: RenderedMail) -> Result<()> {
+    let conn = pool.acquire().await?;                     // internal adapter waits happen BEFORE the final guard
+    let bearer = oauth.valid_token().await?;
+    delivery.ensure_before_deadline(cx)?;                 // final check immediately before writing the request
+    conn.dispatch(bearer, key, msg).await
+}
 ```
 
 `now` here is the **dispatcher's lease clock**, the same time source the claim used: authoritative database time sampled at claim and at each renew, advanced by process monotonic time in between (a single-process SQLite fixture injects `TestClock`). The guard therefore cannot disagree with the lease about which side of `deadline_utc` it is on by more than one renew interval of drift. That residual, plus the provider call's own latency, is what the safety margin in `MAX_AGE` must cover: choose `MAX_AGE <= retention − (max clock skew + renew interval + provider timeout)`.

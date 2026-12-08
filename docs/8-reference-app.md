@@ -20,7 +20,7 @@ backroom/
 │   ├── models.rs
 │   ├── access.rs         # Actor, permissions and actions
 │   ├── forms.rs
-│   ├── handlers/         # pages, session, API, receipts, search and bulk
+│   ├── handlers/         # orders, pages, session, API, receipts, search and bulk
 │   ├── orders.rs         # scoped queries and the write transaction
 │   ├── views.rs
 │   ├── jobs.rs
@@ -436,17 +436,22 @@ cadre::router! {
 
 ```rust
 // src/orders_routes.rs — self-contained, zero dependency on `crate::routes::App`
-use std::num::NonZeroU32;
-use cadre::{auth::rule, data::Paged, limit::{LimitKey, RateLimit}};
+use std::{num::NonZeroU32, time::Duration};
+use cadre::{auth::rule, data::Paged, limit::{LimitKey, RateLimit}, router::SignedHref, Result};
+use topcoat::context::Cx;
 use crate::{
     access::{Actor, Perm},
     forms::{OrderFilter, RefundForm},
-    handlers::pages as handlers,
+    handlers::orders as handlers,
     ids::{OrderId, OrgId},
     views::layouts,
 };
 
 const WRITES_PER_MIN: NonZeroU32 = NonZeroU32::new(30).unwrap();
+
+/// Explicit cross-tree link dependency injected by the host application via `AppServices::with(...)`.
+#[derive(Clone, Copy)]
+pub struct ReceiptLinks(pub fn(&Cx, OrderId, Duration) -> Result<SignedHref>);
 
 cadre::subrouter! {
     pub subrouter OrdersRouter {
@@ -470,7 +475,7 @@ cadre::subrouter! {
 }
 ```
 
-`App::org(org_id).orders().show(order_id)` has the same path, name and argument order as the inline version. The fragment declares its own rate constant and the exact ancestor capture and tenant slot, and handlers recover their active mount occurrence via `OrdersRouter::nav(cx)?` (`OrdersNav`), so moving `OrdersRouter` to another crate introduces **zero** dependency on `App`, and mounting it twice keeps every redirect and link pointed at its own placement. The root const proves C1/C2/C6/C7 across mounts, and the builder checks C5 across the materialized tree.
+`App::org(org_id).orders().show(order_id)` has the same path, name and argument order as the inline version. The fragment declares its own rate constant, the exact ancestor capture and tenant slot, and its sole cross-tree dependency (`ReceiptLinks`, wired by the host application in `services(...)`), while handlers recover their active mount occurrence via `OrdersRouter::nav(cx)?` (`OrdersNav`). Neither `orders_routes.rs`, `handlers/orders.rs`, nor the `orders_table`/`order_detail` views reference `App`, so moving the orders slice to another crate introduces **zero** dependency on `App`, and mounting it twice keeps every redirect and link pointed at its own placement. The root const proves C1/C2/C6/C7 across mounts, and the builder checks C5 across the materialized tree.
 
 | Leaf | Guard | Effective access | Layouts |
 |---|---|---|---|
@@ -488,7 +493,7 @@ cadre::subrouter! {
 The generated adapter passes `&Cx`, the ordered ancestor captures, then the declared inputs. A mounted page and the equivalent inline page call the same function.
 
 ```rust
-// src/handlers/pages.rs
+// src/handlers/orders.rs — portable fragment handlers (zero import of `crate::routes::App`)
 use cadre::{
     auth::{authorize, authorize_owned, authorize_tenant},
     data::{Paged, next_cursor},
@@ -496,8 +501,8 @@ use cadre::{
     router::RouteHandle,
     Result,
 };
-use topcoat::{context::Cx, router::{error::SeeOther, response::AsyncIntoResponse}, view::View};
-use crate::{access::*, forms::*, ids::*, orders, orders_routes::OrdersRouter, routes::App, views};
+use topcoat::{context::{Cx, context}, router::error::SeeOther, view::View};
+use crate::{access::*, forms::*, ids::*, orders, orders_routes::{OrdersRouter, ReceiptLinks}, views};
 
 pub async fn index(cx: &Cx, org_id: OrgId, q: Validated<Paged<OrderFilter>>) -> Result<impl View> {
     let scope = authorize_tenant(cx, &org_id, ListOrders).await?;
@@ -513,7 +518,8 @@ pub async fn show(cx: &Cx, org_id: OrgId, order_id: OrderId) -> Result<impl View
     let order = orders::load(cx, org_id, order_id).await?;
     let order = authorize_owned(cx, ViewOrder, order).await?;
     let nav = OrdersRouter::nav(cx)?;
-    let receipt_href = App::receipts().show(order.id).signed(cx, std::time::Duration::from_secs(900))?;
+    let receipt_links = context::<ReceiptLinks>(cx);
+    let receipt_href = (receipt_links.0)(cx, order.id, std::time::Duration::from_secs(900))?;
     Ok(views::order_detail(cx, nav, order, receipt_href))
 }
 
@@ -524,6 +530,13 @@ pub async fn refund(cx: &Cx, org_id: OrgId, order_id: OrderId,
     orders::issue_refund(proof, input).await?;
     OrdersRouter::nav(cx)?.show(order_id).see_other(cx)
 }
+```
+
+```rust
+// src/handlers/pages.rs — host-app pages
+use cadre::Result;
+use topcoat::{context::Cx, router::response::AsyncIntoResponse, view::View};
+use crate::{ids::OrgId, orders, routes::App, views};
 
 pub async fn home(cx: &Cx) -> Result<impl View> {
     Ok(views::home(cx))
@@ -1058,7 +1071,7 @@ use std::sync::Arc;
 use cadre::{app::{AppServices, Site}, core::{Clock, ErrorMapper, Origin, Problem, Profile}};
 use toasty::Db;
 use topcoat::context::Cx;
-use crate::{access::Actor, ids::InvalidId, jobs::NotifyRefund};
+use crate::{access::Actor, ids::InvalidId, jobs::NotifyRefund, orders_routes::ReceiptLinks, routes::App};
 
 struct BackroomErrors;
 impl ErrorMapper for BackroomErrors {
@@ -1074,6 +1087,7 @@ pub fn services(db: Db, clock: Arc<dyn Clock>, profile: Profile, origin: Origin,
     Ok(AppServices::new(db.clone(), backroom_auth(db), clock, profile, origin)
         .site(site)
         .error_mapper(BackroomErrors)
+        .with(ReceiptLinks(|cx, id, ttl| App::receipts().show(id).signed(cx, ttl)))
         .job::<NotifyRefund>())
 }
 ```
@@ -1090,9 +1104,10 @@ use std::sync::Arc;
 async fn main() -> cadre::Result<()> {
     let cfg = config::load()?;
     let profile = Profile::from_env();
+    let origin = cfg.origin(&profile)?;
     let models = cadre::data::with_framework_models(toasty::models!(backroom::*))?;
     let db = toasty::Db::builder().models(models).connect(&cfg.database_url).await?;
-    let services = services(db, Arc::new(SystemClock), profile, cfg.origin(&profile)?, cfg.site()?)?;
+    let services = services(db, Arc::new(SystemClock), profile, origin, cfg.site()?)?;
     let router = App::build(services)?;
     backroom::hosting::serve(router, cfg).await
 }
@@ -1599,8 +1614,28 @@ async fn headers_cover_authenticated_page_and_signed_receipt() -> Result<()> {
     let response = app.guest().send(http::Request::get(href.as_str()).body(Body::empty())?).await;
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["x-content-type-options"], "nosniff");
-    assert_eq!(response.headers()["referrer-policy"], "no-referrer");
-    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    assert_eq!(
+        response.headers().get_all("referrer-policy").iter().collect::<Vec<_>>(),
+        vec!["no-referrer"],
+    );
+    assert_eq!(
+        response.headers().get_all("cache-control").iter().collect::<Vec<_>>(),
+        vec!["private, no-store"],
+    );
+
+    // Even when a signed leaf's handler returns conflicting Cache-Control / Referrer-Policy headers
+    // (e.g. `public, max-age=3600` and `unsafe-url`), HeadersLayer replaces them with single exact values.
+    let (conflict_app, signed_url) = fixtures::signed_route_with_conflicting_headers_app().await?;
+    let enforced = conflict_app.guest().send(http::Request::get(signed_url.as_str()).body(Body::empty())?).await;
+    assert_eq!(enforced.status(), 200);
+    assert_eq!(
+        enforced.headers().get_all("referrer-policy").iter().collect::<Vec<_>>(),
+        vec!["no-referrer"],
+    );
+    assert_eq!(
+        enforced.headers().get_all("cache-control").iter().collect::<Vec<_>>(),
+        vec!["private, no-store"],
+    );
     Ok(())
 }
 
@@ -1645,14 +1680,41 @@ async fn bearer_cors_preflight_and_post() -> Result<()> {
     assert!(fixtures::header_has_token(&response, "vary", "Origin"));
     assert_eq!(fixtures::refund_rows(&app, order).await?, 1);
 
-    // Bearer CORS trust must NEVER admit a `topcoat-runtime` WebSocket upgrade from that foreign origin.
-    let ws_upgrade = http::Request::get(uri.as_str())
+    // Distinct per-method CORS policies sharing one path: GET trusts reader.example, POST trusts partner.example.
+    let multi = fixtures::multi_method_cors_app().await?;
+    let check_opt = |orig: &str, method: &str| http::Request::builder()
+        .method(http::Method::OPTIONS)
+        .uri("https://backroom.test/api/v1/items")
+        .header("origin", orig)
+        .header("access-control-request-method", method)
+        .header("access-control-request-headers", "authorization")
+        .body(Body::empty());
+    let get_ok = multi.guest().send(check_opt("https://reader.example", "GET")?).await;
+    assert_eq!(get_ok.status(), 204);
+    assert_eq!(get_ok.headers()["access-control-allow-origin"], "https://reader.example");
+    assert_eq!(multi.guest().send(check_opt("https://reader.example", "POST")?).await.status(), 403);
+    let post_ok = multi.guest().send(check_opt("https://partner.example", "POST")?).await;
+    assert_eq!(post_ok.status(), 204);
+    assert_eq!(post_ok.headers()["access-control-allow-origin"], "https://partner.example");
+    assert_eq!(multi.guest().send(check_opt("https://partner.example", "GET")?).await.status(), 403);
+
+    // Valid RFC 6455 WebSocket upgrade aimed at the GET CORS leaf (whose route OriginPolicy::trust_origins
+    // ADMITS `https://partner.example`): must pass Topcoat's pre-layer OriginPolicy and fail at Cadre's
+    // outermost RuntimeUpgradeOriginLayer with 403 `application/problem+json` (not Topcoat's plain-text 403).
+    let orders_uri = format!("https://backroom.test{}", App::api().tenant_orgs(org).orders().href()?.as_str());
+    let ws_upgrade = http::Request::get(orders_uri.as_str())
         .header("origin", origin)
         .header("connection", "upgrade")
         .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
         .header("sec-websocket-protocol", topcoat::runtime::RUNTIME_PROTOCOL)
         .body(Body::empty())?;
-    assert_eq!(guest.send(ws_upgrade).await.status(), 403);
+    let ws_res = guest.send(ws_upgrade).await;
+    assert_eq!(ws_res.status(), 403);
+    assert_eq!(ws_res.headers()["content-type"], "application/problem+json");
+    assert_eq!(fixtures::problem_code(&ws_res).await?, "runtime_upgrade_origin_denied");
+    assert!(ws_res.headers().get("sec-websocket-accept").is_none());
     Ok(())
 }
 
@@ -1719,7 +1781,7 @@ async fn assert_immediate_writer_exclusion(db: &toasty::Db) -> Result<()> {
 }
 ```
 
-The parity fixture also mounts `OrdersRouter` twice under distinct prefixes (`/orgs/{org_id}/orders` and `/orgs/{org_id}/legacy-orders`) and asserts distinct route IDs AND that `OrdersRouter::nav(cx)?` renders links and `POST .../refund` 303 `Location` redirects pointing to **each mount's own prefix**. A native marker mounted twice must return the C5 error from `App::router_builder()?`. The tripwire fixture mounts a procedure that returns `Ok(())` without a proof; its paired control runs the same native wire request with an explicitly global handler that calls `global_only(cx)`. Out-of-range native wire IDs (`u64::MAX`) map through `BackroomErrors` to `400 Bad Request`. The `can_for` destination-isolation fixture tests both directions: a page in org A previewing an eligible org B record on org B's handle returns `true`, and pairing an org A record with org B's handle returns `false`. The session-hardening fixtures test (a) a tampered/corrupt session cookie failing closed with `401` rather than degrading to guest, (b) concurrent rotation of the same session admitting at most one winner (`0`-row loser gets `401` with no staged cookie), and (c) a pre-commit rotation failure leaving the old session valid and staging nothing. The read fixture compiles the detail helper with `Granted<Order, ViewOrder>` and rejects a call with a bare `Order`. The query fixture submits a decoded overlong `reference_prefix` and checks 400 with a collected field error. A cross-tenant cursor likewise fails with 400 before page rows are returned.
+The parity fixture also mounts `OrdersRouter` twice under two valid parent placements (`scope org(org_id: OrgId)` at `/orgs/{org_id}` with `mount orders => OrdersRouter` and `scope legacy_org(org_id: OrgId)` at `/legacy/orgs/{org_id}` with `mount legacy_orders => OrdersRouter`, yielding `/orgs/{org_id}/orders/...` and `/legacy/orgs/{org_id}/orders/...`) and asserts distinct route IDs AND that `OrdersRouter::nav(cx)?` renders links and `POST .../refund` 303 `Location` redirects pointing to **each mount's own prefix**. A native marker mounted twice must return the C5 error from `App::router_builder()?`. The tripwire fixture mounts a procedure that returns `Ok(())` without a proof; its paired control runs the same native wire request with an explicitly global handler that calls `global_only(cx)`. Out-of-range native wire IDs (`u64::MAX`) map through `BackroomErrors` to `400 Bad Request`. The `can_for` destination-isolation fixture tests both directions: a page in org A previewing an eligible org B record on org B's handle returns `true`, and pairing an org A record with org B's handle returns `false`. The session-hardening fixtures test (a) both a malformed raw `Cookie` header and an invalid/revoked session token failing closed with `401` rather than degrading to guest, emitting a `Set-Cookie` removal (`Max-Age=0`) on the `401`, and allowing a follow-up `GET /login` to return `200`, (b) concurrent rotation of the same session admitting at most one winner (`0`-row loser gets `401` with no staged cookie), and (c) a pre-commit rotation failure leaving the old session valid and staging nothing. The read fixture compiles the detail helper with `Granted<Order, ViewOrder>` and rejects a call with a bare `Order`. The query fixture submits a decoded overlong `reference_prefix` and checks 400 with a collected field error. A cross-tenant cursor likewise fails with 400 before page rows are returned.
 
 The contention fixture opens a workspace-local SQLite file with two simultaneously checked-out connections. Connection A holds `BEGIN IMMEDIATE`. The real refund handler on B is paused after minting its request proof. First verify lock contention with a zero busy timeout on B. In the outcome run, a barrier lets A commit revocation or a version bump before B begins, preserving B's original proof. Bound the fixture pool and hook waits. The separate probe pool is dropped before dispatch, so the route pool keeps its own busy policy. Assert the winner's change persisted and the rejected refund wrote no row or outbox entry. This covers real writer exclusion and stale authority/version rejection in addition to the single-transaction zero-row CAS injection.
 

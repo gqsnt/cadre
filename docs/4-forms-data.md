@@ -200,7 +200,7 @@ request identity initialization and endpoint/method matching
 → Topcoat response conversion & pending headers → host response boundary
 ```
 
-`RuntimeUpgradeOriginLayer` runs outermost (before `RuntimeLayer`'s `socket::requested(cx)` check) and enforces exact canonical `Origin == public_origin` on `topcoat-runtime` WebSocket upgrades regardless of any bearer `cors` allowlist ([§3.8](3-auth.md#38-security-response-headers-and-cors)). `HeadersLayer` sits **outside** `ErrorLayer` and writes on the way out, so baseline security headers cover error responses as well as successes (with `Referrer-Policy: no-referrer` and `Cache-Control: private, no-store` mandatory and non-downgradable on `SignedUrl` leaves). For responses emitted before or outside the managed stack (pre-layer `OriginPolicy` rejections, early matching failures, router panics), the host response boundary applies baseline `nosniff`, `Referrer-Policy` and production HSTS headers.
+`RuntimeUpgradeOriginLayer` runs outermost (before `RuntimeLayer`'s `socket::requested(cx)` check) and enforces exact canonical `Origin == public_origin` on `topcoat-runtime` WebSocket upgrades regardless of any bearer `cors` allowlist, returning a direct `403` `application/problem+json` (`runtime_upgrade_origin_denied`) on mismatch ([§3.8](3-auth.md#38-security-response-headers-and-cors)). `HeadersLayer` sits **outside** `ErrorLayer` and writes on the way out, so baseline security headers cover error responses as well as successes; on `SignedUrl` leaves it calls `HeaderMap::insert` (replacing all prior values) to force `Referrer-Policy: no-referrer` and `Cache-Control: private, no-store` over any conflicting handler or inner-layer headers, while Cadre's `clippy.toml` bans direct app calls to Topcoat's post-layer append-only `response_headers(cx)` slot. For responses emitted before or outside the managed stack (pre-layer `OriginPolicy` rejections, early matching failures, router panics), the host response boundary applies baseline `nosniff`, `Referrer-Policy` and production HSTS headers.
 
 ### What `ErrorLayer` covers (K20)
 
@@ -238,10 +238,10 @@ pub trait ErrorMapper: Send + Sync + 'static {
 struct BackroomErrors;
 impl ErrorMapper for BackroomErrors {
     fn map(&self, cx: &Cx, error: &topcoat::Error) -> Option<Problem> {
-        match error.downcast_ref::<BillingError>()? {
-            BillingError::OverRefund => Some(Problem::conflict("refund_exceeds_total", "Refund exceeds order total", None)),
-            _ => Problem::default_mapper().map(cx, error),
+        if let Some(BillingError::OverRefund) = error.downcast_ref::<BillingError>() {
+            return Some(Problem::conflict("refund_exceeds_total", "Refund exceeds order total", None));
         }
+        Problem::default_mapper().map(cx, error)
     }
 }
 ```
@@ -344,11 +344,16 @@ The last rule is the one that gets broken by accident: a helper three calls deep
 pub fn db(cx: &Cx) -> Result<toasty::Db>;                                       // owned Arc handle; fails 500 if a tx is active
 pub async fn begin<'a>(cx: &'a Cx, db: &'a mut toasty::Db) -> Result<Tx<'a>>;   // deferred; borrows `db`, zero self-reference
 pub async fn begin_immediate<'a>(cx: &'a Cx, db: &'a mut toasty::Db) -> Result<Tx<'a>>; // takes write lock up front (SQLite)
+
+impl<'a> Tx<'a> {
+    pub async fn commit(self) -> Result<()>;     // commits inner transaction and clears the active-tx frame mark
+    pub async fn rollback(self) -> Result<()>;   // rolls back inner transaction and clears the active-tx frame mark
+}
 ```
 
-*`db(cx)` returns an owned `toasty::Db` (cheap `Arc` clone, `toasty-0.11.0/src/db.rs:48`) because Toasty implements `Executor` for `Db`, `Connection` and `Transaction<'_>`, not for `&Db`. `Tx<'a>` wraps `(toasty::Transaction<'a>, ActiveTxGuard<'a>)` with zero self-reference and dereferences mutably to `toasty::Transaction<'a>`, so `&mut tx` is accepted wherever a Toasty transaction is, including `proof.recheck(&mut tx)` and `enqueue_in(cx, &mut tx, …)`.*
+*`db(cx)` returns an owned `toasty::Db` (cheap `Arc` clone, `toasty-0.11.0/src/db.rs:48`) because Toasty implements `Executor` for `Db`, `Connection` and `Transaction<'_>`, not for `&Db`. `Tx<'a>` wraps `(toasty::Transaction<'a>, ActiveTxGuard<'a>)` with zero self-reference and implements `Deref`/`DerefMut<Target = toasty::Transaction<'a>>`, so `&mut tx` coerces wherever `&mut Transaction<'_>` is expected (including `proof.recheck(&mut tx)` and `enqueue_in(cx, &mut tx, …)`), while Toasty APIs taking `&mut dyn toasty::Executor` (such as `toasty::sql::query(...).exec(...)` or `Model::create().exec(...)`) take `&mut *tx`. Dropping an uncommitted `Tx<'a>` rolls back the inner transaction and clears the frame mark.*
 
-- **Active-transaction frame guard.** `begin*` marks the request frame as "in a transaction" until `Tx<'a>` commits, rolls back or drops. While the mark is set, `cadre::data::db(cx)` and a second `begin*(cx, …)` **fail fast with a 500** that names both call sites. Nothing escapes atomicity quietly, and nothing waits on a lock it already holds. Savepoints are taken on the guard, not by calling `begin` again.
+- **Active-transaction frame guard.** `begin*` marks the request frame as "in a transaction" until `Tx<'a>` commits, rolls back or drops. While the mark is set, `cadre::data::db(cx)` and a second `begin*(cx, …)` **fail fast with a 500** that names both call sites. Nothing escapes atomicity quietly via `cx`, and nothing waits on a lock it already holds. (A `toasty::Db` cloned *before* `begin*` is outside this frame guard—see [S8](rules.md#silent-rules-s); pass `&mut tx` instead.) Savepoints are taken on the guard, not by calling `begin` again.
 - **`begin_immediate`** wraps `toasty_core::driver::operation::TransactionMode::Immediate` on SQLite. The write lock is taken at `BEGIN`, so the transaction cannot fail halfway with a busy error after it has read, and an authorization `recheck` inside it reads state no other writer can change before commit. Use it for every read-then-write: `recheck`, conditional update, outbox insert. `begin` is for read-only snapshots and for writes that do not depend on a prior read. On drivers without an immediate mode the isolation strategy is qualified separately (M4).
 - The job outbox follows the same rule: `cadre::jobs::enqueue_in(cx, &mut tx, job, options)`. Passing `cx` supplies the app's injected `Clock` and registered `Job` table without magical ambient state. A rollback leaves no deliverable job ([§5.4](5-system.md#54-background-jobs-transactional-outbox--scheduler)).
 
@@ -384,9 +389,9 @@ pub fn open_cursor<B: Serialize>(cx: &Cx, binding: &B, token: &str) -> Result<to
 ```rust
 async fn index(cx: &Cx, org_id: OrgId, q: Validated<Paged<OrderFilter>>) -> Result<impl View> {
     let tenant = cadre::auth::authorize_tenant(cx, &org_id, ListOrders).await?;
-    let binding = (tenant.tenant(), "active-orders-v1", &q.filter, "id", "desc", u32::from(q.filter.per_page));
-    let after = q.cursor.as_deref().map(|t| cadre::data::open_cursor(cx, &binding, t)).transpose()?;
-    let page = orders::list(&tenant, &q.filter, after).await?;      // visibility applied before pagination
+    let q = q.into_inner();
+    let binding = (*tenant.tenant(), "active-orders-v1", &q.filter, "id", "desc", u32::from(q.filter.per_page));
+    let page = orders::list(&tenant, &q, &binding).await?;          // opens cursor with `binding`; visibility applied before pagination
     let next = cadre::data::next_cursor(cx, &binding, &page)?;
     Ok(views::order_list(tenant, page, next))
 }
@@ -402,15 +407,25 @@ async fn index(cx: &Cx, org_id: OrgId, q: Validated<Paged<OrderFilter>>) -> Resu
 `cadre::data::sql` is a thin **placeholder renderer and tenant-ID binder** over `toasty::sql`: it rewrites `{1}`, `{2}`, … to the driver's placeholder syntax and binds `{tenant}` from an authorized proof.
 
 ```rust
-// Write path: hold a write proof, recheck in the immediate tx, and supply the tenant predicate explicitly.
+// Write path: hold a write proof, recheck in the immediate tx, check affected rows, bump version, and commit.
 let mut db = cadre::data::db(cx)?;
 let mut tx = cadre::data::begin_immediate(cx, &mut db).await?;
 proof.recheck(&mut tx).await?;
-let n: u64 = cadre::data::sql(&proof, "UPDATE orders SET status = {1} WHERE org_id = {tenant} AND id = {2} AND version = {3}")
-    .bind(OrderStatus::Archived.label())
-    .bind(i64::try_from(proof.resource_id().0)?)
-    .bind(i64::try_from(proof.resource().version)?)
-    .exec(&mut *tx).await?;
+let version = i64::try_from(proof.resource().version)?;
+let next_version = version.checked_add(1).ok_or_else(write_conflict)?;
+let n: u64 = cadre::data::sql(
+    &proof,
+    "UPDATE orders SET status = {1}, version = {2} WHERE org_id = {tenant} AND id = {3} AND version = {4}",
+)
+.bind(OrderStatus::Archived.label())
+.bind(next_version)
+.bind(i64::try_from(proof.resource_id().0)?)
+.bind(version)
+.exec(&mut *tx).await?;
+if n != 1 {
+    return Err(write_conflict());
+}
+tx.commit().await?;
 ```
 
 - **`{tenant}`** is bound from an authorized proof (`Authorized` or `TenantProof`, [§3.5](3-auth.md#35-action-proofs-and-tenantproof)), never from an unverified parameter. Statement text without `{tenant}` is rejected before execution, so the tenant parameter cannot be silently dropped—**however, the SQL semantics of the `WHERE` predicate (including joins and write predicates) remain the caller's responsibility** (Cadre does not parse SQL).
@@ -421,7 +436,7 @@ let n: u64 = cadre::data::sql(&proof, "UPDATE orders SET status = {1} WHERE org_
 
 ```rust
 let rows: Vec<toasty::stmt::Value> = toasty::sql::query("SELECT id FROM orders WHERE org_id = ?1")   // SQLite syntax
-    .bind(org_id).exec(&mut tx).await?;
+    .bind(org_id).exec(&mut *tx).await?;
 ```
 
 ---
@@ -441,6 +456,12 @@ impl<T: cadre::router::Tree> TestApp<T> {
     pub async fn acting_as(&self, user: &T::Principal) -> Result<TestClient<T::Principal>>;
     pub fn acting_as_token(&self, token: &Secret<String>) -> TestClient<T::Principal>;
     pub fn clock(&self) -> &TestClock;
+    pub async fn enqueue_in<J: cadre::jobs::Job>(
+        &self,
+        tx: &mut toasty::Transaction<'_>,
+        job: J,
+        options: cadre::jobs::EnqueueOptions,
+    ) -> Result<cadre::jobs::JobId>;
 }
 
 impl<U: Principal> TestClient<U> {
@@ -508,7 +529,7 @@ A revocation test on `:memory:` passes trivially, because the "concurrent" write
 
 For deterministic `topcoat-mail` dates, supply `.date(SystemTime)`.
 
-**The shipped `clippy.toml`.** A single direct clock read makes a test pass on the fixture clock and behave differently in production, or the reverse. Cadre ships a `clippy.toml` whose `disallowed-methods` lists `jiff::Timestamp::now`, `std::time::Instant::now` and `std::time::SystemTime::now`, each with the reason "read time through `cadre::core::Clock`". Application code uses `Clock::now_utc` / `Clock::monotonic`. The few places that legitimately need system time carry an explicit `#[allow(clippy::disallowed_methods)]` with a comment, which makes them greppable. It is a lint, so it only helps where `cargo clippy` runs in CI.
+**The shipped `clippy.toml`.** A single direct clock read makes a test pass on the fixture clock and behave differently in production, or the reverse, and bypassing `HeadersLayer` via Topcoat's post-layer append-only `response_headers` slot could duplicate signed-response headers. Cadre ships a `clippy.toml` whose `disallowed-methods` lists `jiff::Timestamp::now`, `std::time::Instant::now`, `std::time::SystemTime::now` ("read time through `cadre::core::Clock`"), and `topcoat::router::response::response_headers` ("return headers via `Response` / `IntoResponseParts` so `HeadersLayer` enforces mandatory header replacement"). Application code uses `Clock::now_utc` / `Clock::monotonic` and typed response parts. The few places that legitimately need system time carry an explicit `#[allow(clippy::disallowed_methods)]` with a comment, which makes them greppable. It is a lint, so it only helps where `cargo clippy` runs in CI.
 
 ### What these tests do not establish
 

@@ -54,7 +54,7 @@ These hold inline and **across `mount`**. A `subrouter!` cannot see its parent a
 | # | | Rule |
 |---|---|---|
 | 17 | T | **Write proofs refuse safe methods.** `Action::WRITES` defaults to `true`. Minting a write proof on `GET`, `HEAD` or `OPTIONS` fails closed with `500`. Read actions (`ViewOrder`) set `const WRITES: bool = false;`. |
-| 18 | T | **One transaction per frame.** After `cadre::data::begin(cx, &mut db)` or `begin_immediate(cx, &mut db)`, a stray `cadre::data::db(cx)` or a nested `begin(cx, …)` fails with `500`. It does not escape atomicity or deadlock SQLite. |
+| 18 | T | **One transaction per frame.** After `cadre::data::begin(cx, &mut db)` or `begin_immediate(cx, &mut db)`, a stray `cadre::data::db(cx)` or a nested `begin*(cx, …)` fails with `500`. It does not escape atomicity or deadlock SQLite. (Watches `db(cx)` / `begin*` while `Tx` is live; a `Db` cloned beforehand escapes — see **S8**.) |
 | 19 | T | **A native POST must prove something.** A `#[shard]` or `#[procedure]` POST that returns `Ok` without minting at least one proof (`authorize*` or `authorize_tenant`) becomes a `500` on return (response backstop; write services still consume proofs before committing), unless it calls `cadre::auth::global_only(cx)`. |
 
 ## Silent rules (S)
