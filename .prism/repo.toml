@@ -1,0 +1,25 @@
+# Prism v8 repo pack for Cadre (M0+ Rust workspace): fast offline sandbox-safe checks + clippy/fmt guards.
+v = 1
+repo_docs = ["docs/0-north-star.md", "docs/seams.md"]
+allowed_bash_prefixes = ["cargo fmt", "cargo check", "cargo clippy", "cargo test", "cargo nextest"]
+cache_links = [["target", "target"]]
+writable_cache_links = ["target"]
+
+[checks.fmt]
+cmd = ["cargo", "fmt", "--all", "--", "--check"]
+tier = "fast"
+timeout_s = 60
+
+[checks.test]
+cmd = ["cargo", "test", "--offline", "--workspace"]
+tier = "fast"
+timeout_s = 180
+
+[checks.clippy]
+cmd = ["cargo", "clippy", "--offline", "--workspace", "--all-targets", "--", "-D", "warnings"]
+tier = "global"
+timeout_s = 180
+
+[[guard]]
+paths = ["examples/**", "crates/**", "Cargo.toml"]
+add_checks = ["clippy"]
