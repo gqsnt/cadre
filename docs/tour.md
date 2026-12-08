@@ -1,8 +1,8 @@
 # Cadre in ten minutes
 
-*Cadre design · tour · [index](../README.md) · next: [1. Why](1-why.md)*
+*Cadre design · tour · [index](../README.md) · next: [The rules](rules.md) · then: [1. Why](1-why.md)*
 
-This tour is code first and introduces one idea per section. Every snippet is **normative design**: Cadre has no implementation yet. The identifiers match the Canonical Specification Ledger and the chapters it links to. The complete, self-contained version of this code is [8. Reference App: Backroom](8-reference-app.md).
+Code first, one idea per section. Every snippet is **normative design**: Cadre has no implementation yet. The complete, self-contained version of this app is [8. Reference App: Backroom](8-reference-app.md).
 
 Pins: stable Rust 1.99, Edition 2024, `topcoat = "=0.12.1"`, `toasty = "=0.11.0"`.
 
@@ -11,192 +11,283 @@ Pins: stable Rust 1.99, Edition 2024, `topcoat = "=0.12.1"`, `toasty = "=0.11.0"
 ## 1. Your app is one tree
 
 ```rust
-use cadre::{auth::AccessRule, limit::{LimitKey, RateLimit}, router};
+use cadre::auth::rule;
 
-router! {
+cadre::router! {
     pub router App {
         principal Actor;
+        guard session;
+        layout layouts::root;
 
-        scope site {
-            guard session;
-            access AccessRule::Public;
-            layout layouts::shell;
-
-            PAGE home() "/" => pages::home;
-        }
+        PAGE home() "/" => pages::home { access rule::public(); }
 
         scope org(org_id: OrgId) {
             path "/orgs/{org_id}";
             tenant org_id;
-            guard session;
-            access AccessRule::Authenticated;
-            layout layouts::shell;
+            access rule::authenticated();
 
-            scope orders {
-                path "/orders";
-                access AccessRule::Perm(Perm::OrdersRead);
+            mount orders => crate::orders::OrdersRouter;
+        }
 
-                PAGE index(filter: OrderFilter) "/" => pages::orders_index { query(filter); }
-                PAGE show(order_id: OrderId) "/{order_id}" => pages::order_show;
+        scope api(org_id: OrgId) {
+            path "/api/orgs/{org_id}";
+            tenant org_id;
+            override guard bearer;
+            format Json;
+            cors config::partner_cors();
+            body_limit 64 * 1024;
+            access rule::perm(Perm::OrdersRead);
 
-                POST refund(order_id: OrderId, input: RefundForm) "/{order_id}/refund" => pages::refund {
-                    body form(input);
-                    on_invalid App::org(org_id).orders().show(order_id);
-                    access AccessRule::Perm(Perm::BillingRefund);
-                    limit RateLimit::per_min(WRITES_PER_MIN).by(LimitKey::UserOrIp);
-                }
-            }
+            GET orders(q: Paged<OrderFilter>) "/orders" => api::list_orders { query(q); }
         }
     }
 }
 ```
 
-- `principal Actor;` appears once, at the root, and binds the tree's `U: Principal`.
-- `scope org(org_id: OrgId)` is a **parameterized scope**. The capture is declared once, appears once in the handle chain (`App::org(org_id)`), and once in each handler's arguments.
-- `tenant org_id;` binds the target tenant. It requires authenticated membership *apart from* `access`, so no `override access` can erase it.
-- Child `access` **conjoins** with the parent's. `refund` needs membership ∧ `Authenticated` ∧ `Perm(OrdersRead)` ∧ `Perm(BillingRefund)`.
-- **Guards are explicit**: `guard session;`, `guard bearer;` or `guard none;`. The format never picks a guard.
-- A leaf with no effective `access` does not compile (C1).
+- `principal Actor;` appears once and fixes the user type for the whole tree.
+- **Lists add, values set once.** `path`, `access`, `layout`, `layer` and `meta` add up on the way down. `guard`, `format`, `limit`, `body_limit` and `cors` hold one value, and changing one is spelled `override` (`override guard bearer;`).
+- `tenant org_id;` binds the request's tenant. Membership is required separately from `access`, so no `override` can erase it.
+- A leaf with no effective `access` does not compile (C1). `rule::public()` is how you say "anyone".
+- `mount orders => …;` plugs in a module. There is no discovery: everything reachable is written in this tree or mounted into it (K09).
 
-There is one tree on Day 1. `subrouter!` and `mount` are deferred to Phase 2+ (T2). The full grammar and the inheritance table are in [2-dsl.md](2-dsl.md); compile-time diagnostics are in [2b-diagnostics.md](2b-diagnostics.md).
-
-## 2. Handlers are plain functions
+## 2. A module is a `subrouter!`
 
 ```rust
-pub async fn order_show(cx: &Cx, org_id: OrgId, order_id: OrderId) -> Result<impl View> {
-    let order = orders::load(cx, org_id, order_id).await?;
-    let proof = authorize(cx, ViewOrder, &order).await?; // borrows `&order`
-    drop(proof);                                          // read-only proof: end the borrow
-    Ok(views::order_detail(cx, org_id, order))           // move the owned `OrderRecord` into the view
+// src/orders/mod.rs
+use cadre::{auth::rule, core::jiff::SignedDuration, limit::{LimitKey, RateLimit}};
+
+cadre::subrouter! {
+    pub subrouter OrdersRouter {
+        principal Actor;
+        params(org_id: OrgId);          // the ancestor captures, in order
+        requires tenant org_id;         // an ancestor already bound the tenant
+
+        path "/orders";
+        access rule::perm(Perm::OrdersRead);
+        layout layouts::org_nav;
+
+        PAGE index(q: Paged<OrderFilter>) "/" => handlers::index { query(q); }
+        PAGE show(order_id: OrderId) "/{order_id}" => handlers::show;
+
+        POST refund(order_id: OrderId, input: RefundForm) "/{order_id}/refund" => handlers::refund {
+            access rule::perm(Perm::BillingRefund);
+            body form(input);
+            on_invalid |orders| orders.show(order_id);
+            limit RateLimit::per_min(WRITES_PER_MIN).by(LimitKey::UserOrIp);
+        }
+
+        POST archive(order_id: OrderId) "/{order_id}/archive" => handlers::archive {
+            access rule::role(Role::Admin) & rule::recent_auth(SignedDuration::from_mins(15));
+        }
+    }
 }
 ```
 
-`views::order_detail(cx: &Cx, org_id: OrgId, order: OrderRecord) -> impl View + '_` takes the record **by value**. The returned view renders lazily after the handler returns, so it must not borrow a handler local (that would be `E0515`).
+- A mounted fragment behaves **exactly like an inline scope**. The handle is `App::org(org_id).orders().show(order_id)` either way. `refund` needs membership ∧ `authenticated()` ∧ `OrdersRead` ∧ `BillingRefund`.
+- `params(org_id: OrgId)` must match the parent's captures by name, type and order, and `principal` must match. That check runs **at compile time, across crates**: the fragment exports a `const fn` check and the root evaluates it (C1, C2, C6, C7). See [2.9](2-dsl.md#29-modular-composition-subrouter-and-mount).
+- `on_invalid |orders| orders.show(order_id);` re-renders through PRG at a page of this fragment, through its own nav handle. The fragment never has to name `App`, so there is no crate cycle.
+- `rule::*` reads as English and combines with `&` and `|`.
 
-The arguments are `&Cx`, then the scope captures from outer to inner, then the leaf inputs in declaration order (T1). A `PAGE` returns `Result<impl topcoat::view::View>`. An untyped HTTP route returns `Result<impl AsyncIntoResponse + Send>`. A typed route `-> O` must be `Json` and returns `Result<O>`. Handlers have no route attributes. To read the user, call `cadre::auth::user::<Actor>(cx)?`.
-
-## 3. Validated input is a type: `Validated<T>`
+## 3. Models carry typed IDs
 
 ```rust
-#[derive(Debug, serde::Serialize, serde::Deserialize, garde::Validate, cadre::forms::Form)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, toasty::Embed)] pub struct OrgId(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, toasty::Embed)] pub struct OrderId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, toasty::Embed)]
+pub enum OrderStatus { Paid, Refunded, Archived }
+
+#[derive(Debug, toasty::Model)]
+pub struct Order {
+    #[key] #[auto] pub id: OrderId,
+    #[index] pub org_id: OrgId,
+    pub status: OrderStatus,
+    pub total_cents: i64,
+    pub refunded_cents: i64,
+}
+
+impl Resource for Order {
+    type Id = OrderId;
+    type TenantId = OrgId;
+    fn id(&self) -> &OrderId { &self.id }
+    fn tenant_id(&self) -> Option<&OrgId> { Some(&self.org_id) }
+}
+```
+
+There is one `Order`: the Toasty model is the resource. IDs are `toasty::Embed` newtypes with no invariant, so they are fine to read straight from storage. `OrderStatus` is an enum, so a policy that forgets a state does not compile. SQLite stores integers as signed `i64`: convert with `i64::try_from`, never with `as` ([4.4](4-forms-data.md#44-toasty-data-integration-cadre-data)).
+
+## 4. Actions decide
+
+```rust
+#[derive(Clone, Copy)] pub struct ViewOrder;
+#[derive(Clone, Copy)] pub struct RefundOrder;
+#[derive(Clone, Copy)] pub struct ListOrders;
+
+impl Action<Order> for ViewOrder {
+    type Actor = Actor;
+    const PERMISSION: Perm = Perm::OrdersRead;
+    const WRITES: bool = false;
+    fn decide(self, _: &Actor, _: &Order) -> Decision { Decision::Allow }
+}
+
+impl Action<Order> for RefundOrder {
+    type Actor = Actor;
+    const PERMISSION: Perm = Perm::BillingRefund;
+    fn decide(self, _: &Actor, order: &Order) -> Decision {
+        match order.status {
+            OrderStatus::Archived => Decision::Hide,
+            OrderStatus::Paid if order.refunded_cents < order.total_cents => Decision::Allow,
+            OrderStatus::Paid | OrderStatus::Refunded => Decision::Deny,
+        }
+    }
+}
+
+impl TenantAction for ListOrders {
+    type Actor = Actor;
+    const PERMISSION: Perm = Perm::OrdersRead;
+}
+```
+
+An action is a zero-sized marker, and `decide` sits right on it: there is no `Policy` type to write or register. `decide` is synchronous and pure over loaded facts. Before it runs, Cadre checks grants in the record's tenant and, on a tenant-bound route, that the record belongs to the request's tenant. `Deny` is `403`, `Hide` is `404`, and a cross-tenant record is always `404`. Read actions set `WRITES = false`. A write proof minted on `GET` is a loud `500` ([rules](rules.md#build--startup-b)).
+
+`TenantAction` covers what has no single record yet: lists, searches, creates (`ListOrders`, `CreateOrder`). See [3.5](3-auth.md#35-action-proofs-and-tenantproof).
+
+## 5. Handlers are plain functions
+
+```rust
+pub async fn index(cx: &Cx, org_id: OrgId, q: Validated<Paged<OrderFilter>>) -> Result<impl View> {
+    let proof = authorize_tenant(cx, &org_id, ListOrders).await?;   // TenantProof<'_, ListOrders>
+    let page = orders::list(&proof, &q).await?;
+    Ok(views::order_list(cx, org_id, page))
+}
+
+pub async fn show(cx: &Cx, org_id: OrgId, order_id: OrderId) -> Result<impl View> {
+    let order = orders::find(cx, org_id, order_id).await?;
+    let can_refund = App::org(org_id).orders().refund(order_id).can_for(cx, RefundOrder, &order).await?;
+    let order = authorize_owned(cx, ViewOrder, order).await?;       // Granted<Order, ViewOrder>
+    Ok(views::order_detail(cx, order, can_refund))                  // the proof moves into the view
+}
+
+pub async fn refund(cx: &Cx, org_id: OrgId, order_id: OrderId, input: Validated<RefundForm>)
+    -> Result<impl AsyncIntoResponse + Send>
+{
+    let mut tx = cadre::data::begin_immediate(cx).await?;
+    let order = orders::find_in(&mut tx, org_id, order_id).await?;
+    let proof = authorize(cx, RefundOrder, &order).await?;           // Authorized<'_, Order, RefundOrder>
+    proof.recheck(&mut tx).await?;                                   // grants re-read inside the tx
+    orders::issue_refund(&mut tx, proof, input).await?;              // writes + enqueues NotifyRefund
+    tx.commit().await?;
+    App::org(org_id).orders().show(order_id).see_other(cx)
+}
+```
+
+- Arguments are `&Cx`, then captures from outer to inner, then leaf inputs in order (C8). No route attributes.
+- `authorize_owned` returns `Granted<Order, ViewOrder>`. It **owns** the order and derefs to it, so it moves straight into a lazy view. No `drop(proof)`, no borrow error.
+- `authorize` borrows the record for a write. `recheck(&mut tx)` re-reads grants and bearer scopes inside the same transaction. `issue_refund` takes the proof, so passing a `ViewOrder` proof does not compile.
+- `App::user(cx)?` gives `&Actor`, and `App::try_user(cx)` gives `Option<&Actor>`. No turbofish.
+- After `begin_immediate(cx)`, a stray `cadre::data::db(cx)` or a second `begin(cx)` is a `500`, not a silent escape from the transaction.
+
+## 6. Input is validated by type
+
+```rust
+#[derive(serde::Deserialize, garde::Validate, cadre::forms::Form)]
 pub struct RefundForm {
     #[cadre(flash)] #[garde(range(min = 1))] pub amount_cents: i64,
     #[cadre(flash)] #[garde(length(min = 3, max = 500))] pub reason: String,
 }
 
-pub async fn refund(cx: &Cx, org_id: OrgId, order_id: OrderId, input: Validated<RefundForm>)
-    -> Result<impl AsyncIntoResponse + Send> { /* … */ }
+#[derive(serde::Deserialize, garde::Validate, Default)]
+pub struct OrderFilter {
+    #[garde(inner(length(max = 100)))] pub search: Option<String>,
+}
 ```
 
-`body form(input)` / `body json(input)` decode the wire DTO and run `garde::Validate<Context = ()>`. Only then does the handler get `Validated<RefundForm>`. The proof derefs to `&T` and has `into_inner()`. It has no public constructor, `Deserialize`, `From<T>` or `DerefMut`. Checks that need the database are explicit service calls under the transaction. Cadre has no async validation trait (T4). This is the **two-boundary rule** from [1-why.md](1-why.md#13-the-two-boundary-validation-rule).
+**Every whole DTO decoded by `router!` is `Validated<T>` unless spelled `_raw`:** `query(q)`, `body form(input)` and `body json(input)` all run `garde::Validate<Context = ()>` first. `query_raw`, `form_raw` and `json_raw` hand you the raw `T`. `Paged<OrderFilter>` strips `cursor` before decoding the filter, so the cursor can never land in `F`. A bad form re-renders `on_invalid` with flash and old input; with no `on_invalid` it is an inline `422`. Checks that need the database are explicit service calls under the transaction ([1.3](1-why.md#13-the-two-boundary-validation-rule)).
 
-## 4. Actions are ZST markers and `Policy::decide` is synchronous
+## 7. Handles in views
 
 ```rust
-#[derive(Clone, Copy)] pub struct RefundOrder;
+pub fn order_detail(cx: &Cx, order: Granted<Order, ViewOrder>, can_refund: bool) -> impl View + '_ {
+    let refund = App::org(order.org_id).orders().refund(order.id);
 
-impl Action<OrderRecord> for RefundOrder {
-    type Actor = Actor;
-    type Policy = OrderPolicy;
-    const PERMISSION: Perm = Perm::BillingRefund;
-}
+    view! {
+        link(href: App::org(order.org_id).orders().index().q(Paged::default()).href()?, "All orders")
 
-impl Policy<OrderRecord> for OrderPolicy {
-    type Actor = Actor;
-    type Action = RefundOrder;
-    fn decide(&self, _actor: &Actor, _action: RefundOrder, order: &OrderRecord) -> Decision {
-        match order.status.as_str() {
-            "archived" => Decision::Hide,
-            "paid" if order.refunded_cents < order.total_cents => Decision::Allow, // remaining refundable balance
-            _ => Decision::Deny, // fully refunded, pending, unknown, …
+        if can_refund {
+            <form method=(refund.method().as_str()) action=(refund.href()?)>
+                (cadre::forms::csrf_field(cx)?)
+                <input name="amount_cents" type="number" min="1" required="">
+                <input name="reason" required="">
+                <button type="submit">"Refund"</button>
+            </form>
         }
     }
 }
 ```
 
-`authorize(cx, RefundOrder, &order).await?` resolves the actor and checks target membership, record tenancy and `PERMISSION`. Only then does it call `decide`. `Allow` mints `Authorized<'_, OrderRecord, RefundOrder>`. `Deny` becomes 403 and `Hide` becomes 404, and cross-tenant records are always hidden. The mutation consumes the proof:
+Handles hold path data only. `href()` returns a `RouteUrl`. `is_current(cx)` is an O(1) route-ID comparison. `can(cx)` previews the leaf's `access` and tenant membership, and `can_for(cx, action, &record)` adds the action's `decide`. Both are conservative previews: dispatch rechecks everything, and CSRF, `limit` and body checks stay at dispatch (K07). `see_other(cx)` builds the PRG redirect. `signed(cx, ttl)` mints a safe, expiring read link for a `rule::signed_url()` leaf.
+
+## 8. Natives stay in the tree
 
 ```rust
-pub async fn issue_refund(proof: Authorized<'_, OrderRecord, RefundOrder>, input: Validated<RefundForm>) -> Result<RefundId>;
-```
-
-The mutation gets no second record and no target ID. Passing a `ViewOrder` proof is a compile error. The write reloads the record by the proof's IDs and requires exactly one changed row. See [3-auth.md](3-auth.md).
-
-## 5. One tree, three outputs
-
-```rust
-let routes: topcoat::router::RouterBuilder = App::router_builder()?;          // 1. backend
-let refund = App::org(org_id).orders().refund(order_id);                      // 2. handles
-let table: Vec<cadre::router::RouteDescriptor> = App::describe(&router);      // 3. utilities
-```
-
-1. **`App::router_builder() -> Result<topcoat::router::RouterBuilder>`** is the hand-off to upstream. `App::router_builder()?` yields a Topcoat `RouterBuilder` with the managed tree registered and native marker identities preflighted. You may add raw Topcoat routes to it; they are your policy boundary.
-2. **Handles hold path data only.** Constructors take path arguments at the scope or leaf that declares them. Query fields have consuming setters. `query(filter)` generates one setter named `filter`.
-3. **`App::describe(&router)`** reads the materialized registrations. `app routes`, sitemaps and the optional OpenAPI bridge build on it.
-
-## 6. Handles in views
-
-```rust
-let refund = App::org(org_id).orders().refund(order.id);
-
-view! {
-    link(href: App::org(org_id).orders().index().filter(OrderFilter::default()).href()?, "All orders")
-
-    if refund.can(cx).await? && cadre::auth::can(cx, RefundOrder, &order).await? {
-        <form method=(refund.method().as_str()) action=(refund.href()?)>
-            (csrf_field(cx)?)
-            <input name="amount_cents" type="number" min="1" required="">
-            <input name="reason" required="">
-            <button type="submit">"Refund"</button>
-        </form>
-    }
-}
-```
-
-`href()` returns an encoded `RouteUrl` for Topcoat `runtime::link`. `is_current(cx)` is an O(1) `RouteId` comparison. `cadre::forms::csrf_field(cx)?` renders the session-bound `<input type="hidden" name="_csrf" …>` that `AuthLayer` verifies on unsafe `guard session` requests. `.can(cx)` previews the leaf's registered `access` expression, target membership, and identity evidence valid for the target guard. It is `true` only when that expression is *definitely* allowed; `SignedUrl` evaluates as unknown (`false`), and credentials from a different guard are unknown and never reused. CSRF, `RateLimit` and body extraction are independent dispatch checks, **not** `.can(cx)` conjuncts, so an eligible admin sees the control and the submission still needs CSRF evidence. `auth::can` adds the record policy. Dispatch rechecks everything (K07). For a safe read link, call `App::receipts().show(id).signed(cx, ttl)?`; the leaf must declare `access AccessRule::SignedUrl;`.
-
-## 7. Natives stay in the tree
-
-```rust
-scope live {
-    guard session;
-    access AccessRule::Authenticated;
-
+scope live {                         // in `App`: global, no captures (C7)
+    access rule::authenticated();
     shard search::order_results;
-    procedure bulk::archive_orders;   // admission stays `Authenticated`: `live` is global
+    procedure bulk::archive_orders;
 }
 ```
 
 ```rust
 #[procedure]
 pub async fn archive_orders(cx: &Cx, org_id: u64, ids: Vec<u64>) -> Result<u32> {
-    let org_id = OrgId(org_id);                     // wire `u64` / `Vec<u64>` are Topcoat `Surrogated`
+    let org_id = OrgId(org_id);                       // wire IDs are untrusted `u64`
+    let mut tx = cadre::data::begin(cx).await?;
+    let mut archived = 0;
     for id in ids.into_iter().map(OrderId) {
-        let order = orders::load(cx, org_id, id).await?;
-        let proof = cadre::auth::authorize_in(cx, &org_id, ArchiveOrder, &order).await?;
-        orders::archive(proof).await?;
+        let order = orders::find_in(&mut tx, org_id, id).await?;
+        let proof = authorize(cx, ArchiveOrder, &order).await?;   // grants checked in the order's tenant
+        orders::archive(&mut tx, proof).await?;
+        archived += 1;
     }
-    /* … */
+    tx.commit().await?;
+    Ok(archived)
 }
 ```
 
-Topcoat bakes each `#[shard]`/`#[procedure]` POST URL under `/_topcoat/runtime/…`. Cadre keeps that URL and its ID, and wraps the endpoint in its scope's admission and layers. Natives cannot sit under a parameterized or tenant-bound scope (C7). A shard's inline render runs inside its page and skips the POST wrapper, so sensitive shard reads authorize inside the shard on both paths (K06). Tenant permission (`OrdersArchive`) and the per-record `OrderArchivePolicy` run through `cadre::auth::authorize_in(cx, &org_id, action, &record)`, which checks `Target::Tenant(org_id)` grants and the record's tenant.
+Cadre keeps Topcoat's baked `/_topcoat/runtime/…` URL and wraps it in its scope's admission and layers (K06). A native POST that returns `Ok` without minting a proof is a `500` (the tripwire), unless it calls `cadre::auth::global_only(cx)`. A shard's **inline** render runs under the page and skips that wrapper, so a sensitive shard authorizes inside itself.
 
-## 8. Wiring
+## 9. Wiring: one `services` function
 
 ```rust
-let services = AppServices::new(store, clock).with(db).with(OrderPolicy).with(OrderViewPolicy);
-let router = cadre::App::builder(App::router_builder()?, services).build()?;
+// src/lib.rs — shared by main.rs and tests.rs
+pub fn services(db: toasty::Db, clock: Arc<dyn Clock>, profile: Profile, site: Site)
+    -> cadre::Result<AppServices<Actor>>
+{
+    let auth = backend::Backend::new(&db);            // your AuthBackend<Actor>, same persistence as `db`
+    let origin = config::origin(&profile)?;           // https://… in Production, loopback in Development
+    Ok(AppServices::new(db, auth, clock, profile, origin)
+        .site(site)
+        .job::<NotifyRefund>())
+}
+
+// src/main.rs
+let db = toasty::Db::builder()
+    .models(cadre::data::with_framework_models(toasty::models!(crate::*))?)
+    .connect(&config::database_url()?)
+    .await?;
+let router = App::build(services(db, Arc::new(cadre::core::SystemClock), Profile::from_env(), config::site()?)?)?;
 ```
 
-`AppServices::new(store: Arc<dyn AuthStore<U>>, clock: Arc<dyn Clock>)` takes the two required services. `.with(service)` adds any `Send + Sync + 'static` value, including policies. `build()` installs, in **registration order** (Topcoat reverses each tier at execution; see [seams.md](seams.md)), `LimitLayer`, `AuthLayer`, `FlashLayer`, Topcoat's `CookieLayer`, `TraceLayer`, `ErrorLayer` and `RuntimeLayer`, then returns a `topcoat::router::Router`.
+`AppServices::new` takes the five required services positionally. Everything else has a default (local limiter over `clock`, `Problem::default_mapper()`). `App::build(services)?` checks the services against the tree before serving: a `limit` with no limiter, `signed_url()` with no keys, `on_invalid` with no flash key, missing framework models, or a non-HTTPS `Production` origin all refuse to start (`B-SVC-*`). It installs the layer stack, including `HeadersLayer` (`nosniff`, `frame-ancestors 'none'`, `no-store` on authenticated pages), and returns a `topcoat::router::Router`. `Profile` has no default, and an unset environment means `Production`.
 
-## 9. Tests go through the real router
+## 10. Tests go through the real router
 
 ```rust
 #[tokio::test]
 async fn staff_cannot_refund() -> cadre::Result<()> {
-    let app = TestApp::new(App::router_builder()?, toasty::models!(crate::*), |db, clock| fixtures::services(db, clock)).await?;
+    let app = TestApp::<App>::new(toasty::models!(crate::*), |db, clock| {
+        crate::services(db, clock, Profile::Test, fixtures::site())
+    }).await?;
     let client = app.acting_as(&staff).await?;
     let res = client.call(App::org(org).orders().refund(order).with_body(form)).await?;
     assert_eq!(res.status(), 403);
@@ -204,16 +295,15 @@ async fn staff_cannot_refund() -> cadre::Result<()> {
 }
 ```
 
-`TestApp` creates an isolated SQLite database, calls `push_schema`, installs `TestClock`, then calls the deferred `|db, clock| -> Result<AppServices<U>>` factory with that exact `Db` and `TestClock`, and goes through the production build path. `client.call` auto-attaches valid CSRF evidence for `acting_as` clients (opt out with `.without_csrf()`). `acting_as` issues a real credential, and `acting_as_token(&secret)` uses a bearer token. `handle.with_body(dto)` builds a `TypedRequest` from the wire DTO, and bodyless leaves use `handle.request()`. Use `send` for raw, malformed requests. These tests do not prove production migrations or distributed behavior. `TestResponse` accessor names (`status`, `header`) are provisional; see [8.12](8-reference-app.md#812-tests--srctestsrs).
+`TestApp::<App>` builds an isolated SQLite database, installs `TestClock`, and runs the **same** `crate::services(...)` and `App::build` as `main.rs`. A startup check that would fail in production fails here first. `acting_as` issues a real credential, and `client.call` attaches CSRF evidence (opt out with `.without_csrf()`). `handle.with_body(dto)` builds a typed request, bodyless leaves use `handle.request()`, and `send` takes raw, malformed requests. See [4.5](4-forms-data.md#45-zero-docker-testing-cadre-testkit).
 
-## 10. Doors down
+## 11. Doors down
 
 | Need | Door |
 |---|---|
-| Something `router!` cannot express | Add raw Topcoat routes to `App::router_builder()?` |
-| A response the typed path cannot give | `impl AsyncIntoResponse + Send` |
-| A query Toasty does not model | `toasty::sql::statement` / `toasty::sql::query` on the same executor |
-| Cursor pages | `paginate(per_page)` → `toasty::stmt::Page`, mapped to your own DTO |
-| Unvalidated input | `body form_raw` / `json_raw` / `multipart` / `raw` |
+| A route `router!` cannot express | `let routes = App::router_builder()?;` add raw Topcoat routes, then `cadre::app::build_from(routes, services)?`. They are **your** policy boundary. |
+| A response the typed path cannot give | `impl AsyncIntoResponse + Send` (a typed `-> O` is always `200`) |
+| A query Toasty does not model | `cadre::data::sql(&tenant_proof, "…")`, or `toasty::sql::*` on the same transaction |
+| Unvalidated input | `query_raw` / `form_raw` / `json_raw`, or `raw` / `multipart` with an explicit `body_limit` |
 
-Next: [1. Why](1-why.md) explains the reasons; [6. Contracts](6-contracts.md) lists what must be proven.
+Next: [the rules](rules.md) lists everything you cannot guess from this page. [1. Why](1-why.md) explains the reasons, and [6. Contracts](6-contracts.md) lists what must be proven.

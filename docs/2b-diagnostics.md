@@ -2,50 +2,46 @@
 
 *Cadre design · chapter 2b · [index](../README.md) · grammar and semantics: [2. The `router!` DSL](2-dsl.md) · upstream: [seams](seams.md)*
 
-This catalog lists every check that `cadre::router!` and `cadre::App` must perform under C1–C8. Each entry gives a failing snippet, the span target, the required diagnostic text and the fix. The check phases follow the frozen ledger.
+For the quick-reference table of compile-time (C), build/startup (B) and silent (S) rules, see [rules.md](rules.md). The [C1–C8 phase matrix](2-dsl.md#c1c8-phase-matrix) explains which checks cross a mount at compile time.
 
-> **Status: contractual, unobserved.** Cadre has no implementation. Each message below is the **design contract** for a future M1 test: a `trybuild` UI test for expansion and rustc cases, a builder test for `App::router_builder()` / `cadre::App::build()` cases, or a dispatch test for request-time cases. Every case is labelled with its **Verification** phase. None has been produced by a compiler or test run. Only rustc-owned text (C8 and Rust trait-bound errors) is outside Cadre's control. For that text this catalog gives the expected failure class, not wording.
+This catalog specifies diagnostic contracts for `router!`, `subrouter!` and the generated tree. Cadre is a pre-code design. Message templates below are targets for M1 fixtures. Rust owns the wording of trait-bound, const-evaluation and handler type errors.
 
 ---
 
 ## How diagnostics are emitted
 
-| Phase | Owner | Form | M1 verification |
-|---|---|---|---|
-| **Expansion** | `cadre-router-macros` | `syn::Error` → `compile_error!` at a span inside the `router!` input | `trybuild` compile-fail (`trybuild/expansion`) |
-| **Rust type check** | rustc | Ordinary trait-bound or type-mismatch errors on generated code | `trybuild` compile-fail (`trybuild/rustc`), failure class only |
-| **Materialization** | `App::router_builder()` | `Err(cadre::Error)` returned to the caller | builder test (`#[test]` calling `App::router_builder()`) |
-| **Startup** | `cadre::App::build()` | `Err(cadre::Error)` before a `Router` exists | builder test (`#[test]` calling `cadre::App::builder(..).build()`) |
-| **Request** | Generated extractors, managed layers | HTTP error response, using the effective format | dispatch test (`TestClient` / raw `Router::handle`) |
+| Phase | Owner | Observable result and M1 fixture |
+|---|---|---|
+| C · expansion | `cadre-macros` | `syn::Error` emits `compile_error!` at a declaration in one invocation. Verify with a compile-fail fixture. |
+| C · Rust type check | rustc | A generated trait obligation or adapter call fails. Verify the failure class with `trybuild`. |
+| C · const evaluation | The application's unconditional `const _: ()` calls concrete fragments' inherent `__check` | The assembled tree fails to compile even if its handles are unused. Compile the parent against the separate fragment crate. |
+| B · materialization | `App::router_builder()?` | Return `Err` for an invalid managed registration plan, before calling Topcoat's consuming `build`. |
+| B · managed startup | `App::build(services)` or `cadre::app::build_from(routes, services)` | Return `Err` for incompatible materialized values or services before serving requests. |
+| Request / navigation | Extractors, admission, handles | Dispatch through the built router or materialize the typed URL/request and observe the specified response or error. |
 
-Expansion diagnostics have these properties:
+Expansion combines independent errors in one invocation with `syn::Error::combine`. Each Cadre-owned expansion message starts with `cadre[Cn]:` and includes its remedy in the message. A local error points to the offending token. A cross-crate const failure identifies the failed invariant in the fragment and the generated call at the mount. A builder error can identify both fully qualified occurrences (`org.orders.refund`, for example) including their mount chains. Braced placeholders in message templates are substitutions.
 
-- **Stable-Rust form.** Stable proc macros cannot attach `note:` or `help:` sub-diagnostics, because `proc_macro::Diagnostic` is unstable. Every expansion diagnostic is therefore a single `error:` line that carries its own fix after `; `.
-- **Prefix.** Each message starts with `cadre[Cn]:`, so tests and humans can find it.
-- **Batching.** The macro collects all independent errors from one invocation and emits them together, through `syn::Error::combine`.
-- **Leaf names.** Leaves are named by their **stable leaf name**: the dotted scope chain plus the leaf ident (`org.orders.refund`). A native leaf uses the last segment of its marker path (`admin.search_results`).
-- **Template variables.** In the message text, `` `{…}` `` marks a substituted value. Everything else is literal.
-- **Shared scaffolding.** A snippet marked *full input* is a complete `router!` invocation. Every other snippet is inserted at `/* SNIPPET */` in this valid scaffold, which on its own expands, type-checks and builds cleanly:
+Except for inputs marked *full input* or *fragment*, insert each snippet at `// SNIPPET` in this scaffold. Named handlers, DTOs, policies and layers stand for application definitions satisfying the corrected input.
 
-  ```rust
-  cadre::router! {
-      pub router App {
-          principal User;          // User: Principal<TenantId = OrgId>
-          guard session;
-          access Authenticated;
-          PAGE home() "/" => pages::home;
-          /* SNIPPET */
-      }
-  }
-  ```
+```rust
+use cadre::auth::rule;
 
-  Handlers, DTOs and layers named in snippets are assumed to exist with the signatures that the fixed form requires. Each input contains **exactly one defect** and triggers only the diagnostic it illustrates; where an entry shows several inputs (A, B, …), each is a separate test case.
+cadre::router! {
+    pub router App {
+        principal Actor;
+        guard session;
+        access rule::authenticated();
+        PAGE home() "/" => pages::home;
+        // SNIPPET
+    }
+}
+```
 
 ---
 
 ## C1 — fail-closed access
 
-**Phase:** expansion. **Verification:** `trybuild/expansion`. **Contract:** K01.
+**Phase:** expansion for C1-01, root const evaluation for C1-02. **Verification:** compile-fail fixtures. **Contract:** K01.
 
 ### C1-01 Leaf without effective access
 
@@ -54,7 +50,7 @@ Expansion diagnostics have these properties:
 ```rust
 cadre::router! {
     pub router App {
-        principal User;
+        principal Actor;
         guard session;
         scope orders {
             PAGE index() "/orders" => orders::index;
@@ -64,29 +60,51 @@ cadre::router! {
 ```
 
 - **Span:** the leaf ident (`index`). For a native leaf, the marker path (`admin::search_results`).
-- **Text:** ``cadre[C1]: leaf `{leaf}` has no effective `access` rule; add `access …;` to the leaf or an enclosing scope (use `access Public;` to admit guests explicitly)``
-- **Fix:** add `access Authenticated;` to `scope orders`, or `access Public;` to the leaf.
+- **Text:** ``cadre[C1]: leaf `{leaf}` has no effective `access` rule; add `access …;` to the leaf or an enclosing scope (use `access rule::public();` to admit guests explicitly)``
+- **Fix:** add `access rule::authenticated();` to `scope orders`, or `access rule::public();` to the leaf.
 
 An `access` that appears only on a sibling or child scope does not count, and the check applies equally to `PAGE`, HTTP routes, `shard` and `procedure`.
+
+### C1-02 Access hole through a mount
+
+*Full input, with the fragment compiled separately:*
+
+```rust
+cadre::subrouter! {
+    pub subrouter OrdersRouter {
+        principal Actor;
+        PAGE index() "/orders" => handlers::index;
+    }
+}
+cadre::router! {
+    pub router App {
+        principal Actor;
+        guard session;
+        mount orders => orders::OrdersRouter;
+    }
+}
+```
+
+The child can validly inherit a rule. The root's unconditional const calls `OrdersRouter::__check(parent)` and fails for the unprotected `orders.index` occurrence. Verify a compile failure even with no call to `App::orders()`. Put `access rule::authenticated();` on the mounting branch or declare the intended rule inside the fragment. The same check applies to a native marker reachable through a mount.
 
 ---
 
 ## C2 — inheritance table
 
-**Phase:** expansion for declarations. Rust checks expression types. Startup checks materialized values (see [Startup](#startup-and-materialization-checks)). **Verification:** C2-01–C2-08 and C2-10 `trybuild/expansion` (C2-10 input C `trybuild/rustc`); C2-09 `trybuild/rustc`; B-C2-* builder tests. **Contract:** K02. The single table lives in [2 §2.3](2-dsl.md#23-inheritance).
+**Phase:** expansion checks local declarations. At mounts, root const evaluation checks inherited structure and rustc checks type obligations. Materialized values are checked at managed startup. **Verification:** C2-01–C2-08 cover local declarations, C2-09 expression types, C2-10 leaf structure and the Rust fallback bound, and C2-11–C2-13 the fragment interface, metadata and CORS. **Contract:** K02. [Inheritance table](2-dsl.md#23-inheritance-table)
 
 ### C2-01 Missing or misplaced `principal`
 
 *Full input:*
 
 ```rust
-cadre::router! { pub router App { guard session; access Public; PAGE home() "/" => pages::home; } }
+cadre::router! { pub router App { guard session; access rule::public(); PAGE home() "/" => pages::home; } }
 ```
 
 - **Span:** the tree ident `App` when `principal` is missing. When `principal` appears in a scope or a second time, the extra `principal` keyword.
 - **Text (missing):** ``cadre[C2]: router `{tree}` must declare `principal <Type>;` as its first item``
 - **Text (misplaced or repeated):** ``cadre[C2]: `principal` may appear once, as the first item of the root; remove this declaration``
-- **Fix:** write `principal User;` once, as the first item of the root.
+- **Fix:** write `principal Actor;` once, as the first item of each router or fragment.
 
 ### C2-02 `override` on a directive that cannot be overridden
 
@@ -109,8 +127,8 @@ scope admin {
 ```
 
 - **Span:** the `override` keyword.
-- **Text:** ``cadre[C2]: `{directive}` cannot be overridden; `override` applies only to `access`, `guard`, `limit`, `layout` and `format```
-- **Fix:** drop `override`. Layers append inside ancestors and cannot be removed. To skip an outer layer, move the leaf to a sibling scope. `path`, `tenant`, `meta` and `on_invalid` take no `override`.
+- **Text:** ``cadre[C2]: `{directive}` cannot be overridden; `override` applies to replace inherited policy values or metadata``
+- **Fix:** drop `override`. Layers append inside ancestors and cannot be removed. To skip an outer layer, move the leaf to a sibling scope. `path`, `tenant` and `on_invalid` take no `override`. Use `override meta` for an inherited key.
 
 ### C2-03 `override` without an explicit inherited declaration
 
@@ -118,13 +136,13 @@ scope admin {
 
 ```rust
 // Input A — ancestor format is the implicit Html
-cadre::router! { pub router App { principal User; guard bearer; access Authenticated;
+cadre::router! { pub router App { principal Actor; guard bearer; access rule::authenticated();
     scope api { override format Json; GET me() "/api/me" -> MeDto => api::me; } } }
 // Input B — no ancestor limit
-cadre::router! { pub router App { principal User; guard session; access Authenticated;
+cadre::router! { pub router App { principal Actor; guard session; access rule::authenticated();
     scope print { override limit none; PAGE a() "/a" => print::a; } } }
 // Input C — ancestor guard is the implicit none
-cadre::router! { pub router App { principal User; access Authenticated;
+cadre::router! { pub router App { principal Actor; access rule::authenticated();
     scope api { override guard bearer; format Json; GET me() "/api/me" -> MeDto => api::me; } } }
 ```
 
@@ -132,7 +150,7 @@ cadre::router! { pub router App { principal User; access Authenticated;
 - **Text:** ``cadre[C2]: `override {directive}` has no explicit inherited `{directive}` to replace; write `{directive} …;` without `override` to set the first value``
 - **Fix:** A: `format Json;`. B: delete `override limit none;`, because limits are already disabled by default. C: `guard bearer;`.
 
-### C2-04 Bare `limit`, `format` or `guard` over an explicit inherited value
+### C2-04 Bare single value over an explicit inherited value
 
 Input A:
 
@@ -158,7 +176,7 @@ scope api {
 }
 ```
 
-- **Span:** the directive keyword (`format`, `limit`, `guard`) of the nested declaration.
+- **Span:** the directive keyword (`guard`, `format`, `limit`, `body_limit` or `cors`) of the nested declaration.
 - **Text:** ``cadre[C2]: `{directive}` is already set explicitly by `{ancestor}`; write `override {directive} …;` to replace it``
 - **Fix:** A: delete the redundant inner `format Json;`. B: use `override limit RateLimit::per_min(TEN);` to replace the quota, or `override limit RateLimit::both(a, b);` for an explicit composition. `both` has no implicit parent operand.
 
@@ -166,17 +184,17 @@ scope api {
 
 ```rust
 scope orders {
-    access Authenticated;
-    access AccessRule::Perm(Perm::OrdersRead);
+    body_limit 64 * 1024;
+    body_limit 128 * 1024;
     PAGE index() "/orders" => orders::index;
 }
 ```
 
 - **Span:** the second directive keyword.
-- **Text:** ``cadre[C2]: `{directive}` is declared twice in `{node}`; only `layer` and `meta` may repeat at one node``
-- **Fix:** combine the rules into one expression, `access AccessRule::AllOf(vec![Authenticated, AccessRule::Perm(Perm::OrdersRead)]);`, or move one declaration to a child scope, where it conjoins.
+- **Text:** ``cadre[C2]: `{directive}` is declared twice in `{node}`; set it once here``.
+- **Fix:** choose the byte cap at this node. To give a child a different cap, declare `override body_limit 128 * 1024;` there.
 
-The check applies to `path`, `tenant`, `access`, `guard`, `limit`, `layout`, `format` and `on_invalid`.
+The same duplicate check applies to `guard`, `format`, `limit` and `cors`. At a single node only `layer` and `meta` may repeat, with distinct local fields for `meta`. Combine two local access conditions in one expression, for example `rule::role(Role::Admin) & rule::recent_auth(duration)`.
 
 ### C2-06 Reserved `none` without `override`
 
@@ -189,7 +207,7 @@ scope print { limit none;  PAGE a() "/a" => print::a; }   // B
 
 - **Span:** the `none` token.
 - **Text:** ``cadre[C2]: `none` is reserved; write `override {directive} none;` to clear an inherited `{directive}` ``
-- **Fix:** `override layout none;` or `override limit none;`. C2-03 still requires an explicit inherited value.
+- **Fix:** remove the directive in the scaffold above. Beneath an explicitly declared layout or quota use `override layout none;` or `override limit none;`. C2-03 requires an explicit inherited declaration. The transport `guard none;` is valid as a first guard.
 
 ### C2-07 Invalid `tenant` binding
 
@@ -221,7 +239,7 @@ scope org(org_id: OrgId) {
 - **Text (not a capture):** ``cadre[C2]: `tenant {name}` must name a required capture declared on this scope``
 - **Text (rebinding):** ``cadre[C2]: tenant is already bound to `{name}` by scope `{ancestor}`; a tenant binding cannot be rebound``
 - **Fix:** A: `tenant org_id;`. B: delete `tenant branch_org;` (the leaf stays under tenant `org_id`), or move `scope branch` out of `scope org` if it is its own tenant.
-- **Optional captures** cannot reach this check: `scope team(team_id?: TeamId)` is a capture grammar error, [C3-14](#c3-14-optional-path-or-scope-capture).
+- **Optional captures** cannot reach this check: `scope org(org_id?: OrgId)` is a capture grammar error, [C3-14](#c3-14-optional-path-or-scope-capture).
 - **Rust phase:** a capture whose type is not `U::TenantId` fails as an ordinary rustc type mismatch on the generated tenant binding.
 
 ### C2-08 Unsupported `format` value
@@ -231,7 +249,7 @@ scope api { format Xml; GET me() "/api/me" => api::me; }
 ```
 
 - **Span:** the token after `format`.
-- **Text:** ``cadre[C2]: `format` accepts only `Html` or `Json` ``
+- **Text:** ``cadre[C2]: `format` accepts only `Html` or `Json`; use `override format none;` to clear an explicit inherited format``
 - **Fix:** `format Json;`. Day 1 has no custom format.
 
 ### C2-09 Expression type errors (Rust phase)
@@ -271,17 +289,43 @@ POST refund(id: OrderId, input: RefundForm) "/orders/{id}/refund" => orders::ref
 }
 ```
 
-- **Phase:** A and B expansion (`trybuild/expansion`); C Rust type check (`trybuild/rustc`).
+- **Phase:** A and B expansion (`trybuild/expansion`); C Rust type check (`trybuild/rustc`). In a mounted fragment, root const evaluation also checks an inherited format.
 - **Span:** A, B: the `on_invalid` keyword. C: rustc's.
 - **Text (A, B):** ``cadre[C2]: `on_invalid` on `{leaf}` requires a validated `body form(..)` and effective `format Html` (found {body_mode_or_format}); remove `on_invalid` ``
 - **C (rustc class):** trait bound `cadre::router::PageHandle` not satisfied by the POST/`Json`/native handle type.
-- **Fix:** A: `body form(input);` with a validated `ArchiveForm`, or remove `on_invalid`. B: remove `on_invalid`; JSON validation failures return the 422 `errors` map. C: `on_invalid App::show(id);` (a GET HTML `PAGE` handle).
+- **Fix:** A: `body form(input);` with a validated `ArchiveForm`, or remove `on_invalid`. B: remove `on_invalid`; JSON validation failures return the 422 `errors` map. C: `on_invalid App::show(id);`. In a fragment use `on_invalid |nav| nav.show(id);`. Rust checks the single navigation argument and the returned GET HTML `PageHandle`; a closure returning `nav.refund(id)` fails the same bound.
+
+### C2-11 Fragment capture, principal or tenant mismatch
+
+Start with the `OrdersRouter` and mounting scope in the [composition example](2-dsl.md#29-modular-composition-subrouter-and-mount). Each row changes one side of that interface.
+
+| Single change | Compile-time failure class | Fix |
+|---|---|---|
+| Mount under a distinct `another_crate::Actor` | Rust cannot satisfy `Fragment<another_crate::Actor, (OrgId,)>`. | Use the same principal type on both sides. |
+| Import `OrderId` where the parent supplies `OrgId`, omit a capture, or reorder distinct types | `Fragment<Actor, Captures>` fails for the parent's ordered tuple. | Declare the full tuple in outer-to-inner order. |
+| Rename `org_id`, swap two same-typed IDs, or import a scalar as `*org_id: OrgId` | The concrete `__check` sees a different name, position or scalar/catch-all kind. | Match the parent's capture declarations exactly. |
+| Keep the `OrgId` capture but remove `tenant org_id;`, or bind a different same-typed slot | Const evaluation fails at `requires tenant org_id;`. | Bind that exact slot on the ancestor that declares it. |
+| Bind a fresh local `tenant` inside a fragment below an already bound parent | Const evaluation fails on tenant rebinding. Rust separately checks each binding against the principal's `TenantId`. | Inherit the established tenant, or mount under a compatible branch. |
+
+### C2-12 Metadata key replaced without `override meta`
+
+A parent declares `meta orders_meta;` and a mounted child declares `meta refund_meta;`. If both values set the key `title`, the child must write `override meta refund_meta;` to replace the inherited title. Other inherited keys survive. At the same node each key may be set once.
+
+- **Diagnostic target** — the second declaration and the inherited key's owner. `cadre[C2]: metadata field {key} is inherited from {ancestor}; use override meta to replace it`.
+- **Verification** — reject a locally evident duplicate at expansion. For keys supplied by opaque Rust expressions, build the tree and check B-C2-5 after evaluating them. The const checker does not execute user expressions.
+
+### C2-13 Conflicting CORS declarations
+
+If a parent declares `cors orders_api_cors;` and a mounted child declares `cors restricted_orders_cors;`, the child must use `override cors restricted_orders_cors;` or inherit the first policy. Two `cors` declarations on the same node also fail. Rust checks the expression against `CorsPolicy`.
+
+- **Verification** — use C2-04 for a bare child declaration and C2-05 for a duplicate at one node. For inheritance across crates the unconditional `__check` checks the explicit slot. Include `override cors none;` as a valid clear under an explicit policy.
+- **Preflight route** — the effective policy supplies a public `OPTIONS` handler for negotiation. A collision with an explicit `OPTIONS` for the same path is a C5 endpoint conflict. No last-writer-wins origin widening is permitted.
 
 ---
 
 ## C3 — complete, one-to-one parameter binding
 
-**Phase:** expansion. Rust checks extractor and encoder bounds. Concrete values are checked at request time. **Verification:** C3-01–C3-11, C3-14–C3-16, and C3-17 (explicit `query { … }` maps) `trybuild/expansion`; C3-12 `trybuild/rustc`; C3-13 dispatch tests; C3-17 whole-query DTO signed-path cases at outbound `signed()` and inbound `SignedUrl` dispatch tests. **Contract:** K03.
+**Phase:** expansion for local bindings. At mounts the const walk checks imported names/kinds, terminal catch-alls and inherited format. Rust checks extractor, validator and encoder bounds. Concrete values are checked at URL construction or dispatch. **Verification:** C3-01–C3-11, C3-14–C3-16, and C3-17 (explicit `query { … }` maps) `trybuild/expansion`; C3-12 `trybuild/rustc`; C3-13 dispatch tests; C3-17 whole-query DTO signed-path cases at outbound `signed()` and inbound `SignedUrl` dispatch tests. **Contract:** K03.
 
 ### C3-01 Path capture not declared
 
@@ -355,16 +399,16 @@ GET probe(token?: String, token2?: String) "/probe" => ops::probe {
 ### C3-07 Whole-query binding mixed with field mapping
 
 ```rust
-GET export(filter: ExportFilter, page?: u32) "/orders/export" -> ExportSummary => orders::export {
+GET export(filter: OrderFilter, page?: u32) "/orders/export" -> OrderSummary => orders::export {
     format Json;
     query(filter);
     query { page; }
 }
 ```
 
-- **Span:** the second `query` keyword.
+- **Span:** the second query binding.
 - **Text:** ``cadre[C3]: `query({name})` binds the whole query string and cannot be combined with field-mapped `query { … }` in `{leaf}` ``
-- **Fix:** move `page` into `ExportFilter`, or use field mapping for every query input.
+- **Fix:** move `page` into `OrderFilter`, or use field mapping for every query input. `query_raw(q)` has the same exclusivity rule as `query(q)`.
 
 ### C3-08 Unknown or cyclic part
 
@@ -415,7 +459,7 @@ scope org(org_id: OrgId) { path "/orgs/{org_id}"; tenant org_id; PAGE home(org_i
 ```
 
 - **Span:** the second ident.
-- **Text (sibling):** ``cadre[C3]: `{name}` is already defined in `{node}`; leaf and scope names generate handle methods and must be unique per node``
+- **Text (sibling):** ``cadre[C3]: `{name}` is already defined in `{node}`; leaf names, scope names and mount aliases generate handle methods and must be unique per node``
 - **Text (capture):** ``cadre[C3]: `{name}` is already captured by scope `{scope}`; an inherited capture appears once in the handle chain and handler arguments``
 - **Fixed inputs:**
 
@@ -450,7 +494,7 @@ scope org(org_id: OrgId) {
 ### C3-11 Typed output without effective `Json`
 
 ```rust
-GET export(filter: ExportFilter) "/orders/export" -> ExportSummary => orders::export {
+GET export(filter: OrderFilter) "/orders/export" -> OrderSummary => orders::export {
     query(filter);
 }
 ```
@@ -461,9 +505,13 @@ GET export(filter: ExportFilter) "/orders/export" -> ExportSummary => orders::ex
 
 ### C3-12 Extractor or encoder bound not met (Rust phase)
 
-A path capture type without inbound parsing or outbound formatting, a query type that does not deserialize, or a validated body DTO missing `DeserializeOwned + garde::Validate<Context = ()> + Send` fails as a rustc trait-bound error on the generated extractor or encoder. The wording and span are rustc's. **Verification:** `trybuild/rustc`, one input per missing bound.
+| Input | Missing Rust obligation | Correction |
+|---|---|---|
+| A path capture or whole-query setter | Inbound parsing/decoding or outbound formatting/serialization | Implement the missing wire conversion on the declared type. |
+| `query(q)` with an unvalidated `OrderFilter` | `garde::Validate<Context = ()>` on the DTO | Implement validation and accept `Validated<OrderFilter>`, or explicitly use `query_raw(q)` and accept `OrderFilter`. |
+| `body form(input)` or `body json(input)` | `DeserializeOwned + garde::Validate<Context = ()> + Send` | Supply the bounds and accept `Validated<T>`. The `_raw` modes keep `DeserializeOwned + Send` and deliver `T`. |
 
-- **Fix:** implement the missing bound. `form_raw` / `json_raw` remove **only** the `garde::Validate<Context = ()>` bound (the handler then receives `T`, not `Validated<T>`); they still require `T: DeserializeOwned + Send`. Only `multipart` and `raw` remove the deserialization bound, because the handler receives `Multipart` or `Body`.
+**Verification:** compile-fail one generated extractor/encoder per missing bound. An inbound raw or multipart **stream** uses `Body` or `Multipart`, without a DTO deserializer. A whole `query_raw(q)` DTO still needs deserialization, and its URL setter still needs serialization.
 
 ### C3-13 Request-time failures
 
@@ -473,7 +521,9 @@ A path capture type without inbound parsing or outbound formatting, a query type
 | Malformed scalar | Extraction fails |
 | Repeated scalar query key | Rejected |
 | Missing optional input | Handler receives `None` |
-| Validated DTO fails `garde` | Collected errors returned with 422 (K17); HTML forms follow `on_invalid`, or render an inline 422 HTML error without one |
+| `query(q)` DTO fails validation | 400 with collected errors before the handler |
+| `query_raw(q)` decodes successfully | The handler receives raw `T` |
+| Validated form or JSON body fails validation | JSON returns 422 with collected errors. HTML follows `on_invalid` by 303 or renders inline errors with 422 (K17). |
 
 **Verification:** dispatch tests, one request per row, through the built router.
 
@@ -483,13 +533,13 @@ Input A / Input B:
 
 ```rust
 PAGE show(id?: OrderId) "/orders/{id}" => orders::show;                                   // A
-scope team(team_id?: TeamId) { path "/teams/{team_id}"; PAGE home() "/" => teams::home; } // B
+scope org(org_id?: OrgId) { path "/orgs/{org_id}"; PAGE home() "/" => org::home; } // B
 ```
 
 - **Span:** the `?` token.
 - **Text (A):** ``cadre[C3]: path capture `{name}` of `{leaf}` cannot be optional; a path segment is always present — declare a separate leaf without the segment, or bind the value through `query` ``
 - **Text (B):** ``cadre[C3]: scope capture `{name}` cannot be optional; scope captures are required path segments``
-- **Fix:** A: `PAGE show(id: OrderId) "/orders/{id}" => orders::show;`. B: `scope team(team_id: TeamId) { … }`.
+- **Fix:** A: `PAGE show(id: OrderId) "/orders/{id}" => orders::show;`. B: `scope org(org_id: OrgId) { … }`.
 
 ### C3-15 Invalid Topcoat path syntax
 
@@ -505,33 +555,37 @@ GET show_json(id: OrderId) "/orders/{id}.json" -> OrderDto => orders::show_json 
 ### C3-16 Generated method name collision
 
 ```rust
-PAGE index(signed?: bool) "/orders" => orders::index { query { signed; } }
+PAGE index(can_for?: bool) "/orders" => orders::index { query { can_for; } }
+// Independent root case:
+mount describe => crate::orders::PublicOrdersRouter;
 ```
 
-- **Span:** the input ident.
-- **Text:** ``cadre[C3]: query setter `{name}` of `{leaf}` collides with the generated handle method `{name}`; rename the input and keep the wire name with `"{name}" = {new_name};` ``
-- Reserved handle method names: `href`, `method`, `is_current`, `can`, `resolve`, `signed`, `with_body`, `request`, plus every child accessor of the same node.
-- **Fix:** `PAGE index(signed_only?: bool) "/orders" => orders::index { query { "signed" = signed_only; } }`. (Here the wire name `signed` is allowed; the reserved wire names are only those of C3-17.)
+- **Span:** the colliding input, alias, leaf or scope ident.
+- **Text (handle):** ``cadre[C3]: query setter `{name}` of `{leaf}` collides with the generated handle method `{name}`; rename the input and keep the wire name with `"{name}" = {new_name};` ``.
+- **Text (root):** ``cadre[C3]: root accessor `{name}` collides with a generated root method; rename the leaf, scope or mount alias``.
+- **Reserved on handles:** `href`, `method`, `is_current`, `can`, `can_for`, `resolve`, `see_other`, `signed`, `with_body`, `request`. Child accessors at the same node also occupy their names.
+- **Reserved at the root:** `build`, `router_builder`, `describe`, `user`, `try_user`, `auth`.
+- **Fix:** rename the input to `show_eligibility` and use `query { "can_for" = show_eligibility; }`. For the root case, `mount orders => crate::orders::PublicOrdersRouter;` preserves the fragment's public path.
 
-### C3-17 Reserved signed-URL query name
+### C3-17 Reserved signed-url query name
 
 ```rust
-GET download(file: FileId, kid?: String) "/files/{file}" => files::download {
-    access SignedUrl;
+GET receipt(order_id: OrderId, kid?: String) "/receipts/{order_id}" => receipts::show {
+    access rule::signed_url();
     query { kid; }
 }
 ```
 
 - **Span:** the ident or string literal naming `kid`, `exp` or `sig`.
 - **Text:** ``cadre[C3]: query name `{wire}` on `{leaf}` is reserved for signed URLs (`kid`, `exp`, `sig`); choose another wire name``
-- **Phase:** expansion for field-mapped `query { … }` on **every** managed leaf (`trybuild/expansion`). For whole-query DTOs (`query(filter)`), Serde provides no exhaustive field-name metadata at macro or startup time (for example under `#[serde(flatten)]` or custom `Deserialize`), so the reservation applies to **signed paths** and is enforced in two M1 test cases: outbound `signed()` collision rejection (when serialized query output contains `kid`, `exp` or `sig`) and inbound `SignedUrl` dispatch rejection (duplicate reserved keys rejected with 400/403 before DTO decoding).
+- **Phase:** expansion for field-mapped `query { … }` on **every** managed leaf (`trybuild/expansion`). For whole-query DTOs (`query(q)` or `query_raw(q)`), Serde provides no exhaustive field-name metadata at macro or startup time (for example under `#[serde(flatten)]` or custom `Deserialize`), so the reservation applies to **signed paths** and is enforced in two M1 test cases: outbound `signed()` collision rejection (when serialized query output contains `kid`, `exp` or `sig`) and inbound `SignedUrl` dispatch rejection (duplicate reserved keys rejected with 400/403 before DTO decoding).
 - **Fix:** remove the input, or rename the wire name (`"key_id" = kid;`).
 
 ---
 
 ## C4 — single, required, allowed body
 
-**Phase:** expansion. **Verification:** `trybuild/expansion`.
+**Phase:** expansion for locally known bodies and caps, root const evaluation for a cap inherited across mounts. **Verification:** compile-fail fixtures.
 
 ### C4-01 Body on a leaf that cannot carry one
 
@@ -544,7 +598,7 @@ GET  find(input: SearchForm) "/find" => api::find { body json(input); }         
 
 - **Span:** the `body` keyword.
 - **Text:** ``cadre[C4]: `{method}` leaf `{leaf}` cannot declare a `body`; bodies are allowed only on POST, PUT, PATCH and DELETE``
-- **Fix (query):** `PAGE search(input: SearchForm) "/search" => pages::search { query(input); }`, where `SearchForm: DeserializeOwned` and `pages::search(cx: &Cx, input: SearchForm) -> Result<impl View>`.
+- **Fix (query):** `PAGE search(input: SearchForm) "/search" => pages::search { query(input); }`, where the handler accepts `Validated<SearchForm>` and the DTO implements `DeserializeOwned + garde::Validate<Context = ()> + Send`. Use `query_raw(input);` for a raw DTO.
 - **Fix (POST):** a `PAGE` cannot change method. Replace it with an HTTP leaf and a compatible handler:
 
   ```rust
@@ -560,7 +614,8 @@ The same text, with `{method}` = `PAGE`, `GET`, `HEAD` or `OPTIONS`, covers ever
 ### C4-02 Two bodies
 
 ```rust
-POST upload(meta: UploadMeta, file: Upload) "/upload" => files::upload {
+POST upload(meta: UploadMeta, file: Multipart) "/upload" => files::upload {
+    body_limit 8 * 1024 * 1024;
     body json(meta);
     body multipart(file);
 }
@@ -568,7 +623,7 @@ POST upload(meta: UploadMeta, file: Upload) "/upload" => files::upload {
 
 - **Span:** the second `body` keyword.
 - **Text:** ``cadre[C4]: `{leaf}` declares more than one `body`; a leaf has at most one body``
-- **Fix:** `POST upload(file: Upload) "/upload" => files::upload { body multipart(file); }` with `files::upload(cx: &Cx, file: Multipart)` (requires `topcoat/multipart`). Read the metadata from multipart fields, a query string or headers instead.
+- **Fix:** `POST upload(file: Multipart) "/upload" => files::upload { body_limit 8 * 1024 * 1024; body multipart(file); }` with `files::upload(cx: &Cx, file: Multipart)` (requires `topcoat/multipart`). Read the metadata from multipart fields, a query string or headers instead.
 
 ### C4-03 Optional body
 
@@ -580,17 +635,30 @@ POST refund(id: OrderId, input?: RefundForm) "/orders/{id}/refund" => orders::re
 - **Text:** ``cadre[C4]: body input `{name}` of `{leaf}` cannot be optional; a declared body is required``
 - **Fix:** `input: RefundForm`.
 
+### C4-04 Missing effective `body_limit` on `raw` or `multipart`
+
+```rust
+// Independent inputs. The parent provides no byte cap.
+POST import(input: Body) "/orders/import" => orders::import { body raw(input); }
+POST upload(input: Multipart) "/orders/upload" => orders::upload { body multipart(input); }
+```
+
+- **Span:** the `body` mode on the affected leaf.
+- **Text:** ``cadre[C4]: `{leaf}` uses body {mode} without an explicit body_limit; declare body_limit <bytes>; here or on an ancestor``.
+- **Fix:** add `body_limit 8 * 1024 * 1024;` at the leaf or on its branch. When replacing an inherited explicit value use `override body_limit …;`. A clear leaves no effective byte cap.
+- **Verification:** expansion for a closed local tree. Where the fragment can inherit a cap, the root's unconditional const walk rejects a mount lacking one. Test both a missing cap and a compatible ancestor cap. The implicit 2 MiB Topcoat default cannot satisfy C4.
+
 ---
 
 ## C5 — no duplicate or conflicting endpoints
 
-**Phase:** expansion for managed leaves. Materialization (`App::router_builder()`) for opaque native identities. **Verification:** C5-01/C5-02 `trybuild/expansion`; C5-03 builder tests. **Contract:** K04.
+**Phase:** expansion for literal conflicts provable in one invocation. Materialization in `App::router_builder()?` for all final managed paths and IDs. **Verification:** C5-01/C5-02 compile-fail, C5-03/C5-04 builder tests. **Contract:** K04.
 
 ### C5-01 Same method at the same stripped path
 
 ```rust
-scope marketing { PAGE pricing() "/pricing" => site::pricing { access Public; } }
-scope billing   { GET  pricing() "/pricing" => billing::pricing { access Public; } }
+scope marketing { PAGE pricing() "/pricing" => site::pricing { access rule::public(); } }
+scope billing   { GET  pricing() "/pricing" => billing::pricing { access rule::public(); } }
 ```
 
 - **Span:** the path literal of the later leaf.
@@ -610,32 +678,37 @@ POST cancel(order_id: OrderId) "/orders/{order_id}" => orders::cancel;
 - **Text:** ``cadre[C5]: `{public_path}` of `{leaf}` conflicts with `{other_path}` of `{other_leaf}` in the router matcher (matchit 0.9.2): {matchit_reason}; use the same capture spelling for the same shape``
 - **Fix:** rename the capture **and** its signature binding: `POST cancel(id: OrderId) "/orders/{id}" => orders::cancel;`. The handler `orders::cancel(cx: &Cx, id: OrderId)` binds positionally, so its parameter name may stay, but the DSL input must match the path capture (C3-01). Matcher spellings are checked across **all** methods.
 
-`cadre::App::build()` installs `TrailingSlash::Strict` (Topcoat's default is `Redirect`), so `/orders` and `/orders/` are different endpoints and do not conflict.
+`App::build(services)` installs `TrailingSlash::Strict` (Topcoat's default is `Redirect`), so `/orders` and `/orders/` are different endpoints and do not conflict.
 
 ### C5-03 Native identity conflict (materialization)
 
-The proc macro cannot evaluate another macro's marker, so these conflicts are checked by `App::router_builder()`, which returns `Err`. Exact path sharing across **different** methods is supported and is not a conflict. The preflight distinguishes three cases:
+`App::router_builder()?` includes the marker's actual method, stripped URL and opaque ID. A proc macro cannot evaluate them. A repeated marker is one conflict even when detected both by method/path and by ID.
 
-| Case | Example | Required text | Fix |
-|---|---|---|---|
-| Duplicate method and stripped path | two markers baking `POST /_topcoat/runtime/shards/abc`, or a managed `POST` declared at that URL | ``cadre[C5]: native `{leaf}` (`POST {url}`) duplicates `POST {url}` of `{other}` `` | give one marker an explicit static path: `#[shard("/…")]` or, for a procedure, `#[procedure("/…")]` |
-| Incompatible matcher pattern | a marker static path that conflicts with a managed capture spelling in `matchit` 0.9.2 | ``cadre[C5]: native `{leaf}` path `{url}` conflicts with `{other_path}` of `{other}` in the router matcher (matchit 0.9.2): {matchit_reason}`` | choose a `#[shard("/…")]` / `#[procedure("/…")]` path that does not overlap the managed spelling |
-| Duplicate marker ID | the same marker listed twice (`shard admin::search_results;` in two scopes) | ``cadre[C5]: native marker `{marker}` (id {id}) is registered twice, by `{leaf}` and `{other}`; a marker may be registered once`` | remove the duplicate registration |
+| Failing placement | Required diagnostic class | Fix |
+|---|---|---|
+| Two different markers baking the same POST URL, or a managed POST occupying a marker's URL | ``cadre[C5]: native `{leaf}` (`POST {url}`) duplicates `POST {url}` of `{other}` `` | Give distinct markers distinct baked paths, or move the competing managed POST. |
+| The same marker reachable under two aliases, even under `/left` and `/right` | ``cadre[C5]: native marker `{marker}` (id {id}) is registered twice, by `{leaf}` and `{other}`; a marker may be registered once`` | Register the native leaf once. Extract a reusable fragment for ordinary leaves if both branches need them. |
 
-Raw additions to the returned builder bypass this preflight. Topcoat's own `build()` asserts on duplicates and **panics** (`builder.rs:425-448`); that panic is outside Cadre's guarantee and is not an M1 case.
+All marker paths also enter the shared matcher preflight. For an incompatible spelling the error is ``cadre[C5]: native `{leaf}` path `{url}` conflicts with `{other_path}` of `{other}` in the router matcher (matchit 0.9.2): {matchit_reason}``. Topcoat's native macro accepts static paths and virtual groups. A static marker and a separate parameterized route can coexist when the matcher accepts both.
+
+### C5-04 Cross-fragment endpoint conflict (materialization)
+
+*Independent fragments under compatible mount sites* each compile in isolation. If they contribute `GET /orders/{id}` and `POST /orders/{order_id}` at the final joined prefix, `App::router_builder()?` must return `Err` naming both mount chains and the matcher conflict. Use the same parameter spelling with different methods, or give one a distinct path. Two occurrences that both contribute `GET /orders` fail the duplicate-method check even if their Rust aliases differ.
+
+**Verification:** builder tests for both conflicts, a generated CORS preflight colliding with an explicit `OPTIONS`, and a positive double mount on distinct public paths. Assert distinct `RouteId`s for ordinary occurrences and `Err` for the same native marker mounted twice. A real tree always checks every distinct matcher spelling in **one** `matchit` 0.9.2 router across all methods. Raw additions after preflight are subject to Topcoat's own `build()`.
 
 ---
 
 ## C6 — no dead layers or layouts
 
-**Phase:** expansion. **Verification:** `trybuild/expansion`. Upstream's unused-registration assertion panics only for non-root path-scoped **layers** (`builder.rs:459-468`). Cadre also rejects dead layouts.
+**Phase:** expansion for local reach, root const evaluation for reach across mounts. **Verification:** C6-01/C6-02 local compile-fail, C6-03 cross-crate compile-fail. Upstream's unused-registration assertion panics only for non-root path-scoped **layers** (`builder.rs:459-468`). Cadre also rejects dead layouts.
 
 ### C6-01 Layer that reaches no leaf
 
 ```rust
 scope admin {
     path "/admin";
-    access AccessRule::Role(Role::Admin);
+    access rule::role(Role::Admin);
     layer AuditLayer::new();
 }
 ```
@@ -670,11 +743,17 @@ scope print {
 - **Text:** ``cadre[C6]: layout `{layout}` declared in `{node}` survives on no PAGE ({reason}); remove it``, where `{reason}` is `no PAGE below it` (A) or `every PAGE below overrides it` (B).
 - **Fix:** A: remove the layout. B: remove the layout, or drop the `override layout` on at least one page so it inherits `ui::print_shell`.
 
+### C6-03 Dead declaration across mounts
+
+Take a parent with `layer AuditLayer::new();` whose only child is `mount orders => EmptyOrdersRouter;`. If that child has no reachable leaves, const evaluation fails the parent layer declaration (C6-01). In a separate input, a parent installs `layout layouts::root;` and mounts a fragment whose every PAGE writes `override layout none;`. The fragment reports reachable pages but no surviving incoming layout. The parent declaration fails C6-02.
+
+**Verification:** compile the root with a nested mount so both child `Reach` values must propagate through `__check`. Keep one page inheriting the layout as the positive case. A builder cross-checks the resulting registration plan. Remove a genuinely unused declaration or supply the leaf/PAGE intended to use it.
+
 ---
 
 ## C7 — native leaf safety
 
-**Phase:** expansion, plus startup verification. **Verification:** C7-01–C7-03 `trybuild/expansion`; C7-04 builder tests (`cadre::App::build()`). **Contract:** K06.
+**Phase:** expansion for C7-01–C7-03, managed startup for C7-04, root const evaluation for C7-05, dispatch for C7-06. **Verification:** local and cross-crate compile-fail fixtures, a marker builder test and a native POST dispatch test. **Contract:** K06.
 
 ### C7-01 Wire, path or `on_invalid` on a native leaf
 
@@ -685,7 +764,7 @@ shard admin::search_results { query { q; } }      // A
 procedure admin::reindex { body json(input); }    // B
 ```
 
-- **Span:** the first wire keyword (`query`, `header`, `cookie`, `body`), `path` or `on_invalid` inside the native block.
+- **Span:** the first wire keyword (`query`, `query_raw`, `header`, `cookie`, `body`), `path` or `on_invalid` inside the native block.
 - **Text:** ``cadre[C7]: native `{leaf}` cannot declare `{item}`; Topcoat owns a shard/procedure's URL and wire format, and Cadre only scopes its policy and layers``
 - **Fix:** remove the item. Pass inputs through the native component's own arguments.
 
@@ -705,18 +784,18 @@ shard admin::search_results { layout ui::bare; }
 scope org(org_id: OrgId) {
     path "/orgs/{org_id}";
     tenant org_id;
-    access Authenticated;
+    access rule::authenticated();
     shard orders::search_results;
 }
 ```
 
 - **Span:** the marker path.
 - **Text:** ``cadre[C7]: native `{leaf}` cannot be placed under scope `{scope}`, which {declares captures | binds a tenant}; a native URL is baked at expansion and cannot carry captures``
-- **Fix:** move the shard to a non-parameterized scope such as `scope live { access AccessRule::Authenticated; shard orders::search_results; }`. The marker takes `u64` (`Surrogated`) and converts to `OrgId` immediately; the shared service authorizes with `cadre::auth::authorize_in(cx, &org_id, action, &record)` on both the inline and POST paths (K06).
+- **Fix:** move the shard to a non-parameterized scope such as `scope live { access rule::authenticated(); shard orders::search_results; }`. The marker takes `u64` (`Surrogated`) and converts to `OrgId` immediately; the shared service authorizes the loaded `Order` with `cadre::auth::authorize(cx, ArchiveOrder, &order).await?` on both the inline and POST paths (K06).
 
 ### C7-04 Native marker verification (startup)
 
-At `cadre::App::build()`, for each native leaf:
+At `App::build(services)`, for each native leaf:
 
 | Failed condition | Required text |
 |---|---|
@@ -726,11 +805,21 @@ At `cadre::App::build()`, for each native leaf:
 
 **Fix:** none in user code. These guard Cadre's own `ScopedRoute`, and a failure is a Cadre bug. The M1 builder test injects a deliberately broken test `ScopedRoute` to exercise each row.
 
+### C7-05 Transitive native descendant
+
+A fragment with compatible imports may contain another mount whose subtree has a native leaf. Each `__check` propagates `has_native` in its `Reach` result. At every captured **or** tenant-bound ancestor the root's const traversal requires `!child.has_native`. A grandchild can violate this invariant even when the direct child declares only mounts.
+
+**Verification:** a cross-crate compile-fail fixture places a native grandchild below `scope org(org_id: OrgId)` with matching capture imports at both mounts. The invariant fails even without a `tenant` directive. Move the marker to a global branch and give it a compatible fragment interface.
+
+### C7-06 Successful native POST without a proof (dispatch)
+
+A managed `#[shard]` or `#[procedure]` POST passes admission, then returns `Ok` without minting any request-local proof. `ManagedAdmissionLayer` must return 500. Exercise a successful `authorize`, `authorize_owned` or `authorize_tenant` call as the positive case. An explicitly global handler can instead call `cadre::auth::global_only(cx)`. Inline shard rendering uses its enclosing page's context and must authorize sensitive work in the shared service.
+
 ---
 
 ## C8 — handler signature
 
-**Phase:** Rust type check of the generated adapter. **Verification:** `trybuild/rustc`, one input per row, including the argument, output, lifetime and `Send` rows. The HTTP adapter returns `topcoat::router::RouteFuture<'a>`. The page adapter returns `BoxView<'a>`. **Diagnostic spans, and literal equality of Rust types beyond ordinary coercion, are outside the guarantee.** Error text is rustc's.
+**Phase:** Rust type check of the generated adapter. **Verification:** `trybuild/rustc`, one input per row, including the argument, output, lifetime and `Send` rows. The HTTP adapter returns `topcoat::router::RouteFuture<'a>`. The page adapter returns `BoxView<'a>`. **Diagnostic spans, and literal equality of Rust types beyond ordinary coercion, are outside the guarantee.** Error text is rustc's. The fragment compiles its adapter with all imported captures. The parent supplies the exact capture tuple through `Fragment<U, Captures>`.
 
 | Failing handler (for `POST refund(id: OrderId, input: RefundForm) … { body form(input); }` under `scope org(org_id: OrgId)`) | Expected rustc failure class | Fix |
 |---|---|---|
@@ -742,40 +831,45 @@ At `cadre::App::build()`, for each native leaf:
 | `async fn refund<'a>(cx: &'a Cx, …) -> Result<Borrowed<'static>>` returning data borrowed from `cx` beyond `'a`, or a `PAGE` view that borrows a local | lifetime error (borrowed value does not live long enough / `'a` must outlive `'static`) | return owned data, or a view tied only to `cx`'s lifetime (`impl View + '_`) |
 | HTTP route without `-> O` returning `Result<u32>` | `AsyncIntoResponse` bound not satisfied | return a response type, or declare `-> O` with `format Json` |
 | `PAGE` handler returning `Result<String>` | `View` bound not satisfied | return `Result<impl topcoat::view::View>` |
-| `-> ExportSummary` leaf returning `Result<Json<ExportSummary>>` | mismatched types | return `Result<ExportSummary>`, which Cadre serializes |
+| `-> OrderSummary` leaf returning `Result<Json<OrderSummary>>` | mismatched types | return `Result<OrderSummary>`, which Cadre serializes |
 
 ---
 
 ## Startup and materialization checks
 
-These run when the tree is materialized (`App::router_builder()`) or when the managed router is built (`cadre::App::build()`). They return `Err` before any request is served. **Verification:** builder tests, except B-K01, which is a dispatch test against a router built with raw `RouterBuilder::build()`.
+`App::router_builder()?` assembles and preflights the complete set of managed occurrences. `App::build(services)` includes that step and uses `cadre::app::build_from(routes, services)` for managed startup. Both builder phases return `Err` before serving. A B-SVC failure must identify the missing service, conflicting type, profile requirement or affected occurrence so the caller can correct the configuration.
 
-| ID | Check (frozen source) | Failing example | Required text | Fix |
-|---|---|---|---|---|
-| **B-C2-1** | Empty combinators are rejected | `access AccessRule::AnyOf(vec![]);` | ``cadre[C2]: leaf `{leaf}` has an empty `{AllOf|AnyOf}` access rule`` | supply at least one rule |
-| **B-C2-2** | Identity-dependent rule with `Guard::None` | `access Authenticated;` with no `guard` declared | ``cadre[C2]: leaf `{leaf}` requires identity (`{rule}`) but its effective guard is `none`; declare `guard session;` or `guard bearer;` `` | declare a guard |
-| **B-C2-3** | `GuestOnly` needs a guard that can establish guest status | `access GuestOnly;` under `guard none` | ``cadre[C2]: leaf `{leaf}` uses `GuestOnly` but guard `none` cannot establish guest status`` | `guard session;` |
-| **B-C2-4** | `RecentAuth` requires a session | `access AccessRule::RecentAuth(d);` under `guard bearer` | ``cadre[C2]: leaf `{leaf}` uses `RecentAuth` but its effective guard is `bearer`; recent authentication requires `guard session` `` | session guard |
-| **B-C2-6** | Tenant-bound leaf with `Guard::None`, checked independently of the access expression | `scope org(org_id: OrgId) { path "/orgs/{org_id}"; tenant org_id; guard session; access Authenticated; PAGE card() "/card" => org::card { override access AccessRule::Public; override guard none; } }` | ``cadre[C2]: leaf `{leaf}` is bound to tenant `{tenant}` but its effective guard is `none`; tenant membership requires identity — remove `override guard none;` `` | keep a session or bearer guard; a guest page belongs outside the tenant scope |
-| **B-C2-5** | Repeated metadata field at one node | two `meta` items setting the same field | ``cadre[C2]: metadata field `{field}` is set twice in `{node}` `` | set it once, or set it in a child |
-| **B-C5** | Opaque native identities | see C5-03 | see C5-03 | explicit marker path |
-| **B-C7** | Native marker verification | see C7-04 | see C7-04 | Cadre bug |
-| **B-K27-1** | `SignedUrl` on an unsafe method | `POST revoke(file: FileId) "/files/{file}/revoke" => files::revoke { access SignedUrl; }` (a literal `SignedUrl` is also rejected at expansion with the same text) | ``cadre[K27]: leaf `{leaf}` admits `SignedUrl` on `{method}`; signed links are restricted to safe reads (GET, HEAD)`` | use `GET` for the read, and an authorized `POST` for the state change |
-| **B-K01** | Generated managed leaf built without `cadre::App::build()` | `App::router_builder()?.build()` (raw Topcoat `build()`), then a request to a generated page `org.orders.show` whose scope layer, leaf layer, layout and handler each increment an instrumented counter | `ManagedAdmissionLayer` at `/(cadre_managed)` finds no private request frame and fails closed with a generic 500; **all four counters stay at zero** | build through `cadre::App::builder(App::router_builder()?, services).build()?` |
+| ID | Failing condition | Required result and correction |
+|---|---|---|
+| **B-SVC-1** | Any effective `limit` with no usable limiter | Startup `Err` names a limited leaf. The default local Governor limiter satisfies the requirement. If unavailable, supply `.limiter(...)`. |
+| **B-SVC-2** | Any effective `SignedUrl` branch with missing signing keys | Startup `Err` names the signed leaf. Supply the site's signing keys. |
+| **B-SVC-3** | Any `on_invalid` with no flash key | Startup `Err` names the form leaf. Configure the site's flash key. |
+| **B-SVC-4** | Framework models are missing from the supplied `toasty::Db` | Startup `Err` identifies the missing model registration. Pass `cadre::data::with_framework_models(toasty::models!(crate::*))`'s merged model set to `Db::builder().models(...)`. |
+| **B-SVC-5** | Non-HTTPS `origin` in `Profile::Production` | Startup `Err` identifies the origin and HTTPS requirement. Set the site's canonical HTTPS origin. |
+| **B-SVC-6** | Non-loopback `origin` in `Profile::Development(LoopbackOrigin)` | Reject the profile/origin pairing. Use a loopback origin for development. |
+| **B-SVC-7** | Duplicate `.with::<T>()` registration | Report the duplicate service type on startup and require one registration per type. Both registrations must be visible to this check before the service map can overwrite one. |
+| **B-SVC-8** | Materialized `SignedUrl` on a method outside **GET/HEAD** | Reject **POST, PUT, PATCH, DELETE and OPTIONS**, even when the rule is nested or inherited. B-K27-1 specifies the diagnostic. |
+| **B-SVC-9** | Wrong-principal builder passed to `build_from` | The Topcoat `RouterBuilder` erases its principal type. Fail startup if its private `Registry<U>` does not match `AppServices<U>`. Pair `App::router_builder()?` with services for the same principal, or use `App::build(services)` directly. |
 
-B-C2-2 and B-C2-6 are independent: B-C2-2 inspects the effective access expression, and B-C2-6 inspects effective tenant binding, so `override access AccessRule::Public;` cannot hide a tenant-bound leaf from B-C2-6.
+**Verification:** builder tests exercise each B-SVC row against the effective tree, including mounted declarations. For B-SVC-9 use two distinct principals and call the erased-builder entry point. The inherent `App::build` signature already ties services to the root's `Actor`.
 
-B-K01 tests the generated-leaf boundary only. Ordinary routes added to the raw builder outside `/(cadre_managed)` are not managed leaves and stay under K09 (no Cadre admission); that is not a B-K01 case.
+| ID | Failing example | Required diagnostic or outcome | Fix |
+|---|---|---|---|
+| **B-C2-1** | `access configured_rule;` materializes an empty `AllOf` or `AnyOf`, including a nested one | ``cadre[C2]: leaf `{leaf}` has an empty `{combinator}` access rule`` | Supply at least one rule for every combinator. |
+| **B-C2-2** | `access rule::authenticated();` with effective guard `none` | ``cadre[C2]: leaf `{leaf}` requires identity (`{rule}`) but its effective guard is `none`; declare `guard session;` or `guard bearer;` `` | Set a session or bearer guard. |
+| **B-C2-3** | `access rule::guest_only();` with guard `none` | ``cadre[C2]: leaf `{leaf}` uses `GuestOnly` but guard `none` cannot establish guest status`` | Use a guard that can establish guest status. |
+| **B-C2-4** | `access rule::recent_auth(d);` under `guard bearer` | ``cadre[C2]: leaf `{leaf}` uses `RecentAuth` but its effective guard is `bearer`; recent authentication requires `guard session` `` | Use `guard session` with recorded reauthentication. |
+| **B-C2-5** | Two evaluated metadata expressions supply the same field at one node, or a child repeats an inherited key with bare `meta` | ``cadre[C2]: metadata field `{field}` is set twice in `{node}` `` at the same node. For an inherited field use the C2-12 message. | Set a local field once. Use `override meta` for the inherited key. |
+| **B-C2-6** | A tenant-bound leaf uses `override access rule::public(); override guard none;` | ``cadre[C2]: leaf `{leaf}` is bound to tenant `{tenant}` but its effective guard is `none`; tenant membership requires identity — remove `override guard none;` `` | Keep a session or bearer guard, or place the guest leaf outside the tenant scope. |
+| **B-C5** | Cross-fragment duplicate method/path, incompatible matcher spellings, or a second registration of a native marker | `App::router_builder()?` returns the C5 error naming both occurrences | Correct the public endpoints or register the native marker once (C5-03/C5-04). |
+| **B-C7** | A scoped native marker changes method, ID or stripped URL | See C7-04 | Correct Cadre's native wrapper. |
+| **B-K27-1** | A composed access rule admits signed links on a forbidden method (B-SVC-8) | ``cadre[K27]: leaf `{leaf}` admits `SignedUrl` on `{method}`; signed links are restricted to safe reads (GET, HEAD)`` | Use GET or HEAD for the read. A direct `access rule::signed_url();` on a forbidden method can also be rejected at expansion. |
+| **B-K01** | Raw `App::router_builder()?.build()` then a request to a managed page | `ManagedAdmissionLayer` at `/(cadre_managed)` returns generic 500 for the missing private frame. Scope layer, leaf layer, layout and handler counters all stay at zero. | Use `App::build(services)` or `cadre::app::build_from(routes, services)`. |
 
-B-C2-4 follows the ledger rule "`RecentAuth` requires a session with recorded reauthentication". The ledger fixes the check, but not which phase rejects a statically incompatible guard. This catalog places it at startup with the other guard-compatibility checks.
-
-**Outside Cadre's guarantee.** Additions made directly to the `RouterBuilder` returned by `App::router_builder()` remain subject to Topcoat's consuming `build()`. That function panics on duplicate routes (`builder.rs:425-448`) and on non-root path-scoped layers that match no route (`builder.rs:459-468`).
+B-C2-6 checks tenant membership independently of the access expression inspected by B-C2-2. B-K01 is a **dispatch** test, including for a mounted leaf. Manually added routes outside the managed group have the integrator's policy (K09). Topcoat's consuming `RouterBuilder::build()` can panic on a raw duplicate method/path or an unused non-root path-scoped layer (`topcoat-router-0.12.1/src/builder.rs`).
 
 ---
 
 ## Gate
 
-Release gate **M1** proves C1–C8 at the phases above — `trybuild` for expansion and rustc cases, builder tests for materialization and startup, dispatch tests for request-time cases and B-K01 — and K27 with canonical signing vectors. Until then:
-
-- every message in this catalog is a target, not an observation;
-- a `trybuild` expected-output file must be generated from the real macro and reviewed against this text, and never edited to match a failing implementation.
+M1 requires local and cross-crate compile-fail tests, materialization/startup tests, signed-link vectors and dispatch tests at the phases above. Compile the same orders subtree inline, mounted from another module and mounted from another crate. Check equivalent handles, URLs, policy and actual dispatch, distinct ordinary double-mount IDs, and a rejected duplicate native mount. Generate `trybuild` expected output from the real macro and review it against this catalog. A failing implementation requires a fix with the assertions intact.

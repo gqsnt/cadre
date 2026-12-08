@@ -4,7 +4,7 @@
 
 This chapter covers how input enters an application and becomes a `Validated<T>` proof, how invalid submissions round-trip through PRG flash without leaking secrets, where Cadre's error layer stops (Topcoat's origin check and committed streams are outside it), how Cadre sits on Toasty 0.11.0 without hiding it, and how `TestApp` drives the real router with no Docker.
 
-**Status.** This is normative design. Commit `8dfd9da` contains no implementation. Every Cadre behavior below is a contract for gates M0–M2 ([§6](6-contracts.md)). Statements about Topcoat 0.12.1 and Toasty 0.11.0 are facts checked against their published source.
+**Status.** This is normative design. The repository contains no implementation. Every Cadre behavior below is a contract for gates M0–M2 ([§6](6-contracts.md)). Statements about Topcoat 0.12.1 and Toasty 0.11.0 are facts checked against their published source.
 
 ---
 
@@ -38,7 +38,26 @@ impl<T> Validated<T> {
 | `multipart(input)` | `topcoat::router::content::multipart::Multipart` | n/a | Streaming; see [§5.3](5-system.md#53-storage-cadre-storage) |
 | `raw(input)` | `topcoat::router::Body` | n/a | Caller owns everything |
 
-A body is allowed only on POST, PUT, PATCH and DELETE. It is required and unique when declared, and forbidden on PAGE, GET, HEAD, OPTIONS and native leaves (C4).
+A body is allowed only on POST, PUT, PATCH and DELETE. It is required and unique when declared, and forbidden on PAGE, GET, HEAD, OPTIONS and native leaves (C4). `multipart(...)` and `raw(...)` additionally require an explicit `body_limit` (C4, [§5.3](5-system.md#53-storage-cadre-storage)).
+
+### The uniform DTO rule: validated unless spelled `_raw`
+
+**Every whole DTO that `router!` decodes reaches the handler as `Validated<T>`, unless the directive is spelled `_raw`.** That covers the query string exactly like a body:
+
+| Directive | Handler receives | Bounds on `T` | On invalid input |
+|---|---|---|---|
+| `query(q)` | `Validated<T>` | `DeserializeOwned + garde::Validate<Context = ()> + Send` | **400** with the collected errors |
+| `query_raw(q)` | `T` | deserialization only | Decode failure is a 400. No validation runs. |
+
+```text
+PAGE index(q: Paged<OrderFilter>) "/" => handlers::index { query(q); }
+```
+
+```rust
+async fn index(cx: &Cx, org_id: OrgId, q: Validated<Paged<OrderFilter>>) -> Result<impl View> { /* … */ }
+```
+
+An invalid query is a **400**, not a 422 and not a PRG redirect: a GET has no form to send the user back to, and the URL itself is wrong. There is one rule to remember instead of "bodies are validated, queries are not", and a `per_page=1000000` or a 10 MB search term is rejected before the handler runs. Path captures are single scalars decoded by their own types and are not DTOs.
 
 **K17.** Only successfully decoded and validated form/JSON input reaches a validated handler. For a decoded DTO that fails validation, Cadre returns the validator's **collected** errors, every field, not just the first. Malformed, oversized or wrong-media input may fail earlier, at the extractor. That is a 4xx with no field errors, because no DTO exists. Persistent models keep their own invariants, so `Validated<T>` does not replace model-level constraints.
 
@@ -53,7 +72,19 @@ A body is allowed only on POST, PUT, PATCH and DELETE. It is required and unique
 
 The derive also applies the name heuristic: password-like, token-like and secret-like field names are treated as sensitive even without the attribute.
 
-**Derive set.** A form DTO that tests pass to `handle.with_body(...)` derives `serde::Serialize, serde::Deserialize, garde::Validate, cadre::forms::Form`. `Serialize` is needed because the test client encodes the typed request. A response DTO whose JSON tests decode derives `serde::Serialize, serde::Deserialize`. A form with a `#[cadre(sensitive)]` field must **not** derive raw `Debug`. It implements a hand-written redacted `Debug` that omits the sensitive fields, so a stray `{:?}` cannot print a password.
+**Derive set.** A form DTO that tests pass to `handle.with_body(...)` derives `serde::Serialize, serde::Deserialize, garde::Validate, cadre::forms::Form`. `Serialize` is needed because the test client encodes the typed request. A response DTO whose JSON tests decode derives `serde::Serialize, serde::Deserialize`. **Redacting `Debug` is automatic.** When any field is `#[cadre(sensitive)]` (by attribute or by the name heuristic), `#[derive(Form)]` **emits a redacting `Debug` impl itself**: sensitive fields print as `[redacted]`, the others print normally. Writing `#[derive(Debug)]` on the same type is then **rejected**. The derive names the sensitive field in its error, and the conflicting impls would not compile in any case. There is nothing to hand-write and nothing to forget, so a stray `{:?}` or `tracing` field cannot print a password. A form with no sensitive field may derive `Debug` as usual.
+
+```rust
+#[derive(serde::Serialize, serde::Deserialize, garde::Validate, cadre::forms::Form)]   // no Debug: the derive provides it
+pub struct LoginForm {
+    #[garde(email)]
+    #[cadre(flash)]
+    pub email: String,
+    #[garde(length(min = 1))]
+    #[cadre(sensitive)]
+    pub password: String,          // Debug prints `password: [redacted]`
+}
+```
 
 ```rust
 #[derive(serde::Serialize, serde::Deserialize, garde::Validate, cadre::forms::Form)]
@@ -113,16 +144,18 @@ POST refund(order_id: OrderId, input: RefundForm) "/orders/{order_id}/refund" =>
 
 - `on_invalid` is **leaf-local**, appears at most once, applies to a validated HTML form, and cannot be overridden.
 - The expression builds a **local GET page handle** from path captures that were **already decoded** (here `org_id` from the scope and `order_id` from the leaf). It **cannot** depend on fields of the invalid form, because a form that failed validation has no trustworthy values.
+- It accepts **either** a page-handle expression, as above, **or** a one-argument closure over the bound navigation handle that returns a `PageHandle`: `on_invalid |orders| orders.show(order_id);`. The closure form is what a `subrouter!` fragment uses ([§2.9](2-dsl.md#29-modular-composition-subrouter-and-mount)), because a fragment cannot name the root `App` without a crate cycle.
+- Any leaf with `on_invalid` needs the flash key. `App::build` fails at startup without it.
 - With no `on_invalid`, Cadre does **not** redirect. It renders an inline **422** HTML response with the collected field errors (in the leaf's effective format; JSON leaves get the RFC 9457 `422` with the `errors` map). Nothing is flashed in that case. It never derives an unvalidated Referer redirect. Every redirect target passes K14 ([§3.10](3-auth.md#310-sessions-secrets-and-clock-honesty)).
 
 ### What may be flashed (K18)
 
 - **Allowlist only.** Old input is flashed only for fields marked `#[cadre(flash)]` by the `Form` derive.
 - **Sensitive stripping.** Fields marked `#[cadre(sensitive)]`, and fields whose names are sensitive (password-like, token-like, secret-like), are **excluded even if allowlisted**.
-- **Server-side, consume-once storage.** The flash payload (errors plus allowlisted old input) is stored **server-side**, keyed by *(recipient, destination, nonce)*. The recipient is the session or guest-cookie identity, and the destination is the `on_invalid` page. The cookie (`__Host-cadre_flash`, carrying `__Host-` attributes `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, and **no `Domain`**) holds only an **authenticated, opaque flash nonce** sealed with the flash key. It never carries the payload.
+- **Server-side, consume-once storage.** The flash payload (errors plus allowlisted old input) is stored **server-side**, keyed by *(recipient, destination, nonce)*. The recipient is the session or guest-cookie identity, and the destination is the `on_invalid` page. The cookie (`__Host-cadre_flash` in `Production` and `Test`, carrying `__Host-` attributes `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, and **no `Domain`**; the plain-HTTP `Development` mode uses the disjoint `cadre_dev_*` names, [§3.10](3-auth.md#310-sessions-secrets-and-clock-honesty)) holds only an **authenticated, opaque flash nonce** sealed with the flash key. It never carries the payload.
 - **Atomic read-and-delete.** The GET that renders the destination consumes the entry with one atomic read-and-delete (a conditional `DELETE … RETURNING` or an equivalent single-row transition that requires exactly one affected row). Two concurrent or replayed presentations of the same cookie therefore disclose the payload **at most once**: one wins, and the other sees nothing. Encrypting a self-contained cookie and then clearing it would not give this guarantee, because a copied cookie could be replayed. M2 tests that two matching reads produce at most one disclosure.
 - **Binding.** A nonce presented by another recipient, or on a different destination, matches no entry and discloses nothing. A mismatched entry is not deleted by that attempt.
-- **Guest recipients.** A guest who renders `GET /login` under `guard session` receives the signed pre-auth guest CSRF cookie ([§3.3](3-auth.md#the-csrf-contract-frozen)); if an unsafe guest form submission arrives with no guest recipient yet (for example on a `guard none` public form), Cadre issues a **fresh signed guest-recipient cookie** in the same 303 PRG response that carries the flash nonce, and binds the stored entry to that identity. A successful login later replaces the guest identity (`session::start_for`, [§3.2](3-auth.md#session-lifecycle-provisional-names)).
+- **Guest recipients.** A guest who renders `GET /login` under `guard session` receives the signed pre-auth guest CSRF cookie ([§3.3](3-auth.md#the-csrf-contract-frozen)); if an unsafe guest form submission arrives with no guest recipient yet (for example on a `guard none` public form), Cadre issues a **fresh signed guest-recipient cookie** in the same 303 PRG response that carries the flash nonce, and binds the stored entry to that identity. A successful login later replaces the guest identity (`session::start`, [§3.10](3-auth.md#310-sessions-secrets-and-clock-honesty)).
 
 ### Size bound and expiry
 
@@ -160,14 +193,17 @@ For an ordinary matched request, from outside in:
 ```text
 request identity initialization and endpoint/method matching
 → effective OriginPolicy::verify            ← before ANY layer
-→ RuntimeLayer → ErrorLayer → TraceLayer
+→ RuntimeLayer → HeadersLayer → ErrorLayer → TraceLayer
 → CookieLayer → FlashLayer → AuthLayer → LimitLayer
 → managed scope layers → leaf layers → handler/page with effective layouts
 ```
 
+`HeadersLayer` sits **outside** `ErrorLayer` and writes on the way out, so the baseline security headers ([§3.8](3-auth.md#38-security-response-headers-and-cors)) are on error responses as well as successes. It cannot reach responses that never enter the stack (origin rejections, early matching failures): those are Topcoat's, as the table below says. A `cors` policy widens only the pre-layer origin check for its own leaves, through `OriginPolicy::trust_origins(...)` in the route context.
+
 ### What `ErrorLayer` covers (K20)
 
 - **Redaction applies to production 500s only.** A Cadre-controlled production 500 discloses **only a safe message and a correlation ID**. HTML pages use the effective format, and JSON uses **RFC 9457** `application/problem+json`.
+- **The error profile follows `Profile`** ([§3.10](3-auth.md#310-sessions-secrets-and-clock-honesty)), never a separate debug flag. `Production` and `Test` render the redacted 500. `Development(LoopbackOrigin)` renders the detailed error page (error chain and source location), which is safe only because that profile is loopback-only. `Profile` has no `Default` and `Profile::from_env()` falls back to `Production`, so a detailed page cannot appear because a variable was missing. Tests therefore assert the production body.
 - **Declared 4xx responses pass through.** A 422 keeps its collected field `errors` map (K17). A 401, 403, 404 or 429 keeps its documented body and headers. A concrete `cadre::core::Problem` keeps its status, code, title and detail in both HTML and RFC 9457 JSON.
 - Protocol headers are preserved: `Allow`, `Location`, authentication challenges, `Retry-After`, and pending cookies.
 - Logs are redacted, and request IDs are generated or validated at a trusted boundary.
@@ -175,12 +211,39 @@ request identity initialization and endpoint/method matching
 - Mapping, in order:
   1. `Decision::Deny` → 403; `Decision::Hide` → 404.
   2. Concrete `cadre::core::Problem` → its own 4xx status (`Problem::bad_request(..)` → 400, `Problem::conflict(code, title, detail)` → 409, `Problem::unprocessable(..)` → 422), plus `ValidationError` → 422 with the collected `errors` map.
-  3. Registered application `ErrorMapper` (`AppServices::with_error_mapper(...)`) → mapped concrete 4xx `Problem` (door down).
+  3. The `ErrorMapper` (below): `Some(problem)` → that `Problem`. The built-in `Problem::default_mapper()` is installed unless `AppServices::error_mapper(...)` replaces it.
   4. Topcoat's concrete request/protocol errors (`BadRequestError` → 400, `UnauthorizedError` → 401, `ForbiddenError` → 403, `NotFoundError` → 404, `MethodNotAllowedError` → 405 preserving `Allow`, `ContentTooLargeError` → 413, `TooManyRequestsError` → 429 preserving `Retry-After`, `ServiceUnavailableError` → 503 preserving `Retry-After`, `SeeOther` / `RedirectError` → 303/307/308 preserving `Location`).
   5. Toasty errors → 404 **only** when Toasty classifies the error as record-not-found (`is_record_not_found`).
   6. Every other Toasty error, and every unmapped error → **500** (redacted in production, K20).
 
 `topcoat::Error` downcasts only concrete types, so `ErrorLayer` recognizes `Problem` and mapper outputs by concrete type. A domain conflict such as an over-refund returns `Err(Problem::conflict("refund_exceeds_total", "Refund exceeds order total", …).into())` and renders 409 in both formats, with no side effects committed.
+
+### `ErrorMapper` (frozen)
+
+```rust
+// cadre::core
+pub trait ErrorMapper: Send + Sync + 'static {
+    fn map(&self, cx: &Cx, error: &topcoat::Error) -> Option<Problem>;
+}
+```
+
+- `map` is **synchronous and borrows the error**. It downcasts to the application's own error types and returns `Some(Problem)` to claim one, or `None` to let the remaining steps (Topcoat errors, Toasty not-found, then 500) decide. It performs no I/O.
+- Exactly **one** mapper is active. The default is `Problem::default_mapper()`, so an application that defines no domain errors writes nothing. A custom mapper that wants the default behavior for everything else delegates to it.
+- A mapper **cannot downgrade a security decision**: `Decision::Deny` / `Hide` and concrete `Problem`s are handled in steps 1–2, before it is asked. It cannot un-redact a production 500 either. Returning `None` for an unknown error is always safe.
+
+```rust
+struct BackroomErrors;
+impl ErrorMapper for BackroomErrors {
+    fn map(&self, cx: &Cx, error: &topcoat::Error) -> Option<Problem> {
+        match error.downcast_ref::<BillingError>()? {
+            BillingError::OverRefund => Some(Problem::conflict("refund_exceeds_total", "Refund exceeds order total", None)),
+            _ => Problem::default_mapper().map(cx, error),
+        }
+    }
+}
+```
+
+*`BillingError` and the exact `Problem::conflict` argument shapes are illustrative.*
 
 ### What `ErrorLayer` does *not* cover
 
@@ -202,64 +265,155 @@ The page waits for each `live!` region's first emission and renders it with the 
 
 ## 4.4 Toasty data integration (`cadre-data`)
 
-Cadre registers the database, transports cursors and provides fixtures. It does **not** wrap Toasty's query API.
+Cadre registers the database, transports cursors, marks transactions in the request frame and provides fixtures. It does **not** wrap Toasty's query API.
 
-### Cursor pagination: Toasty's own `stmt::Page`
+| You want to… | You write |
+|---|---|
+| Register models once | `cadre::data::with_framework_models(toasty::models!(crate::*))?` |
+| Read outside a transaction | `cadre::data::db(cx)?` |
+| Write atomically | `cadre::data::begin(cx).await?` / `begin_immediate(cx).await?` |
+| Page a list | `q: Validated<Paged<OrderFilter>>`, `next_cursor`, `open_cursor` |
+| Drop to SQL, tenant-scoped | `cadre::data::sql(&tenant_proof, "… {tenant} … {1}")` |
 
-Toasty 0.11.0's generated `paginate(self, per_page: usize)` returns `toasty::stmt::Paginate<M>`. `exec(&mut dyn Executor)` then returns `Result<toasty::stmt::Page<M::Output>>`, which exposes `items`, `next_cursor`, `prev_cursor`, `has_next`, `has_prev`, `next` and `prev`.
+### Typed models: IDs and enums are real types
 
-Cadre does **not** add a second generic `Page<T>`. It adds HTTP transport around Toasty's page:
-
-- **Opaque cursor binding.** The cursor that goes over HTTP is sealed and bound to tenant, filter, ordering, direction and page size. A cursor from another tenant or another filter is rejected, never reinterpreted.
-- **`cadre::data::CursorCodec` (provisional).** The codec seals Toasty's cursor into an opaque, URL-safe string and opens it again:
-
-  ```rust
-  // cadre::data — provisional (registered as a service on AppServices)
-  impl CursorCodec {
-      pub fn from_cx(cx: &Cx) -> Result<&Self>;
-      pub fn encode<B: Serialize>(&self, binding: &B, cursor: &toasty::stmt::Value) -> Result<String>;
-      pub fn decode<B: Serialize>(&self, binding: &B, token: &str) -> Result<toasty::stmt::Value>;
-  }
-  ```
-
-  `binding` is the tuple of tenant, filter, ordering, direction and page size. `decode` returns a **400** problem for a cursor that is malformed, tampered with, expired, or bound to a different binding. It never falls back to the first page. Applications call the codec instead of writing their own cursor encoding.
-- **Public JSON** returns an application DTO. Cadre does not serialize Toasty internals.
-- **Usage rules.** Use a positive, bounded `per_page` and a **stable total ordering** on an unlimited base query, with a unique tiebreaker.
-- **Edge cases.** A short page may still have a cursor, and a full SQL page can lead to an empty next page. UIs must handle both. Backward traversal depends on the backend's capability.
-- **Numbered admin pages** use limit/offset plus a separately scoped count, with its consistency documented. Running both inside one transaction is **not enough** by itself: the count and the page are one snapshot only under an isolation level that gives a consistent snapshot for the whole transaction on that driver (for example a repeatable-read or serializable Toasty transaction where the driver supports it). Each use documents its strategy, or labels the count as approximate.
-
-### Raw SQL
+The model **is** the resource. There is no parallel `OrderRecord` struct and no mapping layer between "database row" and "domain order".
 
 ```rust
-let n: u64 = toasty::sql::statement("UPDATE orders SET archived = 1 WHERE org_id = ?1")
-    .bind(org_id).exec(&mut tx).await?;
-let rows: Vec<toasty::stmt::Value> = toasty::sql::query("SELECT id FROM orders WHERE org_id = ?1")
-    .bind(org_id).exec(&mut tx).await?;
+#[derive(Clone, Copy, PartialEq, Eq, Hash, toasty::Embed)]
+pub struct OrderId(pub u64);                       // likewise OrgId, UserId, RefundId
+
+#[derive(Clone, Copy, PartialEq, Eq, toasty::Embed)]
+pub enum OrderStatus { Paid, Refunded, Archived }   // likewise Role { Admin, Staff }
+
+#[derive(toasty::Model)]
+pub struct Order {
+    #[key] #[auto]
+    pub id: OrderId,
+    #[index]
+    pub org_id: OrgId,
+    pub status: OrderStatus,
+    pub total_cents: i64,
+    pub version: i64,
+    pub created_at: cadre::core::jiff::Timestamp,
+}
+
+impl cadre::auth::Resource for Order {
+    type Id = OrderId;
+    type TenantId = OrgId;
+    fn id(&self) -> &OrderId { &self.id }
+    fn tenant_id(&self) -> Option<&OrgId> { Some(&self.org_id) }
+}
 ```
 
-Use the **same** executor (`Db`, `Connection` or `Transaction`) as the surrounding operation. Bind syntax depends on the driver: SQLite `?1`, PostgreSQL `$1`, MySQL `?`. DynamoDB has no SQL placeholder capability, so raw SQL is not portable.
+- **`#[derive(toasty::Embed)]` on a tuple newtype** forwards indexability and supports `#[key] #[auto]` when the inner type does (verified at `toasty-macros-0.11.0/src/lib.rs:1037-1058`). `OrgId` and `OrderId` are therefore different types from the URL capture to the column, and swapping two IDs in a call is a compile error.
+- **Unit enums** derive `Embed` the same way. `order.status == OrderStatus::Paid` replaces string comparison, and an unknown stored value is a decode error, not a silent default.
+- **The SQLite signed-`i64` range contract.** SQLite stores integers as signed 64-bit, and the Toasty SQLite driver binds a `u64` through a cast to `i64`. Cadre's contract: every `u64` ID and counter stays within `0..=i64::MAX`. Auto-generated IDs satisfy that. Any value that enters from outside (a parsed path capture, an imported ID) and any arithmetic result is converted with **`i64::try_from`** (or `u64::try_from` on the way back) and a failure is a 400 or a domain error. A wrapping `as i64` / `as u64` cast is never used: it turns an out-of-range ID into a *different valid* ID. Money is `i64` cents throughout.
+- **One `jiff`.** Models use `cadre::core::jiff::Timestamp`, the re-export of the 0.2 line that Toasty's `jiff` feature depends on, so models and `Clock::now_utc` share one type and an application never adds its own `jiff` dependency.
+- `Vec<u8>` has a byte-field/key implementation and `Vec<String>` has scalar-list support. Type-level acceptance does **not** qualify every driver's physical keys or indexes.
+- Models that hold secrets (token hashes, password hashes) keep them in `Secret<…>` fields, so a derived `Debug` on the model cannot print them.
 
-### Transactions: borrow, never reacquire
+### One model set: `with_framework_models`
 
-`Db::transaction(&mut self).await -> toasty::Result<Transaction<'_>>`. The transaction **borrows** the handle:
+Cadre's own tables (sessions, flash entries, the job outbox, cron ticks and cursors) are Toasty models too, and `Db::builder().models(...)` takes the set **once**.
+
+```rust
+let models = cadre::data::with_framework_models(toasty::models!(crate::*))?;
+let db = toasty::Db::builder().models(models).connect(&database_url).await?;
+```
+
+`toasty::models!` expands to a `toasty::ModelSet`. `ModelSet` has no merge method, and its `add` silently **replaces** an entry with the same `ModelId`. `with_framework_models` therefore merges by hand: it walks the framework set through `ModelSet`'s owning `IntoIterator`, checks `contains` for each ID, returns an **error on a duplicate ID** (an application model that collides with a framework one), and otherwise calls `add`. `App::build` then verifies at startup that the `Db` it was given contains every framework model (`B-SVC-*`, [§5.6](5-system.md#56-app-shell-config-secrets-observability-health-shutdown-cli-cadre-app)). Forgetting the call is a startup error naming the missing model, not a "no such table" on the first login.
+
+Test schema creation uses the `sqlite` feature and `push_schema`. Migration history has its own `migration` feature and gate (M4).
+
+### Transactions: `begin`, `begin_immediate` and the active-transaction guard
+
+`Db::transaction(&mut self).await -> toasty::Result<Transaction<'_>>` borrows the handle. Toasty's rules still hold:
 
 - `commit` and `rollback` consume the transaction, and an uncommitted transaction rolls back on drop.
 - Nested transactions use **savepoints**. Releasing an inner savepoint leaves visibility dependent on the **outer** commit.
-- Atomic sub-operations take `&mut Transaction<'_>` and **never reacquire a pooled connection**, because doing so would silently escape atomicity.
+- Atomic sub-operations take `&mut Transaction<'_>` and **never reacquire a pooled connection**.
+
+The last rule is the one that gets broken by accident: a helper three calls deep does `cadre::data::db(cx)?` out of habit, reads or writes on a second connection, and silently escapes the transaction. On SQLite it can also deadlock against the writer it is nested inside. `cadre::data::begin` makes that mistake loud.
+
+```rust
+// cadre::data
+pub async fn begin(cx: &Cx) -> Result<Tx<'_>>;             // deferred
+pub async fn begin_immediate(cx: &Cx) -> Result<Tx<'_>>;   // takes the write lock up front
+pub fn db(cx: &Cx) -> Result<&toasty::Db>;
+```
+
+*`Tx` is the provisional name of the guard. It dereferences mutably to `toasty::Transaction<'_>`, so `&mut tx` is accepted wherever a Toasty transaction is, including `proof.recheck(&mut tx)` and `enqueue_in(&mut tx, …)`.*
+
+- **Active-transaction frame guard.** `begin*` marks the request frame as "in a transaction" until the guard commits, rolls back or drops. While the mark is set, `cadre::data::db(cx)` and a second `begin(cx)` **fail fast with a 500** that names both call sites. Nothing escapes atomicity quietly, and nothing waits on a lock it already holds. Savepoints are taken on the guard, not by calling `begin` again.
+- **`begin_immediate`** wraps `toasty_core::driver::operation::TransactionMode::Immediate` on SQLite. The write lock is taken at `BEGIN`, so the transaction cannot fail halfway with a busy error after it has read, and an authorization `recheck` inside it reads state no other writer can change before commit. Use it for every read-then-write: `recheck`, conditional update, outbox insert. `begin` is for read-only snapshots and for writes that do not depend on a prior read. On drivers without an immediate mode the isolation strategy is qualified separately (M4).
 - The job outbox follows the same rule: `cadre::jobs::enqueue_in(tx: &mut toasty::Transaction<'_>, job, options)`. A rollback leaves no deliverable job ([§5.4](5-system.md#54-background-jobs-transactional-outbox--scheduler)).
 
 ```rust
-let mut tx = db.transaction().await?;
+let mut tx = cadre::data::begin_immediate(cx).await?;
+proof.recheck(&mut tx).await?;                                         // §3.5: authoritative grants, same tx
 let refund_id = record_refund(&mut tx, &proof, &input).await?;          // conditional update, exactly 1 row
 cadre::jobs::enqueue_in(&mut tx, NotifyRefund { refund_id }, EnqueueOptions::default()).await?;
 tx.commit().await?;
 ```
 
-### Model seams
+### Cursor pagination: `Paged<F>`, `PerPage` and Toasty's own `stmt::Page`
 
-- `Vec<u8>` has a byte-field/key implementation and `Vec<String>` has scalar-list support. Type-level acceptance does **not** qualify every driver's physical keys or indexes.
-- The `jiff` model feature depends on the **0.2** line. Models and `Clock::now_utc` share a single compatible `jiff::Timestamp` type.
-- Test schema creation uses the `sqlite` feature. Migration history has its own `migration` feature and gate (M4).
+Toasty 0.11.0's generated `paginate(self, per_page: usize)` returns `toasty::stmt::Paginate<M>`. `exec(&mut dyn Executor)` then returns `Result<toasty::stmt::Page<M::Output>>`, which exposes `items`, `next_cursor`, `prev_cursor`, `has_next`, `has_prev`, `next` and `prev`. Cadre does **not** add a second generic `Page<T>`. It adds the HTTP transport around Toasty's page.
+
+```rust
+// cadre::data
+pub struct Paged<F> { pub filter: F, pub cursor: Option<String> }
+pub struct PerPage<const MAX: u32, const DEFAULT: u32>(/* private */);
+
+pub fn next_cursor<T>(cx: &Cx, binding: &CursorBinding, page: &toasty::stmt::Page<T>) -> Result<Option<String>>;
+pub fn open_cursor(cx: &Cx, binding: &CursorBinding, token: &str) -> Result<toasty::stmt::Value>;
+```
+
+*`Paged`, `PerPage`, `next_cursor` and `open_cursor` are frozen names with the argument order shown. `CursorBinding` and the generic bounds are provisional.*
+
+- **`Paged<F>`** is the query DTO for any list: the application's filter plus the opaque cursor. Its `Deserialize` is **hand-written**: it removes `cursor` from the decoded pairs and then decodes `F` from the rest. The cursor cannot leak into the filter (and so into its own binding), and the URL-encoding traps of `#[serde(flatten)]` are avoided. With `query(q)` the handler receives `Validated<Paged<OrderFilter>>` (§4.1).
+- **`PerPage<MAX, DEFAULT>`** is a bounded page-size scalar for a filter field, for example `pub per_page: PerPage<100, 25>`. A missing value is `DEFAULT`, and zero or anything above `MAX` fails decoding with a 400. An unbounded `per_page` cannot be expressed.
+- **The cursor is sealed and bound.** `next_cursor` seals Toasty's `next_cursor` value with `Site::cursor_key`. The `binding` covers **tenant, visibility scope, filter, sort, direction and page size**. `open_cursor` returns a **400** problem for a token that is malformed, tampered with, expired, or sealed under a different binding. A cursor from another tenant, another filter or another role's visibility is rejected, never reinterpreted, and never treated as "first page".
+- **A real wire codec.** `toasty::stmt::Value` has **no Serde implementation**, so "serialize the cursor" is not available. Cadre defines a **versioned, bounded wire codec** over the `stmt::Value` shapes a cursor can contain (integers, strings, bytes, timestamps, and tuples of those for composite orderings). The version byte lets a deploy change the encoding, decoding validates arity and types against the binding's ordering, and length limits bound the token. An unsupported shape is an error at `next_cursor`, at development time, not a corrupt token later.
+
+```rust
+async fn index(cx: &Cx, org_id: OrgId, q: Validated<Paged<OrderFilter>>) -> Result<impl View> {
+    let tenant = cadre::auth::authorize_tenant(cx, &org_id, ListOrders).await?;
+    let binding = CursorBinding::new(&tenant).filter(&q.filter).sort("created_at desc, id desc");
+    let after = q.cursor.as_deref().map(|t| cadre::data::open_cursor(cx, &binding, t)).transpose()?;
+    let page = orders::list(&tenant, &q.filter, after).await?;      // visibility applied before pagination
+    let next = cadre::data::next_cursor(cx, &binding, &page)?;
+    Ok(views::order_list(tenant, page, next))
+}
+```
+
+- **Public JSON** returns an application DTO. Cadre does not serialize Toasty internals.
+- **Usage rules.** Use a **stable total ordering** on an unlimited base query, with a unique tiebreaker. Apply tenant and visibility predicates in the query, before pagination and counts.
+- **Edge cases.** A short page may still have a cursor, and a full SQL page can lead to an empty next page. UIs must handle both. Backward traversal depends on the backend's capability.
+- **Numbered admin pages** use limit/offset plus a separately scoped count, with its consistency documented. Running both inside one transaction is **not enough** by itself: the count and the page are one snapshot only under an isolation level that gives a consistent snapshot for the whole transaction on that driver. Each use documents its strategy, or labels the count as approximate.
+
+### Raw SQL: `cadre::data::sql`, with `toasty::sql` as the door down
+
+Two mistakes recur in hand-written SQL: the tenant predicate is missing, and the placeholder syntax belongs to another driver. `cadre::data::sql` removes both.
+
+```rust
+let n: u64 = cadre::data::sql(&tenant, "UPDATE orders SET status = {1} WHERE org_id = {tenant} AND id = {2}")
+    .bind(OrderStatus::Archived)
+    .bind(order_id)
+    .exec(&mut tx).await?;
+```
+
+- **`{tenant}`** is bound from the `TenantProof` ([§3.5](3-auth.md#35-action-proofs-and-tenantproof)), never from a caller-supplied value. Statement text without `{tenant}` is rejected before execution, so a tenant-scoped helper cannot run an unscoped statement.
+- **`{1}`, `{2}`, …** are positional and rewritten to the driver's syntax by reading `toasty::Capability::sql_placeholder` (`?1` on SQLite, `$1` on PostgreSQL). The same source text runs on both. A driver with no SQL placeholder capability returns an error.
+- It is a thin, optional helper. It builds a `toasty::sql` statement and runs on the **same executor** (`Db`, `Connection` or `Transaction`) as the surrounding operation.
+
+`toasty::sql::*` stays available as the **raw door down** for global (non-tenant) statements and anything the helper does not cover. There the caller owns the tenant predicate and the placeholder dialect:
+
+```rust
+let rows: Vec<toasty::stmt::Value> = toasty::sql::query("SELECT id FROM orders WHERE org_id = ?1")   // SQLite syntax
+    .bind(org_id).exec(&mut tx).await?;
+```
 
 ---
 
@@ -269,15 +423,14 @@ tx.commit().await?;
 
 ```rust
 // cadre::testkit
-impl<U: Principal> TestApp<U> {
+impl<T: cadre::router::Tree> TestApp<T> {
     pub async fn new(
-        routes: topcoat::router::RouterBuilder,
         models: toasty::ModelSet,
-        services: impl FnOnce(toasty::Db, Arc<TestClock>) -> Result<AppServices<U>>,
+        factory: impl FnOnce(toasty::Db, Arc<TestClock>) -> Result<AppServices<T::Principal>>,
     ) -> Result<Self>;
-    pub fn guest(&self) -> TestClient<U>;
-    pub async fn acting_as(&self, user: &U) -> Result<TestClient<U>>;
-    pub fn acting_as_token(&self, token: &Secret<String>) -> TestClient<U>;
+    pub fn guest(&self) -> TestClient<T::Principal>;
+    pub async fn acting_as(&self, user: &T::Principal) -> Result<TestClient<T::Principal>>;
+    pub fn acting_as_token(&self, token: &Secret<String>) -> TestClient<T::Principal>;
     pub fn clock(&self) -> &TestClock;
 }
 
@@ -287,33 +440,51 @@ impl<U: Principal> TestClient<U> {
 }
 ```
 
+```rust
+let app = TestApp::<App>::new(toasty::models!(crate::*), |db, clock| {
+    crate::services(db, clock, Profile::Test, fixtures::site())
+}).await?;
+```
+
+`TestApp` is generic over the **tree** (`App`), not the principal. The routes come from `T::router_builder()`, so a test cannot pass a different router than production serves, and there is no `routes` argument to get wrong. The factory is the **same `crate::services(...)` function `main.rs` calls** ([§5.6](5-system.md#56-app-shell-config-secrets-observability-health-shutdown-cli-cadre-app)), with `Profile::Test` and fixture keys.
+
 ### What `TestApp::new` does
 
-1. Creates **one isolated SQLite database** per `TestApp`. For an in-memory database (`:memory:`) the Toasty SQLite driver caps the pool at **one connection**, so tests should not expect pool-level concurrency. A file-backed SQLite database is not subject to that one-connection cap.
-2. Registers the supplied models and the framework models (for example sessions, flash and the job outbox), then calls `push_schema`.
-3. Creates its `TestClock`, then calls the `services` factory **once** with that exact `Db` and `TestClock`. The factory builds the `AppServices<U>`, including the `AuthStore<U>` and its `CredentialIssuer<U>` over that same database (for example Cadre's Toasty test store). Building `AppServices` before `TestApp::new` cannot work, because the store would not see the test database or the test clock.
-4. Takes **the same managed build path** as production: `cadre::App::builder(routes, services).build()`. Production uses `cadre::App::builder(App::router_builder()?, services).build()?`. No test-only router exists.
+1. Creates **one isolated SQLite database** per `TestApp` (in-memory by default, see below).
+2. Merges the supplied models with the framework models through `with_framework_models` (§4.4), then calls `push_schema`.
+3. Creates its `TestClock`, then calls the `factory` **once** with that exact `Db` and `TestClock`. The factory builds the `AppServices`, including the `AuthBackend` over that same database. Building `AppServices` before `TestApp::new` cannot work, because the backend would not see the test database or the test clock.
+4. Takes **the same managed build path** as production: `cadre::app::build_from(T::router_builder()?, services)`, which is what the generated `App::build(services)` calls. Every `B-SVC-*` startup check runs. No test-only router exists.
 
-The auth store, the credential issuer and the fixtures therefore share one database and one clock, so fixtures go through real persistence.
+The auth backend and the fixtures therefore share one database and one clock, so fixtures go through real persistence.
 
 ### Clients
 
-- `acting_as(&user)` **writes a real session** through the registered `CredentialIssuer<U>` into the test database, and requests carry the real cookie.
-- `acting_as_token(&secret)` presents a bearer token that the test issued through the same `CredentialIssuer<U>`. Hashing and narrowing go through the same path as production.
+- `acting_as(&user)` **writes a real session** through the registered `AuthBackend` into the test database, and requests carry the real cookie. Under `Profile::Test` that is the production `__Host-` cookie over `https://…test`.
+- `acting_as_token(&secret)` presents a bearer token that the test issued through the same backend. Hashing and narrowing go through the same path as production.
 - `call(request)` serializes the `TypedRequest<O>` (from `handle.with_body(input)` or `handle.request()`, so the body DTO must implement `Serialize`) and dispatches it through the router's real `handle`. For `acting_as` clients it **automatically attaches valid session CSRF evidence** on unsafe managed `guard session` requests (the `_csrf` field or the `X-CSRF-Token` header, per [§3.3](3-auth.md#the-csrf-contract-frozen)); for `guest()` clients calling an unsafe `guard session` leaf (such as `POST /login`), it acquires and submits the pre-auth guest CSRF cookie and field. `client.without_csrf()` returns a client that omits CSRF evidence. `TestResponse<O>` decodes declared successful JSON **fallibly**, after checking status and content-type.
-- `send(raw)` attaches the client's auth cookie or bearer header (if any) **without** auto-injecting CSRF evidence, so malformed requests, missing/forged CSRF tokens, origin failures, and native Topcoat shard/procedure JSON POSTs are exercised directly against `Router::handle`. It returns `topcoat::router::response::Response` directly (not `Result`).
+- `send(raw)` attaches the client's auth cookie or bearer header (if any) **without** auto-injecting CSRF evidence, so malformed requests, missing/forged CSRF tokens, the bodyless `POST /logout` `_csrf` field, origin failures, CORS preflights, native Topcoat shard/procedure JSON POSTs and multipart uploads (built with the testkit's multipart builder, [§5.3](5-system.md#53-storage-cadre-storage)) are exercised directly against `Router::handle`. It returns `topcoat::router::response::Response` directly (not `Result`).
+- **`RemoteAddr`** sets the peer address a client's requests appear to come from. Without it every test request shares one address, and an IP rate limit either never trips or trips for every test at once. Combined with a `trusted_proxies` fixture it also tests the forwarded-header path ([§5.2](5-system.md#52-rate-limiting-cadre-limit)). *The builder method that takes a `RemoteAddr` is provisional.*
 
 ```rust
 #[tokio::test]
 async fn refund_requires_permission() -> Result<()> {
-    let app = TestApp::new(App::router_builder()?, models(), |db, clock| fixtures::services(db, clock)).await?;
-    let clerk = app.acting_as(&fixtures::clerk()).await?;          // real session row; CSRF auto-attached by `call`
+    let app = TestApp::<App>::new(toasty::models!(crate::*), |db, clock| crate::services(db, clock, Profile::Test, fixtures::site())).await?;
+    let staff = app.acting_as(&fixtures::staff()).await?;          // real session row; CSRF auto-attached by `call`
     let req = App::org(org_id).orders().refund(order_id).with_body(RefundForm { amount_cents: 500, reason: "duplicate".into() });
-    let res = clerk.call(req).await?;
+    let res = staff.call(req).await?;
     assert_eq!(res.status(), 403);
     Ok(())
 }
 ```
+
+### `:memory:` and file-backed two-connection fixtures
+
+| Fixture | Connections | Use it for |
+|---|---|---|
+| `:memory:` (default) | The Toasty SQLite driver caps the pool at **one** | Almost everything: fast and isolated. It **cannot** show contention, because a second connection does not exist. |
+| File-backed (a temporary file per `TestApp`) | **Two** independent connections | Concurrency contracts: a grant revoked on connection B while connection A sits between `authorize` and `recheck`; two writers racing a `version` conditional update (exactly one changes a row); `begin_immediate` making the second writer wait instead of failing mid-transaction; two flash reads disclosing at most once. |
+
+A revocation test on `:memory:` passes trivially, because the "concurrent" write runs before or after the transaction and never during it. The contracts in [§3.5](3-auth.md#35-action-proofs-and-tenantproof) that say "inside the transaction" are therefore proven on the file-backed fixture (M2). *The constructor that selects the file-backed fixture is provisional.*
 
 ### Clock honesty (K26)
 
@@ -321,12 +492,14 @@ async fn refund_requires_permission() -> Result<()> {
 
 | Controlled by `TestClock` | **Not** controlled |
 |---|---|
-| Cadre auth deadlines, signed-URL expiry, flash expiry, scheduler instants | Native `topcoat-session` expiry and `jiff::Timestamp::now()` (system time) |
+| Cadre auth deadlines, signed-URL expiry, flash expiry, cursor expiry, scheduler instants | Native `topcoat-session` expiry and `jiff::Timestamp::now()` (system time) |
 | The Cadre fake cache used for deterministic expiry | Moka native expiry (crate-private clock) |
-| Governor, **only if** the fixture selects Cadre's clock adapter | Redis server TTL and distributed limiter time |
+| The built-in local Governor limiter (it is constructed over the injected clock) | Redis server TTL and distributed limiter time |
 | Single-process SQLite outbox lease time | Provider signatures, object expiry, mail transport time, socket timeouts |
 
 For deterministic `topcoat-mail` dates, supply `.date(SystemTime)`.
+
+**The shipped `clippy.toml`.** A single direct clock read makes a test pass on the fixture clock and behave differently in production, or the reverse. Cadre ships a `clippy.toml` whose `disallowed-methods` lists `jiff::Timestamp::now`, `std::time::Instant::now` and `std::time::SystemTime::now`, each with the reason "read time through `cadre::core::Clock`". Application code uses `Clock::now_utc` / `Clock::monotonic`. The few places that legitimately need system time carry an explicit `#[allow(clippy::disallowed_methods)]` with a comment, which makes them greppable. It is a lint, so it only helps where `cargo clippy` runs in CI.
 
 ### What these tests do not establish
 
@@ -338,10 +511,10 @@ They do not establish production migration correctness, distributed behavior (mu
 
 | ID | Summary | Gate |
 |---|---|---|
-| K17 | Only validated input reaches validated handlers. Errors are collected. | M2 |
+| K17 | Only validated input reaches validated handlers: bodies **and** queries, unless spelled `_raw`. Errors are collected. Invalid query → 400. | M2 |
 | K18 | `#[cadre(flash)]`-allowlisted, sensitive-stripped, server-side, bounded, recipient/destination-bound flash consumed by atomic read-and-delete (at most one disclosure) | M2 |
 | K19 | Staged cookie writes preserved on terminal matched responses after `CookieLayer`. Nothing after commit or on a discarded rewrite. | M0/M2 |
-| K20 | Safe bodies for production 500s only. Declared 4xx (422 field errors, `Problem`) preserved. Protocol headers preserved. Upstream boundaries kept. | M0/M2 |
+| K20 | Safe bodies for production 500s only, selected by `Profile`. Declared 4xx (422 field errors, `Problem`) preserved. Protocol headers preserved. One frozen `ErrorMapper`. Upstream boundaries kept. | M0/M2 |
 | K26 | Clock determinism only for listed owners | M3 |
 
 None of these has passed a gate yet.
