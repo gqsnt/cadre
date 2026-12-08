@@ -54,7 +54,8 @@ cadre::router! {
 
 ```rust
 // src/orders/mod.rs
-use cadre::{auth::rule, core::jiff::SignedDuration, limit::{LimitKey, RateLimit}};
+use std::time::Duration;
+use cadre::{auth::rule, limit::{LimitKey, RateLimit}};
 
 cadre::subrouter! {
     pub subrouter OrdersRouter {
@@ -77,7 +78,7 @@ cadre::subrouter! {
         }
 
         POST archive(order_id: OrderId) "/{order_id}/archive" => handlers::archive {
-            access rule::role(Role::Admin) & rule::recent_auth(SignedDuration::from_mins(15));
+            access rule::role(Role::Admin) & rule::recent_auth(Duration::from_secs(15 * 60));
         }
     }
 }
@@ -171,21 +172,18 @@ pub async fn show(cx: &Cx, org_id: OrgId, order_id: OrderId) -> Result<impl View
 pub async fn refund(cx: &Cx, org_id: OrgId, order_id: OrderId, input: Validated<RefundForm>)
     -> Result<impl AsyncIntoResponse + Send>
 {
-    let mut tx = cadre::data::begin_immediate(cx).await?;
-    let order = orders::find_in(&mut tx, org_id, order_id).await?;
+    let order = orders::find(cx, org_id, order_id).await?;           // load & authorize BEFORE opening tx
     let proof = authorize(cx, RefundOrder, &order).await?;           // Authorized<'_, Order, RefundOrder>
-    proof.recheck(&mut tx).await?;                                   // grants re-read inside the tx
-    orders::issue_refund(&mut tx, proof, input).await?;              // writes + enqueues NotifyRefund
-    tx.commit().await?;
-    App::org(org_id).orders().show(order_id).see_other(cx)
+    orders::issue_refund(proof, input).await?;                       // opens begin_immediate, proof.recheck(&mut tx), writes + enqueues
+    OrdersRouter::nav(cx)?.show(order_id).see_other(cx)              // occurrence-bound nav (portable across mounts)
 }
 ```
 
 - Arguments are `&Cx`, then captures from outer to inner, then leaf inputs in order (C8). No route attributes.
 - `authorize_owned` returns `Granted<Order, ViewOrder>`. It **owns** the order and derefs to it, so it moves straight into a lazy view. No `drop(proof)`, no borrow error.
-- `authorize` borrows the record for a write. `recheck(&mut tx)` re-reads grants and bearer scopes inside the same transaction. `issue_refund` takes the proof, so passing a `ViewOrder` proof does not compile.
+- `authorize` runs *before* opening `begin_immediate(cx, &mut db)` (so a 1-connection `:memory:` SQLite pool never deadlocks). Inside `issue_refund`, `proof.recheck(&mut tx)` re-reads grants and bearer scopes inside the same transaction. `issue_refund` takes the proof, so passing a `ViewOrder` proof does not compile.
 - `App::user(cx)?` gives `&Actor`, and `App::try_user(cx)` gives `Option<&Actor>`. No turbofish.
-- After `begin_immediate(cx)`, a stray `cadre::data::db(cx)` or a second `begin(cx)` is a `500`, not a silent escape from the transaction.
+- After `begin_immediate(cx, &mut db)`, a stray `cadre::data::db(cx)` or a second `begin(cx, …)` is a `500`, not a silent escape from the transaction.
 
 ## 6. Input is validated by type
 
@@ -240,17 +238,23 @@ scope live {                         // in `App`: global, no captures (C7)
 ```rust
 #[procedure]
 pub async fn archive_orders(cx: &Cx, org_id: u64, ids: Vec<u64>) -> Result<u32> {
-    let org_id = OrgId(org_id);                       // wire IDs are untrusted `u64`
-    let mut tx = cadre::data::begin(cx).await?;
-    let mut archived = 0;
-    for id in ids.into_iter().map(OrderId) {
-        let order = orders::find_in(&mut tx, org_id, id).await?;
-        let proof = authorize(cx, ArchiveOrder, &order).await?;   // grants checked in the order's tenant
+    let org_id = OrgId::try_from(org_id)?;            // checked conversion from wire `u64` (400 if out of range)
+    let mut records = Vec::new();
+    for id in ids {
+        records.push(orders::find(cx, org_id, OrderId::try_from(id)?).await?);
+    }
+    let mut proofs = Vec::with_capacity(records.len());
+    for order in &records {
+        proofs.push(authorize(cx, ArchiveOrder, order).await?);   // authorize BEFORE opening writer tx
+    }
+    let mut db = cadre::data::db(cx)?;
+    let mut tx = cadre::data::begin_immediate(cx, &mut db).await?;
+    for proof in proofs {
+        proof.recheck(&mut tx).await?;
         orders::archive(&mut tx, proof).await?;
-        archived += 1;
     }
     tx.commit().await?;
-    Ok(archived)
+    Ok(u32::try_from(records.len())?)
 }
 ```
 
@@ -260,11 +264,10 @@ Cadre keeps Topcoat's baked `/_topcoat/runtime/…` URL and wraps it in its scop
 
 ```rust
 // src/lib.rs — shared by main.rs and tests.rs
-pub fn services(db: toasty::Db, clock: Arc<dyn Clock>, profile: Profile, site: Site)
+pub fn services(db: toasty::Db, clock: Arc<dyn Clock>, profile: Profile, origin: Origin, site: Site)
     -> cadre::Result<AppServices<Actor>>
 {
     let auth = backend::Backend::new(&db);            // your AuthBackend<Actor>, same persistence as `db`
-    let origin = config::origin(&profile)?;           // https://… in Production, loopback in Development
     Ok(AppServices::new(db, auth, clock, profile, origin)
         .site(site)
         .job::<NotifyRefund>())
@@ -275,7 +278,8 @@ let db = toasty::Db::builder()
     .models(cadre::data::with_framework_models(toasty::models!(crate::*))?)
     .connect(&config::database_url()?)
     .await?;
-let router = App::build(services(db, Arc::new(cadre::core::SystemClock), Profile::from_env(), config::site()?)?)?;
+let profile = Profile::from_env();
+let router = App::build(services(db, Arc::new(cadre::core::SystemClock), profile, config::origin(&profile)?, config::site()?)?)?;
 ```
 
 `AppServices::new` takes the five required services positionally. Everything else has a default (local limiter over `clock`, `Problem::default_mapper()`). `App::build(services)?` checks the services against the tree before serving: a `limit` with no limiter, `signed_url()` with no keys, `on_invalid` with no flash key, missing framework models, or a non-HTTPS `Production` origin all refuse to start (`B-SVC-*`). It installs the layer stack, including `HeadersLayer` (`nosniff`, `frame-ancestors 'none'`, `no-store` on authenticated pages), and returns a `topcoat::router::Router`. `Profile` has no default, and an unset environment means `Production`.
@@ -286,7 +290,7 @@ let router = App::build(services(db, Arc::new(cadre::core::SystemClock), Profile
 #[tokio::test]
 async fn staff_cannot_refund() -> cadre::Result<()> {
     let app = TestApp::<App>::new(toasty::models!(crate::*), |db, clock| {
-        crate::services(db, clock, Profile::Test, fixtures::site())
+        crate::services(db, clock, Profile::Test, fixtures::origin(), fixtures::site())
     }).await?;
     let client = app.acting_as(&staff).await?;
     let res = client.call(App::org(org).orders().refund(order).with_body(form)).await?;

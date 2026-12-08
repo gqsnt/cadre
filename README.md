@@ -26,7 +26,7 @@ pub async fn show(cx: &Cx, org_id: OrgId, order_id: OrderId) -> Result<impl View
     Ok(views::order_page(cx, order))
 }
 
-let router = App::build(services(db, clock, Profile::from_env(), site)?)?;
+let router = App::build(services(db, clock, Profile::from_env(), origin, site)?)?;
 ```
 
 - **One tree, mounted not discovered.** `cadre::router!` plus first-class `cadre::subrouter!` / `mount`. Every leaf has an access rule, checked **at compile time, across crates**. One inheritance rule: *lists add, values set once, every replacement is spelled `override`.*

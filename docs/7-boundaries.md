@@ -28,18 +28,18 @@ Each Laravel capability has a primary owner in the Cadre + Topcoat `0.12.1` + To
 
 1. Generated `ManagedAdmissionLayer` at `/(cadre_managed)` and generated scoped layers (equal-prefix declarations reversed).
 2. `LimitLayer`, `AuthLayer`, `FlashLayer`, native `CookieLayer`, all at `/`.
-3. `TraceLayer`, `ErrorLayer`, native `RuntimeLayer`, all pathless. `HeadersLayer` defines the response-boundary policy. The host/TLS edge completes baseline coverage for responses produced outside the managed stack.
+3. `TraceLayer`, `ErrorLayer`, `HeadersLayer`, native `RuntimeLayer`, `RuntimeUpgradeOriginLayer`, all pathless. `RuntimeUpgradeOriginLayer` runs outermost and gates `topcoat-runtime` WebSocket upgrades to canonical `public_origin` regardless of bearer `cors`. `HeadersLayer` runs outside `ErrorLayer` (mandatory non-downgradable `no-referrer`/`no-store` on signed leaves), and the host/TLS edge completes baseline coverage for responses produced outside the managed stack.
 
 ```text
 request identity initialization and endpoint/method matching
 → effective OriginPolicy::verify
-→ RuntimeLayer → ErrorLayer → TraceLayer
+→ RuntimeUpgradeOriginLayer → RuntimeLayer → HeadersLayer → ErrorLayer → TraceLayer
 → CookieLayer → FlashLayer → AuthLayer → LimitLayer
 → ManagedAdmissionLayer → scope and leaf layers → handler/page with layouts
 → Topcoat response conversion and pending headers → host response boundary
 ```
 
-- **Origin and CORS.** Topcoat checks the matched route's `OriginPolicy` before any layer. The inherited `cors` value lowers the allowlist via `OriginPolicy::trust_origins(...)` in route context. Cadre registers public `OPTIONS` on the API paths, with `guard none` and without tenant admission. The preflight validates origin, requested method and headers (including `Authorization` and `Content-Type`). It and actual CORS responses vary on `Origin`. The bearer POST still needs a valid token. An origin check alone cannot substitute for CSRF on session paths.
+- **Origin and CORS.** Topcoat checks the matched route's `OriginPolicy` before any layer. The inherited `cors` value lowers the allowlist via `OriginPolicy::trust_origins(...)` in route context. `RuntimeUpgradeOriginLayer` keeps bearer `cors` trust from opening `topcoat-runtime` WebSocket upgrades. Cadre registers one public `OPTIONS` handler per final stripped path (`guard none`, no tenant admission) that selects the `cors` policy for `(path, Access-Control-Request-Method)`, validates origin and headers (`Authorization`, `Content-Type`), and sets `Vary: Origin`. The bearer POST still needs a valid token. An origin check alone cannot substitute for CSRF on session paths.
 - **Headers and errors.** `HeadersLayer` applies `nosniff`, the referrer policy, HTML frame denial and `private, no-store` on authenticated and signed leaves. Signed leaves use `no-referrer`. The TLS edge sets production HSTS. Early identity and origin errors and router panic fallback bypass `ErrorLayer`. Use the host boundary for baseline headers on these and early runtime responses. Full runtime scripting involves inline swaps and dynamic expressions, so the baseline CSP policy is `frame-ancestors 'none'`.
 - **Matching and response conversion.** Pathless layers wrap path-bound layers. Prefix specificity orders path-bound layers, and equal prefixes run last-registered first. On 404/405, only pathless layers run after origin verification, without a cookie jar. A rewrite redispatches with fresh origin and admission state. Matched errors use the leaf format; unmatched errors negotiate from `Accept` with HTML fallback. The committed response cannot gain a new status or cookie.
 - **Credentials and proof.** Topcoat carries cookies and parses the native POST. Cadre selects the guard, resolves a credential, checks CSRF and quota, then applies effective admission. Inline shards share the enclosing page's `Cx`; the native POST is independently dispatched under its baked URL with virtual group prefixes. Sensitive code authorizes on both paths. Successful native POSTs need a minted proof or explicit `global_only(cx)`; missing proof yields 500.
@@ -52,7 +52,7 @@ request identity initialization and endpoint/method matching
 |---|---|---|
 | Cursor pages | `paginate(self, per_page: usize)` → `toasty::stmt::Paginate<M>`; `Paginate::exec` is `async fn exec(mut self, executor: &mut dyn Executor)` → `Result<toasty::stmt::Page<M::Output>>` with `items`, `next_cursor`, `prev_cursor`, `has_next`, `has_prev`, `next`, `prev` | Cadre adds only opaque cursor transport bound to tenant, visibility scope, filter, ordering, direction and size. **There is no second `Page<T>`.** |
 | Raw SQL | `toasty::sql::statement(sql)` and `toasty::sql::query(sql)` construct builders; awaiting `statement(sql).bind(v).exec(executor)` yields `Result<u64>`, and awaiting `query(sql).bind(v).exec(executor)` yields `Result<Vec<toasty::stmt::Value>>` | Reuse the caller's executor. `Capability::sql_placeholder` describes driver syntax. The optional `cadre::data::sql` helper binds a tenant proof and renders placeholders. |
-| Transactions | `async fn transaction(&mut self)` on `Db` → `toasty::Result<Transaction<'_>>`; commit/rollback consume it; uncommitted rolls back; nested = savepoints | `begin(cx)` / `begin_immediate(cx)` mark the active request transaction. Stray `db(cx)` or nested starts fail fast with 500. `proof.recheck(&mut tx)` and `enqueue_in(&mut tx, …)` use the business executor. |
+| Transactions | `async fn transaction(&mut self)` on `Db` → `toasty::Result<Transaction<'_>>`; commit/rollback consume it; uncommitted rolls back; nested = savepoints | `begin(cx, &mut db)` / `begin_immediate(cx, &mut db)` mark the active request transaction. Stray `db(cx)` or nested starts fail fast with 500. `proof.recheck(&mut tx)` and `enqueue_in(cx, &mut tx, …)` use the business executor. |
 | Locking | No public `FOR UPDATE SKIP LOCKED` | SQLite uses `TransactionMode::Immediate` for serialized authority/write checks and claims. Conditional writes still check row counts. |
 | Not found | Toasty's record-not-found discriminator | The only database error that becomes 404. |
 
@@ -94,7 +94,7 @@ request identity initialization and endpoint/method matching
 | 9 | CSRF | `Topcoat` + `Full Cadre` | Topcoat `OriginPolicy::verify` runs first; its default can admit missing evidence, so Cadre adds an explicit CSRF check on unsafe cookie-authenticated leaves |
 | 10 | Controllers | `Rust` | Plain `async fn(cx: &Cx, …)` in modules |
 | 11 | Requests / input | `Topcoat` + `Full Cadre` | Topcoat decoders; `router!` binds path/query/header/cookie/body |
-| 12 | Responses | `Topcoat` | `AsyncIntoResponse`, `see_other`, SSE (requires `topcoat/sse`, forwarded by Cadre's proposed `events` feature), compression |
+| 12 | Responses | `Topcoat` | `AsyncIntoResponse`, `see_other`, SSE (requires `topcoat/sse`, forwarded by Cadre's proposed `events` feature — Cadre exposes `events`, never a separate `sse` feature), compression |
 | 13 | Views / Blade | `Topcoat` | `view!`, `#[component]`, layouts |
 | 14 | Livewire-style reactivity | `Topcoat` | `#[shard]`, `#[procedure]`, signals and browser runtime. Cadre adds managed admission and the native proof tripwire |
 | 15 | URL generation | `Full Cadre` | Path-only handles with `href()`, `resolve(cx)`, `see_other(cx)` and query setters |
@@ -125,7 +125,7 @@ request identity initialization and endpoint/method matching
 | 35 | Notifications | `Full Cadre` (opt-in, later) | Built on mail + jobs, not Day 1 |
 | 36 | Packages | `Rust` | Crates export fragments, models, actions and views. The root mounts fragments explicitly |
 | 37 | Processes | `Rust` | `tokio::process::Command` |
-| 38 | Queues | `Full Cadre` | M2 SQLite enqueue and rollback with `enqueue_in(&mut tx, …)`. M3 workers have sealed `JobAuth` in `JobCx` and fenced at-least-once delivery |
+| 38 | Queues | `Full Cadre` | M2 SQLite enqueue and rollback with `enqueue_in(cx, &mut tx, …)` (or `JobCx::enqueue_in` / `TestApp::enqueue_in`). M3 workers have sealed `JobAuth` in `JobCx` and fenced at-least-once delivery |
 | 39 | Rate limiting | `Cadre wrapper` (`governor`, `fred`) | `limit RateLimit::per_min(n).by(LimitKey::…)`; 429 + `Retry-After` |
 | 40 | Scheduling | `Full Cadre` | Unique `(schedule_id, scheduled_for_utc)` tick and enqueue in one transaction. Durable cursor, bounded catch-up, explicit DST and drain behavior |
 | 41 | Assets / CSS | `Topcoat` | `asset!`, `AssetBundle`, Tailwind. A layout includes `topcoat::runtime::script()` when using the runtime |

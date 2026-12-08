@@ -24,16 +24,16 @@ Paths are relative to `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`.
 5. Native `CookieLayer`, path `Some("/")` (Topcoat).
 6. `TraceLayer`, path `None` (Cadre).
 7. `ErrorLayer`, path `None` (Cadre). Topcoat has no `ErrorLayer`.
-8. `RuntimeLayer`, path `None` (Topcoat).
-
-`HeadersLayer` defines the response-boundary policy. Managed responses carry leaf-specific headers, and hosting applies the baseline to responses emitted before or outside the managed layers (including production HSTS at the TLS edge).
+8. `HeadersLayer`, path `None` (Cadre). Writes response-boundary baseline headers (including mandatory non-downgradable `no-referrer` and `private, no-store` on signed leaves) on successes and `ErrorLayer` responses; hosting completes baseline coverage for pre-layer origin/identity rejections and router panics (plus production HSTS at the TLS edge).
+9. `RuntimeLayer`, path `None` (Topcoat).
+10. `RuntimeUpgradeOriginLayer`, path `None` (Cadre). Runs outermost—before `RuntimeLayer`'s `socket::requested(cx)` check—and requires exact canonical `Origin == public_origin` on every `topcoat-runtime` WebSocket upgrade so route-level bearer `cors` (`OriginPolicy::trust_origins`) can never open a runtime WebSocket.
 
 **Execution order for an ordinary matched request, outside to inside:**
 
 ```text
 request identity initialization and endpoint/method matching
 → effective OriginPolicy::verify
-→ RuntimeLayer → ErrorLayer → TraceLayer
+→ RuntimeUpgradeOriginLayer → RuntimeLayer → HeadersLayer → ErrorLayer → TraceLayer
 → CookieLayer → FlashLayer → AuthLayer → LimitLayer
 → ManagedAdmissionLayer at /(cadre_managed)
 → managed scope layers → leaf layers → handler/page with effective layouts
@@ -41,7 +41,7 @@ request identity initialization and endpoint/method matching
 
 Two upstream rules turn the registration order into this execution order (§2, §3):
 
-- Pathless layers run outside all path-bound layers, and among themselves the last registered runs first. Registering Trace, Error, Runtime gives Runtime → Error → Trace.
+- Pathless layers run outside all path-bound layers, and among themselves the last registered runs first. Registering Trace, Error, Headers, Runtime, RuntimeUpgradeOrigin gives RuntimeUpgradeOrigin → Runtime → Headers → Error → Trace.
 - Path-bound layers nest from least to most specific prefix, and only ties run last-registered first. The four `/` layers registered Limit, Auth, Flash, Cookie therefore run Cookie → Flash → Auth → Limit. Scope-group prefixes are longer than `/`, so scope layers run inside them.
 
 On **404/405** only pathless layers run (Runtime, Error, Trace), and only after the router-level `OriginPolicy::verify` succeeds; an origin rejection returns upstream's built-in response before any pathless layer (§2). There is no cookie jar, flash, auth frame or limiter.
@@ -248,7 +248,7 @@ Path (b) then receives the scope's group-prefix layers and managed admission, an
 - `async fn transaction(&mut self) -> Result<Transaction<'_>>` on `Db` is at `TY/db.rs:140`.
 - `commit(mut self)` (`TY/db/tx.rs:183`) and `rollback(mut self)` (`:199`) consume the transaction. `impl Drop` rolls back an uncommitted transaction (`:219`). Nested transactions use savepoints.
 - `Db::transaction_builder().mode(TransactionMode::Immediate).begin().await` uses `toasty_core::driver::operation::TransactionMode::Immediate`, defined at `toasty-core-0.11.0/src/driver/operation/transaction.rs:55-70` and re-exported at `toasty-core-0.11.0/src/driver/operation.rs:38-39`. The builder is at `toasty-0.11.0/src/db.rs:150-152` and `toasty-0.11.0/src/db/tx.rs:59-77`. The SQLite driver uses the transaction serializer and executes its result (`toasty-driver-sqlite-0.11.0/src/lib.rs:282-295`, `toasty-sql-0.11.0/src/serializer.rs:258-265`). Unsupported drivers reject the mode.
-- **Cadre rule:** `begin(cx)` and `begin_immediate(cx)` mark the request frame. A stray `db(cx)` or nested begin fails with 500 while the guard lives. `AuthBackend` reads grants and credential restrictions through the supplied transaction during `proof.recheck(&mut tx)`. Qualify revocation and record version contention with two distinct file-backed SQLite connections.
+- **Cadre rule:** `db(cx)` returns an owned `toasty::Db` (`Arc`-backed `Clone`), and `begin(cx, &mut db)` / `begin_immediate(cx, &mut db)` borrow `db` cleanly while marking the request frame. A stray `db(cx)` or nested begin fails with 500 while the guard lives. `AuthBackend` reads grants and credential restrictions through the supplied transaction during `proof.recheck(&mut tx)`. Qualify revocation and record version contention with two distinct file-backed SQLite connections.
 - **Cadre rule:** `cadre::jobs::enqueue_in(tx: &mut toasty::Transaction<'_>, …)` writes through the business transaction (K24). Never reacquire a pooled connection for an atomic sub-operation.
 
 ### Test database and models

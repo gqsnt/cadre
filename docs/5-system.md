@@ -213,17 +213,23 @@ pub trait Job: Serialize + DeserializeOwned + Send + 'static {
 }
 
 pub async fn enqueue_in<J: Job>(
+    cx: &topcoat::context::Cx,
     tx: &mut toasty::Transaction<'_>,
     job: J,
     options: EnqueueOptions,
 ) -> Result<JobId>;
+
+impl JobCx {
+    pub fn auth(&self) -> &JobAuth;                                  // opaque sealed authority
+    pub async fn enqueue_in<J: Job>(&self, tx: &mut toasty::Transaction<'_>, job: J, options: EnqueueOptions) -> Result<JobId>;
+}
 
 impl Delivery {
     pub fn ensure_before_deadline(&self, cx: &JobCx) -> Result<()>;
 }
 ```
 
-`Delivery` carries the stable job ID, the attempt number and the persisted `deadline_utc`. Retry, queue and uniqueness settings belong to `EnqueueOptions` or registry configuration, not to the job type. `NAME` and `VERSION` identify the payload schema across deploys.
+`Delivery` carries the stable job ID, the attempt number and the persisted `deadline_utc`. Every caller supplies an explicit enqueue context (`cx: &Cx` in HTTP handlers/services, `cx.enqueue_in(&mut tx, ...)` in workers, or `app.enqueue_in(&mut tx, ...)` in standalone `TestApp` fixtures) so `enqueue_in` always reads the application's registered job table and injected `Clock` without ambient globals. Retry, queue and uniqueness settings belong to `EnqueueOptions` or registry configuration, not to the job type. `NAME` and `VERSION` identify the payload schema across deploys.
 
 **`MAX_AGE` is the job's idempotency window, declared once on the type.** `AppServices::job::<J>()` registers the job and reads `J::MAX_AGE`. `enqueue_in` persists `deadline_utc = enqueue time + MAX_AGE` on the row, so no call site can forget it. `EnqueueOptions` may shorten the window and never lengthen it. `None` means no deadline. Enqueuing a job type that was never registered is an `Err` inside the business transaction, not a row no worker will run.
 
@@ -243,14 +249,14 @@ impl Job for NotifyRefund {
 
 A worker is **not** an HTTP dispatch. There is no session, no bearer token, no admission frame and no request tenant, so the request-bound functions of [§3.5](3-auth.md#35-action-proofs-and-tenantproof) (`authorize`, `authorize_owned`, `authorize_tenant`) have nothing to read. **A job never calls them**, and `run` receives a `JobCx`, not a `topcoat::context::Cx`, so it cannot. (Earlier drafts told workers to call a request-bound `authorize_in`. That path could not work and is removed.)
 
-`JobCx` gives the job its services (`Db`, `Clock`, registered `.with::<T>()` values) and one **sealed, registry-issued** authority:
+`JobCx` gives the job its services (`Db`, `Clock`, registered `.with::<T>()` values) and one **opaque, sealed, registry-issued `JobAuth`** (private inner representation, read only through `cx.auth().kind() -> JobAuthKind` so application code can never construct or forge a `JobAuth`):
 
-| `JobAuth` | Meaning | How the job acts |
+| `JobAuthKind` | Meaning | How the job acts |
 |---|---|---|
-| `JobAuth::Service` | The system is fulfilling an obligation that was already authorized when the job was enqueued in the business transaction. `NotifyRefund` is the model case: the refund committed, the receipt is owed. | Loads rows by the IDs in its payload, scoped by tenant, and acts. It must not widen what the enqueuing transaction decided. |
-| `JobAuth::Delegated(ActorId)` | The job acts **on behalf of an actor** at a later time (a scheduled export, a delayed bulk archive). | Calls `cx.authorize_delegated(action, &record)`, which **reloads that actor's current grants** from the `AuthBackend` and runs the same target rule and `Action::decide`. An actor who lost the permission, or was removed from the tenant, since enqueue gets an `Err` and the job dead-letters. |
+| `JobAuthKind::Service` | The system is fulfilling an obligation that was already authorized when the job was enqueued in the business transaction. `NotifyRefund` is the model case: the refund committed, the receipt is owed. | Loads rows by the IDs in its payload, scoped by tenant, and acts. It must not widen what the enqueuing transaction decided. |
+| `JobAuthKind::Delegated(ActorId)` | The job acts **on behalf of an actor** at a later time (a scheduled export, a delayed bulk archive). | Calls `cx.authorize_delegated(action, &record)`, which **reloads that actor's current grants** from the `AuthBackend` and runs the same target rule and `Action::decide`. An actor who lost the permission, or was removed from the tenant, since enqueue gets an `Err` and the job dead-letters. |
 
-- `JobAuth` cannot be constructed or deserialized by application code. The dispatcher builds it from the claimed row, whose authority kind was fixed at enqueue (`EnqueueOptions`, provisional spelling) and committed with the business transaction. A payload cannot promote itself.
+- `JobAuth` has a private constructor and no `Deserialize` impl. Only the worker dispatcher mints it from the claimed row, whose authority kind was fixed at enqueue (`EnqueueOptions`, provisional spelling) and committed with the business transaction. A payload cannot promote itself.
 - A delegated proof is checked against the record's own tenant, exactly like the request rule. An ID in the payload is never trusted on its own.
 - `authorize_delegated`'s parameter list is provisional. Its behavior (fresh grants, same decision path, no request frame) is the contract.
 
@@ -272,10 +278,11 @@ provider.send(message, delivery.idempotency_key()).await?;
 `enqueue_in` inserts the job row **through the supplied business transaction**. The default queue is a Toasty outbox with a qualified **SQLite** adapter.
 
 ```rust
-let mut tx = cadre::data::begin_immediate(cx).await?;     // §4.4
-proof.recheck(&mut tx).await?;                            // §3.5
+let mut db = cadre::data::db(cx)?;
+let mut tx = cadre::data::begin_immediate(cx, &mut db).await?; // §4.4
+proof.recheck(&mut tx).await?;                                  // §3.5
 let refund_id = record_refund(&mut tx, &proof, &input).await?;
-cadre::jobs::enqueue_in(&mut tx, NotifyRefund { refund_id }, EnqueueOptions::default()).await?;
+cadre::jobs::enqueue_in(cx, &mut tx, NotifyRefund { refund_id }, EnqueueOptions::default()).await?;
 tx.commit().await?;      // job becomes claimable only now
 ```
 
@@ -314,7 +321,7 @@ Each job row carries `(id, generation, state, lease_until, attempt, max_attempts
 
 ### At-least-once and idempotency
 
-Delivery is **at least once**. Any external effect, such as sending mail or calling a payment provider, uses a **stable idempotency key** derived from `Delivery`'s job ID (stable across attempts) or a **transactional inbox** on the receiving side. When a provider's idempotency-key retention window is finite (for example Resend's 24-hour `Idempotency-Key` retention; providers without idempotency keys cannot guarantee deduplication under crash-before-ack), the job must persist a `deadline_utc` strictly shorter than that retention window with explicit safety margin (for example 23 hours for a 24-hour window), enforced at claim, renew, retry, and immediately at the provider-call boundary; any attempt reaching `now >= deadline_utc` before the external call transitions directly to `dead` (via claim or the fenced terminal dead-letter transition, requiring no `next_run_at`) for explicit reconciliation rather than re-sending blindly, while a send already started before `deadline_utc` and confirmed by the provider may still `ack` to `done` while its lease remains valid. Workers receive **explicit, sealed authority** through `JobCx` (see `JobAuth` above). They have no ambient request principal and never call the request-bound `authorize` / `authorize_tenant`. Delayed work on behalf of an actor uses `JobAuth::Delegated` and `cx.authorize_delegated(...)`, which reloads current grants before acting, never an ID taken on trust from the payload.
+Delivery is **at least once**. Any external effect, such as sending mail or calling a payment provider, uses a **stable idempotency key** derived from `Delivery`'s job ID (stable across attempts) or a **transactional inbox** on the receiving side. When a provider's idempotency-key retention window is finite (for example Resend's 24-hour `Idempotency-Key` retention; providers without idempotency keys cannot guarantee deduplication under crash-before-ack), the job must persist a `deadline_utc` strictly shorter than that retention window with explicit safety margin (for example 23 hours for a 24-hour window), enforced at claim, renew, retry, and immediately at the provider-call boundary; any attempt reaching `now >= deadline_utc` before the external call transitions directly to `dead` (via claim or the fenced terminal dead-letter transition, requiring no `next_run_at`) for explicit reconciliation rather than re-sending blindly, while a send already started before `deadline_utc` and confirmed by the provider may still `ack` to `done` while its lease remains valid. Workers receive **explicit, sealed authority** through `JobCx` (see `JobAuth` above). They have no ambient request principal and never call the request-bound `authorize` / `authorize_tenant`. Delayed work on behalf of an actor uses `JobAuthKind::Delegated` and `cx.authorize_delegated(...)`, which reloads current grants before acting, never an ID taken on trust from the payload.
 
 ### Crash and replay traces
 
@@ -350,9 +357,9 @@ A schedule tick is persisted as a **unique `(schedule_id, scheduled_for_utc)` ro
 | **DST gap** (spring forward: the local time does not exist) | The tick fires **once**, at the first valid instant after the gap. |
 | **DST fold** (fall back: the local time occurs twice) | The tick fires **once**, at the first occurrence. The second occurrence maps to a different `scheduled_for_utc` only if the expression itself names it, and uniqueness is on the UTC instant, so no tick is doubled. |
 | **Time-zone database update** | Affects only instants computed after the update. Committed ticks and the cursor are UTC and are never rewritten. |
-| **Shutdown during a tick commit** | The transaction either commits whole (tick, job and cursor) or rolls back whole. On drain the scheduler stops starting new ticks (§5.5); an in-flight commit is awaited until the drain cutoff. If it is cancelled there, nothing was written, the cursor is unchanged, and the next scheduler treats the instant as a missed tick under the schedule's policy. A half tick (job without cursor, or cursor without job) cannot exist. |
+| **Shutdown during a tick commit** | The transaction commits atomically (tick, job and cursor together) or rolls back whole. On drain the scheduler stops starting new ticks (§5.5) and awaits any in-flight commit until the drain cutoff. Because Toasty queues `COMMIT` onto a connection task and awaits the reply (`toasty-0.11.0/src/db/tx.rs:182`, `connection.rs:68`), dropping that wait at cutoff does **not** guarantee rollback — the atomic 3-part transaction may already have committed. Recovery therefore reads the **durable persisted cursor and unique tick row**: if the commit landed, the cursor already advanced and the unique `(schedule_id, scheduled_for_utc)` row prevents any duplicate; if it rolled back, the next scheduler treats the instant as a missed tick under the schedule's policy. A half tick (job without cursor, or cursor without job) cannot exist. |
 
-M3 tests each row: a restart across several instants under each policy, a `CatchUp` outage longer than `max`, a gap day and a fold day in a named zone, and a cancellation injected between the tick insert and the commit.
+M3 tests each row: a restart across several instants under each policy, a `CatchUp` outage longer than `max`, a gap day and a fold day in a named zone, and cancellation injected **both** before `COMMIT` dispatch and after `COMMIT` dispatch before its reply.
 
 ---
 
@@ -365,7 +372,7 @@ M3 tests each row: a restart across several instants under each policy, a `Catch
 
 ### Prerequisite: the runtime script
 
-A `live!` region only updates after the first paint if Topcoat's browser runtime is on the page. `layouts::root` includes `topcoat::runtime::script(cx)`, and `App::build` loads the `AssetBundle` when the runtime is enabled. Without the script every region silently degrades to its first emission, and without the bundle the script tag is a 404. `App::build` fails at startup when the tree contains native or live leaves and the bundle is missing.
+A `live!` region only updates after the first paint if Topcoat's browser runtime is on the page. `layouts::root` includes `topcoat::runtime::script()` inside `view!`, and `App::build` loads the `AssetBundle` when the runtime is enabled. Without the script every region silently degrades to its first emission, and without the bundle the script tag is a 404. `App::build` fails at startup when the tree contains native or live leaves and the bundle is missing.
 
 ### Bridge to `live!`
 
@@ -438,7 +445,7 @@ HTTP, sockets, job workers and the scheduler share **one** `CancellationToken`, 
 
 ```rust
 // main.rs, sketch
-let services = crate::services(db, clock, Profile::from_env(), site)?;
+let services = crate::services(db, clock, Profile::from_env(), origin, site)?;
 let router = App::build(services)?;
 cadre::app::Supervisor::new(router)
     .drain(Duration::from_secs(25))          // must be shorter than the platform's kill timeout
@@ -453,9 +460,9 @@ On the shutdown signal, in this order:
 3. **Drain.** In-flight HTTP requests run to completion within the drain window. Tracked sockets are closed and joined. In-flight jobs keep running and **keep renewing their leases** through the window, so a job that needs ten more seconds is not reclaimed and re-run by a peer while its first run is still sending mail. An in-flight tick commit is awaited (§5.4).
 4. **Cancel at the cutoff.** When the window ends, the token cancels what is left. A cancelled job never acks. Its lease expires and the **persisted fence** recovers it: the next claim on any process reclaims it with `generation + 1` (§5.4 crash table), and the idempotency key covers the repeated external call. Shutdown therefore never loses a committed job and never needs the dying process to write anything.
 
-**What `topcoat::serve_until` does not do.** It accepts a shutdown future, and Topcoat's HTTP service bounds the drain of the connections it tracks. An upgraded WebSocket runs in a **separate task** that this drain does not track, so `serve_until` returning says nothing about open live sockets. Cadre does not paper over this. It closes the gap in one of two ways, and a deployment must pick one:
+**What `topcoat::serve_until` does not do.** It accepts a shutdown future, and Topcoat's HTTP service bounds the drain of the connections it tracks. An upgraded WebSocket runs in a **separate task** (`topcoat-router-0.12.1/src/content/websocket/upgrade.rs:177`) that this drain does not track, so `serve_until` returning says nothing about open live sockets. Tracking only individual render runs still leaves **idle** upgraded connections outside the supervisor. Cadre does not paper over this. It closes the gap in one of two ways, and a deployment must pick one:
 
-- **Cadre tracks them.** Each managed socket run registers with the `Supervisor` and observes the token (the `shutdown.cancelled()` arm above), and the `Supervisor` joins the tracked tasks before the cutoff.
+- **Cadre owns the upgraded connection handle.** A Cadre upgrade adapter (or upstream hook) registers each upgraded WebSocket connection's close/join handle with the `Supervisor`, so shutdown actively closes and joins both active and idle sockets before the cutoff (alongside the `shutdown.cancelled()` arm in live regions).
 - **Proxy cutoff.** The reverse proxy enforces a hard connection deadline after readiness fails, and the browser runtime reconnects to another instance.
 
 Regions written without the `shutdown` arm are still cancelled at the cutoff, just not gracefully. M3 tests a drain with an open socket, a job that finishes inside the window (acked once), and a job that outlives it (reclaimed, external effect deduplicated).
@@ -493,9 +500,9 @@ The five things every application needs are the five constructor arguments, so n
 
 ```rust
 // one function, shared by main.rs and tests (§4.5)
-pub fn services(db: toasty::Db, clock: Arc<dyn Clock>, profile: Profile, site: Site) -> cadre::Result<AppServices<Actor>> {
+pub fn services(db: toasty::Db, clock: Arc<dyn Clock>, profile: Profile, origin: Origin, site: Site) -> cadre::Result<AppServices<Actor>> {
     let auth = BackroomAuth::new(db.clone());              // one AuthBackend, same persistence as `db`
-    Ok(AppServices::new(db, auth, clock, profile, crate::config::origin()?)
+    Ok(AppServices::new(db, auth, clock, profile, origin)
         .site(site)
         .job::<NotifyRefund>()
         .trusted_proxies(TrustedProxies::new().networks(crate::config::proxy_networks()?)))

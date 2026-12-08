@@ -203,6 +203,7 @@ The rules ([§2.3](2-dsl.md#23-inheritance-table)):
 - `guard` is a **single value**: implicit `none` at the root, set once, inherited after that. A lower re-declaration must be spelled `override guard …`. It replaces the guard and keeps the inherited access expression.
 - **Format never selects a guard.** A `format Json` leaf under `guard session` still authenticates by session. An API that should accept tokens declares `guard bearer`. There is no "JSON means bearer" heuristic and no "try the cookie, then the header" fallback.
 - If a credential is presented to the selected guard and is invalid, expired or revoked, **authentication fails**. Cadre does not retry with another transport. A credential for a different transport is ignored. For example, a cookie sent to a `guard bearer` leaf counts as "absent".
+- **Distinguishing invalid from absent session cookies.** Topcoat's default `CookieTokenStore` (`topcoat-session-0.12.1/src/token/store.rs:139`) maps malformed token decode errors to `None`, which collapses a tampered or corrupt cookie into "guest". Cadre's `AuthLayer` therefore inspects the raw cookie jar for the profile's session cookie name *before* decoding: an absent cookie is a guest (`None`), whereas a **present** cookie that fails token parsing, hash lookup, expiry or revocation is an **invalid credential** (authentication fails closed with 401 and never degrades silently to guest or `guest_only`).
 - Startup rejects identity-dependent rules (`authenticated`, `role`, `perm`, `recent_auth`, and `guest_only`, which needs a guard able to establish guest status) under an effective `Guard::None`.
 - Startup **also** rejects every **tenant-bound** leaf whose effective guard is `Guard::None`, **independently of its access expression**. Tenant membership needs an identity (§3.6), so `override access rule::public(); override guard none;` beneath an explicitly guarded `tenant` scope is a startup error, not a public tenant page. M1 includes exactly that case.
 - **`guard bearer` does not make an API cross-origin.** A browser on another origin still needs the leaf's `cors` policy (§3.8). Without one, Topcoat's origin check rejects the request before any layer.
@@ -308,6 +309,7 @@ pub async fn can<R: Resource, A: Action<R>>(cx: &Cx, action: A, resource: &R) ->
 
 pub struct Authorized<'r, R: Resource, A: Action<R>>(/* private */);
 impl<'r, R: Resource, A: Action<R>> Authorized<'r, R, A> {
+    pub fn cx(&self) -> &'r Cx;
     pub fn resource(&self) -> &'r R;
     pub fn actor_id(&self) -> &<A::Actor as Principal>::Id;
     pub fn resource_id(&self) -> &R::Id;
@@ -409,10 +411,11 @@ async fn issue_refund(proof: Authorized<'_, Order, RefundOrder>, input: Validate
 This is the frozen mutation signature. It takes the request authority and the target **from the proof**. It accepts **no second record, no target ID and no caller-selected policy**, which rules out record substitution. Inside the write:
 
 ```rust
-let mut tx = cadre::data::begin_immediate(cx).await?;     // §4.4
-proof.recheck(&mut tx).await?;                            // authoritative grants + credential, inside tx
-let refund_id = record_refund(&mut tx, &proof, &input).await?;   // conditional update, exactly 1 row
-cadre::jobs::enqueue_in(&mut tx, NotifyRefund { refund_id }, EnqueueOptions::default()).await?;
+let mut db = cadre::data::db(cx)?;
+let mut tx = cadre::data::begin_immediate(cx, &mut db).await?;   // §4.4
+proof.recheck(&mut tx).await?;                                    // authoritative grants + credential, inside tx
+let refund_id = record_refund(&mut tx, &proof, &input).await?;    // conditional update, exactly 1 row
+cadre::jobs::enqueue_in(cx, &mut tx, NotifyRefund { refund_id }, EnqueueOptions::default()).await?;
 tx.commit().await?;
 ```
 
@@ -594,16 +597,17 @@ The current page's rule is not used. Because the handle owns its target (`App::o
 
 **Dispatch decides independently.** A `true` preview is not admission. On the real request, dispatch independently verifies the actual evidence, CSRF, quota, input and the action decision.
 
-**Record-dependent controls need both checks.** A "Refund" button whose visibility depends on the record's eligibility checks the route and the action. `can_for` does both in one call:
+**Record-dependent controls evaluate one single destination.** A "Refund" button whose visibility depends on the record's eligibility checks both the target route and the record action in **the destination handle's guard and target tenant** through `can_for`:
 
 ```rust
 // `order` is the `Granted<Order, ViewOrder>` the page already holds; `&*order` is the `&Order` inside it
-let h = App::org(org_id).orders().refund(order.id);
+let h = orders.refund(order.id);
 let show = h.can_for(cx, RefundOrder, &*order).await?;
-// same as: h.can(cx).await? && cadre::auth::can(cx, RefundOrder, &*order).await?
 ```
 
-`auth::can` is a preview and never trips the `WRITES` check, so a GET page may preview a write action. Opaque native markers (shards, procedures) keep their own calling convention. A route handle can preview their access without building a native POST body.
+`can_for` does **not** simply AND `h.can(cx)` with request-scoped `auth::can(cx, action, &*order)` — doing so would mix the handle's destination tenant/guard with the current request's tenant/guard whenever a page in org A previews a link into org B. Instead, `can_for` evaluates the target leaf's registered access rule, target membership, `A::PERMISSION` and `action.decide(actor, resource)` all against the **destination handle's guard and target tenant**, requiring `resource.tenant_id() == Some(dest_tenant)` whenever the destination leaf is tenant-bound (else `Ok(false)`). M2 tests both directions: previewing an eligible org B record from org A returns `true`, and pairing an org A record with an org B handle returns `false`.
+
+`auth::can` and `can_for` are previews and never trip the `WRITES` check, so a GET page may preview a write action. Opaque native markers (shards, procedures) keep their own calling convention. A route handle can preview their access without building a native POST body.
 
 ---
 
@@ -623,7 +627,7 @@ let show = h.can_for(cx, RefundOrder, &*order).await?;
 | `Cache-Control` | `private, no-store` | Authenticated leaves (effective `guard != none`) and `SignedUrl` leaves |
 | `Strict-Transport-Security` | Enabled | `Profile::Production` only, at the TLS edge. Never in `Development`, where it would pin `localhost`. |
 
-A handler that sets one of these headers itself wins for that response. Relaxing framing or caching for a whole subtree is an explicit `layer` in the tree, so it shows up in `RouteDescriptor`s and review.
+A handler may set or extend non-mandatory headers, and relaxing framing or caching for an ordinary subtree is an explicit `layer` in the tree (visible in `RouteDescriptor`s and review). On `SignedUrl` leaves, `Referrer-Policy: no-referrer` and `Cache-Control: private, no-store` are **mandatory and non-downgradable** by `HeadersLayer` so signed credentials cannot leak via `Referer` or shared caches. For early responses emitted outside the managed stack (pre-layer `OriginPolicy` rejections, early identity/matching failures and router panic fallbacks), the host response boundary applies the baseline `nosniff`, `Referrer-Policy` and production HSTS headers ([§4.3](4-forms-data.md#43-error-boundaries-errorlayer-vs-pre-layer-originpolicy), [seams §0](seams.md#0-exact-managed-layer-stack)).
 
 ### The honest CSP boundary
 
@@ -649,13 +653,12 @@ scope api {
 }
 ```
 
-Lowering does three things:
+Lowering does four things:
 
-1. **Origin trust.** The allowed origins are lowered into Topcoat's route context with `OriginPolicy::trust_origins(...)`, so the pre-layer origin check ([§4.3](4-forms-data.md#43-error-boundaries-errorlayer-vs-pre-layer-originpolicy)) admits exactly those origins on exactly those leaves. The router-wide policy is untouched.
-2. **Preflight.** Cadre registers an `OPTIONS` handler for each covered path with `guard none` and `rule::public()` and **no inherited tenant admission**: a preflight carries no credentials by specification, so it cannot be authenticated. It validates `Origin`, `Access-Control-Request-Method` against the methods declared on that path, and `Access-Control-Request-Headers` against the allowed set (`Authorization` and `Content-Type` by default), then answers with the matching `Access-Control-Allow-*` headers. A preflight that fails validation gets no allow headers.
+1. **Origin trust (scoped strictly away from runtime WebSockets).** The allowed origins are lowered into Topcoat's route context with `OriginPolicy::trust_origins(...)`, so the pre-layer origin check ([§4.3](4-forms-data.md#43-error-boundaries-errorlayer-vs-pre-layer-originpolicy)) admits exactly those origins on exactly those leaves. Because `OriginPolicy::trust_origins` also admits WebSocket upgrades (`origin.rs:143-160`) and `RuntimeLayer` accepts `topcoat-runtime` sockets before `AuthLayer`, Cadre registers a pathless **`RuntimeUpgradeOriginLayer` outermost** (after `RuntimeLayer`, so it runs *before* `RuntimeLayer`'s `socket::requested(cx)` check) that rejects any `topcoat-runtime` WebSocket upgrade whose `Origin` does not match canonical `public_origin` (exact scheme + host + port). Bearer `cors` trust can therefore **never** open a runtime WebSocket or reach session-backed renders.
+2. **Method-aware preflight.** Cadre registers **one** `OPTIONS` handler per final stripped path with `guard none`, `rule::public()` and **no inherited tenant admission**: a preflight carries no credentials by specification, so it cannot be authenticated. The handler inspects `Access-Control-Request-Method` and selects the `cors` policy of the leaf matching `(path, requested_method)` (so distinct methods sharing a path keep independent policies), validates `Origin` and `Access-Control-Request-Headers` against the allowed set (`Authorization` and `Content-Type` by default), and answers with the matching `Access-Control-Allow-*` headers. A preflight that fails validation gets no allow headers.
 3. **Actual responses.** Covered responses echo the single matching origin in `Access-Control-Allow-Origin` (never `*` alongside credentials) and always send `Vary: Origin`, so a shared cache cannot serve one origin's response to another.
-
-**Keep it narrow.** `cors` belongs on `guard bearer` API scopes. Cookie-authenticated `guard session` leaves and native shard/procedure routes stay same-origin: the native canonical-`Origin` check (§3.3) is not relaxed by `cors`, and declaring `cors` over a native leaf is rejected at startup. M2 tests the bearer `OPTIONS` preflight and a trusted-origin POST, plus an untrusted origin rejected before any layer.
+4. **Keep it narrow.** `cors` belongs on `guard bearer` API scopes. Cookie-authenticated `guard session` leaves and native shard/procedure routes stay same-origin: the native canonical-`Origin` check (§3.3) is not relaxed by `cors`, and declaring `cors` over a native leaf is rejected at startup. M2 tests the bearer `OPTIONS` preflight (including distinct per-method policies), a trusted-origin POST, an untrusted origin rejected before any layer, and a `topcoat-runtime` WebSocket upgrade from a bearer-CORS-trusted origin rejected with 403.
 
 ---
 
@@ -725,10 +728,10 @@ Native `topcoat_session::rotate(cx)` reads the old token, generates a new one, *
 
 1. Draw fresh random bytes with **fallible** randomness. A failed draw is an `Err`, never a weak token.
 2. Build `Token::new` from those bytes and compute `Token::hash`.
-3. In **one transaction**, commit the replacement row, the revocation of the old hash, and (for `reauthenticated`) the new `reauth_at`.
+3. In **one immediate writer transaction** (`begin_immediate` on SQLite), conditionally consume/revoke the old session row (`UPDATE sessions SET revoked_at = ?1 WHERE id = ?2 AND token_hash = ?3 AND revoked_at IS NULL AND expires_at > ?1`) requiring **exactly one affected row** before inserting the replacement row (and, for `reauthenticated`, the new `reauth_at`) and committing. If two concurrent requests resolved the same old session before rotation, **at most one** matches 1 row and commits a successor; the loser matches 0 rows, rolls back, stages no cookie and fails closed with `401`.
 4. Only **after** that commit, stage the new cookie while the jar is still writable (K19).
 
-A failure in steps 1–3 leaves the old session fully valid and stages nothing. Database commit and browser receipt **cannot be atomic**: if cookie delivery fails after the commit (the connection drops, or a stream was already committed), the old token is already revoked and the user may have to log in again. Cadre chooses this on purpose. A forced re-login fails closed, while keeping both tokens valid would not.
+A failure in steps 1–3 leaves the old session untouched (on pre-commit error) or rejects a losing concurrent rotation, staging nothing. M2 tests both a concurrent rotation race (single winner, loser gets 401 with no staged cookie) and a pre-commit failure (old session remains valid, no cookie staged). Database commit and browser receipt **cannot be atomic**: if cookie delivery fails after the commit (the connection drops, or a stream was already committed), the old token is already revoked and the user may have to log in again. Cadre chooses this on purpose. A forced re-login fails closed, while keeping both tokens valid would not.
 
 ### Token hygiene (K10–K12)
 

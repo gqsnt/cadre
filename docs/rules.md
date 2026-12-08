@@ -14,7 +14,7 @@ Each row has a mark that says what happens when you guess wrong:
 |---|---|
 | **C** | …does not compile. The message says what to write ([2b](2b-diagnostics.md)). |
 | **B** | …is refused by `App::router_builder()?` or `App::build(services)?`. The process does not start. |
-| **T** | …is a tripwire: the first request that reaches it fails closed with `500` before any side effect, so the first test that runs it goes red. |
+| **T** | …is a tripwire: the first request that hits it fails closed with `500` so tests go red immediately (note: Rule 19 checks after a native POST handler returns, so write services still require action proofs before committing side effects). |
 | **S** | …is silent. **Learn these 8.** |
 
 ---
@@ -54,8 +54,8 @@ These hold inline and **across `mount`**. A `subrouter!` cannot see its parent a
 | # | | Rule |
 |---|---|---|
 | 17 | T | **Write proofs refuse safe methods.** `Action::WRITES` defaults to `true`. Minting a write proof on `GET`, `HEAD` or `OPTIONS` fails closed with `500`. Read actions (`ViewOrder`) set `const WRITES: bool = false;`. |
-| 18 | T | **One transaction per frame.** After `cadre::data::begin(cx)` or `begin_immediate(cx)`, a stray `cadre::data::db(cx)` or a nested `begin(cx)` fails with `500`. It does not escape atomicity or deadlock SQLite. |
-| 19 | T | **A native POST must prove something.** A `#[shard]` or `#[procedure]` POST that returns `Ok` without minting at least one proof (`authorize*` or `authorize_tenant`) becomes a `500`, unless it calls `cadre::auth::global_only(cx)`. |
+| 18 | T | **One transaction per frame.** After `cadre::data::begin(cx, &mut db)` or `begin_immediate(cx, &mut db)`, a stray `cadre::data::db(cx)` or a nested `begin(cx, …)` fails with `500`. It does not escape atomicity or deadlock SQLite. |
+| 19 | T | **A native POST must prove something.** A `#[shard]` or `#[procedure]` POST that returns `Ok` without minting at least one proof (`authorize*` or `authorize_tenant`) becomes a `500` on return (response backstop; write services still consume proofs before committing), unless it calls `cadre::auth::global_only(cx)`. |
 
 ## Silent rules (S)
 
@@ -66,7 +66,7 @@ These are the 8 rules a reader can get wrong with no message at all. Read them f
 | S1 | S | **No `on_invalid`, no redirect.** A failed `body form(input)` without `on_invalid` answers inline: an HTML error page, status `422`, with the collected field errors. There is no PRG redirect and no flash ([4.2](4-forms-data.md#42-prg-flash-old-input-and-the-cookie)). |
 | S2 | S | **A shard's inline render skips the POST wrapper.** The first render runs inside its page under the **page's** admission, not the shard's scope. A sensitive shard authorizes inside the shard body, so both paths are covered (K06). |
 | S3 | S | **Raw routes are outside the tree's policy.** A route you add to `App::router_builder()?` yourself (then `cadre::app::build_from(routes, services)`) gets no `access`, `guard`, CSRF, `limit` or `.can(cx)` from `router!`. It is your boundary. |
-| S4 | S | **A typed `-> O` route always answers `200`.** For `201`, `204` or a `Location`, return `impl AsyncIntoResponse + Send` instead. |
+| S4 | S | **A successful typed `-> O` route always answers `200`.** For `201`, `204` or a `Location`, return `impl AsyncIntoResponse + Send` instead. |
 | S5 | S | **A signed link can be replayed until it expires, and GET ≠ HEAD.** `signed(cx, ttl)` is a bearer capability for a safe read. It is not single-use. The signature covers the method, so a GET link does not authorize HEAD ([2.8](2-dsl.md#28-signed-urls-k27)). |
 | S6 | S | **`Validated<T>` cannot see interior mutability.** It has no `DerefMut`, but a `Cell`, `RefCell`, `Mutex` or atomic inside `T` can still change after the check. Keep form DTOs plain data. |
 | S7 | S | **A cursor needs a unique tiebreaker.** `paginate` over an order that is not total (for example `created_at` alone) can skip or repeat rows across pages. End every sort with a unique column ([4.4](4-forms-data.md#44-toasty-data-integration-cadre-data)). |
@@ -79,7 +79,7 @@ These are the 8 rules a reader can get wrong with no message at all. Read them f
 | S1 | No `on_invalid` → inline `422`, no redirect. |
 | S2 | Shard inline render = page admission. Authorize inside the shard. |
 | S3 | Raw Topcoat routes = your policy, not the tree's. |
-| S4 | `-> O` is always `200`. |
+| S4 | Successful `-> O` is always `200`. |
 | S5 | Signed links replay until expiry; GET ≠ HEAD. |
 | S6 | `Validated<T>` + `Cell`/`Mutex` = unchecked change. |
 | S7 | Cursor sort ends in a unique column. |

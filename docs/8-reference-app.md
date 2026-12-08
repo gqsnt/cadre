@@ -435,15 +435,18 @@ cadre::router! {
 ### Mounted orders — `src/orders_routes.rs`
 
 ```rust
+// src/orders_routes.rs — self-contained, zero dependency on `crate::routes::App`
+use std::num::NonZeroU32;
 use cadre::{auth::rule, data::Paged, limit::{LimitKey, RateLimit}};
 use crate::{
     access::{Actor, Perm},
     forms::{OrderFilter, RefundForm},
     handlers::pages as handlers,
     ids::{OrderId, OrgId},
-    routes::WRITES_PER_MIN,
     views::layouts,
 };
+
+const WRITES_PER_MIN: NonZeroU32 = NonZeroU32::new(30).unwrap();
 
 cadre::subrouter! {
     pub subrouter OrdersRouter {
@@ -467,7 +470,7 @@ cadre::subrouter! {
 }
 ```
 
-`App::org(org_id).orders().show(order_id)` has the same path, name and argument order as the inline version. The fragment declares the exact ancestor capture and tenant slot. Its fallback gets the bound fragment handle, so moving `OrdersRouter` across crates introduces no dependency on `App`. The root const proves C1/C2/C6/C7 across mounts, and the builder checks C5 across the materialized tree.
+`App::org(org_id).orders().show(order_id)` has the same path, name and argument order as the inline version. The fragment declares its own rate constant and the exact ancestor capture and tenant slot, and handlers recover their active mount occurrence via `OrdersRouter::nav(cx)?` (`OrdersNav`), so moving `OrdersRouter` to another crate introduces **zero** dependency on `App`, and mounting it twice keeps every redirect and link pointed at its own placement. The root const proves C1/C2/C6/C7 across mounts, and the builder checks C5 across the materialized tree.
 
 | Leaf | Guard | Effective access | Layouts |
 |---|---|---|---|
@@ -494,7 +497,7 @@ use cadre::{
     Result,
 };
 use topcoat::{context::Cx, router::{error::SeeOther, response::AsyncIntoResponse}, view::View};
-use crate::{access::*, forms::*, ids::*, orders, routes::App, views};
+use crate::{access::*, forms::*, ids::*, orders, orders_routes::OrdersRouter, routes::App, views};
 
 pub async fn index(cx: &Cx, org_id: OrgId, q: Validated<Paged<OrderFilter>>) -> Result<impl View> {
     let scope = authorize_tenant(cx, &org_id, ListOrders).await?;
@@ -502,13 +505,16 @@ pub async fn index(cx: &Cx, org_id: OrgId, q: Validated<Paged<OrderFilter>>) -> 
     let binding = orders::cursor_binding(&scope, &q.filter);
     let page = orders::list(&scope, &q, &binding).await?;
     let next = next_cursor(cx, &binding, &page)?;
-    Ok(views::orders_table(cx, org_id, q.filter, page, next))
+    let nav = OrdersRouter::nav(cx)?;
+    Ok(views::orders_table(cx, nav, q.filter, page, next))
 }
 
 pub async fn show(cx: &Cx, org_id: OrgId, order_id: OrderId) -> Result<impl View> {
     let order = orders::load(cx, org_id, order_id).await?;
     let order = authorize_owned(cx, ViewOrder, order).await?;
-    Ok(views::order_detail(cx, org_id, order))
+    let nav = OrdersRouter::nav(cx)?;
+    let receipt_href = App::receipts().show(order.id).signed(cx, std::time::Duration::from_secs(900))?;
+    Ok(views::order_detail(cx, nav, order, receipt_href))
 }
 
 pub async fn refund(cx: &Cx, org_id: OrgId, order_id: OrderId,
@@ -516,7 +522,7 @@ pub async fn refund(cx: &Cx, org_id: OrgId, order_id: OrderId,
     let order = orders::load(cx, org_id, order_id).await?;
     let proof = authorize(cx, RefundOrder, &order).await?;
     orders::issue_refund(proof, input).await?;
-    App::org(org_id).orders().show(order_id).see_other(cx)
+    OrdersRouter::nav(cx)?.show(order_id).see_other(cx)
 }
 
 pub async fn home(cx: &Cx) -> Result<impl View> {
@@ -680,7 +686,8 @@ pub async fn archive_orders(cx: &Cx, org_id: u64, ids: Vec<u64>) -> Result<u32> 
         proofs.push(authorize(cx, ArchiveOrder, order).await?);
     }
 
-    let mut tx = begin_immediate(cx).await?;
+    let mut db = cadre::data::db(cx)?;
+    let mut tx = begin_immediate(cx, &mut db).await?;
     scope.recheck(&mut tx).await?;
     for proof in proofs {
         orders::archive(&mut tx, proof).await?;
@@ -755,10 +762,11 @@ The cursor binding is a serializable tuple over the tenant, visibility scope, va
 // src/orders.rs — writes share one SQLite executor
 pub async fn issue_refund(proof: Authorized<'_, Order, RefundOrder>,
                           input: Validated<RefundForm>) -> Result<RefundId> {
-    let cx = proof.cx(); // request-bound accessor on Authorized (provisional)
+    let cx = proof.cx();
     let org_id = *proof.tenant_id().ok_or_else(not_found)?;
     let order_id = *proof.resource_id();
-    let mut tx = data::begin_immediate(cx).await?;
+    let mut db = data::db(cx)?;
+    let mut tx = data::begin_immediate(cx, &mut db).await?;
 
     proof.recheck(&mut tx).await?;
     let order = load_order_scoped(&mut *tx, org_id, order_id).await?;
@@ -784,7 +792,7 @@ pub async fn issue_refund(proof: Authorized<'_, Order, RefundOrder>,
         .created_at(now)
         .exec(&mut *tx).await?;
 
-    enqueue_in(&mut tx, NotifyRefund { refund_id: refund.id }, EnqueueOptions::default()).await?;
+    enqueue_in(cx, &mut tx, NotifyRefund { refund_id: refund.id }, EnqueueOptions::default()).await?;
     tx.commit().await?;
     Ok(refund.id)
 }
@@ -829,7 +837,7 @@ fn write_conflict() -> cadre::Error {
 }
 ```
 
-`refunded_total` takes the supplied executor and scopes both tenant and order. The business guard from `begin_immediate(cx)` supplies mutable access to the borrowed Toasty transaction and owns commit/rollback. The shared `AuthBackend` performs transaction-aware rechecks on that executor. SQLite immediate mode serializes writers, and comparing the authorized version plus requiring one affected row fences stale or changed state. The literal CAS uses pinned SQLite column names and the unit enum's lowercase discriminants. A fixture verifies the migrated schema used by that SQL. `now_utc`, the transaction guard's surface and the enqueue options are Cadre implementation obligations. Toasty emits create-builder `exec` at `toasty-macros-0.11.0/src/model/expand/create.rs:27-45`. Raw bind and execution are at `toasty-0.11.0/src/sql.rs:136-175`.
+`refunded_total` takes the supplied executor and scopes both tenant and order. The business guard from `begin_immediate(cx, &mut db)` borrows `db` with zero self-reference, supplies mutable access to the Toasty transaction and owns commit/rollback. The shared `AuthBackend` performs transaction-aware rechecks on that executor. SQLite immediate mode serializes writers, and comparing the authorized version plus requiring one affected row fences stale or changed state. The literal CAS uses pinned SQLite column names and the unit enum's lowercase discriminants. A fixture verifies the migrated schema used by that SQL. `now_utc`, the transaction guard's surface and the enqueue options are Cadre implementation obligations. Toasty emits create-builder `exec` at `toasty-macros-0.11.0/src/model/expand/create.rs:27-45`. Raw bind and execution are at `toasty-0.11.0/src/sql.rs:136-175`.
 
 ```rust
 // src/models.rs — the same names used by SQLite's text discriminants and the view
@@ -869,36 +877,37 @@ impl Job for NotifyRefund {
 
 ```rust
 // src/mail.rs
-use cadre::{jobs::{Delivery, JobAuth, JobCx}, Result};
+use cadre::{jobs::{Delivery, JobAuthKind, JobCx}, Result};
 use crate::ids::RefundId;
 
 pub async fn send_refund_receipt(cx: &JobCx, refund_id: RefundId, delivery: Delivery) -> Result<()> {
-    let JobAuth::Service = cx.auth() else {
+    let JobAuthKind::Service = cx.auth().kind() else {
         return Err(service_authority_required());
     };
     let payload = load_and_render_receipt(cx, refund_id).await?;
     let key = format!("backroom:refund-receipt:{refund_id}");
-    delivery.ensure_before_deadline(cx)?;
-    provider_send_idempotent(cx, &key, payload).await
+    // Provider adapter runs `delivery.ensure_before_deadline(cx)?` after any internal client/pool
+    // waits, immediately before writing the HTTP request to the transport.
+    provider_send_idempotent(cx, &delivery, &key, payload).await
 }
 ```
 
-The registry issues `JobAuth::Service` for `NotifyRefund`, a service obligation created by a committed refund. The loader binds the receipt to that persisted refund and tenant, and the audit records both the initiating actor and the service execution. The sketch's `cx.auth()` is the accessor for the sealed job authority. Delegated jobs use `cx.authorize_delegated(...)` to reload current grants.
+The registry issues an opaque sealed `JobAuth` (`cx.auth().kind() == JobAuthKind::Service`) for `NotifyRefund`, a service obligation created by a committed refund. Application code cannot construct or forge `JobAuth`. The loader binds the receipt to that persisted refund and tenant, and the audit records both the initiating actor and the service execution. Delegated jobs inspect `JobAuthKind::Delegated` and call `cx.authorize_delegated(...)` to reload current grants.
 
-The provider adapter must qualify a finite idempotency retention window longer than the 23-hour persisted deadline, including safety margin. Use the same key on every attempt. The final `delivery.ensure_before_deadline(cx)?` sits immediately before provider dispatch and returns a fenced dead-letter outcome on expiry. Retry needs both `now < deadline_utc` and `next_run_at < deadline_utc`. A send confirmed after the cutoff can still acknowledge while the lease holds if it started before the cutoff. M3 exercises replay, direct dead at claim, expiry at the provider boundary and acknowledgement across the cutoff.
+The provider adapter must qualify a finite idempotency retention window longer than the 23-hour persisted deadline, including safety margin. Use the same key on every attempt. Inside `provider_send_idempotent`, the final `delivery.ensure_before_deadline(cx)?` sits at dispatch after any internal waits (connection checkout, token refresh) and returns a fenced dead-letter outcome on expiry. Retry needs both `now < deadline_utc` and `next_run_at < deadline_utc`. A send confirmed after the cutoff can still acknowledge while the lease holds if it started before the cutoff. M3 exercises replay, direct dead at claim, expiry at the provider dispatch boundary and acknowledgement across the cutoff.
 
 ## 8.10 Views — `src/views.rs`
 
 ```rust
-use cadre::{auth::Granted, data::Paged, forms::csrf_field, router::RouteHandle};
+use cadre::{auth::Granted, data::Paged, forms::csrf_field, router::{RouteHandle, SignedHref}};
 use topcoat::{context::Cx, runtime::{Event, link, signal}, view::{view, View}};
 use toasty::stmt::Page;
-use crate::{access::ViewOrder, forms::OrderFilter, ids::OrgId, models::{Membership, Order}, routes::App};
+use crate::{access::ViewOrder, forms::OrderFilter, ids::OrgId, models::{Membership, Order}, orders_routes::OrdersNav, routes::App};
 
-pub fn order_detail(cx: &Cx, org_id: OrgId, order: Granted<Order, ViewOrder>) -> impl View + '_ {
-    let back = App::org(org_id).orders().index().q(first_page());
-    let refund = App::org(org_id).orders().refund(order.id);
-    let receipt = App::receipts().show(order.id);
+pub fn order_detail(cx: &Cx, orders: OrdersNav, order: Granted<Order, ViewOrder>,
+                    receipt_href: SignedHref) -> impl View + '_ {
+    let back = orders.index().q(first_page());
+    let refund = orders.refund(order.id);
 
     view! {
         link(href: back.href()?, "All orders")
@@ -914,7 +923,7 @@ pub fn order_detail(cx: &Cx, org_id: OrgId, order: Granted<Order, ViewOrder>) ->
             </form>
         }
 
-        <a href=(receipt.signed(cx, std::time::Duration::from_secs(900))?)>"Open receipt link"</a>
+        <a href=(receipt_href)>"Open receipt link"</a>
     }
 }
 
@@ -922,7 +931,7 @@ fn first_page() -> Paged<OrderFilter> {
     Paged { filter: OrderFilter::default(), cursor: None }
 }
 
-pub fn orders_table(cx: &Cx, org_id: OrgId, filter: OrderFilter,
+pub fn orders_table(cx: &Cx, orders: OrdersNav, filter: OrderFilter,
                     page: Page<Order>, next: Option<String>) -> impl View + '_ {
     view! {
         <h1>"Orders"</h1>
@@ -931,14 +940,14 @@ pub fn orders_table(cx: &Cx, org_id: OrgId, filter: OrderFilter,
             <tbody>
                 for order in page.items.iter() {
                     <tr>
-                        <td>link(href: App::org(org_id).orders().show(order.id).href()?, (order.reference.as_str()))</td>
+                        <td>link(href: orders.show(order.id).href()?, (order.reference.as_str()))</td>
                         <td>(order.status.label())</td>
                     </tr>
                 }
             </tbody>
         </table>
         if let Some(cursor) = next {
-            link(href: App::org(org_id).orders().index().q(Paged { filter, cursor: Some(cursor) }).href()?, "Next")
+            link(href: orders.index().q(Paged { filter, cursor: Some(cursor) }).href()?, "Next")
         }
     }
 }
@@ -1046,16 +1055,30 @@ The dashboard's search signal drives the shard argument. The input binding uses 
 ```rust
 // src/lib.rs — the only services factory
 use std::sync::Arc;
-use cadre::{app::{AppServices, Site}, core::{Clock, Origin, Profile}};
+use cadre::{app::{AppServices, Site}, core::{Clock, ErrorMapper, Origin, Problem, Profile}};
 use toasty::Db;
-use crate::{access::Actor, jobs::NotifyRefund};
+use topcoat::context::Cx;
+use crate::{access::Actor, ids::InvalidId, jobs::NotifyRefund};
 
-pub fn services(db: Db, clock: Arc<dyn Clock>, profile: Profile, (origin, site): (Origin, Site)) -> cadre::Result<AppServices<Actor>> {
-    Ok(AppServices::new(db.clone(), backroom_auth(db), clock, profile, origin).site(site).job::<NotifyRefund>())
+struct BackroomErrors;
+impl ErrorMapper for BackroomErrors {
+    fn map(&self, cx: &Cx, error: &topcoat::Error) -> Option<Problem> {
+        if error.downcast_ref::<InvalidId>().is_some() {
+            return Some(Problem::bad_request("invalid_id", "Invalid identifier", "Identifier out of range"));
+        }
+        Problem::default_mapper().map(cx, error)
+    }
+}
+
+pub fn services(db: Db, clock: Arc<dyn Clock>, profile: Profile, origin: Origin, site: Site) -> cadre::Result<AppServices<Actor>> {
+    Ok(AppServices::new(db.clone(), backroom_auth(db), clock, profile, origin)
+        .site(site)
+        .error_mapper(BackroomErrors)
+        .job::<NotifyRefund>())
 }
 ```
 
-`backroom_auth` implements `AuthBackend<Actor>` against the same `Db`. It reads sessions, bearer grants and memberships, issues credentials, and rechecks them through the transaction supplied by the proof. The app supplies origin separately from Cadre's `Site` keys in the factory's final tuple. Defaults supply the local limiter and problem mapper.
+`backroom_auth` implements `AuthBackend<Actor>` against the same `Db`. It reads sessions, bearer grants and memberships, issues credentials, and rechecks them through the transaction supplied by the proof. `BackroomErrors` maps out-of-range wire `InvalidId` errors to `400 Bad Request` while `ErrorLayer` preserves Topcoat's concrete protocol errors ahead of the mapper. Defaults supply the local limiter.
 
 ```rust
 // src/main.rs
@@ -1069,7 +1092,7 @@ async fn main() -> cadre::Result<()> {
     let profile = Profile::from_env();
     let models = cadre::data::with_framework_models(toasty::models!(backroom::*))?;
     let db = toasty::Db::builder().models(models).connect(&cfg.database_url).await?;
-    let services = services(db, Arc::new(SystemClock), profile, cfg.site()?)?;
+    let services = services(db, Arc::new(SystemClock), profile, cfg.origin(&profile)?, cfg.site()?)?;
     let router = App::build(services)?;
     backroom::hosting::serve(router, cfg).await
 }
@@ -1088,7 +1111,7 @@ use topcoat::router::{Body, RemoteAddr};
 
 async fn app() -> Result<TestApp<App>> {
     TestApp::<App>::new(toasty::models!(crate::*), |db, clock| {
-        crate::services(db, clock, Profile::Test, fixtures::site())
+        crate::services(db, clock, Profile::Test, fixtures::origin(), fixtures::site())
     }).await
 }
 
@@ -1436,7 +1459,7 @@ async fn sensitive_field_never_flashed_and_consume_once() -> Result<()> {
 #[tokio::test]
 async fn prod_500_redacted_and_503_preserved() -> Result<()> {
     let app = TestApp::<App>::new(toasty::models!(crate::*), |db, clock| {
-        crate::services(db, clock, Profile::Production, fixtures::site())
+        crate::services(db, clock, Profile::Production, fixtures::origin(), fixtures::site())
     }).await?;
     let (org, admin, order) = fixtures::org_with_paid_order(&app, Role::Admin).await?;
     // 1. Concrete Topcoat `ServiceUnavailableError` preserves 503 + Retry-After (K20).
@@ -1491,8 +1514,8 @@ async fn outbox_rollback_leaves_no_job() -> Result<()> {
     let app = app().await?;
     let mut db = fixtures::db(&app);                                  // the TestApp's SQLite Db
     let mut tx = db.transaction().await?;
-    cadre::jobs::enqueue_in(&mut tx, crate::jobs::NotifyRefund { refund_id: RefundId(1) },
-        cadre::jobs::EnqueueOptions::default()).await?;
+    app.enqueue_in(&mut tx, crate::jobs::NotifyRefund { refund_id: RefundId(1) },
+        cadre::jobs::EnqueueOptions::default()).await?;               // explicit TestApp context: supplies TestClock + job registry
     tx.rollback().await?;                                             // outer rollback
     assert_eq!(fixtures::pending_jobs(&app, "backroom.notify_refund").await?, 0);   // K24
     Ok(())
@@ -1621,6 +1644,15 @@ async fn bearer_cors_preflight_and_post() -> Result<()> {
     assert_eq!(response.headers()["access-control-allow-origin"], origin);
     assert!(fixtures::header_has_token(&response, "vary", "Origin"));
     assert_eq!(fixtures::refund_rows(&app, order).await?, 1);
+
+    // Bearer CORS trust must NEVER admit a `topcoat-runtime` WebSocket upgrade from that foreign origin.
+    let ws_upgrade = http::Request::get(uri.as_str())
+        .header("origin", origin)
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-protocol", topcoat::runtime::RUNTIME_PROTOCOL)
+        .body(Body::empty())?;
+    assert_eq!(guest.send(ws_upgrade).await.status(), 403);
     Ok(())
 }
 
@@ -1687,7 +1719,7 @@ async fn assert_immediate_writer_exclusion(db: &toasty::Db) -> Result<()> {
 }
 ```
 
-The parity fixture also mounts an ordinary fragment twice under distinct prefixes and checks distinct route IDs. A native marker mounted twice must return the C5 error from `App::router_builder()?`. The tripwire fixture mounts a procedure that returns `Ok(())` without a proof. Its paired control runs the same native wire request with an explicitly global handler that calls `global_only(cx)`. The read fixture compiles the detail helper with `Granted<Order, ViewOrder>` and rejects a call with a bare `Order`. The query fixture submits a decoded overlong `reference_prefix` and checks 400 with a collected field error. A cross-tenant cursor likewise fails with 400 before page rows are returned.
+The parity fixture also mounts `OrdersRouter` twice under distinct prefixes (`/orgs/{org_id}/orders` and `/orgs/{org_id}/legacy-orders`) and asserts distinct route IDs AND that `OrdersRouter::nav(cx)?` renders links and `POST .../refund` 303 `Location` redirects pointing to **each mount's own prefix**. A native marker mounted twice must return the C5 error from `App::router_builder()?`. The tripwire fixture mounts a procedure that returns `Ok(())` without a proof; its paired control runs the same native wire request with an explicitly global handler that calls `global_only(cx)`. Out-of-range native wire IDs (`u64::MAX`) map through `BackroomErrors` to `400 Bad Request`. The `can_for` destination-isolation fixture tests both directions: a page in org A previewing an eligible org B record on org B's handle returns `true`, and pairing an org A record with org B's handle returns `false`. The session-hardening fixtures test (a) a tampered/corrupt session cookie failing closed with `401` rather than degrading to guest, (b) concurrent rotation of the same session admitting at most one winner (`0`-row loser gets `401` with no staged cookie), and (c) a pre-commit rotation failure leaving the old session valid and staging nothing. The read fixture compiles the detail helper with `Granted<Order, ViewOrder>` and rejects a call with a bare `Order`. The query fixture submits a decoded overlong `reference_prefix` and checks 400 with a collected field error. A cross-tenant cursor likewise fails with 400 before page rows are returned.
 
 The contention fixture opens a workspace-local SQLite file with two simultaneously checked-out connections. Connection A holds `BEGIN IMMEDIATE`. The real refund handler on B is paused after minting its request proof. First verify lock contention with a zero busy timeout on B. In the outcome run, a barrier lets A commit revocation or a version bump before B begins, preserving B's original proof. Bound the fixture pool and hook waits. The separate probe pool is dropped before dispatch, so the route pool keeps its own busy policy. Assert the winner's change persisted and the rejected refund wrote no row or outbox entry. This covers real writer exclusion and stale authority/version rejection in addition to the single-transaction zero-row CAS injection.
 

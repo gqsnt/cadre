@@ -193,12 +193,14 @@ For an ordinary matched request, from outside in:
 ```text
 request identity initialization and endpoint/method matching
 → effective OriginPolicy::verify            ← before ANY layer
-→ RuntimeLayer → HeadersLayer → ErrorLayer → TraceLayer
+→ RuntimeUpgradeOriginLayer → RuntimeLayer → HeadersLayer → ErrorLayer → TraceLayer
 → CookieLayer → FlashLayer → AuthLayer → LimitLayer
+→ ManagedAdmissionLayer at /(cadre_managed)
 → managed scope layers → leaf layers → handler/page with effective layouts
+→ Topcoat response conversion & pending headers → host response boundary
 ```
 
-`HeadersLayer` sits **outside** `ErrorLayer` and writes on the way out, so the baseline security headers ([§3.8](3-auth.md#38-security-response-headers-and-cors)) are on error responses as well as successes. It cannot reach responses that never enter the stack (origin rejections, early matching failures): those are Topcoat's, as the table below says. A `cors` policy widens only the pre-layer origin check for its own leaves, through `OriginPolicy::trust_origins(...)` in the route context.
+`RuntimeUpgradeOriginLayer` runs outermost (before `RuntimeLayer`'s `socket::requested(cx)` check) and enforces exact canonical `Origin == public_origin` on `topcoat-runtime` WebSocket upgrades regardless of any bearer `cors` allowlist ([§3.8](3-auth.md#38-security-response-headers-and-cors)). `HeadersLayer` sits **outside** `ErrorLayer` and writes on the way out, so baseline security headers cover error responses as well as successes (with `Referrer-Policy: no-referrer` and `Cache-Control: private, no-store` mandatory and non-downgradable on `SignedUrl` leaves). For responses emitted before or outside the managed stack (pre-layer `OriginPolicy` rejections, early matching failures, router panics), the host response boundary applies baseline `nosniff`, `Referrer-Policy` and production HSTS headers.
 
 ### What `ErrorLayer` covers (K20)
 
@@ -209,12 +211,13 @@ request identity initialization and endpoint/method matching
 - Logs are redacted, and request IDs are generated or validated at a trusted boundary.
 - Matched errors render in the leaf's **effective format**. Unmatched 404/405 responses negotiate from `Accept`, with HTML as the fallback for absent or wildcard values. A 405 has **no active leaf**.
 - Mapping, in order:
-  1. `Decision::Deny` → 403; `Decision::Hide` → 404.
-  2. Concrete `cadre::core::Problem` → its own 4xx status (`Problem::bad_request(..)` → 400, `Problem::conflict(code, title, detail)` → 409, `Problem::unprocessable(..)` → 422), plus `ValidationError` → 422 with the collected `errors` map.
-  3. The `ErrorMapper` (below): `Some(problem)` → that `Problem`. The built-in `Problem::default_mapper()` is installed unless `AppServices::error_mapper(...)` replaces it.
+  1. `RewriteError` passthrough (bubbles out to Topcoat's rewrite loop untouched).
+  2. `Decision::Deny` → 403; `Decision::Hide` → 404.
+  3. Concrete `cadre::core::Problem` → its own 4xx status (`Problem::bad_request(..)` → 400, `Problem::conflict(code, title, detail)` → 409, `Problem::unprocessable(..)` → 422), plus `ValidationError` → 422 with the collected `errors` map.
   4. Topcoat's concrete request/protocol errors (`BadRequestError` → 400, `UnauthorizedError` → 401, `ForbiddenError` → 403, `NotFoundError` → 404, `MethodNotAllowedError` → 405 preserving `Allow`, `ContentTooLargeError` → 413, `TooManyRequestsError` → 429 preserving `Retry-After`, `ServiceUnavailableError` → 503 preserving `Retry-After`, `SeeOther` / `RedirectError` → 303/307/308 preserving `Location`).
-  5. Toasty errors → 404 **only** when Toasty classifies the error as record-not-found (`is_record_not_found`).
-  6. Every other Toasty error, and every unmapped error → **500** (redacted in production, K20).
+  5. The `ErrorMapper` (below): `Some(problem)` → that `Problem`. Because Topcoat protocol errors run in step 4 first, a custom mapper can map application domain errors (such as `InvalidId` → 400 or `BillingError` → 409) without accidentally clobbering `Allow`, `Retry-After` or `Location`. The built-in `Problem::default_mapper()` is installed unless `AppServices::error_mapper(...)` replaces it.
+  6. Toasty errors → 404 **only** when Toasty classifies the error as record-not-found (`is_record_not_found`).
+  7. Every other Toasty error, and every unmapped error → **500** (redacted in production, K20).
 
 `topcoat::Error` downcasts only concrete types, so `ErrorLayer` recognizes `Problem` and mapper outputs by concrete type. A domain conflict such as an over-refund returns `Err(Problem::conflict("refund_exceeds_total", "Refund exceeds order total", …).into())` and renders 409 in both formats, with no side effects committed.
 
@@ -227,9 +230,9 @@ pub trait ErrorMapper: Send + Sync + 'static {
 }
 ```
 
-- `map` is **synchronous and borrows the error**. It downcasts to the application's own error types and returns `Some(Problem)` to claim one, or `None` to let the remaining steps (Topcoat errors, Toasty not-found, then 500) decide. It performs no I/O.
+- `map` is **synchronous and borrows the error**. It downcasts to the application's own error types and returns `Some(Problem)` to claim one, or `None` to let the remaining steps (Toasty not-found, then 500) decide. It performs no I/O.
 - Exactly **one** mapper is active. The default is `Problem::default_mapper()`, so an application that defines no domain errors writes nothing. A custom mapper that wants the default behavior for everything else delegates to it.
-- A mapper **cannot downgrade a security decision**: `Decision::Deny` / `Hide` and concrete `Problem`s are handled in steps 1–2, before it is asked. It cannot un-redact a production 500 either. Returning `None` for an unknown error is always safe.
+- A mapper **cannot downgrade a security or protocol decision**: `RewriteError`, `Decision::Deny` / `Hide`, concrete `Problem`s and Topcoat's concrete protocol errors (`405 Allow`, `429`/`503 Retry-After`, `303 Location`) are handled in steps 1–4 before the mapper is asked. It cannot un-redact a production 500 either. Returning `None` for an unknown error is always safe.
 
 ```rust
 struct BackroomErrors;
@@ -271,7 +274,7 @@ Cadre registers the database, transports cursors, marks transactions in the requ
 |---|---|
 | Register models once | `cadre::data::with_framework_models(toasty::models!(crate::*))?` |
 | Read outside a transaction | `cadre::data::db(cx)?` |
-| Write atomically | `cadre::data::begin(cx).await?` / `begin_immediate(cx).await?` |
+| Write atomically | `let mut db = cadre::data::db(cx)?; cadre::data::begin(cx, &mut db).await?` / `begin_immediate(cx, &mut db).await?` |
 | Page a list | `q: Validated<Paged<OrderFilter>>`, `next_cursor`, `open_cursor` |
 | Drop to SQL, tenant-scoped | `cadre::data::sql(&tenant_proof, "… {tenant} … {1}")` |
 
@@ -338,22 +341,23 @@ The last rule is the one that gets broken by accident: a helper three calls deep
 
 ```rust
 // cadre::data
-pub async fn begin(cx: &Cx) -> Result<Tx<'_>>;             // deferred
-pub async fn begin_immediate(cx: &Cx) -> Result<Tx<'_>>;   // takes the write lock up front
-pub fn db(cx: &Cx) -> Result<&toasty::Db>;
+pub fn db(cx: &Cx) -> Result<toasty::Db>;                                       // owned Arc handle; fails 500 if a tx is active
+pub async fn begin<'a>(cx: &'a Cx, db: &'a mut toasty::Db) -> Result<Tx<'a>>;   // deferred; borrows `db`, zero self-reference
+pub async fn begin_immediate<'a>(cx: &'a Cx, db: &'a mut toasty::Db) -> Result<Tx<'a>>; // takes write lock up front (SQLite)
 ```
 
-*`Tx` is the provisional name of the guard. It dereferences mutably to `toasty::Transaction<'_>`, so `&mut tx` is accepted wherever a Toasty transaction is, including `proof.recheck(&mut tx)` and `enqueue_in(&mut tx, …)`.*
+*`db(cx)` returns an owned `toasty::Db` (cheap `Arc` clone, `toasty-0.11.0/src/db.rs:48`) because Toasty implements `Executor` for `Db`, `Connection` and `Transaction<'_>`, not for `&Db`. `Tx<'a>` wraps `(toasty::Transaction<'a>, ActiveTxGuard<'a>)` with zero self-reference and dereferences mutably to `toasty::Transaction<'a>`, so `&mut tx` is accepted wherever a Toasty transaction is, including `proof.recheck(&mut tx)` and `enqueue_in(cx, &mut tx, …)`.*
 
-- **Active-transaction frame guard.** `begin*` marks the request frame as "in a transaction" until the guard commits, rolls back or drops. While the mark is set, `cadre::data::db(cx)` and a second `begin(cx)` **fail fast with a 500** that names both call sites. Nothing escapes atomicity quietly, and nothing waits on a lock it already holds. Savepoints are taken on the guard, not by calling `begin` again.
+- **Active-transaction frame guard.** `begin*` marks the request frame as "in a transaction" until `Tx<'a>` commits, rolls back or drops. While the mark is set, `cadre::data::db(cx)` and a second `begin*(cx, …)` **fail fast with a 500** that names both call sites. Nothing escapes atomicity quietly, and nothing waits on a lock it already holds. Savepoints are taken on the guard, not by calling `begin` again.
 - **`begin_immediate`** wraps `toasty_core::driver::operation::TransactionMode::Immediate` on SQLite. The write lock is taken at `BEGIN`, so the transaction cannot fail halfway with a busy error after it has read, and an authorization `recheck` inside it reads state no other writer can change before commit. Use it for every read-then-write: `recheck`, conditional update, outbox insert. `begin` is for read-only snapshots and for writes that do not depend on a prior read. On drivers without an immediate mode the isolation strategy is qualified separately (M4).
-- The job outbox follows the same rule: `cadre::jobs::enqueue_in(tx: &mut toasty::Transaction<'_>, job, options)`. A rollback leaves no deliverable job ([§5.4](5-system.md#54-background-jobs-transactional-outbox--scheduler)).
+- The job outbox follows the same rule: `cadre::jobs::enqueue_in(cx, &mut tx, job, options)`. Passing `cx` supplies the app's injected `Clock` and registered `Job` table without magical ambient state. A rollback leaves no deliverable job ([§5.4](5-system.md#54-background-jobs-transactional-outbox--scheduler)).
 
 ```rust
-let mut tx = cadre::data::begin_immediate(cx).await?;
+let mut db = cadre::data::db(cx)?;
+let mut tx = cadre::data::begin_immediate(cx, &mut db).await?;
 proof.recheck(&mut tx).await?;                                         // §3.5: authoritative grants, same tx
 let refund_id = record_refund(&mut tx, &proof, &input).await?;          // conditional update, exactly 1 row
-cadre::jobs::enqueue_in(&mut tx, NotifyRefund { refund_id }, EnqueueOptions::default()).await?;
+cadre::jobs::enqueue_in(cx, &mut tx, NotifyRefund { refund_id }, EnqueueOptions::default()).await?;
 tx.commit().await?;
 ```
 
@@ -366,11 +370,11 @@ Toasty 0.11.0's generated `paginate(self, per_page: usize)` returns `toasty::stm
 pub struct Paged<F> { pub filter: F, pub cursor: Option<String> }
 pub struct PerPage<const MAX: u32, const DEFAULT: u32>(/* private */);
 
-pub fn next_cursor<T>(cx: &Cx, binding: &CursorBinding, page: &toasty::stmt::Page<T>) -> Result<Option<String>>;
-pub fn open_cursor(cx: &Cx, binding: &CursorBinding, token: &str) -> Result<toasty::stmt::Value>;
+pub fn next_cursor<B: Serialize, T>(cx: &Cx, binding: &B, page: &toasty::stmt::Page<T>) -> Result<Option<String>>;
+pub fn open_cursor<B: Serialize>(cx: &Cx, binding: &B, token: &str) -> Result<toasty::stmt::Value>;
 ```
 
-*`Paged`, `PerPage`, `next_cursor` and `open_cursor` are frozen names with the argument order shown. `CursorBinding` and the generic bounds are provisional.*
+*`Paged`, `PerPage`, `next_cursor` and `open_cursor` are frozen names with the argument order shown.*
 
 - **`Paged<F>`** is the query DTO for any list: the application's filter plus the opaque cursor. Its `Deserialize` is **hand-written**: it removes `cursor` from the decoded pairs and then decodes `F` from the rest. The cursor cannot leak into the filter (and so into its own binding), and the URL-encoding traps of `#[serde(flatten)]` are avoided. With `query(q)` the handler receives `Validated<Paged<OrderFilter>>` (§4.1).
 - **`PerPage<MAX, DEFAULT>`** is a bounded page-size scalar for a filter field, for example `pub per_page: PerPage<100, 25>`. A missing value is `DEFAULT`, and zero or anything above `MAX` fails decoding with a 400. An unbounded `per_page` cannot be expressed.
@@ -380,7 +384,7 @@ pub fn open_cursor(cx: &Cx, binding: &CursorBinding, token: &str) -> Result<toas
 ```rust
 async fn index(cx: &Cx, org_id: OrgId, q: Validated<Paged<OrderFilter>>) -> Result<impl View> {
     let tenant = cadre::auth::authorize_tenant(cx, &org_id, ListOrders).await?;
-    let binding = CursorBinding::new(&tenant).filter(&q.filter).sort("created_at desc, id desc");
+    let binding = (tenant.tenant(), "active-orders-v1", &q.filter, "id", "desc", u32::from(q.filter.per_page));
     let after = q.cursor.as_deref().map(|t| cadre::data::open_cursor(cx, &binding, t)).transpose()?;
     let page = orders::list(&tenant, &q.filter, after).await?;      // visibility applied before pagination
     let next = cadre::data::next_cursor(cx, &binding, &page)?;
@@ -395,18 +399,23 @@ async fn index(cx: &Cx, org_id: OrgId, q: Validated<Paged<OrderFilter>>) -> Resu
 
 ### Raw SQL: `cadre::data::sql`, with `toasty::sql` as the door down
 
-Two mistakes recur in hand-written SQL: the tenant predicate is missing, and the placeholder syntax belongs to another driver. `cadre::data::sql` removes both.
+`cadre::data::sql` is a thin **placeholder renderer and tenant-ID binder** over `toasty::sql`: it rewrites `{1}`, `{2}`, … to the driver's placeholder syntax and binds `{tenant}` from an authorized proof.
 
 ```rust
-let n: u64 = cadre::data::sql(&tenant, "UPDATE orders SET status = {1} WHERE org_id = {tenant} AND id = {2}")
-    .bind(OrderStatus::Archived)
-    .bind(order_id)
-    .exec(&mut tx).await?;
+// Write path: hold a write proof, recheck in the immediate tx, and supply the tenant predicate explicitly.
+let mut db = cadre::data::db(cx)?;
+let mut tx = cadre::data::begin_immediate(cx, &mut db).await?;
+proof.recheck(&mut tx).await?;
+let n: u64 = cadre::data::sql(&proof, "UPDATE orders SET status = {1} WHERE org_id = {tenant} AND id = {2} AND version = {3}")
+    .bind(OrderStatus::Archived.label())
+    .bind(i64::try_from(proof.resource_id().0)?)
+    .bind(i64::try_from(proof.resource().version)?)
+    .exec(&mut *tx).await?;
 ```
 
-- **`{tenant}`** is bound from the `TenantProof` ([§3.5](3-auth.md#35-action-proofs-and-tenantproof)), never from a caller-supplied value. Statement text without `{tenant}` is rejected before execution, so a tenant-scoped helper cannot run an unscoped statement.
+- **`{tenant}`** is bound from an authorized proof (`Authorized` or `TenantProof`, [§3.5](3-auth.md#35-action-proofs-and-tenantproof)), never from an unverified parameter. Statement text without `{tenant}` is rejected before execution, so the tenant parameter cannot be silently dropped—**however, the SQL semantics of the `WHERE` predicate (including joins and write predicates) remain the caller's responsibility** (Cadre does not parse SQL).
 - **`{1}`, `{2}`, …** are positional and rewritten to the driver's syntax by reading `toasty::Capability::sql_placeholder` (`?1` on SQLite, `$1` on PostgreSQL). The same source text runs on both. A driver with no SQL placeholder capability returns an error.
-- It is a thin, optional helper. It builds a `toasty::sql` statement and runs on the **same executor** (`Db`, `Connection` or `Transaction`) as the surrounding operation.
+- It is a thin, optional helper. It builds a `toasty::sql` statement and runs on the **same executor** (`Db`, `Connection` or `Transaction`) as the surrounding operation. For mutations, always pair it with a write proof (`WRITES = true`) and `proof.recheck(&mut tx).await?`.
 
 `toasty::sql::*` stays available as the **raw door down** for global (non-tenant) statements and anything the helper does not cover. There the caller owns the tenant predicate and the placeholder dialect:
 
@@ -442,7 +451,7 @@ impl<U: Principal> TestClient<U> {
 
 ```rust
 let app = TestApp::<App>::new(toasty::models!(crate::*), |db, clock| {
-    crate::services(db, clock, Profile::Test, fixtures::site())
+    crate::services(db, clock, Profile::Test, fixtures::origin(), fixtures::site())
 }).await?;
 ```
 
@@ -468,7 +477,7 @@ The auth backend and the fixtures therefore share one database and one clock, so
 ```rust
 #[tokio::test]
 async fn refund_requires_permission() -> Result<()> {
-    let app = TestApp::<App>::new(toasty::models!(crate::*), |db, clock| crate::services(db, clock, Profile::Test, fixtures::site())).await?;
+    let app = TestApp::<App>::new(toasty::models!(crate::*), |db, clock| crate::services(db, clock, Profile::Test, fixtures::origin(), fixtures::site())).await?;
     let staff = app.acting_as(&fixtures::staff()).await?;          // real session row; CSRF auto-attached by `call`
     let req = App::org(org_id).orders().refund(order_id).with_body(RefundForm { amount_cents: 500, reason: "duplicate".into() });
     let res = staff.call(req).await?;
