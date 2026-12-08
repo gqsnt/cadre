@@ -11,7 +11,9 @@
 //!
 //! Modules #4–#6 (tx/CAS/outbox, workers/shutdown, testkit) remain raw until their turn.
 
-use cadre_forms::{Problem, Validated};
+use std::fmt;
+
+use cadre_forms::{ValidatedForm, ValidatedJson};
 use garde::Validate;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,6 @@ use topcoat::{
     Result,
     context::{Cx, context},
     router::{
-        Body,
         content::Json,
         error::{SeeOther, bad_request, not_found},
     },
@@ -33,6 +34,26 @@ use crate::{
     models::{Order, OrderId, OrderStatus, OrgId, OutboxJob, Refund, RefundId, User},
     routes::{AppRoutes, OrdersRoutes},
 };
+
+/// Pure, HTTP-free domain errors mapped to HTTP Problem Details by `BackroomErrorMapper`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackroomError {
+    InvalidCredentials,
+    RefundExceedsTotal,
+    OrderConflict,
+}
+
+impl fmt::Display for BackroomError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidCredentials => f.write_str("invalid credentials"),
+            Self::RefundExceedsTotal => f.write_str("refund exceeds order total"),
+            Self::OrderConflict => f.write_str("concurrent order update detected"),
+        }
+    }
+}
+
+impl std::error::Error for BackroomError {}
 
 #[derive(Clone)]
 pub struct AppDb(pub toasty::Db);
@@ -93,29 +114,27 @@ pub fn home(cx: &Cx) -> BoxView<'_> {
     .boxed()
 }
 
-pub async fn login(cx: &Cx, routes: AppRoutes, body: Body) -> Result<SeeOther> {
-    let input: Validated<LoginForm> = Validated::from_form(cx, body).await?;
-
+pub async fn login(
+    cx: &Cx,
+    routes: AppRoutes,
+    ValidatedForm(input): ValidatedForm<LoginForm>,
+) -> Result<SeeOther> {
     let mut db = context::<AppDb>(cx).0.clone();
     let users = User::filter(User::fields().email().eq(input.email.clone()))
         .exec(&mut db)
         .await?;
     let Some(user) = users.into_iter().next() else {
-        return Err(
-            Problem::unprocessable("invalid_credentials", "Email or password is wrong").into(),
-        );
+        return Err(BackroomError::InvalidCredentials.into());
     };
     if user.password_hash != hash_secret(&input.password) {
-        return Err(
-            Problem::unprocessable("invalid_credentials", "Email or password is wrong").into(),
-        );
+        return Err(BackroomError::InvalidCredentials.into());
     }
 
     AppAuth::login(cx, &user).await?;
     Ok(routes.home.url_static().see_other())
 }
 
-pub async fn logout(cx: &Cx, routes: AppRoutes, _body: Body) -> Result<SeeOther> {
+pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
     AppAuth::logout(cx).await?;
     Ok(routes.home.url_static().see_other())
 }
@@ -190,10 +209,8 @@ pub async fn order_refund_form(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
-    body: Body,
+    ValidatedForm(input): ValidatedForm<RefundFormInput>,
 ) -> Result<SeeOther> {
-    let input: Validated<RefundFormInput> = Validated::from_form(cx, body).await?;
-
     let mut db = context::<AppDb>(cx).0.clone();
     let mut tx = db
         .transaction_builder()
@@ -224,7 +241,7 @@ pub async fn order_refund_form(
         .checked_add(input.amount_cents)
         .ok_or_else(|| bad_request("refund total overflow"))?;
     if new_total > live_order.total_cents {
-        return Err(Problem::conflict("refund_exceeds_total", "Refund exceeds order total").into());
+        return Err(BackroomError::RefundExceedsTotal.into());
     }
 
     let next_status = if new_total == live_order.total_cents {
@@ -250,7 +267,7 @@ pub async fn order_refund_form(
     .exec(&mut tx)
     .await?;
     if changed != 1 {
-        return Err(Problem::conflict("order_conflict", "Concurrent order update detected").into());
+        return Err(BackroomError::OrderConflict.into());
     }
 
     let now = Timestamp::now();
@@ -279,10 +296,8 @@ pub async fn order_refund_form(
 pub async fn api_refund_json(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
-    body: Body,
+    ValidatedJson(input): ValidatedJson<ApiRefundInput>,
 ) -> Result<Json<RefundDto>> {
-    let input: Validated<ApiRefundInput> = Validated::from_json(cx, body).await?;
-
     let mut db = context::<AppDb>(cx).0.clone();
     let mut tx = db
         .transaction_builder()
@@ -313,7 +328,7 @@ pub async fn api_refund_json(
         .checked_add(input.amount_cents)
         .ok_or_else(|| bad_request("refund total overflow"))?;
     if new_total > live_order.total_cents {
-        return Err(Problem::conflict("refund_exceeds_total", "Refund exceeds order total").into());
+        return Err(BackroomError::RefundExceedsTotal.into());
     }
 
     let next_status = if new_total == live_order.total_cents {
@@ -339,7 +354,7 @@ pub async fn api_refund_json(
     .exec(&mut tx)
     .await?;
     if changed != 1 {
-        return Err(Problem::conflict("order_conflict", "Concurrent order update detected").into());
+        return Err(BackroomError::OrderConflict.into());
     }
 
     let now = Timestamp::now();

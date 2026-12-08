@@ -5,7 +5,8 @@
 //! so it mounts cleanly under both `/orgs/{org_id}` and `/legacy/orgs/{org_id}`
 //! with isolated `RouteId`s, tenant membership checks, links, forms, and redirects.
 
-use cadre_auth::{Access, BindingPolicyExt, Guard, PolicyGroup, TenantScope};
+use cadre_auth::{Access, BindingPolicyExt, Format, Guard, PolicyGroup, TenantScope};
+use cadre_forms::BindingFormatExt;
 use cadre_route::{Endpoint, Get, Mountable, Post, RouterBuilderExt, Scope, UnmountedEndpoints};
 use topcoat::router::{Router, RouterBuilder};
 
@@ -41,6 +42,7 @@ impl Mountable for &OrdersRoutes {
     fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
         builder.mount(
             PolicyGroup::new(Guard::Session, Access::tenant(&self.tenant))
+                .format(Format::Html)
                 .mount(self.index.page_with(self.clone(), handlers::orders_index))
                 .mount(self.show.page_with(self.clone(), handlers::order_show))
                 .mount(
@@ -113,24 +115,28 @@ impl Mountable for &AppRoutes {
             .mount(
                 self.home
                     .page(handlers::home)
-                    .protected(Guard::Session, Access::Public),
+                    .protected(Guard::Session, Access::Public)
+                    .format(Format::Html),
             )
             .mount(
                 self.login
                     .route_with(self.clone(), handlers::login)
-                    .protected(Guard::None, Access::Public),
+                    .protected(Guard::None, Access::Public)
+                    .format(Format::Html),
             )
             .mount(
                 self.logout
                     .route_with(self.clone(), handlers::logout)
-                    .protected(Guard::Session, Access::Authenticated),
+                    .protected(Guard::Session, Access::Authenticated)
+                    .format(Format::Html),
             )
             .mount(&self.orders)
             .mount(&self.legacy_orders)
             .mount(
                 self.api_refund_json
                     .route(handlers::api_refund_json)
-                    .protected(Guard::Bearer, Access::tenant(&self.api_tenant)),
+                    .protected(Guard::Bearer, Access::tenant(&self.api_tenant))
+                    .format(Format::Json),
             )
     }
 }

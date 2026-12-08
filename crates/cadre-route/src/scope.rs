@@ -17,7 +17,10 @@ use topcoat::{
     context::{ContextMap, Cx, try_context},
     router::{
         Body, Layer, LayerFuture, Method, Methods, Next, Page, Path, PathBuf, Route, RouteFuture,
-        RouteId, Router, RouterBuilder, request::uri, response::AsyncIntoResponse, try_route,
+        RouteId, Router, RouterBuilder,
+        request::{FromRequest, uri},
+        response::AsyncIntoResponse,
+        try_route,
     },
     view::BoxView,
 };
@@ -576,43 +579,53 @@ impl<M: MethodMarker, P: Params> Endpoint<M, P> {
 
     /// Creates a route binding for an ordinary async handler returning `Result<impl AsyncIntoResponse>`.
     ///
-    /// Safe methods (`GET`/`HEAD`/`OPTIONS`) omit `Body`:
-    /// - 0 captures: `async fn(&Cx) -> Result<impl AsyncIntoResponse>`
-    /// - 1 capture:  `async fn(&Cx, A) -> Result<impl AsyncIntoResponse>`
-    /// - 2+ captures: `async fn(&Cx, (A, B, ...)) -> Result<impl AsyncIntoResponse>`
+    /// Safe methods (`GET`/`HEAD`/`OPTIONS`) forbid body extractors and accept either no extractor
+    /// or one [`FromQuery`] extractor (such as `ValidatedQuery<Q>`):
+    /// - 0 captures: `async fn(&Cx) -> Result<R>` or `async fn(&Cx, Q) -> Result<R>`
+    /// - 1 capture:  `async fn(&Cx, A) -> Result<R>` or `async fn(&Cx, A, Q) -> Result<R>`
+    /// - 2+ captures: `async fn(&Cx, (A, B, ...)) -> Result<R>` or `async fn(&Cx, (A, B, ...), Q) -> Result<R>`
     ///
-    /// Unsafe methods (`POST`/`PUT`/`PATCH`/`DELETE`) receive `Body`:
-    /// - 0 captures: `async fn(&Cx, Body) -> Result<impl AsyncIntoResponse>`
-    /// - 1 capture:  `async fn(&Cx, A, Body) -> Result<impl AsyncIntoResponse>`
-    /// - 2+ captures: `async fn(&Cx, (A, B, ...), Body) -> Result<impl AsyncIntoResponse>`
-    pub fn route<H>(&self, handler: H) -> RouteBinding<M, P, ()>
+    /// Unsafe methods (`POST`/`PUT`/`PATCH`/`DELETE`) accept either no body argument or any single
+    /// Topcoat [`FromRequest`] extractor (such as `Body`, `ValidatedForm<T>`, `ValidatedJson<T>`,
+    /// `Form<T>`, `Json<T>`, or `Bytes`):
+    /// - 0 captures: `async fn(&Cx) -> Result<R>` or `async fn(&Cx, E) -> Result<R>`
+    /// - 1 capture:  `async fn(&Cx, A) -> Result<R>` or `async fn(&Cx, A, E) -> Result<R>`
+    /// - 2+ captures: `async fn(&Cx, (A, B, ...)) -> Result<R>` or `async fn(&Cx, (A, B, ...), E) -> Result<R>`
+    pub fn route<Ex, H>(&self, handler: H) -> RouteBinding<M, P, ()>
     where
-        H: RouteHandler<M::BodyMode, P>,
+        H: RouteHandler<M::BodyMode, P, Ex>,
     {
         let endpoint = self.clone();
+        let handler = Arc::new(handler);
         RouteBinding {
             endpoint,
             state: (),
             context: ContextMap::new(),
-            handler: Arc::new(move |cx, params, (), body| handler.call(cx, params, body)),
+            handler: Arc::new(move |cx, params, (), body| {
+                Arc::clone(&handler).call(cx, params, body)
+            }),
         }
     }
 
     /// Creates a route binding that also passes per-mount state `S` (e.g. `OrdersRoutes`)
     /// into the handler, guaranteeing at compile time that the mount's handles are supplied.
     ///
-    /// Safe methods omit `Body`; unsafe methods receive `Body` as the final parameter.
-    pub fn route_with<S, H>(&self, state: S, handler: H) -> RouteBinding<M, P, S>
+    /// Safe methods accept no body (or one [`FromQuery`] extractor); unsafe methods accept no body
+    /// or one [`FromRequest`] extractor as the final parameter.
+    pub fn route_with<S, Ex, H>(&self, state: S, handler: H) -> RouteBinding<M, P, S>
     where
         S: Clone + Send + Sync + 'static,
-        H: RouteHandlerWith<M::BodyMode, P, S>,
+        H: RouteHandlerWith<M::BodyMode, P, S, Ex>,
     {
         let endpoint = self.clone();
+        let handler = Arc::new(handler);
         RouteBinding {
             endpoint,
             state,
             context: ContextMap::new(),
-            handler: Arc::new(move |cx, params, st, body| handler.call(cx, params, st, body)),
+            handler: Arc::new(move |cx, params, st, body| {
+                Arc::clone(&handler).call(cx, params, st, body)
+            }),
         }
     }
 }
@@ -656,24 +669,56 @@ impl<P: Params> Endpoint<Get, P> {
 
 // --- Zero-ceremony HRTB handler traits (stable Rust, Result<impl AsyncIntoResponse>) ---
 
+/// Synchronous query-string extractor allowed as the final parameter of safe (`GET`/`HEAD`/`OPTIONS`)
+/// route handlers (e.g. `ValidatedQuery<Q>` from `cadre-forms`).
+///
+/// Deliberately distinct from Topcoat's [`FromRequest`] so body extractors (`Body`, `Form`, `Json`)
+/// remain compile-time forbidden on safe routes.
+pub trait FromQuery: Sized + Send + 'static {
+    /// Extracts `Self` from the request context's URI query string.
+    fn from_query_cx(cx: &Cx) -> Result<Self>;
+}
+
+/// Marker for handlers taking no body/query extractor parameter.
+#[doc(hidden)]
+pub enum NoExtract {}
+
+/// Marker for unsafe-method handlers taking one Topcoat [`FromRequest`] body extractor.
+#[doc(hidden)]
+pub struct BodyExtract<E>(PhantomData<fn() -> E>);
+
+/// Marker for safe-method handlers taking one [`FromQuery`] query extractor.
+#[doc(hidden)]
+pub struct QueryExtract<Q>(PhantomData<fn() -> Q>);
+
 /// An async route handler accepting typed parameters `P::Value` (omitted when `P = ()`),
-/// omitting `Body` for safe methods (`NoBody`) and accepting `Body` for unsafe methods (`WithBody`).
+/// plus an optional [`FromQuery`] extractor on safe methods (`NoBody`) or an optional
+/// Topcoat [`FromRequest`] body extractor on unsafe methods (`WithBody`).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not match the expected `cadre-route` handler signature for `{P}` ({B})",
-    label = "check parameter tuple `{P}`, whether this method takes `Body` (`POST`/`PUT`/`PATCH`/`DELETE` do; `GET`/`HEAD`/`OPTIONS` do not), and that the return type is `topcoat::Result<impl AsyncIntoResponse>`"
+    label = "check parameter tuple `{P}`, optional final extractor (`FromRequest` on `POST`/`PUT`/`PATCH`/`DELETE`; `FromQuery` or none on `GET`/`HEAD`/`OPTIONS`), and return type `topcoat::Result<impl AsyncIntoResponse>`"
 )]
-pub trait RouteHandler<B: BodyMode, P: Params>: Send + Sync + 'static {
-    fn call<'cx>(&self, cx: &'cx Cx, params: P::Value, body: Body) -> RouteFuture<'cx>;
+pub trait RouteHandler<B: BodyMode, P: Params, Ex = NoExtract>: Send + Sync + 'static {
+    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, params: P::Value, body: Body) -> RouteFuture<'cx>;
 }
 
 /// An async route handler accepting typed parameters `P::Value` (omitted when `P = ()`),
-/// per-mount state `S`, and (for unsafe methods) `Body`.
+/// per-mount state `S`, and an optional final extractor (`FromQuery` on safe methods;
+/// `FromRequest` on unsafe methods).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not match the expected stateful `cadre-route` handler signature for `{P}`, state `{S}` ({B})",
-    label = "expected `async fn(&Cx, [params], state, [body]) -> topcoat::Result<impl AsyncIntoResponse>` (safe methods omit `Body`)"
+    label = "expected `async fn(&Cx, [params], state, [extractor]) -> topcoat::Result<impl AsyncIntoResponse>` (`FromRequest` on unsafe methods; `FromQuery` or none on safe methods)"
 )]
-pub trait RouteHandlerWith<B: BodyMode, P: Params, S>: Send + Sync + 'static {
-    fn call<'cx>(&self, cx: &'cx Cx, params: P::Value, state: S, body: Body) -> RouteFuture<'cx>;
+pub trait RouteHandlerWith<B: BodyMode, P: Params, S, Ex = NoExtract>:
+    Send + Sync + 'static
+{
+    fn call<'cx>(
+        self: Arc<Self>,
+        cx: &'cx Cx,
+        params: P::Value,
+        state: S,
+        body: Body,
+    ) -> RouteFuture<'cx>;
 }
 
 /// A Topcoat page renderer accepting typed parameters `P::Value` (omitted when `P = ()`, no `Body`).
@@ -774,45 +819,104 @@ where
 
 // --- 0-capture handlers (omit `()`) ---
 
-impl<F> RouteHandler<NoBody, ()> for F
+impl<F> RouteHandler<NoBody, (), NoExtract> for F
 where
     F: for<'cx> AsyncFn1<'cx>,
 {
-    fn call<'cx>(&self, cx: &'cx Cx, (): (), _body: Body) -> RouteFuture<'cx> {
-        let fut = self.invoke(cx);
-        Box::pin(async move { fut.await?.async_into_response(cx).await })
+    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), _body: Body) -> RouteFuture<'cx> {
+        Box::pin(async move { self.invoke(cx).await?.async_into_response(cx).await })
     }
 }
 
-impl<F> RouteHandler<WithBody, ()> for F
+impl<Q, F> RouteHandler<NoBody, (), QueryExtract<Q>> for F
 where
-    F: for<'cx> AsyncFn2<'cx, Body>,
+    Q: FromQuery,
+    F: for<'cx> AsyncFn2<'cx, Q>,
 {
-    fn call<'cx>(&self, cx: &'cx Cx, (): (), body: Body) -> RouteFuture<'cx> {
-        let fut = self.invoke(cx, body);
-        Box::pin(async move { fut.await?.async_into_response(cx).await })
+    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), _body: Body) -> RouteFuture<'cx> {
+        Box::pin(async move {
+            let query = Q::from_query_cx(cx)?;
+            self.invoke(cx, query).await?.async_into_response(cx).await
+        })
     }
 }
 
-impl<S, F> RouteHandlerWith<NoBody, (), S> for F
+impl<F> RouteHandler<WithBody, (), NoExtract> for F
+where
+    F: for<'cx> AsyncFn1<'cx>,
+{
+    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), _body: Body) -> RouteFuture<'cx> {
+        Box::pin(async move { self.invoke(cx).await?.async_into_response(cx).await })
+    }
+}
+
+impl<E, F> RouteHandler<WithBody, (), BodyExtract<E>> for F
+where
+    E: FromRequest + Send + 'static,
+    F: for<'cx> AsyncFn2<'cx, E>,
+{
+    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), body: Body) -> RouteFuture<'cx> {
+        Box::pin(async move {
+            let extracted = E::from_request(cx, body).await?;
+            self.invoke(cx, extracted)
+                .await?
+                .async_into_response(cx)
+                .await
+        })
+    }
+}
+
+impl<S, F> RouteHandlerWith<NoBody, (), S, NoExtract> for F
 where
     S: Send + 'static,
     F: for<'cx> AsyncFn2<'cx, S>,
 {
-    fn call<'cx>(&self, cx: &'cx Cx, (): (), state: S, _body: Body) -> RouteFuture<'cx> {
-        let fut = self.invoke(cx, state);
-        Box::pin(async move { fut.await?.async_into_response(cx).await })
+    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), state: S, _body: Body) -> RouteFuture<'cx> {
+        Box::pin(async move { self.invoke(cx, state).await?.async_into_response(cx).await })
     }
 }
 
-impl<S, F> RouteHandlerWith<WithBody, (), S> for F
+impl<S, Q, F> RouteHandlerWith<NoBody, (), S, QueryExtract<Q>> for F
 where
     S: Send + 'static,
-    F: for<'cx> AsyncFn3<'cx, S, Body>,
+    Q: FromQuery,
+    F: for<'cx> AsyncFn3<'cx, S, Q>,
 {
-    fn call<'cx>(&self, cx: &'cx Cx, (): (), state: S, body: Body) -> RouteFuture<'cx> {
-        let fut = self.invoke(cx, state, body);
-        Box::pin(async move { fut.await?.async_into_response(cx).await })
+    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), state: S, _body: Body) -> RouteFuture<'cx> {
+        Box::pin(async move {
+            let query = Q::from_query_cx(cx)?;
+            self.invoke(cx, state, query)
+                .await?
+                .async_into_response(cx)
+                .await
+        })
+    }
+}
+
+impl<S, F> RouteHandlerWith<WithBody, (), S, NoExtract> for F
+where
+    S: Send + 'static,
+    F: for<'cx> AsyncFn2<'cx, S>,
+{
+    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), state: S, _body: Body) -> RouteFuture<'cx> {
+        Box::pin(async move { self.invoke(cx, state).await?.async_into_response(cx).await })
+    }
+}
+
+impl<S, E, F> RouteHandlerWith<WithBody, (), S, BodyExtract<E>> for F
+where
+    S: Send + 'static,
+    E: FromRequest + Send + 'static,
+    F: for<'cx> AsyncFn3<'cx, S, E>,
+{
+    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), state: S, body: Body) -> RouteFuture<'cx> {
+        Box::pin(async move {
+            let extracted = E::from_request(cx, body).await?;
+            self.invoke(cx, state, extracted)
+                .await?
+                .async_into_response(cx)
+                .await
+        })
     }
 }
 
@@ -838,67 +942,163 @@ where
 
 macro_rules! impl_nonempty_handlers {
     ($($T:ident),+) => {
-        impl<$($T: ParamSegment),+, F> RouteHandler<NoBody, ($($T,)+)> for F
+        impl<$($T: ParamSegment),+, F> RouteHandler<NoBody, ($($T,)+), NoExtract> for F
         where
             F: for<'cx> AsyncFn2<'cx, <($($T,)+) as Params>::Value>,
         {
             fn call<'cx>(
-                &self,
+                self: Arc<Self>,
                 cx: &'cx Cx,
                 params: <($($T,)+) as Params>::Value,
                 _body: Body,
             ) -> RouteFuture<'cx> {
-                let fut = self.invoke(cx, params);
-                Box::pin(async move { fut.await?.async_into_response(cx).await })
+                Box::pin(async move { self.invoke(cx, params).await?.async_into_response(cx).await })
             }
         }
 
-        impl<$($T: ParamSegment),+, F> RouteHandler<WithBody, ($($T,)+)> for F
+        impl<$($T: ParamSegment),+, Q, F> RouteHandler<NoBody, ($($T,)+), QueryExtract<Q>> for F
         where
-            F: for<'cx> AsyncFn3<'cx, <($($T,)+) as Params>::Value, Body>,
+            Q: FromQuery,
+            F: for<'cx> AsyncFn3<'cx, <($($T,)+) as Params>::Value, Q>,
         {
             fn call<'cx>(
-                &self,
+                self: Arc<Self>,
+                cx: &'cx Cx,
+                params: <($($T,)+) as Params>::Value,
+                _body: Body,
+            ) -> RouteFuture<'cx> {
+                Box::pin(async move {
+                    let query = Q::from_query_cx(cx)?;
+                    self.invoke(cx, params, query)
+                        .await?
+                        .async_into_response(cx)
+                        .await
+                })
+            }
+        }
+
+        impl<$($T: ParamSegment),+, F> RouteHandler<WithBody, ($($T,)+), NoExtract> for F
+        where
+            F: for<'cx> AsyncFn2<'cx, <($($T,)+) as Params>::Value>,
+        {
+            fn call<'cx>(
+                self: Arc<Self>,
+                cx: &'cx Cx,
+                params: <($($T,)+) as Params>::Value,
+                _body: Body,
+            ) -> RouteFuture<'cx> {
+                Box::pin(async move { self.invoke(cx, params).await?.async_into_response(cx).await })
+            }
+        }
+
+        impl<$($T: ParamSegment),+, Ex, F> RouteHandler<WithBody, ($($T,)+), BodyExtract<Ex>> for F
+        where
+            Ex: FromRequest + Send + 'static,
+            F: for<'cx> AsyncFn3<'cx, <($($T,)+) as Params>::Value, Ex>,
+        {
+            fn call<'cx>(
+                self: Arc<Self>,
                 cx: &'cx Cx,
                 params: <($($T,)+) as Params>::Value,
                 body: Body,
             ) -> RouteFuture<'cx> {
-                let fut = self.invoke(cx, params, body);
-                Box::pin(async move { fut.await?.async_into_response(cx).await })
+                Box::pin(async move {
+                    let extracted = Ex::from_request(cx, body).await?;
+                    self.invoke(cx, params, extracted)
+                        .await?
+                        .async_into_response(cx)
+                        .await
+                })
             }
         }
 
-        impl<$($T: ParamSegment),+, S, F> RouteHandlerWith<NoBody, ($($T,)+), S> for F
+        impl<$($T: ParamSegment),+, S, F> RouteHandlerWith<NoBody, ($($T,)+), S, NoExtract> for F
         where
             S: Send + 'static,
             F: for<'cx> AsyncFn3<'cx, <($($T,)+) as Params>::Value, S>,
         {
             fn call<'cx>(
-                &self,
+                self: Arc<Self>,
                 cx: &'cx Cx,
                 params: <($($T,)+) as Params>::Value,
                 state: S,
                 _body: Body,
             ) -> RouteFuture<'cx> {
-                let fut = self.invoke(cx, params, state);
-                Box::pin(async move { fut.await?.async_into_response(cx).await })
+                Box::pin(async move {
+                    self.invoke(cx, params, state)
+                        .await?
+                        .async_into_response(cx)
+                        .await
+                })
             }
         }
 
-        impl<$($T: ParamSegment),+, S, F> RouteHandlerWith<WithBody, ($($T,)+), S> for F
+        impl<$($T: ParamSegment),+, S, Q, F> RouteHandlerWith<NoBody, ($($T,)+), S, QueryExtract<Q>>
+            for F
         where
             S: Send + 'static,
-            F: for<'cx> AsyncFn4<'cx, <($($T,)+) as Params>::Value, S, Body>,
+            Q: FromQuery,
+            F: for<'cx> AsyncFn4<'cx, <($($T,)+) as Params>::Value, S, Q>,
         {
             fn call<'cx>(
-                &self,
+                self: Arc<Self>,
+                cx: &'cx Cx,
+                params: <($($T,)+) as Params>::Value,
+                state: S,
+                _body: Body,
+            ) -> RouteFuture<'cx> {
+                Box::pin(async move {
+                    let query = Q::from_query_cx(cx)?;
+                    self.invoke(cx, params, state, query)
+                        .await?
+                        .async_into_response(cx)
+                        .await
+                })
+            }
+        }
+
+        impl<$($T: ParamSegment),+, S, F> RouteHandlerWith<WithBody, ($($T,)+), S, NoExtract> for F
+        where
+            S: Send + 'static,
+            F: for<'cx> AsyncFn3<'cx, <($($T,)+) as Params>::Value, S>,
+        {
+            fn call<'cx>(
+                self: Arc<Self>,
+                cx: &'cx Cx,
+                params: <($($T,)+) as Params>::Value,
+                state: S,
+                _body: Body,
+            ) -> RouteFuture<'cx> {
+                Box::pin(async move {
+                    self.invoke(cx, params, state)
+                        .await?
+                        .async_into_response(cx)
+                        .await
+                })
+            }
+        }
+
+        impl<$($T: ParamSegment),+, S, Ex, F>
+            RouteHandlerWith<WithBody, ($($T,)+), S, BodyExtract<Ex>> for F
+        where
+            S: Send + 'static,
+            Ex: FromRequest + Send + 'static,
+            F: for<'cx> AsyncFn4<'cx, <($($T,)+) as Params>::Value, S, Ex>,
+        {
+            fn call<'cx>(
+                self: Arc<Self>,
                 cx: &'cx Cx,
                 params: <($($T,)+) as Params>::Value,
                 state: S,
                 body: Body,
             ) -> RouteFuture<'cx> {
-                let fut = self.invoke(cx, params, state, body);
-                Box::pin(async move { fut.await?.async_into_response(cx).await })
+                Box::pin(async move {
+                    let extracted = Ex::from_request(cx, body).await?;
+                    self.invoke(cx, params, state, extracted)
+                        .await?
+                        .async_into_response(cx)
+                        .await
+                })
             }
         }
 

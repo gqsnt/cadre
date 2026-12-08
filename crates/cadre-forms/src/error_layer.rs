@@ -23,7 +23,7 @@ use topcoat::{
 };
 
 use crate::{
-    format::resolve_format,
+    format::{FormatErrors, resolve_format, verify_router_formats},
     problem::{Problem, render_default_html},
     validated::ValidationError,
 };
@@ -139,6 +139,27 @@ impl ErrorLayer {
     pub fn with_observer<O: ErrorObserver>(mut self, observer: O) -> Self {
         Arc::make_mut(&mut self.inner).observer = Some(Arc::new(observer));
         self
+    }
+
+    /// Verifies that every route registered on `router` has an explicit [`Format`] attached
+    /// (via `.format(Format::Html | Format::Json)` or `PolicyGroup::format(...)`).
+    pub fn verify_formats(
+        &self,
+        router: &topcoat::router::Router,
+    ) -> std::result::Result<(), FormatErrors> {
+        verify_router_formats(router)
+    }
+
+    /// Panics at startup if any registered route on `router` is missing an explicit [`Format`].
+    ///
+    /// # Panics
+    ///
+    /// Panics listing every offending route path.
+    #[track_caller]
+    pub fn assert_formats_valid(&self, router: &topcoat::router::Router) {
+        if let Err(err) = self.verify_formats(router) {
+            panic!("{err}");
+        }
     }
 
     fn record_server_error(&self, cx: &Cx, correlation_id: &str, error: &Error) {

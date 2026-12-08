@@ -16,15 +16,36 @@ pub mod routes;
 use std::path::Path;
 
 use cadre_auth::{Clock, Profile, SystemClock};
-use cadre_forms::ErrorLayer;
+use cadre_forms::{ErrorLayer, ErrorMapper, Problem};
 use cadre_route::RouterBuilderExt;
-use topcoat::router::Router;
+use topcoat::{Error, context::Cx, router::Router};
 
 use crate::{
     auth::{AppAuth, BackroomAuth, SESSION_COOKIE_BASE},
-    handlers::AppDb,
+    handlers::{AppDb, BackroomError},
     routes::AppRoutes,
 };
+
+struct BackroomErrorMapper;
+
+impl ErrorMapper for BackroomErrorMapper {
+    fn map(&self, _cx: &Cx, error: &Error) -> Option<Problem> {
+        match error.downcast_ref::<BackroomError>()? {
+            BackroomError::InvalidCredentials => Some(Problem::unprocessable(
+                "invalid_credentials",
+                "Email or password is wrong",
+            )),
+            BackroomError::RefundExceedsTotal => Some(Problem::conflict(
+                "refund_exceeds_total",
+                "Refund exceeds order total",
+            )),
+            BackroomError::OrderConflict => Some(Problem::conflict(
+                "order_conflict",
+                "Concurrent order update detected",
+            )),
+        }
+    }
+}
 
 pub async fn connect_memory() -> toasty::Result<toasty::Db> {
     let db = toasty::Db::builder()
@@ -51,7 +72,7 @@ pub fn build_app(db: toasty::Db) -> (Router, AppRoutes) {
 
 pub fn build_app_with<C: Clock>(db: toasty::Db, profile: Profile, clock: C) -> (Router, AppRoutes) {
     let routes = AppRoutes::new();
-    let errors = ErrorLayer::new(profile);
+    let errors = ErrorLayer::new(profile).with_mapper(BackroomErrorMapper);
     let auth =
         AppAuth::new(BackroomAuth::new(db.clone()), profile, SESSION_COOKIE_BASE).with_clock(clock);
     let router = Router::builder()
@@ -62,5 +83,6 @@ pub fn build_app_with<C: Clock>(db: toasty::Db, profile: Profile, clock: C) -> (
         .build();
     routes.assert_all_mounted(&router);
     auth.assert_policies_valid(&router);
+    errors.assert_formats_valid(&router);
     (router, routes)
 }

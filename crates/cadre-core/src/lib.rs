@@ -20,5 +20,5 @@ mod format;
 mod profile;
 
 pub use clock::{Clock, SystemClock, TestClock};
-pub use format::{DefaultFormat, Format};
+pub use format::Format;
 pub use profile::Profile;

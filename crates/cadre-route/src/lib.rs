@@ -155,7 +155,8 @@ pub use method::{
 };
 pub use params::{ParamSegment, Params, PushParam};
 pub use scope::{
-    Endpoint, Mountable, PageBinding, PageHandler, PageHandlerWith, RouteBinding, RouteHandler,
-    RouteHandlerWith, RouterBuilderExt, Scope, UnmountedEndpoint, UnmountedEndpoints,
+    BodyExtract, Endpoint, FromQuery, Mountable, NoExtract, PageBinding, PageHandler,
+    PageHandlerWith, QueryExtract, RouteBinding, RouteHandler, RouteHandlerWith, RouterBuilderExt,
+    Scope, UnmountedEndpoint, UnmountedEndpoints,
 };
 pub use url::{FormAction, FormAttrs, RouteUrl};

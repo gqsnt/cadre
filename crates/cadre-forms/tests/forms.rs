@@ -5,12 +5,12 @@ use std::{
 
 use cadre_auth::{
     Access, Auth, AuthBackend, BearerHash, BearerRecord, BindingPolicyExt, Guard, NewSession,
-    RotateOutcome, SessionRecord,
+    PolicyGroup, RotateOutcome, SessionRecord,
 };
 use cadre_core::Format;
 use cadre_forms::{
     BindingFormatExt, ErrorLayer, ErrorMapper, HtmlErrorRenderer, Problem, ProblemBody, Profile,
-    Validated, ValidationError, escape_html,
+    Validated, ValidatedForm, ValidatedJson, ValidatedQuery, ValidationError, escape_html,
 };
 use cadre_route::{RouterBuilderExt, Scope};
 use garde::Validate;
@@ -203,6 +203,67 @@ fn double_format_panics_loudly() {
     let _ = ep.route(ok).format(Format::Html).format(Format::Json);
 }
 
+#[test]
+#[should_panic(expected = "PolicyGroup::format was already set")]
+fn policy_group_double_format_panics_loudly() {
+    let _ = PolicyGroup::new(Guard::None, Access::Public)
+        .format(Format::Html)
+        .format(Format::Json);
+}
+
+#[test]
+#[should_panic(expected = "call PolicyGroup::format(...) before calling .mount(...)")]
+fn policy_group_format_after_mount_panics_loudly() {
+    let root = Scope::root();
+    let ep = root.lit("late-format").get();
+    async fn ok(_cx: &Cx) -> Result<&'static str> {
+        Ok("ok")
+    }
+    let _ = PolicyGroup::new(Guard::None, Access::Public)
+        .mount(ep.route(ok))
+        .format(Format::Html);
+}
+
+#[test]
+#[should_panic(expected = "Format already attached")]
+fn policy_group_format_conflict_with_child_format_panics_loudly() {
+    let root = Scope::root();
+    let ep = root.lit("child-conflict").get();
+    async fn ok(_cx: &Cx) -> Result<&'static str> {
+        Ok("ok")
+    }
+    let _ = PolicyGroup::new(Guard::None, Access::Public)
+        .format(Format::Html)
+        .mount(ep.route(ok).format(Format::Json));
+}
+
+#[test]
+fn verify_formats_reports_routes_missing_explicit_format() {
+    let errors = ErrorLayer::new(Profile::Test);
+    let root = Scope::root();
+    let ep_ok = root.lit("has-format").get();
+    let ep_missing = root.lit("missing-format").post();
+
+    async fn ok_get(_cx: &Cx) -> Result<&'static str> {
+        Ok("ok")
+    }
+    async fn ok_post(_cx: &Cx) -> Result<&'static str> {
+        Ok("ok")
+    }
+
+    let router = Router::builder()
+        .mount(&errors)
+        .mount(ep_ok.route(ok_get).format(Format::Html))
+        .mount(ep_missing.route(ok_post))
+        .build();
+
+    let err = errors
+        .verify_formats(&router)
+        .expect_err("missing Format must be caught at startup");
+    assert_eq!(err.errors().len(), 1);
+    assert_eq!(err.errors()[0].path, "/missing-format");
+}
+
 #[tokio::test]
 async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies() {
     let observed: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -224,6 +285,7 @@ async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies()
     let root = Scope::root();
     let ep_form = root.lit("refund-form").post();
     let ep_json = root.lit("refund-json").post();
+    let ep_bodyless_post = root.lit("bodyless-post").post();
     let ep_session_json_before = root.lit("session-json-before").get();
     let ep_session_json_after = root.lit("session-json-after").get();
     let ep_bearer = root.lit("api-secret").get();
@@ -237,22 +299,32 @@ async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies()
     let ep_rewrite_dst = root.lit("new-path").get();
     let ep_cookie_err = root.lit("cookie-then-err").get();
 
-    async fn handle_form(cx: &Cx, body: Body) -> Result<String> {
-        let input: Validated<RefundInput> = Validated::from_form(cx, body).await?;
+    async fn handle_form(
+        _cx: &Cx,
+        ValidatedForm(input): ValidatedForm<RefundInput>,
+    ) -> Result<String> {
         Ok(format!("form:{}:{}", input.amount_cents, input.reason))
     }
 
-    async fn handle_json(cx: &Cx, body: Body) -> Result<String> {
-        let input: Validated<RefundInput> = Validated::from_json(cx, body).await?;
+    async fn handle_json(
+        _cx: &Cx,
+        ValidatedJson(input): ValidatedJson<RefundInput>,
+    ) -> Result<String> {
         Ok(format!("json:{}:{}", input.amount_cents, input.reason))
+    }
+
+    async fn handle_bodyless_post(_cx: &Cx) -> Result<&'static str> {
+        Ok("bodyless-ok")
     }
 
     async fn fail_not_found(_cx: &Cx) -> Result<&'static str> {
         Err(not_found().into())
     }
 
-    async fn handle_query(cx: &Cx) -> Result<String> {
-        let q: Validated<ListQuery> = Validated::from_query(cx)?;
+    async fn handle_query(
+        _cx: &Cx,
+        ValidatedQuery(q): ValidatedQuery<ListQuery>,
+    ) -> Result<String> {
         Ok(format!("{}:{}", q.per_page, q.q))
     }
 
@@ -310,10 +382,15 @@ async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies()
         .with(BodyLimit::max(256))
         .mount(&errors)
         .mount(&auth)
+        // Group-level explicit Format::Html via PolicyGroup::format(...)
         .mount(
-            ep_form
-                .route(handle_form)
-                .protected(Guard::None, Access::Public),
+            PolicyGroup::new(Guard::None, Access::Public)
+                .format(Format::Html)
+                .mount(ep_form.route(handle_form))
+                .mount(ep_bodyless_post.route(handle_bodyless_post))
+                .mount(ep_rewrite_src.route(handle_rewrite_src))
+                .mount(ep_rewrite_dst.route(handle_rewrite_dst))
+                .mount(ep_cookie_err.route(handle_cookie_err)),
         )
         .mount(
             ep_json
@@ -321,7 +398,7 @@ async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies()
                 .protected(Guard::None, Access::Public)
                 .format(Format::Json),
         )
-        // Verify `.format(Format::Json)` wins over `Guard::Session` regardless of call order!
+        // Explicit `.format(Format::Json)` works cleanly with `Guard::Session` in BOTH call orders!
         .mount(
             ep_session_json_before
                 .route(fail_not_found)
@@ -334,66 +411,70 @@ async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies()
                 .protected(Guard::Session, Access::Public)
                 .format(Format::Json),
         )
-        // Guard::Bearer defaults to Format::Json even when client sends Accept: text/html!
+        // Explicit `.format(Format::Json)` on Guard::Bearer route (no hidden Guard -> Format magic).
         .mount(
             ep_bearer
                 .route(fail_not_found)
-                .protected(Guard::Bearer, Access::Authenticated),
-        )
-        .mount(
-            ep_query
-                .route(handle_query)
-                .protected(Guard::None, Access::Public)
+                .protected(Guard::Bearer, Access::Authenticated)
                 .format(Format::Json),
         )
+        // Group-level explicit Format::Json via PolicyGroup::format(...)
         .mount(
-            ep_domain_conflict
-                .route(handle_conflict)
-                .protected(Guard::None, Access::Public)
-                .format(Format::Json),
-        )
-        .mount(
-            ep_crash
-                .route(handle_crash)
-                .protected(Guard::None, Access::Public)
-                .format(Format::Json),
-        )
-        .mount(
-            ep_direct_500
-                .route(handle_direct_500)
-                .protected(Guard::None, Access::Public)
-                .format(Format::Json),
-        )
-        .mount(
-            ep_mapped_502
-                .route(handle_mapped_502)
-                .protected(Guard::None, Access::Public)
-                .format(Format::Json),
-        )
-        .mount(
-            ep_protocol
-                .route(handle_proto)
-                .protected(Guard::None, Access::Public)
-                .format(Format::Json),
-        )
-        .mount(
-            ep_rewrite_src
-                .route(handle_rewrite_src)
-                .protected(Guard::None, Access::Public),
-        )
-        .mount(
-            ep_rewrite_dst
-                .route(handle_rewrite_dst)
-                .protected(Guard::None, Access::Public),
-        )
-        .mount(
-            ep_cookie_err
-                .route(handle_cookie_err)
-                .protected(Guard::None, Access::Public),
+            PolicyGroup::new(Guard::None, Access::Public)
+                .format(Format::Json)
+                .mount(ep_query.route(handle_query))
+                .mount(ep_domain_conflict.route(handle_conflict))
+                .mount(ep_crash.route(handle_crash))
+                .mount(ep_direct_500.route(handle_direct_500))
+                .mount(ep_mapped_502.route(handle_mapped_502))
+                .mount(ep_protocol.route(handle_proto)),
         )
         .build();
     root.assert_all_mounted(&router);
     auth.assert_policies_valid(&router);
+    errors.assert_formats_valid(&router);
+
+    // 0. Valid form, JSON, and bodyless POST routes succeed via Axum-style extractors!
+    let ok_form = router
+        .handle(
+            ep_form
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("amount_cents=250&reason=damaged"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ok_form.status(), StatusCode::OK);
+    assert_eq!(body_string(ok_form).await, "form:250:damaged");
+
+    let ok_json = router
+        .handle(
+            ep_json
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"amount_cents":500,"reason":"duplicate"}"#))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ok_json.status(), StatusCode::OK);
+    assert_eq!(body_string(ok_json).await, "json:500:duplicate");
+
+    let ok_bodyless = router
+        .handle(
+            ep_bodyless_post
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ok_bodyless.status(), StatusCode::OK);
+    assert_eq!(body_string(ok_bodyless).await, "bodyless-ok");
 
     // 1. Form route renders HTML 422 with ALL collected field errors even if Accept: application/json!
     let bad_form = router
@@ -485,7 +566,7 @@ async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies()
         );
     }
 
-    // 4. Guard::Bearer defaults to Format::Json and ErrorMapper CANNOT hijack 401!
+    // 4. Guard::Bearer with explicit Format::Json renders Problem JSON and ErrorMapper CANNOT hijack 401!
     let bearer_401 = router
         .handle(
             ep_bearer

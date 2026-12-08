@@ -37,6 +37,50 @@
 //! use cadre_forms::Validated;
 //! let _v: Validated<String> = Validated::from(String::new());
 //! ```
+//!
+//! 5. Body extractors (`ValidatedForm<T>`, `ValidatedJson<T>`) cannot be used on safe (`GET`/`HEAD`) routes:
+//!
+//! ```compile_fail
+//! use cadre_forms::ValidatedForm;
+//! use cadre_route::Scope;
+//! use garde::Validate;
+//! use serde::Deserialize;
+//! use topcoat::{Result, context::Cx};
+//!
+//! #[derive(Deserialize, Validate)]
+//! struct Input {
+//!     #[garde(length(min = 1))]
+//!     name: String,
+//! }
+//!
+//! async fn bad_get(_cx: &Cx, _form: ValidatedForm<Input>) -> Result<&'static str> {
+//!     Ok("nope")
+//! }
+//!
+//! let ep = Scope::root().lit("bad").get();
+//! let _ = ep.route(bad_get);
+//! ```
+//!
+//! 6. A DTO missing `#[derive(Validate)]` fails to compile in a handler signature (`ValidatedForm<T>`):
+//!
+//! ```compile_fail
+//! use cadre_forms::ValidatedForm;
+//! use cadre_route::Scope;
+//! use serde::Deserialize;
+//! use topcoat::{Result, context::Cx};
+//!
+//! #[derive(Deserialize)]
+//! struct ForgotValidate {
+//!     name: String,
+//! }
+//!
+//! async fn handler(_cx: &Cx, _form: ValidatedForm<ForgotValidate>) -> Result<&'static str> {
+//!     Ok("nope")
+//! }
+//!
+//! let ep = Scope::root().lit("bad").post();
+//! let _ = ep.route(handler);
+//! ```
 
 mod error_layer;
 mod format;
@@ -45,6 +89,6 @@ mod validated;
 
 pub use cadre_core::{Format, Profile};
 pub use error_layer::{ErrorLayer, ErrorMapper, ErrorObserver, HtmlErrorRenderer};
-pub use format::{BindingFormatExt, resolve_format};
+pub use format::{BindingFormatExt, FormatErrors, MissingFormatError, resolve_format};
 pub use problem::{FieldError, Problem, ProblemBody, escape_html};
-pub use validated::{Validated, ValidationError};
+pub use validated::{Validated, ValidatedForm, ValidatedJson, ValidatedQuery, ValidationError};

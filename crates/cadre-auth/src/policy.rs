@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use cadre_core::{DefaultFormat, Format};
+use cadre_core::Format;
 use cadre_route::{
     Endpoint, MethodMarker, Mountable, PageBinding, ParamSegment, Params, RouteBinding, Scope,
 };
@@ -200,13 +200,12 @@ pub trait BindingPolicyExt: Sized {
     #[must_use]
     #[track_caller]
     fn protected(self, guard: Guard, access: Access) -> Self;
-}
 
-fn default_format_for_guard(guard: Guard) -> DefaultFormat {
-    match guard {
-        Guard::Bearer => DefaultFormat(Format::Json),
-        Guard::Session | Guard::None => DefaultFormat(Format::Html),
-    }
+    /// Attaches an explicit [`Format`] to this binding, panicking if one is already set.
+    #[doc(hidden)]
+    #[must_use]
+    #[track_caller]
+    fn attach_format_strict(self, format: Format) -> Self;
 }
 
 impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> BindingPolicyExt
@@ -220,7 +219,17 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> BindingPolicy
             display_path(self.endpoint().path()),
         );
         let policy = RoutePolicy::for_endpoint(self.endpoint(), guard, access);
-        self.with(policy).with(default_format_for_guard(guard))
+        self.with(policy)
+    }
+
+    #[track_caller]
+    fn attach_format_strict(self, format: Format) -> Self {
+        assert!(
+            !self.contains_context::<Format>(),
+            "Format already attached to route `{}` (cannot silently overwrite an explicit format)",
+            display_path(self.endpoint().path()),
+        );
+        self.with(format)
     }
 }
 
@@ -233,7 +242,17 @@ impl<P: Params, S: Clone + Send + Sync + 'static> BindingPolicyExt for PageBindi
             display_path(self.endpoint().path()),
         );
         let policy = RoutePolicy::for_endpoint(self.endpoint(), guard, access);
-        self.with(policy).with(default_format_for_guard(guard))
+        self.with(policy)
+    }
+
+    #[track_caller]
+    fn attach_format_strict(self, format: Format) -> Self {
+        assert!(
+            !self.contains_context::<Format>(),
+            "Format already attached to page `{}` (cannot silently overwrite an explicit format)",
+            display_path(self.endpoint().path()),
+        );
+        self.with(format)
     }
 }
 
@@ -264,6 +283,7 @@ type BoxedMountFn = Box<dyn FnOnce(RouterBuilder) -> RouterBuilder>;
 pub struct PolicyGroup {
     guard: Guard,
     access: Access,
+    format: Option<Format>,
     mounts: Vec<BoxedMountFn>,
 }
 
@@ -272,6 +292,7 @@ impl fmt::Debug for PolicyGroup {
         f.debug_struct("PolicyGroup")
             .field("guard", &self.guard)
             .field("access", &self.access)
+            .field("format", &self.format)
             .field("route_count", &self.mounts.len())
             .finish()
     }
@@ -284,19 +305,47 @@ impl PolicyGroup {
         Self {
             guard,
             access,
+            format: None,
             mounts: Vec::new(),
         }
     }
 
-    /// Registers a `cadre-route` [`RouteBinding`] or [`PageBinding`] under this group's policy.
+    /// Declares an explicit wire [`Format`] (`Format::Html` or `Format::Json`) for every route
+    /// mounted inside this group.
     ///
     /// # Panics
     ///
-    /// Panics at the caller's line if `binding` already has a [`RoutePolicy`] attached.
+    /// Panics if `.format(...)` was already called on this `PolicyGroup` or if called after
+    /// mounting routes into the group.
+    #[must_use]
+    #[track_caller]
+    pub fn format(mut self, format: Format) -> Self {
+        assert!(
+            self.format.is_none(),
+            "PolicyGroup::format was already set (cannot silently overwrite group format)"
+        );
+        assert!(
+            self.mounts.is_empty(),
+            "call PolicyGroup::format(...) before calling .mount(...) so it applies to every route in the group"
+        );
+        self.format = Some(format);
+        self
+    }
+
+    /// Registers a `cadre-route` [`RouteBinding`] or [`PageBinding`] under this group's policy
+    /// (and optional group [`Format`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics at the caller's line if `binding` already has a [`RoutePolicy`] (or [`Format`] when
+    /// the group declares one) attached.
     #[must_use]
     #[track_caller]
     pub fn mount<B: BindingPolicyExt + Mountable + 'static>(mut self, binding: B) -> Self {
-        let protected = binding.protected(self.guard, self.access.clone());
+        let mut protected = binding.protected(self.guard, self.access.clone());
+        if let Some(format) = self.format {
+            protected = protected.attach_format_strict(format);
+        }
         self.mounts.push(Box::new(move |b| protected.mount_into(b)));
         self
     }

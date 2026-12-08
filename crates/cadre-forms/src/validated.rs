@@ -2,6 +2,7 @@
 
 use std::{fmt, ops::Deref};
 
+use cadre_route::FromQuery;
 use garde::{Report, Validate};
 use http::StatusCode;
 use serde::de::DeserializeOwned;
@@ -187,6 +188,146 @@ impl<T> Validated<T> {
             .validate()
             .map_err(ValidationError::from_query_report)?;
         Ok(Self(value))
+    }
+}
+
+/// Axum-style handler parameter extractor for validated `application/x-www-form-urlencoded` bodies.
+///
+/// Destructure directly in your route handler signature to receive an unforgeable [`Validated<T>`]:
+///
+/// ```ignore
+/// pub async fn login(
+///     cx: &Cx,
+///     routes: AppRoutes,
+///     ValidatedForm(input): ValidatedForm<LoginForm>,
+/// ) -> Result<SeeOther>
+/// ```
+///
+/// Because the inner field is [`Validated<T>`] (whose inner `T` is private), `ValidatedForm`
+/// cannot be constructed without running `garde::Validate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedForm<T>(pub Validated<T>);
+
+impl<T> Deref for ValidatedForm<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> ValidatedForm<T> {
+    /// Unwraps the inner [`Validated<T>`] proof.
+    #[must_use]
+    pub fn into_validated(self) -> Validated<T> {
+        self.0
+    }
+
+    /// Consumes the proof and returns the inner value `T`.
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.0.into_inner()
+    }
+}
+
+impl<T> FromRequest for ValidatedForm<T>
+where
+    T: DeserializeOwned + Validate + Send,
+    T::Context: Default,
+{
+    async fn from_request(cx: &Cx, body: Body) -> Result<Self> {
+        Validated::from_form(cx, body).await.map(Self)
+    }
+}
+
+/// Axum-style handler parameter extractor for validated `application/json` bodies.
+///
+/// Destructure directly in your route handler signature to receive an unforgeable [`Validated<T>`]:
+///
+/// ```ignore
+/// pub async fn api_refund_json(
+///     cx: &Cx,
+///     (org_id, order_id): (OrgId, OrderId),
+///     ValidatedJson(input): ValidatedJson<ApiRefundInput>,
+/// ) -> Result<Json<RefundDto>>
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedJson<T>(pub Validated<T>);
+
+impl<T> Deref for ValidatedJson<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> ValidatedJson<T> {
+    /// Unwraps the inner [`Validated<T>`] proof.
+    #[must_use]
+    pub fn into_validated(self) -> Validated<T> {
+        self.0
+    }
+
+    /// Consumes the proof and returns the inner value `T`.
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.0.into_inner()
+    }
+}
+
+impl<T> FromRequest for ValidatedJson<T>
+where
+    T: DeserializeOwned + Validate + Send,
+    T::Context: Default,
+{
+    async fn from_request(cx: &Cx, body: Body) -> Result<Self> {
+        Validated::from_json(cx, body).await.map(Self)
+    }
+}
+
+/// Axum-style handler parameter extractor for validated URI query strings on safe (`GET`/`HEAD`/`OPTIONS`) routes.
+///
+/// Destructure directly in your handler signature to receive an unforgeable [`Validated<T>`]:
+///
+/// ```ignore
+/// pub async fn search(
+///     cx: &Cx,
+///     ValidatedQuery(q): ValidatedQuery<ListQuery>,
+/// ) -> Result<String>
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedQuery<T>(pub Validated<T>);
+
+impl<T> Deref for ValidatedQuery<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> ValidatedQuery<T> {
+    /// Unwraps the inner [`Validated<T>`] proof.
+    #[must_use]
+    pub fn into_validated(self) -> Validated<T> {
+        self.0
+    }
+
+    /// Consumes the proof and returns the inner value `T`.
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.0.into_inner()
+    }
+}
+
+impl<T> FromQuery for ValidatedQuery<T>
+where
+    T: DeserializeOwned + Validate + Send + 'static,
+    T::Context: Default,
+{
+    fn from_query_cx(cx: &Cx) -> Result<Self> {
+        Validated::from_query(cx).map(Self)
     }
 }
 
