@@ -40,6 +40,11 @@ impl fmt::Display for UrlError {
 impl std::error::Error for UrlError {}
 
 /// Validates a static literal segment added via `Scope::lit`.
+///
+/// Restricts literals to non-empty RFC 3986 ASCII unreserved characters
+/// (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`, excluding `.` and `..`), so:
+/// - Topcoat `(group)` segments, `{param}` braces, `/`, `?`, `#`, `%`, and whitespace are rejected immediately at `.lit(...)`.
+/// - Browsers transmit the literal verbatim without percent-encoding drift against `matchit`.
 pub(crate) fn validate_literal_segment(seg: &str) {
     assert!(
         !seg.is_empty(),
@@ -50,14 +55,8 @@ pub(crate) fn validate_literal_segment(seg: &str) {
         "Scope::lit forbids dot segments (got \"{seg}\")"
     );
     assert!(
-        !seg.contains('/')
-            && !seg.contains('{')
-            && !seg.contains('}')
-            && !seg.contains('?')
-            && !seg.contains('#')
-            && !seg.contains('%')
-            && !seg.chars().any(char::is_whitespace),
-        "Scope::lit expects one literal URL segment without `/`, `{{`, `}}`, `?`, `#`, `%`, or whitespace (got \"{seg}\")"
+        seg.bytes().all(is_unreserved),
+        "Scope::lit requires ASCII RFC 3986 unreserved bytes (`A-Za-z0-9-._~`) so browsers and Topcoat matchit agree verbatim (got \"{seg}\")"
     );
 }
 

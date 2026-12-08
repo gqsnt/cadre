@@ -19,6 +19,10 @@ use crate::method::{Get, MethodMarker};
 /// Only `RouteUrl<Get>` exposes [`see_other`](RouteUrl::see_other), `AsRef<str>`,
 /// and `Display`, so redirecting to a `POST` (or other non-GET) endpoint is a
 /// compile error.
+///
+/// Note: Topcoat's `view!` macro uses one unified [`AttributeValueViewParts`] trait
+/// for both `<a href=(...)>` and `<form action=(...)>`, so `AttributeValueViewParts`
+/// is implemented for all `RouteUrl<M>` to keep `<form action=(post_url)>` ergonomic.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct RouteUrl<M: MethodMarker> {
     path: String,

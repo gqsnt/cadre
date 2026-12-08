@@ -115,9 +115,21 @@ fn duplicate_param_name_panics_early() {
 }
 
 #[test]
-#[should_panic(expected = "Scope::lit expects one literal URL segment")]
+#[should_panic(expected = "Scope::lit requires ASCII RFC 3986 unreserved bytes")]
 fn literal_segment_with_slash_panics_early() {
     let _ = Scope::root().lit("orgs/orders");
+}
+
+#[test]
+#[should_panic(expected = "Scope::lit requires ASCII RFC 3986 unreserved bytes")]
+fn literal_segment_with_topcoat_group_parens_panics_early() {
+    let _ = Scope::root().lit("(v1)");
+}
+
+#[test]
+#[should_panic(expected = "Scope::lit requires ASCII RFC 3986 unreserved bytes")]
+fn literal_segment_with_non_ascii_panics_early() {
+    let _ = Scope::root().lit("café");
 }
 
 #[tokio::test]
@@ -751,4 +763,118 @@ async fn metadata_with_is_readable_in_layers_and_enumerable_without_dispatch() {
         .await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()["x-policy"], "member");
+}
+
+#[tokio::test]
+async fn scope_extract_prefix_supports_tenancy_layers_and_fails_closed() {
+    struct TenantLayer {
+        scope: Scope<(OrgId,)>,
+    }
+
+    impl Layer for TenantLayer {
+        fn path(&self) -> Option<&Path> {
+            Some(self.scope.path())
+        }
+
+        fn handle<'a>(&'a self, cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {
+            Box::pin(async move {
+                let org_id = self.scope.extract_prefix(cx)?;
+                let mut res = next.run(cx, body).await?;
+                res.headers_mut().insert(
+                    header::HeaderName::from_static("x-tenant-org"),
+                    header::HeaderValue::from_str(&org_id.to_string()).unwrap(),
+                );
+                Ok(res)
+            })
+        }
+    }
+
+    let orgs = Scope::root().lit("orgs").param::<OrgId>("org_id");
+    let show = orgs.lit("orders").param::<OrderId>("order_id").get();
+    let outside = Scope::root().lit("health").get();
+
+    async fn show_handler(
+        _cx: &Cx,
+        (org, order): (OrgId, OrderId),
+        _body: Body,
+    ) -> Result<Response> {
+        Ok(text(format!("{org}:{order}")))
+    }
+
+    async fn misuse_prefix_outside(
+        cx: &Cx,
+        orgs: Scope<(OrgId,)>,
+        _body: Body,
+    ) -> Result<Response> {
+        let err = orgs
+            .extract_prefix(cx)
+            .expect_err("extract_prefix outside scope must fail closed");
+        assert!(err.to_string().contains("scope prefix mismatch"));
+        Err(err)
+    }
+
+    // Generic user helper bounded only on public `RouteHandler<P>` (no internal AsyncFn traits needed).
+    fn register_generic<M, P, H>(
+        builder: RouterBuilder,
+        ep: &Endpoint<M, P>,
+        handler: H,
+    ) -> RouterBuilder
+    where
+        M: cadre_route::MethodMarker,
+        P: cadre_route::Params,
+        H: cadre_route::RouteHandler<P>,
+    {
+        ep.route(handler).register(builder)
+    }
+
+    let mut b = Router::builder().layer(TenantLayer {
+        scope: orgs.clone(),
+    });
+    b = register_generic(b, &show, show_handler);
+    b = outside.register_route_with(b, orgs.clone(), misuse_prefix_outside);
+    let router = b.build();
+
+    // Valid descendant route receives strictly extracted OrgId in prefix layer.
+    let ok = router
+        .handle(
+            show.url((OrgId(42), OrderId(9)))
+                .unwrap()
+                .request("http://localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(ok.headers()["x-tenant-org"], "42");
+    assert_eq!(body_string(ok).await, "42:9");
+
+    // Malformed prefix capture fails closed with 400 in TenantLayer before handler runs.
+    for bad in [
+        "http://localhost/orgs/%FF/orders/9",
+        "http://localhost/orgs/0/orders/9",
+    ] {
+        let res = router
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(bad)
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "bad={bad}");
+    }
+
+    // Calling extract_prefix on a route outside the scope fails closed with 500.
+    let outside_res = router
+        .handle(
+            outside
+                .url_static()
+                .request("http://localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(outside_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
