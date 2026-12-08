@@ -1,7 +1,7 @@
 //! Pathless [`ErrorLayer`] (wrapping matched routes as well as unmatched `404`/`405`),
-//! custom [`ErrorMapper`] seam, optional [`HtmlErrorRenderer`], RFC 9457 JSON rendering,
-//! strict protocol header preservation, `RewriteError` passthrough, and `Profile`-governed
-//! `500` redaction with correlation IDs.
+//! custom [`ErrorMapper`] seam, [`ErrorObserver`] for 5xx correlation-ID logging/telemetry,
+//! optional [`HtmlErrorRenderer`], RFC 9457 JSON rendering, strict protocol header preservation,
+//! `RewriteError` passthrough, and `Profile`-governed `5xx` redaction.
 
 use std::sync::Arc;
 
@@ -36,29 +36,59 @@ const X_CORRELATION_ID: HeaderName = HeaderName::from_static("x-correlation-id")
 ///
 /// An `ErrorMapper` can therefore map custom domain errors (e.g. `BillingError::OverRefund` -> `409`)
 /// without ever being able to downgrade `401`/`403`/`404`/`405`/`413`/`429`/`503`, redirects,
-/// rewrites, or un-redact a production `500`.
+/// rewrites, or un-redact a `5xx` response in `Production`/`Test`.
 pub trait ErrorMapper: Send + Sync + 'static {
     /// Returns `Some(Problem)` to claim `error`, or `None` to fall through to redacted `500`.
     fn map(&self, cx: &Cx, error: &Error) -> Option<Problem>;
 }
 
 /// Optional custom HTML error renderer for [`ErrorLayer`] when rendering [`Format::Html`] errors.
+///
+/// **Security note:** `problem.detail()`, `problem.errors()`, and `problem.title()` may contain
+/// attacker-influenced text (such as decode descriptions or field names) or internal error chains
+/// in `Profile::Development`. Always escape interpolated strings with [`escape_html`](crate::escape_html).
 pub trait HtmlErrorRenderer: Send + Sync + 'static {
     /// Renders `problem` into a complete HTML string (`text/html; charset=utf-8`).
     fn render(&self, cx: &Cx, problem: &Problem) -> String;
 }
 
+/// Server-side sink invoked whenever [`ErrorLayer`] emits a `5xx` response carrying a
+/// `correlation_id`, so operators can always correlate a client's `X-Correlation-Id` back to
+/// the underlying internal error chain.
+///
+/// Implemented automatically for closures `Fn(&Cx, &str, &Error) + Send + Sync + 'static`.
+/// When no custom observer is configured, [`ErrorLayer`] logs the correlation ID and error
+/// chain to `stderr` so production `5xx` causes are never silently dropped.
+pub trait ErrorObserver: Send + Sync + 'static {
+    /// Records the server-side error associated with `correlation_id`.
+    fn on_server_error(&self, cx: &Cx, correlation_id: &str, error: &Error);
+}
+
+impl<F> ErrorObserver for F
+where
+    F: Fn(&Cx, &str, &Error) + Send + Sync + 'static,
+{
+    fn on_server_error(&self, cx: &Cx, correlation_id: &str, error: &Error) {
+        (self)(cx, correlation_id, error);
+    }
+}
+
+#[derive(Clone)]
 struct ErrorLayerInner {
     profile: Profile,
-    mapper: Option<Box<dyn ErrorMapper>>,
-    html_renderer: Option<Box<dyn HtmlErrorRenderer>>,
+    mapper: Option<Arc<dyn ErrorMapper>>,
+    html_renderer: Option<Arc<dyn HtmlErrorRenderer>>,
+    observer: Option<Arc<dyn ErrorObserver>>,
 }
 
 /// Pathless Topcoat [`Layer`] (`path() == None`) rendering errors in the route's authoritative
 /// [`Format`] (`text/html; charset=utf-8` or RFC 9457 `application/problem+json`).
 ///
-/// Because `path()` is `None`, Topcoat executes `ErrorLayer` outermost over both matched routes
-/// (outside `CookieLayer` and `AuthLayer`) and unmatched `404`/`405` dispatches.
+/// Because `path()` is `None`, Topcoat executes `ErrorLayer` outside all pathed layers
+/// (`CookieLayer` and `AuthLayer` at `Some("/")`) and also wraps unmatched `404`/`405` dispatches.
+/// Note that among multiple *pathless* layers, Topcoat runs the **last-registered** pathless
+/// layer outermost — register `ErrorLayer` after any other pathless layer whose errors you
+/// want it to format.
 ///
 /// # What `ErrorLayer` deliberately does NOT cover (Topcoat upstream boundaries)
 /// - Pre-layer `OriginPolicy` rejections (run before any layer in Topcoat `0.12.1`)
@@ -73,8 +103,8 @@ pub struct ErrorLayer {
 impl ErrorLayer {
     /// Creates an [`ErrorLayer`] governed by the explicit deployment [`Profile`].
     ///
-    /// - `Profile::Production` and `Profile::Test`: redact unhandled `500` responses to a safe
-    ///   message + correlation ID (`X-Correlation-Id`).
+    /// - `Profile::Production` and `Profile::Test`: redact `5xx` responses to a safe message
+    ///   plus `X-Correlation-Id`, and notify the [`ErrorObserver`] (or `stderr` by default).
     /// - `Profile::Development`: include the full error chain in `500` detail alongside the
     ///   correlation ID.
     #[must_use]
@@ -84,6 +114,7 @@ impl ErrorLayer {
                 profile,
                 mapper: None,
                 html_renderer: None,
+                observer: None,
             }),
         }
     }
@@ -91,19 +122,35 @@ impl ErrorLayer {
     /// Installs a custom domain [`ErrorMapper`] for otherwise-unclassified errors.
     #[must_use]
     pub fn with_mapper<M: ErrorMapper>(mut self, mapper: M) -> Self {
-        let inner = Arc::get_mut(&mut self.inner)
-            .expect("with_mapper must be called before cloning or mounting ErrorLayer");
-        inner.mapper = Some(Box::new(mapper));
+        Arc::make_mut(&mut self.inner).mapper = Some(Arc::new(mapper));
         self
     }
 
     /// Installs a custom [`HtmlErrorRenderer`] for [`Format::Html`] error responses.
     #[must_use]
     pub fn with_html_renderer<R: HtmlErrorRenderer>(mut self, renderer: R) -> Self {
-        let inner = Arc::get_mut(&mut self.inner)
-            .expect("with_html_renderer must be called before cloning or mounting ErrorLayer");
-        inner.html_renderer = Some(Box::new(renderer));
+        Arc::make_mut(&mut self.inner).html_renderer = Some(Arc::new(renderer));
         self
+    }
+
+    /// Installs a custom [`ErrorObserver`] (e.g. `tracing::error!` or telemetry hook) called
+    /// on every `5xx` response with the exact `correlation_id` sent to the client.
+    #[must_use]
+    pub fn with_observer<O: ErrorObserver>(mut self, observer: O) -> Self {
+        Arc::make_mut(&mut self.inner).observer = Some(Arc::new(observer));
+        self
+    }
+
+    fn record_server_error(&self, cx: &Cx, correlation_id: &str, error: &Error) {
+        match &self.inner.observer {
+            Some(observer) => observer.on_server_error(cx, correlation_id, error),
+            None => {
+                eprintln!(
+                    "cadre-forms server_error correlation_id={correlation_id} error={}",
+                    format_error_chain(error)
+                );
+            }
+        }
     }
 
     fn build_response(&self, cx: &Cx, problem: &Problem, extra_headers: HeaderMap) -> Response {
@@ -139,17 +186,22 @@ impl ErrorLayer {
             .body(Body::from(body_bytes))
             .unwrap_or_else(|_| http::Response::new(Body::from("internal server error")));
 
+        let mut last_name: Option<HeaderName> = None;
         for (name, val) in extra_headers {
-            if let Some(name) = name {
-                response.headers_mut().append(name, val);
+            if let Some(n) = name {
+                last_name = Some(n);
+            }
+            if let Some(n) = &last_name {
+                response.headers_mut().append(n, val);
             }
         }
 
         response
     }
 
-    fn internal_problem(&self, error: &Error) -> Problem {
+    fn internal_problem(&self, cx: &Cx, error: &Error) -> Problem {
         let cid = generate_correlation_id();
+        self.record_server_error(cx, &cid, error);
         let detail = if self.inner.profile.show_error_details() {
             format_error_chain(error)
         } else {
@@ -162,6 +214,41 @@ impl ErrorLayer {
         )
         .with_detail(detail)
         .with_correlation_id(cid)
+    }
+
+    /// Ensures any `5xx` [`Problem`] (whether returned directly or produced by an [`ErrorMapper`])
+    /// obeys `Profile` redaction and always records a server-side correlation ID.
+    fn sanitize_problem(&self, cx: &Cx, problem: &Problem, source_error: &Error) -> Problem {
+        if !problem.status().is_server_error() {
+            return problem.clone();
+        }
+        let cid = problem
+            .correlation_id()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(generate_correlation_id);
+        self.record_server_error(cx, &cid, source_error);
+
+        if self.inner.profile.show_error_details() {
+            return problem.clone().with_correlation_id(cid);
+        }
+
+        if problem.status() == StatusCode::INTERNAL_SERVER_ERROR {
+            Problem::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal Server Error",
+            )
+            .with_detail("An internal error occurred.")
+            .with_correlation_id(cid)
+        } else {
+            Problem::new(
+                problem.status(),
+                problem.code().to_owned(),
+                problem.title().to_owned(),
+            )
+            .with_detail("A server error occurred.")
+            .with_correlation_id(cid)
+        }
     }
 
     fn map_error(&self, cx: &Cx, error: Error) -> Result<Response> {
@@ -186,8 +273,10 @@ impl ErrorLayer {
         }
 
         // Step 4: Concrete `Problem` returned directly by a handler or domain service.
+        // Any 5xx Problem is redacted consistently with Profile and recorded via ErrorObserver.
         if let Some(problem) = error.downcast_ref::<Problem>() {
-            return Ok(self.build_response(cx, problem, HeaderMap::new()));
+            let safe = self.sanitize_problem(cx, problem, &error);
+            return Ok(self.build_response(cx, &safe, HeaderMap::new()));
         }
 
         // Step 5: Concrete Topcoat protocol errors (preserving `Allow` / `Retry-After`).
@@ -264,21 +353,16 @@ impl ErrorLayer {
         }
 
         // Step 6: Custom `ErrorMapper` for unclassified application/domain errors.
-        // Cannot downgrade steps 1-5 and cannot un-redact a 500 in non-Development profiles.
+        // Cannot downgrade steps 1-5 and cannot un-redact any 5xx in non-Development profiles.
         if let Some(mapper) = &self.inner.mapper
             && let Some(mapped) = mapper.map(cx, &error)
         {
-            if mapped.status() == StatusCode::INTERNAL_SERVER_ERROR
-                && !self.inner.profile.show_error_details()
-            {
-                let redacted = self.internal_problem(&error);
-                return Ok(self.build_response(cx, &redacted, HeaderMap::new()));
-            }
-            return Ok(self.build_response(cx, &mapped, HeaderMap::new()));
+            let safe = self.sanitize_problem(cx, &mapped, &error);
+            return Ok(self.build_response(cx, &safe, HeaderMap::new()));
         }
 
-        // Step 7: Fallback 500 (redacted with correlation ID in Production/Test; detailed in Development).
-        let problem = self.internal_problem(&error);
+        // Step 7: Fallback 500 (redacted + observed with correlation ID in Production/Test; detailed in Development).
+        let problem = self.internal_problem(cx, &error);
         Ok(self.build_response(cx, &problem, HeaderMap::new()))
     }
 }

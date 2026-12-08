@@ -208,7 +208,11 @@ pub struct ProblemBody {
 
 /// Strictly escapes HTML text/attribute special characters (`&`, `<`, `>`, `"`, `'`)
 /// so error details, field paths, and dev diagnostics can never cause reflected XSS.
-pub(crate) fn escape_html(input: &str) -> String {
+///
+/// Exported publicly so custom [`HtmlErrorRenderer`](crate::HtmlErrorRenderer) implementations
+/// can safely escape untrusted `Problem` fields (such as decode descriptions and field names).
+#[must_use]
+pub fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {

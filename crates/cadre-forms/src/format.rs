@@ -75,8 +75,18 @@ pub fn resolve_format(cx: &Cx) -> Format {
 }
 
 fn negotiate_accept(cx: &Cx) -> Format {
-    let mut best_html: f32 = -1.0;
-    let mut best_json: f32 = -1.0;
+    let mut exact_json: Option<f32> = None;
+    let mut exact_html: Option<f32> = None;
+    let mut type_json: Option<f32> = None;
+    let mut type_html: Option<f32> = None;
+    let mut wildcard: Option<f32> = None;
+
+    let update_max = |slot: &mut Option<f32>, q: f32| {
+        *slot = Some(match *slot {
+            Some(prev) => prev.max(q),
+            None => q,
+        });
+    };
 
     for raw in headers(cx).get_all(header::ACCEPT) {
         let Ok(s) = raw.to_str() else {
@@ -95,30 +105,31 @@ fn negotiate_accept(cx: &Cx) -> Format {
                     && k.trim().eq_ignore_ascii_case("q")
                 {
                     if let Ok(parsed) = v.trim().parse::<f32>()
+                        && parsed.is_finite()
                         && (0.0..=1.0).contains(&parsed)
                     {
                         q = parsed;
                     } else {
                         q = 0.0;
                     }
+                    break;
                 }
-            }
-            if q <= 0.0 {
-                continue;
             }
             match media.as_str() {
-                "application/json" | "application/problem+json" if q > best_json => {
-                    best_json = q;
-                }
-                "text/html" | "application/xhtml+xml" if q > best_html => {
-                    best_html = q;
-                }
+                "application/json" | "application/problem+json" => update_max(&mut exact_json, q),
+                "text/html" | "application/xhtml+xml" => update_max(&mut exact_html, q),
+                "application/*" => update_max(&mut type_json, q),
+                "text/*" => update_max(&mut type_html, q),
+                "*/*" => update_max(&mut wildcard, q),
                 _ => {}
             }
         }
     }
 
-    if best_json > best_html {
+    let eff_json = exact_json.or(type_json).or(wildcard).unwrap_or(0.0);
+    let eff_html = exact_html.or(type_html).or(wildcard).unwrap_or(0.0);
+
+    if eff_json > eff_html {
         Format::Json
     } else {
         Format::Html

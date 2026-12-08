@@ -44,7 +44,7 @@ mod problem;
 mod validated;
 
 pub use cadre_core::{Format, Profile};
-pub use error_layer::{ErrorLayer, ErrorMapper, HtmlErrorRenderer};
+pub use error_layer::{ErrorLayer, ErrorMapper, ErrorObserver, HtmlErrorRenderer};
 pub use format::{BindingFormatExt, resolve_format};
-pub use problem::{FieldError, Problem, ProblemBody};
+pub use problem::{FieldError, Problem, ProblemBody, escape_html};
 pub use validated::{Validated, ValidationError};

@@ -1,4 +1,7 @@
-use std::fmt;
+use std::{
+    fmt,
+    sync::{Arc, Mutex},
+};
 
 use cadre_auth::{
     Access, Auth, AuthBackend, BearerHash, BearerRecord, BindingPolicyExt, Guard, NewSession,
@@ -7,7 +10,7 @@ use cadre_auth::{
 use cadre_core::Format;
 use cadre_forms::{
     BindingFormatExt, ErrorLayer, ErrorMapper, HtmlErrorRenderer, Problem, ProblemBody, Profile,
-    Validated, ValidationError,
+    Validated, ValidationError, escape_html,
 };
 use cadre_route::{RouterBuilderExt, Scope};
 use garde::Validate;
@@ -84,6 +87,17 @@ impl fmt::Display for SecretDbCrash {
 
 impl std::error::Error for SecretDbCrash {}
 
+#[derive(Debug)]
+struct UpstreamGatewayCrash;
+
+impl fmt::Display for UpstreamGatewayCrash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("upstream 502 secret-upstream-token")
+    }
+}
+
+impl std::error::Error for UpstreamGatewayCrash {}
+
 struct TestMapper;
 
 impl ErrorMapper for TestMapper {
@@ -94,7 +108,7 @@ impl ErrorMapper for TestMapper {
                 "Refund exceeds order total.",
             ));
         }
-        // Deliberately try to hijack 401/404/500 — ErrorLayer must block all three!
+        // Deliberately try to hijack 401/500/502 — ErrorLayer must block/redact all three!
         if error.is::<topcoat::router::error::UnauthorizedError>() {
             return Some(Problem::bad_request("hijacked", "should never run"));
         }
@@ -102,6 +116,12 @@ impl ErrorMapper for TestMapper {
             return Some(
                 Problem::new(StatusCode::INTERNAL_SERVER_ERROR, "leaky_500", "Leak")
                     .with_detail("mapper tried to leak secret-db-password"),
+            );
+        }
+        if error.is::<UpstreamGatewayCrash>() {
+            return Some(
+                Problem::new(StatusCode::BAD_GATEWAY, "upstream_failed", "Bad Gateway")
+                    .with_detail("mapper tried to leak secret-upstream-token"),
             );
         }
         None
@@ -185,7 +205,20 @@ fn double_format_panics_loudly() {
 
 #[tokio::test]
 async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies() {
-    let errors = ErrorLayer::new(Profile::Test).with_mapper(TestMapper);
+    let observed: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_sink = Arc::clone(&observed);
+
+    // Cloning ErrorLayer before calling builder methods must work without panicking!
+    let base_errors = ErrorLayer::new(Profile::Test);
+    let _shared_copy = base_errors.clone();
+    let errors = base_errors.with_mapper(TestMapper).with_observer(
+        move |_cx: &Cx, cid: &str, err: &Error| {
+            observed_sink
+                .lock()
+                .unwrap()
+                .push((cid.to_owned(), err.to_string()));
+        },
+    );
     let auth = Auth::new(NoopAuthBackend, Profile::Test, "test_session");
 
     let root = Scope::root();
@@ -197,6 +230,8 @@ async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies()
     let ep_query = root.lit("search").get();
     let ep_domain_conflict = root.lit("conflict").get();
     let ep_crash = root.lit("crash").get();
+    let ep_direct_500 = root.lit("direct-500").get();
+    let ep_mapped_502 = root.lit("mapped-502").get();
     let ep_protocol = root.lit("proto").param::<String>("kind").get();
     let ep_rewrite_src = root.lit("old-path").get();
     let ep_rewrite_dst = root.lit("new-path").get();
@@ -227,6 +262,18 @@ async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies()
 
     async fn handle_crash(_cx: &Cx) -> Result<&'static str> {
         Err(SecretDbCrash.into())
+    }
+
+    async fn handle_direct_500(_cx: &Cx) -> Result<&'static str> {
+        Err(
+            Problem::new(StatusCode::INTERNAL_SERVER_ERROR, "raw_db", "DB Failed")
+                .with_detail("direct-500-secret-leak")
+                .into(),
+        )
+    }
+
+    async fn handle_mapped_502(_cx: &Cx) -> Result<&'static str> {
+        Err(UpstreamGatewayCrash.into())
     }
 
     async fn handle_proto(_cx: &Cx, kind: String) -> Result<&'static str> {
@@ -308,6 +355,18 @@ async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies()
         .mount(
             ep_crash
                 .route(handle_crash)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .mount(
+            ep_direct_500
+                .route(handle_direct_500)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .mount(
+            ep_mapped_502
+                .route(handle_mapped_502)
                 .protected(Guard::None, Access::Public)
                 .format(Format::Json),
         )
@@ -474,6 +533,25 @@ async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies()
     assert_eq!(ok_q.status(), StatusCode::OK);
     assert_eq!(body_string(ok_q).await, "25:inv");
 
+    // Malformed percent-encoding or invalid UTF-8 in query returns 400 (never U+FFFD)!
+    for bad_q_uri in [
+        "https://app.test/search?per_page=25&q=%FF",
+        "https://app.test/search?per_page=25&q=%2",
+        "https://app.test/search?per_page=25&q=%ZZ",
+    ] {
+        let res = router
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(bad_q_uri)
+                    .header(header::HOST, "app.test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "uri={bad_q_uri}");
+    }
+
     // 6. Custom ErrorMapper maps domain BillingOverRefund -> 409 Conflict!
     let conflict = router
         .handle(
@@ -488,7 +566,8 @@ async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies()
     let p409: ProblemBody = serde_json::from_str(&body_string(conflict).await).unwrap();
     assert_eq!(p409.code, "refund_exceeds_total");
 
-    // 7. Redacted 500 in Profile::Test: correlation ID set, secret NEVER leaked (even if mapper tried)!
+    // 7. Redacted 5xx in Profile::Test: correlation ID set + observer receives exact ID & error,
+    //    and secrets NEVER leak (unhandled 500, direct 500 Problem, AND mapped 502 Problem)!
     let crash = router
         .handle(
             ep_crash
@@ -511,6 +590,48 @@ async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies()
     );
     let p500: ProblemBody = serde_json::from_str(&crash_text).unwrap();
     assert_eq!(p500.correlation_id.as_deref(), Some(cid_hdr.as_str()));
+    assert!(
+        observed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(cid, msg)| cid == &cid_hdr && msg.contains("secret-db-password")),
+        "ErrorObserver must receive matching correlation_id and underlying error"
+    );
+
+    let direct_500 = router
+        .handle(
+            ep_direct_500
+                .url_static()
+                .request("https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(direct_500.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(direct_500.headers().contains_key("x-correlation-id"));
+    let direct_text = body_string(direct_500).await;
+    assert!(
+        !direct_text.contains("direct-500-secret-leak"),
+        "direct 500 Problem must be redacted in Test/Production: {direct_text}"
+    );
+
+    let mapped_502 = router
+        .handle(
+            ep_mapped_502
+                .url_static()
+                .request("https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(mapped_502.status(), StatusCode::BAD_GATEWAY);
+    assert!(mapped_502.headers().contains_key("x-correlation-id"));
+    let mapped_text = body_string(mapped_502).await;
+    assert!(
+        !mapped_text.contains("secret-upstream-token"),
+        "mapped 502 Problem must be redacted in Test/Production: {mapped_text}"
+    );
 
     // 8. Protocol headers preserved (400 field path, 429/503 Retry-After, 303/307 Location)!
     let r400 = router
@@ -614,6 +735,32 @@ async fn validated_extractors_formats_error_layer_headers_rewrites_and_cookies()
         unmatched_404_html.headers()[header::CONTENT_TYPE],
         "text/html; charset=utf-8"
     );
+
+    // Wildcards and explicit `q=0` refusals per RFC 9110:
+    for (accept, expected_ct) in [
+        ("application/*", "application/problem+json"),
+        ("text/html;q=0, */*", "application/problem+json"),
+        ("application/json;q=0, */*", "text/html; charset=utf-8"),
+        ("*/*", "text/html; charset=utf-8"),
+    ] {
+        let res = router
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("https://app.test/does-not-exist")
+                    .header(header::HOST, "app.test")
+                    .header(header::ACCEPT, accept)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            res.headers()[header::CONTENT_TYPE],
+            expected_ct,
+            "Accept: {accept}"
+        );
+    }
 
     let unmatched_405 = router
         .handle(
@@ -755,13 +902,14 @@ async fn development_profile_escapes_html_error_chain_and_custom_renderer_hook_w
         "OriginPolicy runs before ErrorLayer in Topcoat 0.12.1"
     );
 
-    // Custom HtmlErrorRenderer hook works cleanly!
+    // Custom HtmlErrorRenderer hook works cleanly with public `escape_html`!
+    assert_eq!(escape_html("<a&\"'>"), "&lt;a&amp;&quot;&#x27;&gt;");
     struct BrandRenderer;
     impl HtmlErrorRenderer for BrandRenderer {
         fn render(&self, _cx: &Cx, problem: &Problem) -> String {
             format!(
                 "<custom code=\"{}\">{}</custom>",
-                problem.code(),
+                escape_html(problem.code()),
                 problem.status().as_u16()
             )
         }

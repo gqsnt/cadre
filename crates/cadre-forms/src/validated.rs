@@ -169,6 +169,8 @@ impl<T> Validated<T> {
 
     /// Extracts and validates the URI query string (`?a=1&b=2`) into `T`.
     ///
+    /// - Strictly rejects malformed `%XX` escapes and invalid UTF-8 (`400 Bad Request`),
+    ///   never silently substituting `U+FFFD` replacement characters.
     /// - Malformed query decoding -> `400 Bad Request`.
     /// - Validation failure -> **`400 Bad Request`** [`ValidationError`] with all collected field
     ///   errors (a `GET` query has no submitted form, so invalid query params are `400`, not `422`).
@@ -178,11 +180,70 @@ impl<T> Validated<T> {
         T::Context: Default,
     {
         let raw_query = uri(cx).query().unwrap_or("");
+        validate_query_percent_encoding(raw_query)?;
         let value: T = serde_urlencoded::from_str(raw_query)
             .map_err(|err| bad_request(format!("invalid query parameters: {err}")))?;
         value
             .validate()
             .map_err(ValidationError::from_query_report)?;
         Ok(Self(value))
+    }
+}
+
+fn validate_query_percent_encoding(raw: &str) -> Result<()> {
+    for part in raw.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        match part.split_once('=') {
+            Some((k, v)) => {
+                validate_form_component_utf8(k)?;
+                validate_form_component_utf8(v)?;
+            }
+            None => validate_form_component_utf8(part)?,
+        }
+    }
+    Ok(())
+}
+
+fn validate_form_component_utf8(raw: &str) -> Result<()> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                decoded.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(bad_request("malformed percent-encoding in query string").into());
+                }
+                let hi = hex_nibble(bytes[i + 1])
+                    .ok_or_else(|| bad_request("malformed percent-encoding in query string"))?;
+                let lo = hex_nibble(bytes[i + 2])
+                    .ok_or_else(|| bad_request("malformed percent-encoding in query string"))?;
+                decoded.push((hi << 4) | lo);
+                i += 3;
+            }
+            b => {
+                decoded.push(b);
+                i += 1;
+            }
+        }
+    }
+    if std::str::from_utf8(&decoded).is_err() {
+        return Err(bad_request("invalid UTF-8 in query string").into());
+    }
+    Ok(())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
