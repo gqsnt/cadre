@@ -1,12 +1,12 @@
-//! Injected UTC wall-clock abstraction for expiry checks and deterministic tests.
+//! Injected UTC wall-clock abstraction for expiry checks, jobs, and deterministic tests.
 //!
-//! Expiry everywhere in `cadre-auth` uses `clock.now_utc() >= expires_at`.
+//! Expiry everywhere in Cadre uses `clock.now_utc() >= expires_at`.
 
 use std::sync::{Arc, Mutex};
 
 use jiff::{SignedDuration, Timestamp};
 
-/// UTC wall clock injected into [`Auth`](crate::Auth) so expiry checks never depend on global time.
+/// UTC wall clock injected into framework components so expiry checks never depend on global time.
 pub trait Clock: Send + Sync + 'static {
     /// Returns the current UTC timestamp.
     fn now_utc(&self) -> Timestamp;

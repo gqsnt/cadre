@@ -1,4 +1,4 @@
-//! Backroom handlers ported onto `cadre-route` (M1) + `cadre-auth` (M2).
+//! Backroom handlers ported onto `cadre-route` (M1) + `cadre-auth` (M2) + `cadre-forms` (M3).
 //!
 //! Notice what disappeared compared to `examples/backroom-raw/src/handlers.rs`:
 //! - Zero hardcoded route URL strings or `parse_path_id` helpers (M1).
@@ -6,11 +6,13 @@
 //! - Zero manual CSRF checks, zero `CsrfOnlyForm`, zero `_csrf` field on `RefundFormInput` (M2).
 //! - Zero manual Bearer parsing, zero duplicated `can_refund` role/status checks, zero
 //!   hand-written in-transaction session/bearer/membership recheck boilerplate (M2).
+//! - Zero `problem_response(...)` helper, zero `.validate()` boilerplate, and zero
+//!   `Result<Response>` return wrappers forced by manual error responses (M3).
 //!
-//! Modules #3–#6 (forms/validation/Problem Details, tx/CAS/outbox) remain raw until their turn.
+//! Modules #4–#6 (tx/CAS/outbox, workers/shutdown, testkit) remain raw until their turn.
 
+use cadre_forms::{Problem, Validated};
 use garde::Validate;
-use http::{StatusCode, header};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,10 +22,8 @@ use topcoat::{
     context::{Cx, context},
     router::{
         Body,
-        content::{Form, Json},
+        content::Json,
         error::{SeeOther, bad_request, not_found},
-        request::FromRequest,
-        response::{IntoResponse, Response},
     },
     view::{BoxView, ViewExt, view},
 };
@@ -77,18 +77,6 @@ pub fn hash_secret(raw: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn problem_response(status: StatusCode, code: &str, detail: &str) -> Result<Response> {
-    let body = serde_json::json!({
-        "status": status.as_u16(),
-        "code": code,
-        "detail": detail,
-    });
-    Ok(http::Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/problem+json")
-        .body(Body::from(serde_json::to_vec(&body)?))?)
-}
-
 pub fn home(cx: &Cx) -> BoxView<'_> {
     let greeting = match AppAuth::try_user(cx) {
         Some(user) => format!("Signed in as {}", user.name),
@@ -97,7 +85,7 @@ pub fn home(cx: &Cx) -> BoxView<'_> {
     view! {
         <html>
             <body>
-                <h1>"Backroom (Module 2: cadre-auth)"</h1>
+                <h1>"Backroom (Module 3: cadre-forms)"</h1>
                 <p>(greeting)</p>
             </body>
         </html>
@@ -105,37 +93,26 @@ pub fn home(cx: &Cx) -> BoxView<'_> {
     .boxed()
 }
 
-pub async fn login(cx: &Cx, routes: AppRoutes, body: Body) -> Result<Response> {
-    let Form(input) = Form::<LoginForm>::from_request(cx, body).await?;
-    if let Err(report) = input.validate() {
-        return problem_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation_failed",
-            &report.to_string(),
-        );
-    }
+pub async fn login(cx: &Cx, routes: AppRoutes, body: Body) -> Result<SeeOther> {
+    let input: Validated<LoginForm> = Validated::from_form(cx, body).await?;
 
     let mut db = context::<AppDb>(cx).0.clone();
-    let users = User::filter(User::fields().email().eq(input.email))
+    let users = User::filter(User::fields().email().eq(input.email.clone()))
         .exec(&mut db)
         .await?;
     let Some(user) = users.into_iter().next() else {
-        return problem_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_credentials",
-            "Email or password is wrong",
+        return Err(
+            Problem::unprocessable("invalid_credentials", "Email or password is wrong").into(),
         );
     };
     if user.password_hash != hash_secret(&input.password) {
-        return problem_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_credentials",
-            "Email or password is wrong",
+        return Err(
+            Problem::unprocessable("invalid_credentials", "Email or password is wrong").into(),
         );
     }
 
     AppAuth::login(cx, &user).await?;
-    routes.home.url_static().see_other().into_response(cx)
+    Ok(routes.home.url_static().see_other())
 }
 
 pub async fn logout(cx: &Cx, routes: AppRoutes, _body: Body) -> Result<SeeOther> {
@@ -214,15 +191,8 @@ pub async fn order_refund_form(
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
     body: Body,
-) -> Result<Response> {
-    let Form(input) = Form::<RefundFormInput>::from_request(cx, body).await?;
-    if let Err(report) = input.validate() {
-        return problem_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation_failed",
-            &report.to_string(),
-        );
-    }
+) -> Result<SeeOther> {
+    let input: Validated<RefundFormInput> = Validated::from_form(cx, body).await?;
 
     let mut db = context::<AppDb>(cx).0.clone();
     let mut tx = db
@@ -254,11 +224,7 @@ pub async fn order_refund_form(
         .checked_add(input.amount_cents)
         .ok_or_else(|| bad_request("refund total overflow"))?;
     if new_total > live_order.total_cents {
-        return problem_response(
-            StatusCode::CONFLICT,
-            "refund_exceeds_total",
-            "Refund exceeds order total",
-        );
+        return Err(Problem::conflict("refund_exceeds_total", "Refund exceeds order total").into());
     }
 
     let next_status = if new_total == live_order.total_cents {
@@ -284,11 +250,7 @@ pub async fn order_refund_form(
     .exec(&mut tx)
     .await?;
     if changed != 1 {
-        return problem_response(
-            StatusCode::CONFLICT,
-            "order_conflict",
-            "Concurrent order update detected",
-        );
+        return Err(Problem::conflict("order_conflict", "Concurrent order update detected").into());
     }
 
     let now = Timestamp::now();
@@ -297,7 +259,7 @@ pub async fn order_refund_form(
         .order_id(order_id)
         .actor_id(proof.user().id)
         .amount_cents(input.amount_cents)
-        .reason(input.reason)
+        .reason(input.reason.clone())
         .created_at(now)
         .exec(&mut tx)
         .await?;
@@ -311,26 +273,15 @@ pub async fn order_refund_form(
 
     tx.commit().await?;
 
-    routes
-        .show
-        .url((org_id, order_id))?
-        .see_other()
-        .into_response(cx)
+    Ok(routes.show.url((org_id, order_id))?.see_other())
 }
 
 pub async fn api_refund_json(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
     body: Body,
-) -> Result<Response> {
-    let Json(input) = Json::<ApiRefundInput>::from_request(cx, body).await?;
-    if let Err(report) = input.validate() {
-        return problem_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "validation_failed",
-            &report.to_string(),
-        );
-    }
+) -> Result<Json<RefundDto>> {
+    let input: Validated<ApiRefundInput> = Validated::from_json(cx, body).await?;
 
     let mut db = context::<AppDb>(cx).0.clone();
     let mut tx = db
@@ -362,11 +313,7 @@ pub async fn api_refund_json(
         .checked_add(input.amount_cents)
         .ok_or_else(|| bad_request("refund total overflow"))?;
     if new_total > live_order.total_cents {
-        return problem_response(
-            StatusCode::CONFLICT,
-            "refund_exceeds_total",
-            "Refund exceeds order total",
-        );
+        return Err(Problem::conflict("refund_exceeds_total", "Refund exceeds order total").into());
     }
 
     let next_status = if new_total == live_order.total_cents {
@@ -392,11 +339,7 @@ pub async fn api_refund_json(
     .exec(&mut tx)
     .await?;
     if changed != 1 {
-        return problem_response(
-            StatusCode::CONFLICT,
-            "order_conflict",
-            "Concurrent order update detected",
-        );
+        return Err(Problem::conflict("order_conflict", "Concurrent order update detected").into());
     }
 
     let now = Timestamp::now();
@@ -405,7 +348,7 @@ pub async fn api_refund_json(
         .order_id(order_id)
         .actor_id(proof.user().id)
         .amount_cents(input.amount_cents)
-        .reason(input.reason)
+        .reason(input.reason.clone())
         .created_at(now)
         .exec(&mut tx)
         .await?;
@@ -419,11 +362,10 @@ pub async fn api_refund_json(
 
     tx.commit().await?;
 
-    Json(RefundDto {
+    Ok(Json(RefundDto {
         refund_id: refund.id,
         order_id,
         amount_cents: refund.amount_cents,
         status: next_status,
-    })
-    .into_response(cx)
+    }))
 }

@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 
+use cadre_core::{DefaultFormat, Format};
 use cadre_route::{
     Endpoint, MethodMarker, Mountable, PageBinding, ParamSegment, Params, RouteBinding, Scope,
 };
@@ -201,6 +202,13 @@ pub trait BindingPolicyExt: Sized {
     fn protected(self, guard: Guard, access: Access) -> Self;
 }
 
+fn default_format_for_guard(guard: Guard) -> DefaultFormat {
+    match guard {
+        Guard::Bearer => DefaultFormat(Format::Json),
+        Guard::Session | Guard::None => DefaultFormat(Format::Html),
+    }
+}
+
 impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> BindingPolicyExt
     for RouteBinding<M, P, S>
 {
@@ -212,7 +220,7 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> BindingPolicy
             display_path(self.endpoint().path()),
         );
         let policy = RoutePolicy::for_endpoint(self.endpoint(), guard, access);
-        self.with(policy)
+        self.with(policy).with(default_format_for_guard(guard))
     }
 }
 
@@ -225,7 +233,7 @@ impl<P: Params, S: Clone + Send + Sync + 'static> BindingPolicyExt for PageBindi
             display_path(self.endpoint().path()),
         );
         let policy = RoutePolicy::for_endpoint(self.endpoint(), guard, access);
-        self.with(policy)
+        self.with(policy).with(default_format_for_guard(guard))
     }
 }
 

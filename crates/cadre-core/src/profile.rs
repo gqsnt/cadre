@@ -1,17 +1,20 @@
-//! Explicit deployment profile governing cookie prefixes and `Secure` attributes.
+//! Explicit deployment profile governing cookie prefixes, `Secure` attributes,
+//! and production `500` error redaction.
 //!
 //! `Profile` deliberately does **not** implement `Default`, so an application
-//! cannot silently boot into relaxed development cookie mode.
+//! cannot silently boot into relaxed development cookie or detailed-error mode.
 
-/// Deployment profile controlling session cookie naming and transport attributes.
+/// Deployment profile controlling cookie naming/transport attributes and `500` error detail exposure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Profile {
-    /// Production HTTPS: `__Host-` prefix, `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`.
+    /// Production HTTPS: `__Host-` prefix, `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`,
+    /// and redacted `500` responses with correlation IDs only.
     Production,
-    /// Automated tests exercising production `__Host-` + `Secure` cookie attributes.
+    /// Automated tests exercising production `__Host-` + `Secure` cookies and redacted `500` responses.
     Test,
     /// Local plain-HTTP development: disjoint `cadre_dev_` prefix, `Secure=false`,
-    /// `HttpOnly`, `SameSite=Lax`, `Path=/`. Inert in `Production` and `Test`.
+    /// `HttpOnly`, `SameSite=Lax`, `Path=/`, and detailed `500` error chains.
+    /// Inert in `Production` and `Test`.
     Development,
 }
 
@@ -48,12 +51,21 @@ impl Profile {
         }
     }
 
-    /// Whether session cookies must carry the `Secure` attribute.
+    /// Whether session/flash cookies must carry the `Secure` attribute.
     #[must_use]
     pub const fn secure_cookies(self) -> bool {
         match self {
             Self::Production | Self::Test => true,
             Self::Development => false,
         }
+    }
+
+    /// Whether unhandled `500 Internal Server Error` responses may include the internal error chain.
+    ///
+    /// Returns `false` in both `Production` and `Test` so automated tests assert the real
+    /// redacted production body.
+    #[must_use]
+    pub const fn show_error_details(self) -> bool {
+        matches!(self, Self::Development)
     }
 }

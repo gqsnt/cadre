@@ -136,10 +136,8 @@
 
 mod action;
 mod backend;
-mod clock;
 mod layer;
 mod policy;
-mod profile;
 mod token;
 
 pub use action::{
@@ -148,13 +146,12 @@ pub use action::{
 pub use backend::{
     AuthBackend, AuthRecheck, BearerRecord, NewSession, Resource, RotateOutcome, SessionRecord,
 };
-pub use clock::{Clock, SystemClock, TestClock};
+pub use cadre_core::{Clock, Format, Profile, SystemClock, TestClock};
 pub use layer::{Auth, AuthLayer};
 pub use policy::{
     Access, BindingPolicyExt, Guard, PolicyError, PolicyErrors, PolicyGroup, RoutePolicy,
     TenantScope,
 };
-pub use profile::Profile;
 pub use token::{
     BearerHash, constant_time_eq, generate_csrf_token, generate_token, token_hash_hex,
 };

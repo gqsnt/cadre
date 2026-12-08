@@ -6,6 +6,7 @@ use backroom::{
     routes::AppRoutes,
 };
 use cadre_auth::{Access, BindingPolicyExt, Guard, Profile, TenantScope, TestClock};
+use cadre_forms::ProblemBody;
 use cadre_route::{RouterBuilderExt, Scope};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
@@ -429,14 +430,47 @@ async fn missing_csrf_gets_403_and_invalid_form_gets_422() {
         .header(header::ORIGIN, ORIGIN)
         .header(header::COOKIE, &cookie)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(Body::from(format!(
-            "_csrf={csrf}&amount_cents=100&reason=x"
-        )))
+        .body(Body::from(format!("_csrf={csrf}&amount_cents=0&reason=x")))
         .unwrap();
+    let bad_res = router.handle(bad_input).await;
+    assert_eq!(bad_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
-        router.handle(bad_input).await.status(),
-        StatusCode::UNPROCESSABLE_ENTITY
+        bad_res.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
     );
+    let bad_html = body_string(bad_res).await;
+    assert!(
+        bad_html.contains("data-field=\"amount_cents\""),
+        "got: {bad_html}"
+    );
+    assert!(
+        bad_html.contains("data-field=\"reason\""),
+        "got: {bad_html}"
+    );
+
+    // JSON API validation failure returns RFC 9457 application/problem+json with ALL field errors!
+    let bad_api = routes
+        .api_refund_json
+        .url((s.org.id, s.order.id))
+        .unwrap()
+        .request(ORIGIN)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {}", s.bearer_raw))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"amount_cents":0,"reason":"x"}"#))
+        .unwrap();
+    let bad_api_res = router.handle(bad_api).await;
+    assert_eq!(bad_api_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        bad_api_res.headers()[header::CONTENT_TYPE],
+        "application/problem+json"
+    );
+    let problem: ProblemBody = serde_json::from_str(&body_string(bad_api_res).await).unwrap();
+    assert_eq!(problem.status, 422);
+    assert_eq!(problem.code, "validation_failed");
+    assert_eq!(problem.errors.len(), 2);
+    assert!(problem.errors.iter().any(|e| e.field == "amount_cents"));
+    assert!(problem.errors.iter().any(|e| e.field == "reason"));
 }
 
 #[tokio::test]
@@ -494,7 +528,15 @@ async fn over_refund_is_409_and_rolls_back_outbox_cleanly() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(r#"{"amount_cents":5000,"reason":"too much"}"#))
         .unwrap();
-    assert_eq!(router.handle(api_req).await.status(), StatusCode::CONFLICT);
+    let conflict_res = router.handle(api_req).await;
+    assert_eq!(conflict_res.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        conflict_res.headers()[header::CONTENT_TYPE],
+        "application/problem+json"
+    );
+    let conflict_body: ProblemBody =
+        serde_json::from_str(&body_string(conflict_res).await).unwrap();
+    assert_eq!(conflict_body.code, "refund_exceeds_total");
 
     assert!(
         Refund::filter(Refund::fields().order_id().eq(s.order.id))

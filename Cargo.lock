@@ -168,6 +168,7 @@ name = "backroom"
 version = "0.1.0"
 dependencies = [
  "cadre-auth",
+ "cadre-forms",
  "cadre-route",
  "garde",
  "hex",
@@ -407,6 +408,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 name = "cadre-auth"
 version = "0.1.0"
 dependencies = [
+ "cadre-core",
  "cadre-route",
  "form_urlencoded",
  "getrandom 0.4.4",
@@ -417,6 +419,33 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "subtle",
+ "tokio",
+ "topcoat",
+]
+
+[[package]]
+name = "cadre-core"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+]
+
+[[package]]
+name = "cadre-forms"
+version = "0.1.0"
+dependencies = [
+ "cadre-auth",
+ "cadre-core",
+ "cadre-route",
+ "garde",
+ "getrandom 0.4.4",
+ "hex",
+ "http",
+ "http-body-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
  "tokio",
  "topcoat",
 ]

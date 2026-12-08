@@ -1,0 +1,26 @@
+[package]
+name = "cadre-forms"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+cadre-core = { path = "../cadre-core" }
+cadre-route = { path = "../cadre-route" }
+garde = "0.22"
+getrandom = "0.4"
+hex = "0.4"
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+topcoat = { version = "=0.12.1", default-features = false, features = ["router"] }
+
+[dev-dependencies]
+cadre-auth = { path = "../cadre-auth" }
+garde = { version = "0.22", features = ["derive", "email"] }
+http-body-util = "0.1"
+jiff = "0.2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+topcoat = { version = "=0.12.1", default-features = false, features = ["cookie", "router", "view"] }
