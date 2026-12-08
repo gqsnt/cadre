@@ -1,9 +1,11 @@
-//! Single source of truth for every Backroom HTTP route path, method, and typed capture.
+//! Single source of truth for every Backroom HTTP route path, method, typed capture,
+//! and explicit `cadre-auth` policy (`Guard` + `Access` + `TenantScope`).
 //!
 //! Notice `OrdersRoutes` has ZERO knowledge of `AppRoutes` or its mount prefix,
 //! so it mounts cleanly under both `/orgs/{org_id}` and `/legacy/orgs/{org_id}`
-//! with isolated `RouteId`s, links, forms, and `303 See Other` redirects.
+//! with isolated `RouteId`s, tenant membership checks, links, forms, and redirects.
 
+use cadre_auth::{Access, BindingPolicyExt, Guard, TenantScope};
 use cadre_route::{Endpoint, Get, Mountable, Post, RouterBuilderExt, Scope, UnmountedEndpoints};
 use topcoat::router::{Router, RouterBuilder};
 
@@ -15,6 +17,7 @@ use crate::{
 /// Portable orders subrouter — reusable under any `Scope<(OrgId,)>`.
 #[derive(Clone, Debug)]
 pub struct OrdersRoutes {
+    tenant: TenantScope,
     pub index: Endpoint<Get, (OrgId,)>,
     pub show: Endpoint<Get, (OrgId, OrderId)>,
     pub refund_form: Endpoint<Post, (OrgId, OrderId)>,
@@ -26,6 +29,7 @@ impl OrdersRoutes {
         let orders = org_scope.lit("orders");
         let one = orders.param::<OrderId>("order_id");
         Self {
+            tenant: TenantScope::new(org_scope),
             index: orders.get(),
             show: one.get(),
             refund_form: one.lit("refund").post(),
@@ -36,11 +40,20 @@ impl OrdersRoutes {
 impl Mountable for &OrdersRoutes {
     fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
         builder
-            .mount(self.index.page_with(self.clone(), handlers::orders_index))
-            .mount(self.show.page_with(self.clone(), handlers::order_show))
+            .mount(
+                self.index
+                    .page_with(self.clone(), handlers::orders_index)
+                    .protected(Guard::Session, Access::tenant(&self.tenant)),
+            )
+            .mount(
+                self.show
+                    .page_with(self.clone(), handlers::order_show)
+                    .protected(Guard::Session, Access::tenant(&self.tenant)),
+            )
             .mount(
                 self.refund_form
-                    .route_with(self.clone(), handlers::order_refund_form),
+                    .route_with(self.clone(), handlers::order_refund_form)
+                    .protected(Guard::Session, Access::tenant(&self.tenant)),
             )
     }
 }
@@ -49,6 +62,7 @@ impl Mountable for &OrdersRoutes {
 #[derive(Clone, Debug)]
 pub struct AppRoutes {
     root: Scope,
+    api_tenant: TenantScope,
     pub home: Endpoint<Get>,
     pub login: Endpoint<Post>,
     pub logout: Endpoint<Post>,
@@ -69,13 +83,12 @@ impl AppRoutes {
         let root = Scope::root();
         let orgs = root.lit("orgs").param::<OrgId>("org_id");
         let legacy_orgs = root.lit("legacy").lit("orgs").param::<OrgId>("org_id");
-        let api_order = root
+        let api_orgs = root
             .lit("api")
             .lit("v1")
             .lit("orgs")
-            .param::<OrgId>("org_id")
-            .lit("orders")
-            .param::<OrderId>("order_id");
+            .param::<OrgId>("org_id");
+        let api_order = api_orgs.lit("orders").param::<OrderId>("order_id");
 
         Self {
             home: root.get(),
@@ -83,6 +96,7 @@ impl AppRoutes {
             logout: root.lit("logout").post(),
             orders: OrdersRoutes::under(&orgs),
             legacy_orders: OrdersRoutes::under(&legacy_orgs),
+            api_tenant: TenantScope::new(&api_orgs),
             api_refund_json: api_order.lit("refunds").post(),
             root,
         }
@@ -103,11 +117,27 @@ impl AppRoutes {
 impl Mountable for &AppRoutes {
     fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
         builder
-            .mount(self.home.page(handlers::home))
-            .mount(self.login.route_with(self.clone(), handlers::login))
-            .mount(self.logout.route_with(self.clone(), handlers::logout))
+            .mount(
+                self.home
+                    .page(handlers::home)
+                    .protected(Guard::Session, Access::Public),
+            )
+            .mount(
+                self.login
+                    .route_with(self.clone(), handlers::login)
+                    .protected(Guard::None, Access::Public),
+            )
+            .mount(
+                self.logout
+                    .route_with(self.clone(), handlers::logout)
+                    .protected(Guard::Session, Access::Authenticated),
+            )
             .mount(&self.orders)
             .mount(&self.legacy_orders)
-            .mount(self.api_refund_json.route(handlers::api_refund_json))
+            .mount(
+                self.api_refund_json
+                    .route(handlers::api_refund_json)
+                    .protected(Guard::Bearer, Access::tenant(&self.api_tenant)),
+            )
     }
 }

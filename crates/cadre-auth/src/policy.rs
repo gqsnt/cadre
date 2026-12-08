@@ -1,0 +1,336 @@
+//! Deny-by-default route protection policies (`Guard`, `Access`, `TenantScope`, `RoutePolicy`),
+//! fluent `.protected(...)` binding extension, and startup policy verification.
+
+use std::{
+    any::{Any, TypeId, type_name},
+    fmt,
+    sync::Arc,
+};
+
+use cadre_route::{Endpoint, MethodMarker, PageBinding, ParamSegment, Params, RouteBinding, Scope};
+use topcoat::{
+    Result,
+    context::Cx,
+    router::{RouteId, Router},
+};
+
+/// Explicit credential transport for a route.
+///
+/// Format never chooses a guard, and `cadre-auth` never falls back from one
+/// transport to another (e.g. a session cookie sent to `Guard::Bearer` is ignored).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Guard {
+    /// No credential is read; guest only. Valid only with [`Access::Public`].
+    None,
+    /// Session cookie transport (`__Host-*` in `Production`/`Test`, `cadre_dev_*` in `Development`).
+    /// Unsafe HTTP methods (`POST`/`PUT`/`PATCH`/`DELETE`) require CSRF evidence.
+    Session,
+    /// `Authorization: Bearer <token>` transport. No ambient-authority CSRF check.
+    Bearer,
+}
+
+type TenantExtractFn = Arc<dyn Fn(&Cx) -> Result<Box<dyn Any + Send + Sync>> + Send + Sync>;
+
+/// Erased handle to a tenant-parameterized [`Scope<(T,)>`], capturing strict
+/// wire decoding (`Scope::extract_prefix`) and the tenant key's [`TypeId`] for
+/// startup verification.
+#[derive(Clone)]
+pub struct TenantScope {
+    type_id: TypeId,
+    type_label: &'static str,
+    prefix: String,
+    extract: TenantExtractFn,
+}
+
+impl fmt::Debug for TenantScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TenantScope")
+            .field("prefix", &self.prefix)
+            .field("tenant_type", &self.type_label)
+            .finish()
+    }
+}
+
+impl TenantScope {
+    /// Builds a `TenantScope` from any 1-capture `cadre-route` prefix scope (e.g. `/orgs/{org_id}`).
+    #[must_use]
+    pub fn new<T: ParamSegment>(scope: &Scope<(T,)>) -> Self {
+        let owned = scope.clone();
+        let raw_prefix = owned.path().as_str();
+        let prefix = if raw_prefix.is_empty() {
+            "/".to_owned()
+        } else {
+            raw_prefix.to_owned()
+        };
+        Self {
+            type_id: TypeId::of::<T>(),
+            type_label: type_name::<T>(),
+            prefix,
+            extract: Arc::new(move |cx| {
+                let id: T = owned.extract_prefix(cx)?;
+                Ok(Box::new(id))
+            }),
+        }
+    }
+
+    pub(crate) fn type_id(&self) -> TypeId {
+        self.type_id
+    }
+
+    pub(crate) fn type_label(&self) -> &'static str {
+        self.type_label
+    }
+
+    pub(crate) fn extract_typed<T: 'static>(&self, cx: &Cx) -> Result<T> {
+        let boxed = (self.extract)(cx)?;
+        boxed.downcast::<T>().map(|b| *b).map_err(|_| {
+            topcoat::Error::msg(format!(
+                "tenant type mismatch on prefix `{}`: policy registered `{}`, backend expects `{}`",
+                self.prefix,
+                self.type_label,
+                type_name::<T>(),
+            ))
+        })
+    }
+}
+
+/// Access requirement enforced by `AuthLayer` on every matched route.
+#[derive(Debug, Clone)]
+pub enum Access {
+    /// Explicitly public (guest allowed; credential still resolved if `guard != Guard::None`).
+    Public,
+    /// Requires a valid authenticated principal under the route's `Guard` (`401` if absent).
+    Authenticated,
+    /// Requires an authenticated principal **and** active membership in the decoded tenant
+    /// (`401` if unauthenticated, `404` if not a member so tenant existence is never leaked).
+    Tenant(TenantScope),
+}
+
+impl Access {
+    /// Convenience constructor for [`Access::Tenant`] cloning a [`TenantScope`].
+    #[must_use]
+    pub fn tenant(scope: &TenantScope) -> Self {
+        Self::Tenant(scope.clone())
+    }
+}
+
+type CapturePrecheckFn = Arc<dyn Fn(&Cx) -> Result<()> + Send + Sync>;
+
+/// Non-generic route protection metadata stored in Topcoat's per-route `ContextMap`.
+///
+/// Built via [`BindingPolicyExt::protected`] so `route_id`, `is_safe`, and the
+/// strict capture precheck always match the mounted [`Endpoint`] by construction.
+#[derive(Clone)]
+pub struct RoutePolicy {
+    route_id: RouteId,
+    guard: Guard,
+    access: Access,
+    is_safe: bool,
+    precheck_captures: CapturePrecheckFn,
+}
+
+impl fmt::Debug for RoutePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RoutePolicy")
+            .field("route_id", &self.route_id)
+            .field("guard", &self.guard)
+            .field("access", &self.access)
+            .field("is_safe", &self.is_safe)
+            .finish()
+    }
+}
+
+impl RoutePolicy {
+    pub(crate) fn for_endpoint<M: MethodMarker, P: Params>(
+        endpoint: &Endpoint<M, P>,
+        guard: Guard,
+        access: Access,
+    ) -> Self {
+        let ep = endpoint.clone();
+        Self {
+            route_id: endpoint.id(),
+            guard,
+            access,
+            is_safe: M::IS_SAFE,
+            precheck_captures: Arc::new(move |cx| ep.extract(cx).map(|_| ())),
+        }
+    }
+
+    #[must_use]
+    pub fn route_id(&self) -> RouteId {
+        self.route_id
+    }
+
+    #[must_use]
+    pub fn guard(&self) -> Guard {
+        self.guard
+    }
+
+    #[must_use]
+    pub fn access(&self) -> &Access {
+        &self.access
+    }
+
+    #[must_use]
+    pub const fn is_safe(&self) -> bool {
+        self.is_safe
+    }
+
+    pub(crate) fn precheck_captures(&self, cx: &Cx) -> Result<()> {
+        (self.precheck_captures)(cx)
+    }
+}
+
+/// Extension trait attaching a [`RoutePolicy`] directly to a `cadre-route`
+/// [`RouteBinding`] or [`PageBinding`] without repeating the endpoint handle.
+pub trait BindingPolicyExt: Sized {
+    /// Attaches an explicit [`Guard`] and [`Access`] policy to this route or page.
+    #[must_use]
+    fn protected(self, guard: Guard, access: Access) -> Self;
+}
+
+impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> BindingPolicyExt
+    for RouteBinding<M, P, S>
+{
+    fn protected(self, guard: Guard, access: Access) -> Self {
+        let policy = RoutePolicy::for_endpoint(self.endpoint(), guard, access);
+        self.with(policy)
+    }
+}
+
+impl<P: Params, S: Clone + Send + Sync + 'static> BindingPolicyExt for PageBinding<P, S> {
+    fn protected(self, guard: Guard, access: Access) -> Self {
+        let policy = RoutePolicy::for_endpoint(self.endpoint(), guard, access);
+        self.with(policy)
+    }
+}
+
+/// One startup policy error discovered by [`Auth::verify_policies`](crate::Auth::verify_policies).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyError {
+    /// A registered route has no `RoutePolicy` attached (deny-by-default).
+    MissingPolicy { path: String },
+    /// A route carries a `RoutePolicy` constructed for a different `RouteId`.
+    RouteIdMismatch {
+        path: String,
+        expected: RouteId,
+        found: RouteId,
+    },
+    /// `Guard::None` was paired with `Access::Authenticated` or `Access::Tenant`.
+    GuardNoneRequiresPublic { path: String },
+    /// A `TenantScope` was built with a capture type other than `B::TenantId`.
+    TenantTypeMismatch {
+        path: String,
+        found: &'static str,
+        expected: &'static str,
+    },
+}
+
+impl fmt::Display for PolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPolicy { path } => {
+                write!(
+                    f,
+                    "route `{path}` has no RoutePolicy (attach `.protected(guard, access)`)"
+                )
+            }
+            Self::RouteIdMismatch {
+                path,
+                expected,
+                found,
+            } => write!(
+                f,
+                "route `{path}` carries RoutePolicy for {found:?}, expected {expected:?}"
+            ),
+            Self::GuardNoneRequiresPublic { path } => write!(
+                f,
+                "route `{path}` uses `Guard::None` with non-public access (use `Guard::Session` or `Guard::Bearer`)"
+            ),
+            Self::TenantTypeMismatch {
+                path,
+                found,
+                expected,
+            } => write!(
+                f,
+                "route `{path}` binds tenant type `{found}`, but AuthBackend expects `{expected}`"
+            ),
+        }
+    }
+}
+
+/// Collection of startup policy violations returned by [`Auth::verify_policies`](crate::Auth::verify_policies).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyErrors {
+    errors: Vec<PolicyError>,
+}
+
+impl PolicyErrors {
+    /// All policy violations detected on the router.
+    #[must_use]
+    pub fn errors(&self) -> &[PolicyError] {
+        &self.errors
+    }
+}
+
+impl fmt::Display for PolicyErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{} route policy error(s):", self.errors.len())?;
+        for err in &self.errors {
+            writeln!(f, "  - {err}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PolicyErrors {}
+
+pub(crate) fn verify_router_policies<TenantId: 'static>(
+    router: &Router,
+) -> std::result::Result<(), PolicyErrors> {
+    let mut errors = Vec::new();
+    let expected_tid = TypeId::of::<TenantId>();
+    let expected_label = type_name::<TenantId>();
+
+    for registered in router.routes() {
+        let raw_path = registered.path().as_str();
+        let path = if raw_path.is_empty() {
+            "/".to_owned()
+        } else {
+            raw_path.to_owned()
+        };
+
+        let Some(policy) = registered.context().get::<RoutePolicy>() else {
+            errors.push(PolicyError::MissingPolicy { path });
+            continue;
+        };
+
+        if policy.route_id() != registered.id() {
+            errors.push(PolicyError::RouteIdMismatch {
+                path: path.clone(),
+                expected: registered.id(),
+                found: policy.route_id(),
+            });
+        }
+
+        if policy.guard() == Guard::None && !matches!(policy.access(), Access::Public) {
+            errors.push(PolicyError::GuardNoneRequiresPublic { path: path.clone() });
+        }
+
+        if let Access::Tenant(scope) = policy.access()
+            && scope.type_id() != expected_tid
+        {
+            errors.push(PolicyError::TenantTypeMismatch {
+                path,
+                found: scope.type_label(),
+                expected: expected_label,
+            });
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(PolicyErrors { errors })
+    }
+}

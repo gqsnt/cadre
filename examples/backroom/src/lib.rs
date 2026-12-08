@@ -1,20 +1,27 @@
 //! Backroom reference app adopting Cadre modules one at a time.
 //!
-//! Currently on **Module #1 (`cadre-route`)**: typed path scopes, compile-time
-//! checked URLs, links, forms, and redirects, reusable double-mounted
-//! `OrdersRoutes`, startup mount verification, and strict wire capture decoding
-//! over Topcoat 0.12.1 + Toasty 0.11.0.
+//! Currently on **Module #1 (`cadre-route`) + Module #2 (`cadre-auth`)**:
+//! typed path scopes, compile-time checked URLs/links/forms/redirects, reusable
+//! double-mounted `OrdersRoutes`, deny-by-default route policies, explicit
+//! session/bearer guards, constant-time CSRF with `_csrf` stripping, and
+//! unforgeable transactional authorization proofs over Topcoat 0.12.1 + Toasty 0.11.0.
 
+pub mod auth;
 pub mod handlers;
 pub mod models;
 pub mod routes;
 
 use std::path::Path;
 
+use cadre_auth::{Clock, Profile, SystemClock};
 use cadre_route::RouterBuilderExt;
-use topcoat::{cookie::CookieLayer, router::Router};
+use topcoat::router::Router;
 
-use crate::{handlers::AppDb, routes::AppRoutes};
+use crate::{
+    auth::{AppAuth, BackroomAuth, SESSION_COOKIE_BASE},
+    handlers::AppDb,
+    routes::AppRoutes,
+};
 
 pub async fn connect_memory() -> toasty::Result<toasty::Db> {
     let db = toasty::Db::builder()
@@ -36,12 +43,19 @@ pub async fn connect_file(path: &Path) -> toasty::Result<toasty::Db> {
 }
 
 pub fn build_app(db: toasty::Db) -> (Router, AppRoutes) {
+    build_app_with(db, Profile::Test, SystemClock)
+}
+
+pub fn build_app_with<C: Clock>(db: toasty::Db, profile: Profile, clock: C) -> (Router, AppRoutes) {
     let routes = AppRoutes::new();
+    let auth =
+        AppAuth::new(BackroomAuth::new(db.clone()), profile, SESSION_COOKIE_BASE).with_clock(clock);
     let router = Router::builder()
         .with(AppDb(db))
-        .layer(CookieLayer::new())
+        .mount(&auth)
         .mount(&routes)
         .build();
     routes.assert_all_mounted(&router);
+    auth.assert_policies_valid(&router);
     (router, routes)
 }

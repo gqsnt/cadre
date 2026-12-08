@@ -1,0 +1,745 @@
+//! Unified [`AuthLayer`] at `Some("/")`, [`Auth<B>`] facade, raw `Cookie` header parsing,
+//! constant-time CSRF enforcement with bounded URL-encoded `_csrf` stripping, commit-first
+//! session lifecycle (`login`, `rotate`, `logout`), and fail-closed handler accessors.
+
+use std::sync::Arc;
+
+use cadre_route::Mountable;
+use http::header;
+use jiff::SignedDuration;
+use topcoat::{
+    Error, Result,
+    context::{Cx, try_context},
+    cookie::{Cookie, CookieLayer, Cookies, SameSite, cookies},
+    router::{
+        Body, Layer, LayerFuture, Next, Path, Router, RouterBuilder,
+        error::{forbidden, not_found, unauthorized},
+        request::{Bytes, FromRequest, content_type, headers},
+        try_route,
+    },
+    session::{Token, TokenHash},
+    view::{BoxView, ViewExt, view},
+};
+
+use crate::{
+    action::{
+        Action, CredentialGrant, Decision, Proof, TenantAction, TenantProof,
+        check_write_on_safe_method, decision_to_result,
+    },
+    backend::{AuthBackend, NewSession, Resource, RotateOutcome},
+    clock::{Clock, SystemClock},
+    policy::{Access, Guard, PolicyErrors, RoutePolicy, verify_router_policies},
+    profile::Profile,
+    token::{BearerHash, constant_time_eq, generate_csrf_token, generate_token},
+};
+
+const DEFAULT_SESSION_TTL_HOURS: i64 = 24;
+
+pub(crate) struct AuthInner<B: AuthBackend> {
+    pub(crate) backend: B,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) profile: Profile,
+    pub(crate) cookie_name: String,
+    pub(crate) session_ttl: SignedDuration,
+}
+
+impl<B: AuthBackend> AuthInner<B> {
+    fn build_session_cookie(&self, raw_token: String) -> Cookie<'static> {
+        Cookie::build((self.cookie_name.clone(), raw_token))
+            .path("/")
+            .http_only(true)
+            .secure(self.profile.secure_cookies())
+            .same_site(SameSite::Lax)
+            .build()
+    }
+
+    fn build_expired_cookie(&self) -> Cookie<'static> {
+        Cookie::build((self.cookie_name.clone(), String::new()))
+            .path("/")
+            .http_only(true)
+            .secure(self.profile.secure_cookies())
+            .same_site(SameSite::Lax)
+            .max_age(topcoat::cookie::time::Duration::ZERO)
+            .build()
+    }
+}
+
+pub(crate) enum ResolvedCredential<B: AuthBackend> {
+    Session {
+        token_hash: TokenHash,
+        csrf_token: String,
+    },
+    Bearer {
+        token_hash: BearerHash,
+        grant: B::BearerGrant,
+    },
+}
+
+pub(crate) struct ResolvedAuth<B: AuthBackend> {
+    pub(crate) user: B::User,
+    pub(crate) credential: ResolvedCredential<B>,
+}
+
+impl<B: AuthBackend> ResolvedAuth<B> {
+    pub(crate) fn user(&self) -> &B::User {
+        &self.user
+    }
+
+    pub(crate) fn grant(&self) -> CredentialGrant<'_, B::BearerGrant> {
+        match &self.credential {
+            ResolvedCredential::Session { .. } => CredentialGrant::Session,
+            ResolvedCredential::Bearer { grant, .. } => CredentialGrant::Bearer(grant),
+        }
+    }
+}
+
+/// Private request-scoped admission frame installed exclusively by [`AuthLayer`].
+struct AuthFrame<B: AuthBackend> {
+    inner: Arc<AuthInner<B>>,
+    is_safe: bool,
+    resolved: Option<ResolvedAuth<B>>,
+    tenant_id: Option<B::TenantId>,
+    membership: Option<B::Membership>,
+}
+
+/// Application-level authentication & authorization handle.
+///
+/// Create a concrete type alias in your app (e.g. `pub type AppAuth = Auth<BackroomAuth>;`)
+/// so handlers call `AppAuth::user(cx)?`, `AppAuth::authorize(cx, RefundOrder, &order)?`,
+/// `AppAuth::can(cx, RefundOrder, &order)?`, `AppAuth::csrf_field(cx)?`, and
+/// `AppAuth::login(cx, &user).await?` with **zero turbofish**.
+///
+/// Mount `&auth` onto `RouterBuilder` with `.mount(&auth)` (via `cadre_route::RouterBuilderExt`)
+/// — this automatically installs `AuthLayer` inside Topcoat's `CookieLayer` in the exact
+/// right order so apps cannot mis-order cookies vs. auth.
+pub struct Auth<B: AuthBackend> {
+    inner: Arc<AuthInner<B>>,
+}
+
+impl<B: AuthBackend> Clone for Auth<B> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<B: AuthBackend> Auth<B> {
+    /// Creates a new [`Auth`] instance with an explicit [`Profile`] (no `Default`)
+    /// and bare session cookie base name (e.g. `"backroom_session"`).
+    ///
+    /// Uses [`SystemClock`] and a 24-hour session TTL by default; override with
+    /// [`with_clock`](Self::with_clock) and [`with_session_ttl`](Self::with_session_ttl).
+    #[must_use]
+    #[track_caller]
+    pub fn new(backend: B, profile: Profile, cookie_base_name: &str) -> Self {
+        let cookie_name = profile.cookie_name(cookie_base_name);
+        Self {
+            inner: Arc::new(AuthInner {
+                backend,
+                clock: Arc::new(SystemClock),
+                profile,
+                cookie_name,
+                session_ttl: SignedDuration::from_hours(DEFAULT_SESSION_TTL_HOURS),
+            }),
+        }
+    }
+
+    /// Injects a custom [`Clock`] (e.g. [`TestClock`](crate::TestClock)) for expiry checks.
+    #[must_use]
+    pub fn with_clock<C: Clock>(mut self, clock: C) -> Self {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("with_clock must be called before cloning or mounting Auth");
+        inner.clock = Arc::new(clock);
+        self
+    }
+
+    /// Configures the session lifetime used by [`Auth::login`] and [`Auth::rotate`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ttl` is zero or negative.
+    #[must_use]
+    #[track_caller]
+    pub fn with_session_ttl(mut self, ttl: SignedDuration) -> Self {
+        assert!(
+            ttl > SignedDuration::ZERO,
+            "session TTL must be positive (got {ttl})"
+        );
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("with_session_ttl must be called before cloning or mounting Auth");
+        inner.session_ttl = ttl;
+        self
+    }
+
+    /// The resolved cookie name for the active [`Profile`] (e.g. `"__Host-backroom_session"`).
+    #[must_use]
+    pub fn cookie_name(&self) -> &str {
+        &self.inner.cookie_name
+    }
+
+    /// The active [`Profile`].
+    #[must_use]
+    pub fn profile(&self) -> Profile {
+        self.inner.profile
+    }
+
+    /// Returns the underlying [`AuthLayer`] for manual mounting if you install `CookieLayer` yourself.
+    #[must_use]
+    pub fn layer(&self) -> AuthLayer<B> {
+        AuthLayer {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    /// Verifies that every route registered on `router` carries a valid [`RoutePolicy`],
+    /// has no `Guard::None` + non-public mismatch, and binds `B::TenantId` on tenant scopes.
+    pub fn verify_policies(&self, router: &Router) -> std::result::Result<(), PolicyErrors> {
+        verify_router_policies::<B::TenantId>(router)
+    }
+
+    /// Panics at startup if any route on `router` violates deny-by-default policy rules.
+    ///
+    /// # Panics
+    ///
+    /// Panics listing every offending route path and policy error.
+    #[track_caller]
+    pub fn assert_policies_valid(&self, router: &Router) {
+        if let Err(err) = self.verify_policies(router) {
+            panic!("{err}");
+        }
+    }
+
+    // --- Fail-closed request accessors ---
+
+    fn frame(cx: &Cx) -> Result<&AuthFrame<B>> {
+        try_context::<AuthFrame<B>>(cx).ok_or_else(|| {
+            Error::msg(
+                "cadre-auth frame missing from request context (did you mount `&auth` on RouterBuilder?)",
+            )
+        })
+    }
+
+    /// Returns the authenticated user, failing closed with `401` if guest or `500` if `AuthLayer` is absent.
+    pub fn user(cx: &Cx) -> Result<&B::User> {
+        let frame = Self::frame(cx)?;
+        frame
+            .resolved
+            .as_ref()
+            .map(ResolvedAuth::user)
+            .ok_or_else(|| unauthorized().into())
+    }
+
+    /// Lossy display accessor returning `Some(&User)` when signed in and `None` otherwise.
+    ///
+    /// Use only for UI decoration (e.g. nav greeting); never use to gate data access.
+    #[must_use]
+    pub fn try_user(cx: &Cx) -> Option<&B::User> {
+        try_context::<AuthFrame<B>>(cx)
+            .and_then(|f| f.resolved.as_ref())
+            .map(ResolvedAuth::user)
+    }
+
+    /// Returns the authenticated user's membership on a tenant-bound route (`404`/`500` if absent).
+    pub fn membership(cx: &Cx) -> Result<&B::Membership> {
+        let frame = Self::frame(cx)?;
+        frame.membership.as_ref().ok_or_else(|| not_found().into())
+    }
+
+    /// Returns the session-bound CSRF token string (`401`/`403` if not a session-authenticated request).
+    pub fn csrf_token(cx: &Cx) -> Result<&str> {
+        let frame = Self::frame(cx)?;
+        let resolved = frame.resolved.as_ref().ok_or_else(unauthorized)?;
+        match &resolved.credential {
+            ResolvedCredential::Session { csrf_token, .. } => Ok(csrf_token.as_str()),
+            ResolvedCredential::Bearer { .. } => Err(Error::msg(
+                "CSRF token is only available on Guard::Session requests",
+            )),
+        }
+    }
+
+    /// Renders `<input type="hidden" name="_csrf" value="...">` for Topcoat `view!`.
+    pub fn csrf_field(cx: &Cx) -> Result<BoxView<'_>> {
+        let token = Self::csrf_token(cx)?.to_owned();
+        Ok(view! { <input type="hidden" name="_csrf" value=(token)> }.boxed())
+    }
+
+    // --- Pure authorization proofs & previews ---
+
+    /// Evaluates `action` against `resource`, enforcing:
+    /// 1. Authenticated principal (`401` if guest, `500` if `AuthLayer` missing).
+    /// 2. `A::WRITES` guard (`500` if minting a write proof during `GET`/`HEAD`/`OPTIONS`).
+    /// 3. One-Target Rule (`404` if `resource.tenant_id()` does not match the route's bound tenant).
+    /// 4. Pure `action.decide(...)` (`Allow` -> [`Proof`], `Deny` -> `403`, `Hide` -> `404`).
+    pub fn authorize<'r, R, A>(cx: &'r Cx, action: A, resource: &'r R) -> Result<Proof<'r, B, R, A>>
+    where
+        R: Resource<TenantId = B::TenantId>,
+        A: Action<B, R>,
+    {
+        let frame = Self::frame(cx)?;
+        check_write_on_safe_method(A::WRITES, frame.is_safe)?;
+        let resolved = frame.resolved.as_ref().ok_or_else(unauthorized)?;
+        if let Some(route_tenant) = &frame.tenant_id
+            && resource.tenant_id() != Some(route_tenant)
+        {
+            return Err(not_found().into());
+        }
+        decision_to_result(action.decide(
+            resolved.user(),
+            frame.membership.as_ref(),
+            resolved.grant(),
+            resource,
+        ))?;
+        Ok(Proof::new(
+            cx,
+            Arc::clone(&frame.inner),
+            resolved,
+            resource,
+            action,
+        ))
+    }
+
+    /// Evaluates a [`TenantAction`] on a tenant-bound route and mints a [`TenantProof`].
+    pub fn authorize_tenant<'r, A>(cx: &'r Cx, action: A) -> Result<TenantProof<'r, B, A>>
+    where
+        A: TenantAction<B>,
+    {
+        let frame = Self::frame(cx)?;
+        check_write_on_safe_method(A::WRITES, frame.is_safe)?;
+        let resolved = frame.resolved.as_ref().ok_or_else(unauthorized)?;
+        let tenant_id = frame.tenant_id.as_ref().ok_or_else(|| {
+            Error::msg("authorize_tenant called on a route that is not tenant-bound")
+        })?;
+        let membership = frame.membership.as_ref().ok_or_else(not_found)?;
+        decision_to_result(action.decide(resolved.user(), membership, resolved.grant()))?;
+        Ok(TenantProof::new(
+            cx,
+            Arc::clone(&frame.inner),
+            resolved,
+            tenant_id,
+            action,
+        ))
+    }
+
+    /// Preview check using the exact same decision path as [`Auth::authorize`],
+    /// without tripping `A::WRITES` so `GET` pages can preview mutating controls.
+    ///
+    /// Maps unauthenticated, cross-tenant, `Deny`, and `Hide` to `Ok(false)`,
+    /// while propagating missing-frame configuration errors as `Err`.
+    pub fn can<R, A>(cx: &Cx, action: A, resource: &R) -> Result<bool>
+    where
+        R: Resource<TenantId = B::TenantId>,
+        A: Action<B, R>,
+    {
+        let frame = Self::frame(cx)?;
+        let Some(resolved) = frame.resolved.as_ref() else {
+            return Ok(false);
+        };
+        if let Some(route_tenant) = &frame.tenant_id
+            && resource.tenant_id() != Some(route_tenant)
+        {
+            return Ok(false);
+        }
+        Ok(matches!(
+            action.decide(
+                resolved.user(),
+                frame.membership.as_ref(),
+                resolved.grant(),
+                resource,
+            ),
+            Decision::Allow
+        ))
+    }
+
+    // --- Commit-first-then-stage session lifecycle ---
+
+    /// Issues a fresh session: generates fallible CSPRNG tokens, persists the hashed
+    /// session via `AuthBackend::create_session` **first**, and only after success
+    /// stages the profile-appropriate `Set-Cookie`.
+    pub async fn login(cx: &Cx, user: &B::User) -> Result<()> {
+        let frame = Self::frame(cx)?;
+        let token = generate_token()?;
+        let token_hash = token.hash();
+        let csrf_token = generate_csrf_token()?;
+        let now = frame.inner.clock.now_utc();
+        let expires_at = now + frame.inner.session_ttl;
+
+        frame
+            .inner
+            .backend
+            .create_session(NewSession {
+                user,
+                token_hash: &token_hash,
+                csrf_token: &csrf_token,
+                expires_at,
+                created_at: now,
+            })
+            .await?;
+
+        let cookie = frame.inner.build_session_cookie(token.encode());
+        cookies(cx).add(cookie);
+        Ok(())
+    }
+
+    /// Rotates the active session: atomically revokes the old session and persists the
+    /// replacement **first**, failing closed with `401` (and staging NO cookie) if the
+    /// old session was already revoked or lost a concurrent rotation race.
+    pub async fn rotate(cx: &Cx) -> Result<()> {
+        let frame = Self::frame(cx)?;
+        let resolved = frame.resolved.as_ref().ok_or_else(unauthorized)?;
+        let old_hash = match &resolved.credential {
+            ResolvedCredential::Session { token_hash, .. } => token_hash,
+            ResolvedCredential::Bearer { .. } => {
+                return Err(Error::msg(
+                    "Auth::rotate is only valid on Guard::Session requests",
+                ));
+            }
+        };
+
+        let token = generate_token()?;
+        let new_hash = token.hash();
+        let csrf_token = generate_csrf_token()?;
+        let now = frame.inner.clock.now_utc();
+        let expires_at = now + frame.inner.session_ttl;
+
+        let outcome = frame
+            .inner
+            .backend
+            .rotate_session(
+                old_hash,
+                NewSession {
+                    user: resolved.user(),
+                    token_hash: &new_hash,
+                    csrf_token: &csrf_token,
+                    expires_at,
+                    created_at: now,
+                },
+                now,
+            )
+            .await?;
+
+        match outcome {
+            RotateOutcome::Rotated => {
+                let cookie = frame.inner.build_session_cookie(token.encode());
+                cookies(cx).add(cookie);
+                Ok(())
+            }
+            RotateOutcome::StaleOrRevoked => Err(unauthorized().into()),
+        }
+    }
+
+    /// Revokes the active session **first**, failing closed with `401` (staging NO cookie)
+    /// if the session was already revoked, and staging an explicit `Max-Age=0` expiry cookie
+    /// only after the backend confirms revocation.
+    pub async fn logout(cx: &Cx) -> Result<()> {
+        let frame = Self::frame(cx)?;
+        let resolved = frame.resolved.as_ref().ok_or_else(unauthorized)?;
+        let token_hash = match &resolved.credential {
+            ResolvedCredential::Session { token_hash, .. } => token_hash,
+            ResolvedCredential::Bearer { .. } => {
+                return Err(Error::msg(
+                    "Auth::logout is only valid on Guard::Session requests",
+                ));
+            }
+        };
+
+        let now = frame.inner.clock.now_utc();
+        let revoked = frame.inner.backend.revoke_session(token_hash, now).await?;
+        if !revoked {
+            return Err(unauthorized().into());
+        }
+
+        cookies(cx).add(frame.inner.build_expired_cookie());
+        Ok(())
+    }
+}
+
+impl<B: AuthBackend> Mountable for &Auth<B> {
+    /// Installs `AuthLayer` **before** Topcoat's `CookieLayer` at `Some("/")`:
+    /// Topcoat's LIFO tie-breaker executes `CookieLayer` outermost and `AuthLayer` inside it,
+    /// so session cookies staged on login/rotate/logout are always flushed cleanly.
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
+        builder.layer(self.layer()).layer(CookieLayer::new())
+    }
+}
+
+/// Topcoat [`Layer`] at `Some("/")` enforcing deny-by-default route policies, capture
+/// prechecks, explicit guards, constant-time CSRF, and tenant membership.
+pub struct AuthLayer<B: AuthBackend> {
+    inner: Arc<AuthInner<B>>,
+}
+
+impl<B: AuthBackend> Clone for AuthLayer<B> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<B: AuthBackend> Layer for AuthLayer<B> {
+    fn path(&self) -> Option<&Path> {
+        Some(Path::ROOT)
+    }
+
+    fn handle<'a>(&'a self, cx: &'a Cx, mut body: Body, next: Next<'a>) -> LayerFuture<'a> {
+        Box::pin(async move {
+            // Step 1: Mandatory RoutePolicy lookup + exact RouteId match (deny-by-default -> 500).
+            let matched = try_route(cx)
+                .ok_or_else(|| Error::msg("AuthLayer invoked on an unmatched request"))?;
+            let policy = try_context::<RoutePolicy>(cx).ok_or_else(|| {
+                Error::msg(format!(
+                    "missing RoutePolicy on matched route `{}` (attach `.protected(guard, access)`)",
+                    display_path(matched.path())
+                ))
+            })?;
+            if policy.route_id() != matched.id() {
+                return Err(Error::msg(format!(
+                    "RoutePolicy RouteId mismatch on `{}`",
+                    display_path(matched.path())
+                )));
+            }
+
+            // Step 2: Strict full-capture precheck (malformed URL captures -> 400 before auth).
+            policy.precheck_captures(cx)?;
+
+            // Step 3: Decode tenant key if tenant-bound (malformed tenant -> 400).
+            let tenant_id = match policy.access() {
+                Access::Tenant(scope) => Some(scope.extract_typed::<B::TenantId>(cx)?),
+                Access::Public | Access::Authenticated => None,
+            };
+
+            // Step 4: Resolve credential strictly per Guard (no cross-transport fallback).
+            let now = self.inner.clock.now_utc();
+            let resolved = match policy.guard() {
+                Guard::None => None,
+                Guard::Session => match extract_raw_session_token(cx, &self.inner.cookie_name)? {
+                    None => None,
+                    Some(token) => {
+                        let token_hash = token.hash();
+                        let rec = self
+                            .inner
+                            .backend
+                            .load_session(&token_hash)
+                            .await?
+                            .ok_or_else(unauthorized)?;
+                        if rec.revoked_at.is_some() || now >= rec.expires_at {
+                            return Err(unauthorized().into());
+                        }
+                        Some(ResolvedAuth {
+                            user: rec.user,
+                            credential: ResolvedCredential::Session {
+                                token_hash,
+                                csrf_token: rec.csrf_token,
+                            },
+                        })
+                    }
+                },
+                Guard::Bearer => match extract_raw_bearer_token(cx)? {
+                    None => None,
+                    Some(raw_token) => {
+                        let token_hash = BearerHash::from_raw(raw_token);
+                        let rec = self
+                            .inner
+                            .backend
+                            .load_bearer(&token_hash)
+                            .await?
+                            .ok_or_else(unauthorized)?;
+                        if rec.revoked_at.is_some() || rec.expires_at.is_some_and(|exp| now >= exp)
+                        {
+                            return Err(unauthorized().into());
+                        }
+                        Some(ResolvedAuth {
+                            user: rec.user,
+                            credential: ResolvedCredential::Bearer {
+                                token_hash,
+                                grant: rec.grant,
+                            },
+                        })
+                    }
+                },
+            };
+
+            // Step 5: Enforce authentication requirement before CSRF so unauthenticated
+            // POST requests return 401 rather than leaking CSRF status as 403.
+            let requires_auth = !matches!(policy.access(), Access::Public);
+            if requires_auth && resolved.is_none() {
+                return Err(unauthorized().into());
+            }
+
+            // Step 6: Enforce session-bound CSRF on unsafe Guard::Session routes.
+            if !policy.is_safe() && policy.guard() == Guard::Session {
+                let expected_csrf = match resolved.as_ref().map(|r| &r.credential) {
+                    Some(ResolvedCredential::Session { csrf_token, .. }) => csrf_token.as_str(),
+                    _ => return Err(forbidden().into()),
+                };
+                body = verify_csrf_and_restore_body(cx, body, expected_csrf).await?;
+            }
+
+            // Step 7: Enforce tenant membership (missing membership -> 404 Not Found).
+            let membership = match (&tenant_id, &resolved) {
+                (Some(tid), Some(res)) => {
+                    let m = self
+                        .inner
+                        .backend
+                        .load_membership(tid, res.user())
+                        .await?
+                        .ok_or_else(not_found)?;
+                    Some(m)
+                }
+                (Some(_), None) => return Err(unauthorized().into()),
+                (None, _) => None,
+            };
+
+            let frame = AuthFrame {
+                inner: Arc::clone(&self.inner),
+                is_safe: policy.is_safe(),
+                resolved,
+                tenant_id,
+                membership,
+            };
+            let child = cx.with(frame);
+            next.run(&child, body).await
+        })
+    }
+}
+
+fn display_path(path: &Path) -> &str {
+    let s = path.as_str();
+    if s.is_empty() { "/" } else { s }
+}
+
+/// Inspects raw `Cookie` request headers directly (never relying on Topcoat's lossy
+/// `CookieJar::from_request` `.flatten()`).
+///
+/// - Absent cookie name -> `Ok(None)` (true guest).
+/// - Non-UTF8 `Cookie` header, duplicate cookie name, missing `=`, or invalid
+///   `Token::decode` -> `Err(401 Unauthorized)` with NO `Set-Cookie` emitted.
+fn extract_raw_session_token(cx: &Cx, cookie_name: &str) -> Result<Option<Token>> {
+    let mut found_segment: Option<&str> = None;
+
+    for raw_header in headers(cx).get_all(header::COOKIE) {
+        let header_str = raw_header.to_str().map_err(|_| unauthorized())?;
+        for part in header_str.split(';') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match trimmed.split_once('=') {
+                Some((k, _)) if k.trim() == cookie_name => {
+                    if found_segment.is_some() {
+                        // Duplicate session cookie header -> fail closed (cookie smuggling guard).
+                        return Err(unauthorized().into());
+                    }
+                    found_segment = Some(trimmed);
+                }
+                None if trimmed == cookie_name => {
+                    // Present without `=` -> malformed presence, never downgrade to guest.
+                    return Err(unauthorized().into());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    match found_segment {
+        None => Ok(None),
+        Some(raw_segment) => {
+            // Topcoat's `CookieLayer` emits `cookie.encoded()` (e.g. `%3D` for base64 `=`),
+            // so parse strictly with `Cookie::parse_encoded` rather than Topcoat's lossy `.flatten()`.
+            let parsed = Cookie::parse_encoded(raw_segment).map_err(|_| unauthorized())?;
+            let token = Token::decode(parsed.value()).map_err(|_| unauthorized())?;
+            Ok(Some(token))
+        }
+    }
+}
+
+/// Inspects `Authorization` headers for a single `Bearer <non-empty-token>`.
+///
+/// - Absent `Authorization` header -> `Ok(None)`.
+/// - Duplicate `Authorization` headers, wrong scheme, or empty token -> `Err(401 Unauthorized)`.
+fn extract_raw_bearer_token(cx: &Cx) -> Result<Option<&str>> {
+    let mut iter = headers(cx).get_all(header::AUTHORIZATION).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(unauthorized().into());
+    }
+    let val = first.to_str().map_err(|_| unauthorized())?;
+    let token = val.strip_prefix("Bearer ").ok_or_else(unauthorized)?;
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return Err(unauthorized().into());
+    }
+    Ok(Some(token))
+}
+
+fn is_urlencoded_form(ct: Option<&str>) -> bool {
+    ct.is_some_and(|raw| {
+        raw.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+    })
+}
+
+/// Verifies CSRF via `X-CSRF-Token` header (zero buffering) or bounded URL-encoded `_csrf`
+/// field (stripping `_csrf` and restoring the remaining bytes into a fresh `Body` so
+/// downstream `Form::<T>::from_request` works — even with `#[serde(deny_unknown_fields)]`).
+async fn verify_csrf_and_restore_body(cx: &Cx, body: Body, expected_csrf: &str) -> Result<Body> {
+    let mut header_iter = headers(cx).get_all("x-csrf-token").iter();
+    if let Some(first) = header_iter.next() {
+        if header_iter.next().is_some() {
+            return Err(forbidden().into());
+        }
+        let submitted = first.to_str().map_err(|_| forbidden())?;
+        if !constant_time_eq(submitted, expected_csrf) {
+            return Err(forbidden().into());
+        }
+        return Ok(body);
+    }
+
+    if !is_urlencoded_form(content_type(cx)) {
+        return Err(forbidden().into());
+    }
+
+    // Honors Topcoat's configured `BodyLimit` (returns 413 Content Too Large if exceeded).
+    let bytes = Bytes::from_request(cx, body).await?;
+    let mut submitted_csrf: Option<String> = None;
+    for (k, v) in form_urlencoded::parse(&bytes) {
+        if k == "_csrf" {
+            if submitted_csrf.is_some() {
+                // Reject duplicate `_csrf` fields.
+                return Err(forbidden().into());
+            }
+            submitted_csrf = Some(v.into_owned());
+        }
+    }
+
+    let Some(submitted) = submitted_csrf else {
+        return Err(forbidden().into());
+    };
+    if !constant_time_eq(&submitted, expected_csrf) {
+        return Err(forbidden().into());
+    }
+
+    // Strip `_csrf` pair(s) while preserving every other field verbatim.
+    let mut cleaned = Vec::with_capacity(bytes.len());
+    for part in bytes.split(|&b| b == b'&') {
+        if part.is_empty() {
+            continue;
+        }
+        let is_csrf_key = form_urlencoded::parse(part)
+            .next()
+            .is_some_and(|(k, _)| k == "_csrf");
+        if !is_csrf_key {
+            if !cleaned.is_empty() {
+                cleaned.push(b'&');
+            }
+            cleaned.extend_from_slice(part);
+        }
+    }
+
+    Ok(Body::from(cleaned))
+}

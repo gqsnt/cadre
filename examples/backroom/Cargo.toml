@@ -6,6 +6,7 @@ rust-version = "1.99"
 publish = false
 
 [dependencies]
+cadre-auth = { path = "../../crates/cadre-auth" }
 cadre-route = { path = "../../crates/cadre-route" }
 garde = { version = "0.22", features = ["derive", "email"] }
 hex = "0.4"

@@ -1,16 +1,24 @@
 use backroom::{
-    build_app, connect_file, connect_memory,
-    handlers::{RefundDto, SESSION_COOKIE, hash_secret},
+    auth::{AppAuth, BackroomAuth, RefundOrder, SESSION_COOKIE_BASE},
+    build_app, build_app_with, connect_file, connect_memory,
+    handlers::{RefundDto, hash_secret},
     models::{BearerTokenRow, Membership, Order, OrderStatus, Org, OutboxJob, Refund, Role, User},
     routes::AppRoutes,
 };
+use cadre_auth::{Access, BindingPolicyExt, Guard, Profile, TenantScope, TestClock};
+use cadre_route::{RouterBuilderExt, Scope};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use toasty_core::driver::operation::TransactionMode;
-use topcoat::router::{Body, Router};
+use topcoat::{
+    Result,
+    context::Cx,
+    router::{Body, Router},
+};
 
 const ORIGIN: &str = "https://backroom.test";
+const SESSION_COOKIE: &str = "__Host-backroom_session";
 
 async fn body_string(res: topcoat::router::response::Response) -> String {
     let bytes = res
@@ -575,4 +583,349 @@ async fn two_connection_sqlite_immediate_writer_exclusion() {
         .await
         .unwrap();
     after_release.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn logout_stale_cookie_and_test_clock_expiry_fail_closed() {
+    let mut db = connect_memory().await.unwrap();
+    let s = seed(&mut db).await;
+    let t0 = "2026-06-01T12:00:00Z".parse::<Timestamp>().unwrap();
+    let clock = TestClock::new(t0);
+    let (router, routes) = build_app_with(db.clone(), Profile::Test, clock.clone());
+
+    assert_eq!(
+        Profile::Test.cookie_name(SESSION_COOKIE_BASE),
+        SESSION_COOKIE
+    );
+
+    let cookie = login_cookie(&router, &routes, &s.admin.email, "correct-horse").await;
+
+    // Home page recognizes signed-in user via AppAuth::try_user.
+    let home_res = router
+        .handle(
+            routes
+                .home
+                .url_static()
+                .request(ORIGIN)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(home_res.status(), StatusCode::OK);
+    assert!(
+        body_string(home_res)
+            .await
+            .contains("Signed in as Ada Admin")
+    );
+
+    // Extract CSRF from order show page, then POST /logout.
+    let show_res = router
+        .handle(
+            routes
+                .orders
+                .show
+                .url((s.org.id, s.order.id))
+                .unwrap()
+                .request(ORIGIN)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let csrf = extract_hidden_csrf(&body_string(show_res).await);
+
+    let out_res = router
+        .handle(
+            routes
+                .logout
+                .url_static()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}")))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(out_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(out_res.headers()[header::LOCATION], "/");
+    assert!(
+        out_res
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|v| v.to_str().unwrap().contains("Max-Age=0"))
+    );
+
+    // Reusing the revoked session cookie returns 401 with NO Set-Cookie header.
+    let stale_res = router
+        .handle(
+            routes
+                .home
+                .url_static()
+                .request(ORIGIN)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(stale_res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        stale_res
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .count(),
+        0
+    );
+
+    // Log in again and advance TestClock by 24h -> expires cleanly at `now >= expires_at`.
+    let cookie2 = login_cookie(&router, &routes, &s.admin.email, "correct-horse").await;
+    clock.advance(SignedDuration::from_hours(24));
+    let expired_res = router
+        .handle(
+            routes
+                .orders
+                .index
+                .url(s.org.id)
+                .unwrap()
+                .request(ORIGIN)
+                .header(header::COOKIE, &cookie2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(expired_res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        expired_res
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_zero_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("recheck_race.db");
+    let mut db_a = connect_file(&db_path).await.unwrap();
+    let s = seed(&mut db_a).await;
+    // Second completely independent Db pool against the same SQLite file (without re-running push_schema).
+    let db_b = toasty::Db::builder()
+        .models(toasty::models!(backroom::*))
+        .connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+
+    // Test route that mints Proof, lets independent SQLite connection B mutate
+    // auth state mid-flight, then enters BEGIN IMMEDIATE and runs proof.recheck(&mut tx).
+    #[derive(Clone)]
+    struct RaceState {
+        db_a: toasty::Db,
+        db_b: toasty::Db,
+        order: Order,
+        admin_id: backroom::models::UserId,
+    }
+
+    async fn race_refund(
+        cx: &Cx,
+        (org_id, mode): (backroom::models::OrgId, String),
+        st: RaceState,
+        _body: Body,
+    ) -> Result<&'static str> {
+        let proof = AppAuth::authorize(cx, RefundOrder, &st.order)?;
+
+        // Independent SQLite connection B revokes session OR demotes admin -> staff!
+        let mut conn_b = st.db_b.connection().await?;
+        match mode.as_str() {
+            "revoke" => {
+                toasty::sql::statement("UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2")
+                    .bind(Timestamp::now().to_string())
+                    .bind(st.admin_id.as_i64()?)
+                    .exec(&mut conn_b)
+                    .await?;
+            }
+            "demote" => {
+                toasty::sql::statement(
+                    "UPDATE memberships SET role = 'staff' WHERE org_id = ?1 AND user_id = ?2",
+                )
+                .bind(org_id.as_i64()?)
+                .bind(st.admin_id.as_i64()?)
+                .exec(&mut conn_b)
+                .await?;
+            }
+            _ => unreachable!(),
+        }
+
+        let mut db_a = st.db_a.clone();
+        let mut tx = db_a
+            .transaction_builder()
+            .mode(TransactionMode::Immediate)
+            .begin()
+            .await?;
+
+        // Must fail closed before any refund or outbox row is written!
+        proof.recheck(&mut tx).await?;
+
+        Refund::create()
+            .org_id(org_id)
+            .order_id(st.order.id)
+            .actor_id(proof.user().id)
+            .amount_cents(500)
+            .reason("should never commit".to_owned())
+            .created_at(Timestamp::now())
+            .exec(&mut tx)
+            .await?;
+        tx.commit().await?;
+        Ok("committed")
+    }
+
+    let root = Scope::root();
+    let orgs = root.lit("orgs").param::<backroom::models::OrgId>("org_id");
+    let tenant = TenantScope::new(&orgs);
+    let ep_login = root.lit("login").post();
+    let ep_race = orgs.lit("race").param::<String>("mode").post();
+    let ep_show = orgs
+        .lit("orders")
+        .param::<backroom::models::OrderId>("order_id")
+        .get();
+
+    async fn test_login(cx: &Cx, user: User, _body: Body) -> Result<&'static str> {
+        AppAuth::login(cx, &user).await?;
+        Ok("ok")
+    }
+    async fn csrf_endpoint(
+        cx: &Cx,
+        (_org, _order): (backroom::models::OrgId, backroom::models::OrderId),
+    ) -> Result<String> {
+        Ok(AppAuth::csrf_token(cx)?.to_owned())
+    }
+
+    let auth = AppAuth::new(
+        BackroomAuth::new(db_a.clone()),
+        Profile::Test,
+        SESSION_COOKIE_BASE,
+    );
+    let state = RaceState {
+        db_a: db_a.clone(),
+        db_b,
+        order: s.order.clone(),
+        admin_id: s.admin.id,
+    };
+    let router = Router::builder()
+        .mount(&auth)
+        .mount(
+            ep_login
+                .route_with(s.admin.clone(), test_login)
+                .protected(Guard::None, Access::Public),
+        )
+        .mount(
+            ep_show
+                .route(csrf_endpoint)
+                .protected(Guard::Session, Access::tenant(&tenant)),
+        )
+        .mount(
+            ep_race
+                .route_with(state, race_refund)
+                .protected(Guard::Session, Access::tenant(&tenant)),
+        )
+        .build();
+    root.assert_all_mounted(&router);
+    auth.assert_policies_valid(&router);
+
+    // Case A: Concurrent session revocation on Connection B -> 401 and 0 refunds committed.
+    let login_res = router
+        .handle(
+            ep_login
+                .url_static()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let cookie_a = extract_cookie_pair(&login_res, SESSION_COOKIE).unwrap();
+    let csrf_a = body_string(
+        router
+            .handle(
+                ep_show
+                    .url((s.org.id, s.order.id))
+                    .unwrap()
+                    .request(ORIGIN)
+                    .header(header::COOKIE, &cookie_a)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await,
+    )
+    .await;
+
+    let revoke_res = router
+        .handle(
+            ep_race
+                .url((s.org.id, "revoke".to_owned()))
+                .unwrap()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, &cookie_a)
+                .header("x-csrf-token", &csrf_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(revoke_res.status(), StatusCode::UNAUTHORIZED);
+
+    // Case B: Concurrent Admin -> Staff demotion on Connection B -> 403 and 0 refunds committed.
+    let login_res_b = router
+        .handle(
+            ep_login
+                .url_static()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let cookie_b = extract_cookie_pair(&login_res_b, SESSION_COOKIE).unwrap();
+    let csrf_b = body_string(
+        router
+            .handle(
+                ep_show
+                    .url((s.org.id, s.order.id))
+                    .unwrap()
+                    .request(ORIGIN)
+                    .header(header::COOKIE, &cookie_b)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await,
+    )
+    .await;
+
+    let demote_res = router
+        .handle(
+            ep_race
+                .url((s.org.id, "demote".to_owned()))
+                .unwrap()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, &cookie_b)
+                .header("x-csrf-token", &csrf_b)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(demote_res.status(), StatusCode::FORBIDDEN);
+
+    assert!(
+        Refund::filter(Refund::fields().order_id().eq(s.order.id))
+            .exec(&mut db_a)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no refund may commit after concurrent revocation or demotion"
+    );
 }

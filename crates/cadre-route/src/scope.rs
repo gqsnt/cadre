@@ -984,6 +984,12 @@ pub struct RouteBinding<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'st
 }
 
 impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteBinding<M, P, S> {
+    /// Borrows the [`Endpoint`] this binding targets (usable by policy/metadata extensions).
+    #[must_use]
+    pub fn endpoint(&self) -> &Endpoint<M, P> {
+        &self.endpoint
+    }
+
     /// Attaches a value to this route's Topcoat route context (for metadata / Module #2 layers).
     #[must_use]
     pub fn with<T: Any + Send + Sync>(mut self, value: T) -> Self {
@@ -1067,6 +1073,12 @@ pub struct PageBinding<P: Params, S: Clone + Send + Sync + 'static> {
 }
 
 impl<P: Params, S: Clone + Send + Sync + 'static> PageBinding<P, S> {
+    /// Borrows the [`Endpoint`] this page binding targets (usable by policy/metadata extensions).
+    #[must_use]
+    pub fn endpoint(&self) -> &Endpoint<Get, P> {
+        &self.endpoint
+    }
+
     /// Attaches a value to this page's Topcoat route context (for metadata / Module #2 layers).
     #[must_use]
     pub fn with<T: Any + Send + Sync>(mut self, value: T) -> Self {
