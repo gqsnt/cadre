@@ -362,6 +362,9 @@ cadre::router! {
             POST logout() "/logout" => session::logout {
                 override access rule::authenticated();
             }
+            POST session_reset() "/session/reset" => session::reset_stale {
+                override guard none;
+            }
         }
 
         scope receipts {
@@ -501,7 +504,7 @@ use cadre::{
     router::RouteHandle,
     Result,
 };
-use topcoat::{context::{Cx, context}, router::error::SeeOther, view::View};
+use topcoat::{context::{Cx, try_context}, router::error::SeeOther, view::View};
 use crate::{access::*, forms::*, ids::*, orders, orders_routes::{OrdersRouter, ReceiptLinks}, views};
 
 pub async fn index(cx: &Cx, org_id: OrgId, q: Validated<Paged<OrderFilter>>) -> Result<impl View> {
@@ -518,7 +521,8 @@ pub async fn show(cx: &Cx, org_id: OrgId, order_id: OrderId) -> Result<impl View
     let order = orders::load(cx, org_id, order_id).await?;
     let order = authorize_owned(cx, ViewOrder, order).await?;
     let nav = OrdersRouter::nav(cx)?;
-    let receipt_links = context::<ReceiptLinks>(cx);
+    let receipt_links = try_context::<ReceiptLinks>(cx)
+        .ok_or_else(|| topcoat::Error::msg("ReceiptLinks service not registered"))?;
     let receipt_href = (receipt_links.0)(cx, order.id, std::time::Duration::from_secs(900))?;
     Ok(views::order_detail(cx, nav, order, receipt_href))
 }
@@ -590,6 +594,11 @@ pub async fn login(cx: &Cx, input: Validated<LoginForm>) -> Result<SeeOther> {
 pub async fn logout(cx: &Cx) -> Result<SeeOther> {
     session::stop(cx).await?;
     App::site().home().see_other(cx)
+}
+
+pub async fn reset_stale(cx: &Cx) -> Result<SeeOther> {
+    session::clear_stale(cx).await?;
+    App::site().login().form().see_other(cx)
 }
 ```
 
@@ -1068,7 +1077,7 @@ The dashboard's search signal drives the shard argument. The input binding uses 
 ```rust
 // src/lib.rs — the only services factory
 use std::sync::Arc;
-use cadre::{app::{AppServices, Site}, core::{Clock, ErrorMapper, Origin, Problem, Profile}};
+use cadre::{app::{AppServices, Site}, core::{Clock, ErrorMapper, Origin, Problem, Profile}, router::RouteHandle};
 use toasty::Db;
 use topcoat::context::Cx;
 use crate::{access::Actor, ids::InvalidId, jobs::NotifyRefund, orders_routes::ReceiptLinks, routes::App};
@@ -1113,7 +1122,7 @@ async fn main() -> cadre::Result<()> {
 }
 ```
 
-`SystemClock` denotes the system `Clock` implementation. Backroom's hosting adapter wires `cadre::app::Supervisor` and its cancellation token to `topcoat::serve_until`, behind the TLS edge in production. `Production` requires HTTPS and secure `__Host-` cookies. `Development(LoopbackOrigin)` requires a loopback listener and either local HTTPS or the disjoint development cookie store. Tests use production cookie names over `https://backroom.test`. M4 qualifies review and application of migrations separately from serving. `.connect(...)` opens the database with the merged schema. Fixtures create their disposable schema with `push_schema`.
+`SystemClock` denotes the system `Clock` implementation. Backroom's hosting adapter wires `cadre::app::Supervisor` and its cancellation token around `Router::handle` and `cadre::http::finalize_response` (applying baseline headers on pre-layer/panic responses and enforcing mandatory signed-leaf headers after Topcoat's `ResponseHeaders::apply`), behind the TLS edge in production. `Production` requires HTTPS and secure `__Host-` cookies. `Development(LoopbackOrigin)` requires a loopback listener and either local HTTPS or the disjoint development cookie store. Tests use production cookie names over `https://backroom.test`. M4 qualifies review and application of migrations separately from serving. `.connect(...)` opens the database with the merged schema. Fixtures create their disposable schema with `push_schema`.
 
 The same shared factory feeds `TestApp::<App>::new`. The library exposes the model, action, form and order-service modules to the external UI fixture. At startup, `App::build` checks the materialized tree's limiter, signing and flash services, model registration, origin/profile consistency and unique service types. Routes added by an integrator can enter through `App::router_builder()?` followed by `cadre::app::build_from(routes, services)`.
 
@@ -1623,8 +1632,10 @@ async fn headers_cover_authenticated_page_and_signed_receipt() -> Result<()> {
         vec!["private, no-store"],
     );
 
-    // Even when a signed leaf's handler returns conflicting Cache-Control / Referrer-Policy headers
-    // (e.g. `public, max-age=3600` and `unsafe-url`), HeadersLayer replaces them with single exact values.
+    // Even when a signed leaf's handler BOTH returns conflicting Response headers (`public, max-age=3600`,
+    // `unsafe-url`) AND appends conflicting headers via `topcoat::router::response::try_response_headers(cx)`
+    // (which Topcoat applies after layers at `router.rs:202`), HeadersLayer + `cadre::http::finalize_response`
+    // enforce exact singleton `private, no-store` and `no-referrer` values on the final response.
     let (conflict_app, signed_url) = fixtures::signed_route_with_conflicting_headers_app().await?;
     let enforced = conflict_app.guest().send(http::Request::get(signed_url.as_str()).body(Body::empty())?).await;
     assert_eq!(enforced.status(), 200);
@@ -1701,8 +1712,9 @@ async fn bearer_cors_preflight_and_post() -> Result<()> {
     // Valid RFC 6455 WebSocket upgrade aimed at the GET CORS leaf (whose route OriginPolicy::trust_origins
     // ADMITS `https://partner.example`): must pass Topcoat's pre-layer OriginPolicy and fail at Cadre's
     // outermost RuntimeUpgradeOriginLayer with 403 `application/problem+json` (not Topcoat's plain-text 403).
-    let orders_uri = format!("https://backroom.test{}", App::api().tenant_orgs(org).orders().href()?.as_str());
+    let orders_uri = format!("https://backroom.test{}", App::api().tenant_orgs(org).orders().q(first_page()).href()?.as_str());
     let ws_upgrade = http::Request::get(orders_uri.as_str())
+        .header("host", "backroom.test")
         .header("origin", origin)
         .header("connection", "upgrade")
         .header("upgrade", "websocket")
@@ -1781,7 +1793,7 @@ async fn assert_immediate_writer_exclusion(db: &toasty::Db) -> Result<()> {
 }
 ```
 
-The parity fixture also mounts `OrdersRouter` twice under two valid parent placements (`scope org(org_id: OrgId)` at `/orgs/{org_id}` with `mount orders => OrdersRouter` and `scope legacy_org(org_id: OrgId)` at `/legacy/orgs/{org_id}` with `mount legacy_orders => OrdersRouter`, yielding `/orgs/{org_id}/orders/...` and `/legacy/orgs/{org_id}/orders/...`) and asserts distinct route IDs AND that `OrdersRouter::nav(cx)?` renders links and `POST .../refund` 303 `Location` redirects pointing to **each mount's own prefix**. A native marker mounted twice must return the C5 error from `App::router_builder()?`. The tripwire fixture mounts a procedure that returns `Ok(())` without a proof; its paired control runs the same native wire request with an explicitly global handler that calls `global_only(cx)`. Out-of-range native wire IDs (`u64::MAX`) map through `BackroomErrors` to `400 Bad Request`. The `can_for` destination-isolation fixture tests both directions: a page in org A previewing an eligible org B record on org B's handle returns `true`, and pairing an org A record with org B's handle returns `false`. The session-hardening fixtures test (a) both a malformed raw `Cookie` header and an invalid/revoked session token failing closed with `401` rather than degrading to guest, emitting a `Set-Cookie` removal (`Max-Age=0`) on the `401`, and allowing a follow-up `GET /login` to return `200`, (b) concurrent rotation of the same session admitting at most one winner (`0`-row loser gets `401` with no staged cookie), and (c) a pre-commit rotation failure leaving the old session valid and staging nothing. The read fixture compiles the detail helper with `Granted<Order, ViewOrder>` and rejects a call with a bare `Order`. The query fixture submits a decoded overlong `reference_prefix` and checks 400 with a collected field error. A cross-tenant cursor likewise fails with 400 before page rows are returned.
+The parity fixture also mounts `OrdersRouter` twice under two valid parent placements (`scope org(org_id: OrgId)` at `/orgs/{org_id}` with `mount orders => OrdersRouter` and `scope legacy_org(org_id: OrgId)` at `/legacy/orgs/{org_id}` with `mount legacy_orders => OrdersRouter`, yielding `/orgs/{org_id}/orders/...` and `/legacy/orgs/{org_id}/orders/...`) and asserts distinct route IDs AND that `OrdersRouter::nav(cx)?` renders links and `POST .../refund` 303 `Location` redirects pointing to **each mount's own prefix**. A native marker mounted twice must return the C5 error from `App::router_builder()?`. The tripwire fixture mounts a procedure that returns `Ok(())` without a proof; its paired control runs the same native wire request with an explicitly global handler that calls `global_only(cx)`. Out-of-range native wire IDs (`u64::MAX`) map through `BackroomErrors` to `400 Bad Request`. The `can_for` destination-isolation fixture tests both directions: a page in org A previewing an eligible org B record on org B's handle returns `true`, and pairing an org A record with org B's handle returns `false`. The session-hardening fixtures test (a) both a malformed raw `Cookie` header and an invalid/revoked session token failing closed with `401` and **no `Set-Cookie` deletion** rather than degrading to guest, followed by explicit same-origin `POST /session/reset` emitting an explicit expired `Set-Cookie` (`Max-Age=0`) and redirecting `303` to `/login` (after which `GET /login` returns `200`, while `POST /session/reset` with an active valid session refuses to clear it with `409`), (b) concurrent rotation of the same session admitting at most one winner (`0`-row loser gets `401` with no staged cookie), plus out-of-order late stale-cookie `401` arrival emitting no `Set-Cookie` and leaving the winner's freshly rotated replacement session intact (`200` on next request), and (c) a pre-commit rotation failure leaving the old session valid and staging nothing. The read fixture compiles the detail helper with `Granted<Order, ViewOrder>` and rejects a call with a bare `Order`. The query fixture submits a decoded overlong `reference_prefix` and checks 400 with a collected field error. A cross-tenant cursor likewise fails with 400 before page rows are returned.
 
 The contention fixture opens a workspace-local SQLite file with two simultaneously checked-out connections. Connection A holds `BEGIN IMMEDIATE`. The real refund handler on B is paused after minting its request proof. First verify lock contention with a zero busy timeout on B. In the outcome run, a barrier lets A commit revocation or a version bump before B begins, preserving B's original proof. Bound the fixture pool and hook waits. The separate probe pool is dropped before dispatch, so the route pool keeps its own busy policy. Assert the winner's change persisted and the rejected refund wrote no row or outbox entry. This covers real writer exclusion and stale authority/version rejection in addition to the single-transaction zero-row CAS injection.
 
@@ -1800,6 +1812,7 @@ readyz                     GET     /readyz                                 html 
 site.login.form            GET     /login                                  html    guest-only                               -
 site.login.submit          POST    /login                                  html    guest-only                               5/min b5 ip
 site.logout                POST    /logout                                 html    authenticated                            -
+site.session_reset         POST    /session/reset                          html    public                                   -
 receipts.show              GET     /receipts/{order_id}                    html    signed-url                               -
 org.dashboard              GET     /orgs/{org_id}                          html    tenant ∧ authenticated                   -
 org.orders.index           GET     /orgs/{org_id}/orders                   html    tenant ∧ perm(OrdersRead)                -
@@ -1820,7 +1833,7 @@ Labels describe the materialized tree. Topcoat aliases `HEAD` to `GET` when no e
 |---|---|---|
 | Raw Topcoat routes beside the tree | Add to the `RouterBuilder` from `App::router_builder()?` before `cadre::app::build_from(routes, services)`. These routes are outside managed admission and are the integrator's policy boundary (K09). | `main.rs` |
 | Topcoat primitives | `Cx`, `view!`, `runtime::link`, `#[shard]`, `#[procedure]`, `OriginPolicy`, `CookieLayer` are used directly and never wrapped | handlers, views |
-| Untyped responses | Return an `AsyncIntoResponse` such as `SeeOther`, or a response carrying an explicit status and headers | `pages::refund` |
+| Untyped responses | Return an `AsyncIntoResponse` such as `SeeOther`, or a response carrying an explicit status and headers | `orders::refund` |
 | Toasty queries | Generated `get_by_id` / `paginate(per_page)` → `toasty::stmt::Page` | `orders.rs` |
 | Raw SQL | `toasty::sql::statement` / `toasty::sql::query` on the same executor (`Db`, `Connection` or `Transaction`) | `issue_refund` |
 | Async/DB validation | An explicit service check under the transaction; Cadre has no `AsyncValidate` | `issue_refund` |

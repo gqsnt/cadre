@@ -521,7 +521,7 @@ let router = App::build(services)?;                        // generated; runs ev
 | Error mapper | `Problem::default_mapper()` ([§4.3](4-forms-data.md#43-error-boundaries-errorlayer-vs-pre-layer-originpolicy)) | `.error_mapper(...)` |
 | Trusted proxies | None: forwarding headers ignored (§5.2) | `.trusted_proxies(...)` |
 | Jobs | None registered | `.job::<J>()` per job type, which reads `J::MAX_AGE` (§5.4) |
-| Application services | — | `.with(value)`, read back by concrete type |
+| Application services | — | `.with(value)`, installed in Topcoat's router context and read back by concrete type via `topcoat::context::context::<T>(cx)` or `try_context::<T>(cx)` |
 
 There is no `.with(policy)`: actions carry their own decision ([§3.5](3-auth.md#35-action-proofs-and-tenantproof)). `Profile` and the cookie policy that follows from it are defined in [§3.10](3-auth.md#310-sessions-secrets-and-clock-honesty).
 
