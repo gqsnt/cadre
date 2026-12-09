@@ -7,9 +7,11 @@
 
 use std::{fmt, str::FromStr};
 
+use cadre_data::TenantKey;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use toasty::{Embed, Model};
+use toasty_core::stmt::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidId;
@@ -70,7 +72,12 @@ id_type!(SessionId);
 id_type!(BearerTokenId);
 id_type!(OrderId);
 id_type!(RefundId);
-id_type!(OutboxJobId);
+
+impl TenantKey for OrgId {
+    fn to_sql_value(&self) -> topcoat::Result<Value> {
+        Ok(Value::from(self.as_i64()?))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Embed)]
 pub enum Role {
@@ -223,16 +230,5 @@ pub struct Refund {
     pub actor_id: UserId,
     pub amount_cents: i64,
     pub reason: String,
-    pub created_at: Timestamp,
-}
-
-#[derive(Debug, Clone, Model)]
-#[table = "outbox_jobs"]
-pub struct OutboxJob {
-    #[key]
-    #[auto]
-    pub id: OutboxJobId,
-    pub job_name: String,
-    pub payload_json: String,
     pub created_at: Timestamp,
 }

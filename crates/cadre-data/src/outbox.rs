@@ -1,0 +1,236 @@
+//! Transactional Outbox persistence (`OutboxEntry`), typed [`OutboxJob`] specification,
+//! and atomic [`enqueue`] / [`enqueue_with`] writing strictly inside a guarded [`Tx`].
+//!
+//! The `cadre_outbox` table already includes the fenced-claim columns (`state`, `generation`,
+//! `attempt`, `max_attempts`, `run_at`, `lease_until`, `deadline_utc`) so Module #5 (`cadre-jobs`)
+//! can build fenced claim/renew/ack/retry/dead-letter workers directly on top of these rows.
+
+use std::fmt;
+
+use jiff::{SignedDuration, Timestamp};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use toasty::{Embed, Model};
+use topcoat::{Error, Result};
+
+use crate::tx::Tx;
+
+/// Typed identifier for rows in the `cadre_outbox` table.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Embed,
+)]
+pub struct OutboxId(pub u64);
+
+impl OutboxId {
+    /// Converts to signed `i64` for SQLite binds, rejecting out-of-range values.
+    pub fn as_i64(self) -> Result<i64> {
+        i64::try_from(self.0).map_err(|_| Error::msg("OutboxId exceeds SQLite signed i64 range"))
+    }
+}
+
+impl fmt::Display for OutboxId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Lifecycle state of an outbox row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Embed)]
+pub enum OutboxState {
+    Ready,
+    Running,
+    Done,
+    Dead,
+}
+
+impl OutboxState {
+    /// Canonical lowercase database discriminant written by Toasty.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Dead => "dead",
+        }
+    }
+}
+
+/// Framework Toasty model storing durable transactional outbox entries (`cadre_outbox`).
+#[derive(Debug, Clone, Model)]
+#[table = "cadre_outbox"]
+pub struct OutboxEntry {
+    #[key]
+    #[auto]
+    pub id: OutboxId,
+    #[index]
+    pub state: OutboxState,
+    pub job_name: String,
+    pub job_version: i64,
+    pub payload_json: String,
+    pub generation: i64,
+    pub attempt: i64,
+    pub max_attempts: i64,
+    #[index]
+    pub run_at: Timestamp,
+    pub lease_until: Option<Timestamp>,
+    pub deadline_utc: Option<Timestamp>,
+    pub created_at: Timestamp,
+}
+
+/// Typed background job specification for transactional outbox enqueueing.
+///
+/// Implement this trait on plain serializable job payloads:
+///
+/// ```ignore
+/// #[derive(Serialize, Deserialize)]
+/// pub struct NotifyRefund {
+///     pub refund_id: RefundId,
+/// }
+///
+/// impl OutboxJob for NotifyRefund {
+///     const NAME: &'static str = "backroom.notify_refund";
+///     const VERSION: u32 = 1;
+///     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
+/// }
+/// ```
+pub trait OutboxJob: Serialize + DeserializeOwned + Send + Sync + 'static {
+    /// Stable machine job name across deployments.
+    const NAME: &'static str;
+
+    /// Payload schema version (default `1`).
+    const VERSION: u32 = 1;
+
+    /// Maximum delivery attempts before dead-lettering (default `5`).
+    const MAX_ATTEMPTS: u32 = 5;
+
+    /// Optional idempotency window from enqueue time (`deadline_utc = now + MAX_AGE`).
+    ///
+    /// Per-enqueue [`EnqueueOptions::max_age`] may shorten this window but never lengthen it.
+    const MAX_AGE: Option<SignedDuration> = None;
+
+    /// Maximum serialized JSON payload size in bytes (default `64 KiB`).
+    const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+}
+
+/// Optional per-enqueue scheduling and deadline overrides.
+#[derive(Debug, Clone, Default)]
+pub struct EnqueueOptions {
+    /// Earliest UTC timestamp at which the job becomes eligible for claiming (default: `tx.now_utc()`).
+    pub run_at: Option<Timestamp>,
+    /// Optional shorter idempotency window (may shorten `J::MAX_AGE`, never lengthen it).
+    pub max_age: Option<SignedDuration>,
+    /// Optional override for `max_attempts` (must be `>= 1`).
+    pub max_attempts: Option<u32>,
+}
+
+impl EnqueueOptions {
+    /// Schedules the job to run no earlier than `run_at`.
+    #[must_use]
+    pub fn run_at(mut self, run_at: Timestamp) -> Self {
+        self.run_at = Some(run_at);
+        self
+    }
+
+    /// Shortens the job's idempotency window (`deadline_utc = enqueue_time + max_age`).
+    #[must_use]
+    pub fn max_age(mut self, max_age: SignedDuration) -> Self {
+        self.max_age = Some(max_age);
+        self
+    }
+
+    /// Overrides the maximum delivery attempts (must be `>= 1`).
+    #[must_use]
+    pub fn max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = Some(max_attempts);
+        self
+    }
+}
+
+/// Atomically enqueues `job` into `cadre_outbox` inside the open business transaction `tx`,
+/// using `tx.now_utc()` from the injected `Clock`.
+///
+/// If `tx` rolls back or drops without `commit()`, zero outbox rows remain.
+pub async fn enqueue<J: OutboxJob>(tx: &mut Tx<'_>, job: &J) -> Result<OutboxId> {
+    enqueue_with(tx, job, EnqueueOptions::default()).await
+}
+
+/// Atomically enqueues `job` with explicit [`EnqueueOptions`] inside `tx`.
+pub async fn enqueue_with<J: OutboxJob>(
+    tx: &mut Tx<'_>,
+    job: &J,
+    options: EnqueueOptions,
+) -> Result<OutboxId> {
+    if J::NAME.trim().is_empty() {
+        return Err(Error::msg("OutboxJob::NAME must not be empty"));
+    }
+
+    let max_attempts = options.max_attempts.unwrap_or(J::MAX_ATTEMPTS);
+    if max_attempts == 0 {
+        return Err(Error::msg("outbox max_attempts must be at least 1"));
+    }
+
+    let payload_json = serde_json::to_string(job)
+        .map_err(|e| Error::msg(format!("failed to serialize outbox job `{}`: {e}", J::NAME)))?;
+    if payload_json.len() > J::MAX_PAYLOAD_BYTES {
+        return Err(Error::msg(format!(
+            "outbox job `{}` payload ({} bytes) exceeds limit ({} bytes)",
+            J::NAME,
+            payload_json.len(),
+            J::MAX_PAYLOAD_BYTES,
+        )));
+    }
+
+    let now = tx.now_utc();
+    let effective_age = resolve_max_age(J::MAX_AGE, options.max_age)?;
+    let deadline_utc = match effective_age {
+        Some(age) => {
+            if age <= SignedDuration::ZERO {
+                return Err(Error::msg("outbox max_age must be positive"));
+            }
+            Some(now.checked_add(age).map_err(|e| {
+                Error::msg(format!(
+                    "outbox deadline_utc overflow for `{}`: {e}",
+                    J::NAME
+                ))
+            })?)
+        }
+        None => None,
+    };
+    let run_at = options.run_at.unwrap_or(now);
+
+    let entry = OutboxEntry::create()
+        .state(OutboxState::Ready)
+        .job_name(J::NAME.to_owned())
+        .job_version(i64::from(J::VERSION))
+        .payload_json(payload_json)
+        .generation(0)
+        .attempt(0)
+        .max_attempts(i64::from(max_attempts))
+        .run_at(run_at)
+        .lease_until(None)
+        .deadline_utc(deadline_utc)
+        .created_at(now)
+        .exec(tx)
+        .await?;
+
+    Ok(entry.id)
+}
+
+fn resolve_max_age(
+    type_max: Option<SignedDuration>,
+    override_max: Option<SignedDuration>,
+) -> Result<Option<SignedDuration>> {
+    match (type_max, override_max) {
+        (Some(base), Some(req)) => {
+            if req > base {
+                return Err(Error::msg(
+                    "EnqueueOptions::max_age cannot lengthen OutboxJob::MAX_AGE",
+                ));
+            }
+            Ok(Some(req))
+        }
+        (Some(base), None) => Ok(Some(base)),
+        (None, Some(req)) => Ok(Some(req)),
+        (None, None) => Ok(None),
+    }
+}

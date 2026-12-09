@@ -1,0 +1,106 @@
+//! Plain-Rust data integrity, guarded transactions, structured DB constraint classification,
+//! proof-bound tenant SQL/CAS, transactional outbox persistence, and bound cursor pagination
+//! over `cadre-core` + `cadre-auth` + Toasty `0.11.0` + Topcoat `0.12.1` — zero proc macros.
+//!
+//! # Compile-time guarantees
+//!
+//! 1. `Tx<'a>` has private fields — application code cannot forge a guarded transaction:
+//!
+//! ```compile_fail
+//! use cadre_data::Tx;
+//! fn forge<'a>(tx: toasty::Transaction<'a>) -> Tx<'a> {
+//!     Tx { inner: tx }
+//! }
+//! ```
+//!
+//! 2. Mutating [`sql`] rejects a read-only [`cadre_auth::ReadProof`] at compile time:
+//!
+//! ```compile_fail
+//! use cadre_auth::{Action, AuthBackend, CredentialGrant, Decision, ReadProof, Resource};
+//! use cadre_data::sql;
+//!
+//! fn bad<B, R, A>(read_proof: &ReadProof<'_, B, R, A>)
+//! where
+//!     B: AuthBackend<TenantId = i64>,
+//!     R: Resource<TenantId = i64>,
+//!     A: Action<B, R>,
+//! {
+//!     let _ = sql(read_proof, "UPDATE orders SET status = 'archived' WHERE org_id = {tenant}");
+//! }
+//! ```
+//!
+//! 3. [`sql`] requires a `&'static str` template — dynamic SQL strings fail to compile:
+//!
+//! ```compile_fail
+//! use cadre_auth::{Action, AuthBackend, Proof, Resource};
+//! use cadre_data::sql;
+//!
+//! fn bad<B, R, A>(proof: &Proof<'_, B, R, A>, user_input: String)
+//! where
+//!     B: AuthBackend<TenantId = i64>,
+//!     R: Resource<TenantId = i64>,
+//!     A: Action<B, R>,
+//! {
+//!     let dynamic = format!("DELETE FROM orders WHERE org_id = {{tenant}} AND ref = '{user_input}'");
+//!     let _ = sql(proof, &dynamic);
+//! }
+//! ```
+//!
+//! 4. [`enqueue`] requires `&mut Tx<'_>` — passing a raw `toasty::Db` fails to compile:
+//!
+//! ```compile_fail
+//! use cadre_data::{OutboxJob, enqueue};
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Serialize, Deserialize)]
+//! struct Ping;
+//! impl OutboxJob for Ping {
+//!     const NAME: &'static str = "ping";
+//! }
+//!
+//! async fn bad(db: &mut toasty::Db) {
+//!     let _ = enqueue(db, &Ping).await;
+//! }
+//! ```
+//!
+//! 5. [`TenantStatement::exec`] requires `&mut Tx<'_>` — passing a raw `toasty::Db` fails to compile:
+//!
+//! ```compile_fail
+//! use cadre_auth::{Action, AuthBackend, Proof, Resource};
+//! use cadre_data::sql;
+//!
+//! async fn bad<B, R, A>(db: &mut toasty::Db, proof: &Proof<'_, B, R, A>)
+//! where
+//!     B: AuthBackend<TenantId = i64>,
+//!     R: Resource<TenantId = i64>,
+//!     A: Action<B, R>,
+//! {
+//!     let _ = sql(proof, "UPDATE orders SET version = 2 WHERE org_id = {tenant}").exec(db).await;
+//! }
+//! ```
+
+mod cursor;
+mod error;
+mod models;
+mod outbox;
+mod sql;
+mod tx;
+
+pub use cadre_core::{Clock, SystemClock, TestClock};
+pub use cursor::{Paged, PerPage, next_cursor, open_cursor};
+pub use error::{
+    ToastyErrorExt, find_toasty_error, is_busy_or_locked, is_condition_failed,
+    is_foreign_key_violation, is_record_not_found, is_serialization_failure,
+    is_transaction_timeout, is_unique_violation,
+};
+pub use models::{
+    MissingFrameworkModelsError, ModelMergeError, OUTBOX_TABLE_NAME, framework_models,
+    with_framework_models,
+};
+pub use outbox::{
+    EnqueueOptions, OutboxEntry, OutboxId, OutboxJob, OutboxState, enqueue, enqueue_with,
+};
+pub use sql::{
+    TenantAuthority, TenantKey, TenantQuery, TenantStatement, WriteAuthority, sql, sql_query,
+};
+pub use tx::{Data, Tx, begin, begin_immediate, db, now_utc};

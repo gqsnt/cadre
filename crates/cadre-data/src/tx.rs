@@ -1,0 +1,430 @@
+//! Database layer (`Data`), injected `Clock`, per-request active-transaction escape guard,
+//! and guarded `Tx<'a>` handle implementing `toasty::Executor`.
+
+use std::{
+    future::Future,
+    ops::{Deref, DerefMut},
+    panic::Location,
+    sync::{Arc, Mutex},
+};
+
+use async_trait::async_trait;
+use cadre_core::{Clock, SystemClock};
+use cadre_route::Mountable;
+use jiff::Timestamp;
+use toasty::{Executor, Transaction};
+use toasty_core::{
+    Schema,
+    driver::{
+        Capability, ExecResponse,
+        operation::{RawSql, TransactionMode},
+    },
+    stmt,
+};
+use topcoat::{
+    Error, Result,
+    context::{Cx, try_context},
+    router::{Body, Layer, Next, Path, RouteFuture, RouterBuilder},
+};
+
+use crate::models::{MissingFrameworkModelsError, verify_db_models};
+
+trait DynClock: Send + Sync + 'static {
+    fn now_utc_dyn(&self) -> Timestamp;
+}
+
+impl<C: Clock> DynClock for C {
+    fn now_utc_dyn(&self) -> Timestamp {
+        self.now_utc()
+    }
+}
+
+#[derive(Clone)]
+struct DataConfig {
+    db: toasty::Db,
+    clock: Arc<dyn DynClock>,
+    cursor_key: [u8; 32],
+}
+
+/// Per-dispatch request frame installed by [`Data`]'s pathless layer.
+///
+/// Tracks whether a [`Tx`] is currently open for this request so any accidental
+/// `db(cx)` or nested `begin*(cx, ...)` fails fast with a `500` naming both call sites.
+#[derive(Clone)]
+pub(crate) struct DataFrame {
+    db: toasty::Db,
+    clock: Arc<dyn DynClock>,
+    cursor_key: [u8; 32],
+    active_tx: Arc<Mutex<Option<&'static Location<'static>>>>,
+}
+
+impl DataFrame {
+    pub(crate) fn cursor_key(&self) -> &[u8; 32] {
+        &self.cursor_key
+    }
+
+    pub(crate) fn now_utc(&self) -> Timestamp {
+        self.clock.now_utc_dyn()
+    }
+}
+
+pub(crate) fn data_frame(cx: &Cx) -> Result<&DataFrame> {
+    try_context::<DataFrame>(cx).ok_or_else(|| {
+        Error::msg("cadre_data::Data layer is not mounted on this Router (call `.mount(&data)`)")
+    })
+}
+
+/// Database, clock, and cursor-key configuration mounted onto a Topcoat [`RouterBuilder`].
+///
+/// Mount via `Router::builder().mount(&data)...`. Every dispatched request receives a fresh
+/// per-request active-transaction guard, the shared [`toasty::Db`] pool handle, and the
+/// injected [`Clock`].
+#[derive(Clone)]
+pub struct Data {
+    config: Arc<DataConfig>,
+}
+
+impl std::fmt::Debug for Data {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Data")
+            .field("tables", &self.config.db.schema().db.tables.len())
+            .field("cursor_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Data {
+    /// Creates a new [`Data`] handle backed by `db`, [`SystemClock`], and a freshly generated
+    /// cryptographically random cursor HMAC key.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS random generator fails.
+    #[must_use]
+    pub fn new(db: toasty::Db) -> Self {
+        let mut cursor_key = [0u8; 32];
+        getrandom::fill(&mut cursor_key).expect("OS CSPRNG failed for cursor key");
+        Self {
+            config: Arc::new(DataConfig {
+                db,
+                clock: Arc::new(SystemClock),
+                cursor_key,
+            }),
+        }
+    }
+
+    /// Replaces the clock used by [`now_utc`], [`Tx::now_utc`], and transactional outbox enqueueing.
+    #[must_use]
+    pub fn with_clock<C: Clock>(mut self, clock: C) -> Self {
+        let cfg = Arc::make_mut(&mut self.config);
+        cfg.clock = Arc::new(clock);
+        self
+    }
+
+    /// Installs an explicit 32-byte secret key for sealing and authenticating pagination cursors
+    /// (use a persistent secret across instances in multi-node deployments or a fixed key in tests).
+    #[must_use]
+    pub fn with_cursor_key(mut self, key: [u8; 32]) -> Self {
+        let cfg = Arc::make_mut(&mut self.config);
+        cfg.cursor_key = key;
+        self
+    }
+
+    /// Returns a clone of the underlying [`toasty::Db`] handle.
+    #[must_use]
+    pub fn db(&self) -> toasty::Db {
+        self.config.db.clone()
+    }
+
+    /// Verifies that every `cadre-data` framework model (such as `cadre_outbox`) is present
+    /// in the connected `toasty::Db`'s compiled schema.
+    pub fn verify_models(&self) -> std::result::Result<(), MissingFrameworkModelsError> {
+        verify_db_models(&self.config.db)
+    }
+
+    /// Panics at startup if any `cadre-data` framework table is missing from the connected `Db`.
+    #[track_caller]
+    pub fn assert_models_registered(&self) {
+        if let Err(err) = self.verify_models() {
+            panic!("{err}");
+        }
+    }
+}
+
+/// Pathless Topcoat layer installed by mounting [`Data`].
+struct DataLayer {
+    config: Arc<DataConfig>,
+}
+
+impl Layer for DataLayer {
+    fn path(&self) -> Option<&Path> {
+        None
+    }
+
+    fn handle<'cx>(&'cx self, cx: &'cx Cx, body: Body, next: Next<'cx>) -> RouteFuture<'cx> {
+        let frame = DataFrame {
+            db: self.config.db.clone(),
+            clock: Arc::clone(&self.config.clock),
+            cursor_key: self.config.cursor_key,
+            active_tx: Arc::new(Mutex::new(None)),
+        };
+        Box::pin(async move {
+            let scoped = cx.with(frame);
+            next.run(&scoped, body).await
+        })
+    }
+}
+
+impl Mountable for Data {
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
+        builder.layer(DataLayer {
+            config: self.config,
+        })
+    }
+}
+
+impl Mountable for &Data {
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
+        builder.layer(DataLayer {
+            config: Arc::clone(&self.config),
+        })
+    }
+}
+
+struct ActiveTxGuard {
+    slot: Arc<Mutex<Option<&'static Location<'static>>>>,
+}
+
+impl Drop for ActiveTxGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+}
+
+fn acquire_tx_guard(
+    cx: &Cx,
+    caller: &'static Location<'static>,
+) -> Result<(ActiveTxGuard, Arc<dyn DynClock>)> {
+    let frame = data_frame(cx)?;
+    let mut slot = frame
+        .active_tx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(started_at) = *slot {
+        return Err(Error::msg(format!(
+            "nested `cadre_data::begin*` at {caller} while transaction started at {started_at} is still active; use `tx.savepoint()` or pass `&mut tx` instead"
+        )));
+    }
+    *slot = Some(caller);
+    Ok((
+        ActiveTxGuard {
+            slot: Arc::clone(&frame.active_tx),
+        },
+        Arc::clone(&frame.clock),
+    ))
+}
+
+/// Returns an owned [`toasty::Db`] handle for the current request.
+///
+/// Fails fast with `500` naming both call sites if a [`Tx`] is currently active on `cx`,
+/// preventing helpers from silently escaping an open transaction onto a second connection
+/// (or deadlocking against an active SQLite write lock).
+#[track_caller]
+pub fn db(cx: &Cx) -> Result<toasty::Db> {
+    let caller = Location::caller();
+    let frame = data_frame(cx)?;
+    let slot = frame
+        .active_tx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(started_at) = *slot {
+        return Err(Error::msg(format!(
+            "cannot call `cadre_data::db(cx)` at {caller} while transaction started at {started_at} is active; pass `&mut tx` instead"
+        )));
+    }
+    Ok(frame.db.clone())
+}
+
+/// Returns the current UTC timestamp from the [`Clock`] installed on [`Data`].
+///
+/// Always prefer this (or [`Tx::now_utc`]) over `jiff::Timestamp::now()` so tests using
+/// [`cadre_core::TestClock`] remain deterministic.
+pub fn now_utc(cx: &Cx) -> Result<Timestamp> {
+    Ok(data_frame(cx)?.now_utc())
+}
+
+/// Guarded database transaction carrying the injected [`Clock`] and (for HTTP requests)
+/// the active-transaction frame guard.
+///
+/// - Implements [`toasty::Executor`], so model queries (`Order::filter(...).exec(&mut tx)`),
+///   inserts (`Refund::create()...exec(&mut tx)`), and raw SQL work directly with `&mut tx`.
+/// - Implements `Deref`/`DerefMut<Target = toasty::Transaction<'a>>` for explicit access
+///   to the underlying Toasty transaction.
+/// - Dropping an uncommitted `Tx` automatically rolls back the inner transaction and releases
+///   the request frame's active-transaction guard.
+/// - Has private fields — application code cannot forge a `Tx` outside `begin` / `begin_immediate`.
+pub struct Tx<'a> {
+    inner: Transaction<'a>,
+    clock: Arc<dyn DynClock>,
+    _guard: Option<ActiveTxGuard>,
+}
+
+impl std::fmt::Debug for Tx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tx")
+            .field("request_guarded", &self._guard.is_some())
+            .finish()
+    }
+}
+
+impl<'a> Tx<'a> {
+    /// Begins a deferred transaction outside an HTTP request (for background workers and tests).
+    pub async fn begin_detached<C: Clock>(
+        db: &'a mut toasty::Db,
+        clock: C,
+    ) -> toasty::Result<Self> {
+        let inner = db.transaction().await?;
+        Ok(Self {
+            inner,
+            clock: Arc::new(clock),
+            _guard: None,
+        })
+    }
+
+    /// Begins an `IMMEDIATE` write transaction outside an HTTP request (for workers and tests).
+    pub async fn begin_immediate_detached<C: Clock>(
+        db: &'a mut toasty::Db,
+        clock: C,
+    ) -> toasty::Result<Self> {
+        let inner = db
+            .transaction_builder()
+            .mode(TransactionMode::Immediate)
+            .begin()
+            .await?;
+        Ok(Self {
+            inner,
+            clock: Arc::new(clock),
+            _guard: None,
+        })
+    }
+
+    /// Returns the current UTC timestamp from the injected [`Clock`].
+    #[must_use]
+    pub fn now_utc(&self) -> Timestamp {
+        self.clock.now_utc_dyn()
+    }
+
+    /// Starts a nested savepoint inside this transaction without clearing the outer request guard.
+    pub async fn savepoint(&mut self) -> toasty::Result<Tx<'_>> {
+        let inner = self.inner.transaction().await?;
+        Ok(Tx {
+            inner,
+            clock: Arc::clone(&self.clock),
+            _guard: None,
+        })
+    }
+
+    /// Commits the transaction and clears the active-transaction request guard.
+    pub async fn commit(self) -> toasty::Result<()> {
+        let Self { inner, _guard, .. } = self;
+        let res = inner.commit().await;
+        drop(_guard);
+        res
+    }
+
+    /// Explicitly rolls back the transaction and clears the active-transaction request guard.
+    pub async fn rollback(self) -> toasty::Result<()> {
+        let Self { inner, _guard, .. } = self;
+        let res = inner.rollback().await;
+        drop(_guard);
+        res
+    }
+}
+
+impl<'a> Deref for Tx<'a> {
+    type Target = Transaction<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for Tx<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+#[async_trait]
+impl Executor for Tx<'_> {
+    async fn transaction(&mut self) -> toasty::Result<Transaction<'_>> {
+        self.inner.transaction().await
+    }
+
+    async fn exec_untyped(&mut self, stmt: stmt::Statement) -> toasty::Result<ExecResponse> {
+        self.inner.exec_untyped(stmt).await
+    }
+
+    async fn exec_raw_sql(&mut self, raw: RawSql) -> toasty::Result<ExecResponse> {
+        self.inner.exec_raw_sql(raw).await
+    }
+
+    fn capability(&mut self) -> &Capability {
+        self.inner.capability()
+    }
+
+    fn schema(&mut self) -> &Arc<Schema> {
+        self.inner.schema()
+    }
+}
+
+/// Begins a deferred transaction guarded by `cx`'s active-transaction frame.
+///
+/// Use [`begin_immediate`] for read-then-write flows (authorization recheck, CAS update,
+/// outbox enqueue) on SQLite so the write lock is acquired up front.
+#[track_caller]
+pub fn begin<'a>(
+    cx: &'a Cx,
+    db: &'a mut toasty::Db,
+) -> impl Future<Output = Result<Tx<'a>>> + Send + 'a {
+    let caller = Location::caller();
+    async move {
+        let (guard, clock) = acquire_tx_guard(cx, caller)?;
+        let inner = db.transaction().await?;
+        Ok(Tx {
+            inner,
+            clock,
+            _guard: Some(guard),
+        })
+    }
+}
+
+/// Begins an `IMMEDIATE` write transaction (`TransactionMode::Immediate`) guarded by `cx`'s
+/// active-transaction frame.
+///
+/// Acquires SQLite's write lock at `BEGIN IMMEDIATE` so concurrent writers serialize cleanly
+/// instead of failing mid-transaction after reading stale state.
+#[track_caller]
+pub fn begin_immediate<'a>(
+    cx: &'a Cx,
+    db: &'a mut toasty::Db,
+) -> impl Future<Output = Result<Tx<'a>>> + Send + 'a {
+    let caller = Location::caller();
+    async move {
+        let (guard, clock) = acquire_tx_guard(cx, caller)?;
+        let inner = db
+            .transaction_builder()
+            .mode(TransactionMode::Immediate)
+            .begin()
+            .await?;
+        Ok(Tx {
+            inner,
+            clock,
+            _guard: Some(guard),
+        })
+    }
+}

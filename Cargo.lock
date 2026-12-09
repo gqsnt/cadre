@@ -168,6 +168,7 @@ name = "backroom"
 version = "0.1.0"
 dependencies = [
  "cadre-auth",
+ "cadre-data",
  "cadre-forms",
  "cadre-route",
  "garde",
@@ -428,6 +429,34 @@ name = "cadre-core"
 version = "0.1.0"
 dependencies = [
  "jiff",
+]
+
+[[package]]
+name = "cadre-data"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "cadre-auth",
+ "cadre-core",
+ "cadre-forms",
+ "cadre-route",
+ "garde",
+ "getrandom 0.4.4",
+ "hmac 0.12.1",
+ "http",
+ "http-body-util",
+ "jiff",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.10.9",
+ "subtle",
+ "toasty",
+ "toasty-core",
+ "tokio",
+ "topcoat",
 ]
 
 [[package]]

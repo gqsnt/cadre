@@ -1,0 +1,965 @@
+use std::fmt;
+
+use cadre_auth::{
+    Access, Action, Auth, AuthBackend, AuthRecheck, BearerHash, BearerRecord, BindingPolicyExt,
+    CredentialGrant, Decision, Guard, NewSession, Profile, Resource, RotateOutcome, SessionRecord,
+};
+use cadre_core::{Clock, Format, TestClock};
+use cadre_data::{
+    Data, EnqueueOptions, ModelMergeError, OutboxEntry, OutboxId, OutboxJob, OutboxState, Paged,
+    PerPage, TenantKey, ToastyErrorExt, Tx, begin, begin_immediate, db, enqueue, enqueue_with,
+    is_busy_or_locked, is_unique_violation, next_cursor, now_utc, open_cursor, sql, sql_query,
+    with_framework_models,
+};
+use cadre_forms::{BindingFormatExt, ErrorLayer, ValidatedQuery};
+use cadre_route::{RouterBuilderExt, Scope};
+use garde::Validate;
+use http::{Method, Request, StatusCode, header};
+use http_body_util::BodyExt;
+use jiff::{SignedDuration, Timestamp};
+use serde::{Deserialize, Serialize};
+use toasty::{Embed, Model};
+use toasty_core::stmt::Value;
+use topcoat::{
+    Result,
+    context::Cx,
+    router::{Body, Router, response::Response},
+    session::TokenHash,
+};
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Embed,
+)]
+struct TenantId(u64);
+
+impl TenantKey for TenantId {
+    fn to_sql_value(&self) -> Result<Value> {
+        let signed =
+            i64::try_from(self.0).map_err(|_| topcoat::Error::msg("tenant id out of i64 range"))?;
+        Ok(Value::from(signed))
+    }
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Embed,
+)]
+struct ItemId(u64);
+
+#[derive(Debug, Clone, Model)]
+#[table = "test_items"]
+struct Item {
+    #[key]
+    #[auto]
+    id: ItemId,
+    #[index]
+    tenant_id: TenantId,
+    #[unique]
+    sku: String,
+    version: i64,
+    label: String,
+}
+
+impl Resource for Item {
+    type TenantId = TenantId;
+
+    fn tenant_id(&self) -> Option<&TenantId> {
+        Some(&self.tenant_id)
+    }
+}
+
+#[derive(Debug, Clone, Model)]
+#[table = "cadre_outbox"]
+struct CollidingOutboxTable {
+    #[key]
+    #[auto]
+    id: ItemId,
+}
+
+#[derive(Debug)]
+struct CasConflict;
+
+impl fmt::Display for CasConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("cas conflict")
+    }
+}
+
+impl std::error::Error for CasConflict {}
+
+#[derive(Clone, Copy)]
+struct UpdateItem;
+
+impl Action<FakeAuthBackend, Item> for UpdateItem {
+    const WRITES: bool = true;
+
+    fn decide(
+        self,
+        _user: &u64,
+        _membership: Option<&()>,
+        _grant: CredentialGrant<'_, ()>,
+        _resource: &Item,
+    ) -> Decision {
+        Decision::Allow
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReadItem;
+
+impl Action<FakeAuthBackend, Item> for ReadItem {
+    const WRITES: bool = false;
+
+    fn decide(
+        self,
+        _user: &u64,
+        _membership: Option<&()>,
+        _grant: CredentialGrant<'_, ()>,
+        _resource: &Item,
+    ) -> Decision {
+        Decision::Allow
+    }
+}
+
+#[derive(Clone)]
+struct FakeAuthBackend;
+
+impl AuthBackend for FakeAuthBackend {
+    type User = u64;
+    type TenantId = TenantId;
+    type Membership = ();
+    type BearerGrant = ();
+
+    async fn load_session(&self, _token_hash: &TokenHash) -> Result<Option<SessionRecord<u64>>> {
+        Ok(None)
+    }
+
+    async fn load_bearer(&self, _token_hash: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> {
+        Ok(Some(BearerRecord {
+            user: 1,
+            grant: (),
+            expires_at: None,
+            revoked_at: None,
+        }))
+    }
+
+    async fn load_membership(&self, _tenant: &TenantId, _user: &u64) -> Result<Option<()>> {
+        Ok(Some(()))
+    }
+
+    async fn create_session(&self, _session: NewSession<'_, u64>) -> Result<()> {
+        Ok(())
+    }
+
+    async fn rotate_session(
+        &self,
+        _old_hash: &TokenHash,
+        _new_session: NewSession<'_, u64>,
+        _now: Timestamp,
+    ) -> Result<RotateOutcome> {
+        Ok(RotateOutcome::StaleOrRevoked)
+    }
+
+    async fn revoke_session(&self, _token_hash: &TokenHash, _now: Timestamp) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+impl AuthRecheck<Tx<'_>> for FakeAuthBackend {
+    async fn recheck_session_in_tx(
+        &self,
+        _tx: &mut Tx<'_>,
+        _token_hash: &TokenHash,
+    ) -> Result<Option<SessionRecord<u64>>> {
+        Ok(None)
+    }
+
+    async fn recheck_bearer_in_tx(
+        &self,
+        _tx: &mut Tx<'_>,
+        _token_hash: &BearerHash,
+    ) -> Result<Option<BearerRecord<u64, ()>>> {
+        Ok(Some(BearerRecord {
+            user: 1,
+            grant: (),
+            expires_at: None,
+            revoked_at: None,
+        }))
+    }
+
+    async fn load_membership_in_tx(
+        &self,
+        _tx: &mut Tx<'_>,
+        _tenant: &TenantId,
+        _user: &u64,
+    ) -> Result<Option<()>> {
+        Ok(Some(()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct NotifyItemJob {
+    item_id: ItemId,
+    note: String,
+}
+
+impl OutboxJob for NotifyItemJob {
+    const NAME: &'static str = "test.notify_item";
+    const VERSION: u32 = 2;
+    const MAX_ATTEMPTS: u32 = 3;
+    const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(12));
+    const MAX_PAYLOAD_BYTES: usize = 256;
+}
+
+async fn body_string(res: Response) -> String {
+    let bytes = res
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    String::from_utf8(bytes.to_vec()).expect("utf8")
+}
+
+async fn connect_memory() -> toasty::Db {
+    let models = with_framework_models(toasty::models!(Item)).expect("merge framework models");
+    let db = toasty::Db::builder()
+        .models(models)
+        .connect("sqlite::memory:")
+        .await
+        .expect("connect sqlite memory");
+    db.push_schema().await.expect("push schema");
+    db
+}
+
+async fn connect_temp_file(label: &str) -> (toasty::Db, std::path::PathBuf) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "cadre_data_{label}_{}_{nanos}.sqlite",
+        std::process::id()
+    ));
+    let url = format!("sqlite://{}", path.display());
+    let models = with_framework_models(toasty::models!(Item)).expect("merge framework models");
+    let db = toasty::Db::builder()
+        .models(models)
+        .connect(&url)
+        .await
+        .expect("connect sqlite file");
+    db.push_schema().await.expect("push schema");
+    (db, path)
+}
+
+#[tokio::test]
+async fn framework_model_merge_catches_duplicate_id_table_collision_and_unregistered_db() {
+    let merged = with_framework_models(toasty::models!(Item)).expect("first merge succeeds");
+
+    // Merging twice reports DuplicateModelId.
+    let dup = with_framework_models(merged).expect_err("second merge must fail");
+    assert!(
+        matches!(dup, ModelMergeError::DuplicateModelId { .. }),
+        "unexpected error: {dup:?}"
+    );
+
+    // Colliding physical table name `cadre_outbox` reports TableNameCollision.
+    let col = with_framework_models(toasty::models!(CollidingOutboxTable))
+        .expect_err("colliding table name must fail");
+    assert!(
+        matches!(
+            col,
+            ModelMergeError::TableNameCollision { ref table_name, .. } if table_name == "cadre_outbox"
+        ),
+        "unexpected error: {col:?}"
+    );
+
+    // Connecting without with_framework_models fails Data::verify_models().
+    let raw_db = toasty::Db::builder()
+        .models(toasty::models!(Item))
+        .connect("sqlite::memory:")
+        .await
+        .expect("connect raw");
+    let data = Data::new(raw_db);
+    let err = data
+        .verify_models()
+        .expect_err("unregistered framework model must be caught at startup");
+    assert_eq!(err.missing_tables(), &["cadre_outbox"]);
+}
+
+#[tokio::test]
+async fn active_tx_guard_catches_db_escape_nested_begin_clears_on_drop_and_supports_savepoints() {
+    let conn = connect_memory().await;
+    let clock = TestClock::new(Timestamp::new(1_750_000_000, 0).unwrap());
+    let data = Data::new(conn).with_clock(clock.clone());
+    data.assert_models_registered();
+    let errors = ErrorLayer::new(Profile::Development);
+
+    let root = Scope::root();
+    let ep_escape = root.lit("escape").post();
+    let ep_nested = root.lit("nested").post();
+    let ep_drop_recover = root.lit("drop-recover").post();
+    let ep_savepoint = root.lit("savepoint").post();
+
+    async fn handle_escape(cx: &Cx) -> Result<&'static str> {
+        let mut handle = db(cx)?;
+        let _tx = begin_immediate(cx, &mut handle).await?;
+        // Accidentally calling `db(cx)` while `_tx` is active must fail 500 naming both sites!
+        let _leaked = db(cx)?;
+        Ok("unreachable")
+    }
+
+    async fn handle_nested(cx: &Cx) -> Result<&'static str> {
+        let mut h1 = db(cx)?;
+        let mut h2 = db(cx)?;
+        let _tx1 = begin_immediate(cx, &mut h1).await?;
+        let _tx2 = begin(cx, &mut h2).await?;
+        Ok("unreachable")
+    }
+
+    async fn handle_drop_recover(cx: &Cx) -> Result<String> {
+        let mut h1 = db(cx)?;
+        {
+            let mut tx = begin_immediate(cx, &mut h1).await?;
+            Item::create()
+                .tenant_id(TenantId(1))
+                .sku("WILL-ROLLBACK".to_owned())
+                .version(1)
+                .label("transient".to_owned())
+                .exec(&mut tx)
+                .await?;
+            // Drop `tx` without commit -> must rollback AND clear active_tx guard!
+        }
+        let mut h2 = db(cx)?;
+        let items = Item::filter(Item::fields().sku().eq("WILL-ROLLBACK".to_owned()))
+            .exec(&mut h2)
+            .await?;
+        Ok(format!("count={}:ts={}", items.len(), now_utc(cx)?))
+    }
+
+    async fn handle_savepoint(cx: &Cx) -> Result<String> {
+        let mut handle = db(cx)?;
+        let mut tx = begin_immediate(cx, &mut handle).await?;
+        Item::create()
+            .tenant_id(TenantId(1))
+            .sku("OUTER-OK".to_owned())
+            .version(1)
+            .label("outer".to_owned())
+            .exec(&mut tx)
+            .await?;
+        {
+            let mut sp = tx.savepoint().await?;
+            Item::create()
+                .tenant_id(TenantId(1))
+                .sku("INNER-ROLLED-BACK".to_owned())
+                .version(1)
+                .label("inner".to_owned())
+                .exec(&mut sp)
+                .await?;
+            sp.rollback().await?;
+        }
+        // Outer guard MUST still be active after savepoint dropped/rolled back!
+        assert!(
+            db(cx).is_err(),
+            "outer active-tx guard must remain active after savepoint ends"
+        );
+        tx.commit().await?;
+        Ok("committed".to_owned())
+    }
+
+    let router = Router::builder()
+        .mount(&data)
+        .mount(&errors)
+        .mount(ep_escape.route(handle_escape).format(Format::Json))
+        .mount(ep_nested.route(handle_nested).format(Format::Json))
+        .mount(
+            ep_drop_recover
+                .route(handle_drop_recover)
+                .format(Format::Json),
+        )
+        .mount(ep_savepoint.route(handle_savepoint).format(Format::Json))
+        .build();
+    root.assert_all_mounted(&router);
+    errors.assert_formats_valid(&router);
+
+    // 1. db(cx) during active tx -> 500 naming both call sites.
+    let res_escape = router
+        .handle(
+            ep_escape
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res_escape.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_string(res_escape).await;
+    assert!(
+        body.contains("cannot call `cadre_data::db(cx)`"),
+        "got: {body}"
+    );
+    assert!(body.contains("data.rs:"), "must name call sites: {body}");
+
+    // 2. nested begin during active tx -> 500 naming both call sites.
+    let res_nested = router
+        .handle(
+            ep_nested
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res_nested.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = body_string(res_nested).await;
+    assert!(body.contains("nested `cadre_data::begin*`"), "got: {body}");
+
+    // 3. Dropped uncommitted Tx rolls back and releases guard, and now_utc reads TestClock.
+    let res_recover = router
+        .handle(
+            ep_drop_recover
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res_recover.status(), StatusCode::OK);
+    assert_eq!(
+        body_string(res_recover).await,
+        format!("count=0:ts={}", clock.now_utc())
+    );
+
+    // 4. Savepoint rollback keeps outer row, discards inner row, preserves outer guard.
+    let res_sp = router
+        .handle(
+            ep_savepoint
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res_sp.status(), StatusCode::OK);
+    let mut verify_db = data.db();
+    let outer = Item::filter(Item::fields().sku().eq("OUTER-OK".to_owned()))
+        .exec(&mut verify_db)
+        .await
+        .unwrap();
+    let inner = Item::filter(Item::fields().sku().eq("INNER-ROLLED-BACK".to_owned()))
+        .exec(&mut verify_db)
+        .await
+        .unwrap();
+    assert_eq!(outer.len(), 1);
+    assert_eq!(inner.len(), 0);
+}
+
+#[tokio::test]
+async fn real_sqlite_unique_violation_two_conn_busy_and_outbox_fenced_claim_spike() {
+    let (mut db_a, path) = connect_temp_file("concurrency").await;
+    let url = format!("sqlite://{}", path.display());
+    let models = with_framework_models(toasty::models!(Item)).unwrap();
+    let mut db_b = toasty::Db::builder()
+        .models(models)
+        .connect(&url)
+        .await
+        .expect("connect second sqlite handle");
+
+    // 1. Real UNIQUE constraint violation is classified via typed rusqlite downcast!
+    Item::create()
+        .tenant_id(TenantId(1))
+        .sku("DUP-SKU".to_owned())
+        .version(1)
+        .label("first".to_owned())
+        .exec(&mut db_a)
+        .await
+        .unwrap();
+    let err = Item::create()
+        .tenant_id(TenantId(1))
+        .sku("DUP-SKU".to_owned())
+        .version(1)
+        .label("second".to_owned())
+        .exec(&mut db_b)
+        .await
+        .expect_err("duplicate UNIQUE sku must fail");
+    assert!(
+        is_unique_violation(&err) && err.is_unique_violation(),
+        "expected typed SQLITE_CONSTRAINT_UNIQUE classification, got: {err:?}"
+    );
+    assert!(!is_busy_or_locked(&err));
+
+    // 2. Real 2-connection BEGIN IMMEDIATE contention classifies as is_busy_or_locked!
+    let clock = TestClock::new(Timestamp::new(1_750_000_000, 0).unwrap());
+    let mut conn_b = db_b.connection().await.unwrap();
+    let _ = toasty::sql::statement("PRAGMA busy_timeout = 0")
+        .exec(&mut conn_b)
+        .await;
+
+    let tx_a = Tx::begin_immediate_detached(&mut db_a, clock.clone())
+        .await
+        .unwrap();
+    let busy_err = conn_b
+        .transaction_builder()
+        .mode(toasty_core::driver::operation::TransactionMode::Immediate)
+        .begin()
+        .await
+        .err()
+        .expect("second IMMEDIATE writer must hit SQLITE_BUSY with busy_timeout=0");
+    assert!(
+        is_busy_or_locked(&busy_err) && busy_err.is_busy_or_locked(),
+        "expected typed SQLITE_BUSY classification, got: {busy_err:?}"
+    );
+    tx_a.rollback().await.unwrap();
+
+    // 3. Transactional outbox rollback vs commit + EnqueueOptions validation.
+    {
+        let mut tx = Tx::begin_immediate_detached(&mut db_a, clock.clone())
+            .await
+            .unwrap();
+        // Lengthening MAX_AGE is rejected!
+        assert!(
+            enqueue_with(
+                &mut tx,
+                &NotifyItemJob {
+                    item_id: ItemId(1),
+                    note: "too long".into(),
+                },
+                EnqueueOptions::default().max_age(SignedDuration::from_hours(24)),
+            )
+            .await
+            .is_err()
+        );
+        // Oversized payload is rejected!
+        assert!(
+            enqueue(
+                &mut tx,
+                &NotifyItemJob {
+                    item_id: ItemId(1),
+                    note: "x".repeat(512),
+                },
+            )
+            .await
+            .is_err()
+        );
+        // Valid enqueue inside rolled-back tx leaves zero rows!
+        let _ = enqueue(
+            &mut tx,
+            &NotifyItemJob {
+                item_id: ItemId(1),
+                note: "rolled back".into(),
+            },
+        )
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+    }
+    let rows_after_rb = OutboxEntry::filter(OutboxEntry::fields().state().eq(OutboxState::Ready))
+        .exec(&mut db_b)
+        .await
+        .unwrap();
+    assert_eq!(rows_after_rb.len(), 0);
+
+    // Commit one outbox row with shortened max_age (2h < 12h) and verify M5 fenced transitions!
+    let job_id: OutboxId = {
+        let mut tx = Tx::begin_immediate_detached(&mut db_a, clock.clone())
+            .await
+            .unwrap();
+        let id = enqueue_with(
+            &mut tx,
+            &NotifyItemJob {
+                item_id: ItemId(42),
+                note: "committed".into(),
+            },
+            EnqueueOptions::default().max_age(SignedDuration::from_hours(2)),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+
+    let row = OutboxEntry::filter(OutboxEntry::fields().id().eq(job_id))
+        .exec(&mut db_b)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("committed outbox entry");
+    assert_eq!(row.state, OutboxState::Ready);
+    assert_eq!(row.generation, 0);
+    assert_eq!(row.attempt, 0);
+    assert_eq!(row.max_attempts, 3);
+    assert_eq!(row.created_at, clock.now_utc());
+    assert_eq!(
+        row.deadline_utc,
+        Some(
+            clock
+                .now_utc()
+                .checked_add(SignedDuration::from_hours(2))
+                .unwrap()
+        )
+    );
+
+    // M5 Fenced-Claim Spike on shipped `cadre_outbox` schema (zero schema changes needed!):
+    let now_s = clock.now_utc().to_string();
+    let lease_s = clock
+        .now_utc()
+        .checked_add(SignedDuration::from_secs(30))
+        .unwrap()
+        .to_string();
+    let id_i64 = job_id.as_i64().unwrap();
+
+    // Claim (ready -> running, generation 0 -> 1) on connection A:
+    let claimed = toasty::sql::statement(
+        "UPDATE cadre_outbox SET state = ?1, generation = generation + 1, lease_until = ?2 \
+         WHERE id = ?3 AND state = ?4 AND generation = ?5 AND run_at <= ?6 \
+         AND (deadline_utc IS NULL OR ?6 < deadline_utc)",
+    )
+    .bind(OutboxState::Running.label())
+    .bind(lease_s.clone())
+    .bind(id_i64)
+    .bind(OutboxState::Ready.label())
+    .bind(0_i64)
+    .bind(now_s.clone())
+    .exec(&mut db_a)
+    .await
+    .unwrap();
+    assert_eq!(claimed, 1);
+
+    // Second claimer racing with stale generation=0 gets 0 rows!
+    let raced_claim = toasty::sql::statement(
+        "UPDATE cadre_outbox SET state = ?1, generation = generation + 1, lease_until = ?2 \
+         WHERE id = ?3 AND state = ?4 AND generation = ?5",
+    )
+    .bind(OutboxState::Running.label())
+    .bind(lease_s)
+    .bind(id_i64)
+    .bind(OutboxState::Ready.label())
+    .bind(0_i64)
+    .exec(&mut db_b)
+    .await
+    .unwrap();
+    assert_eq!(raced_claim, 0);
+
+    // Ack after lease expiry fails fence (0 rows)!
+    let expired_now = clock
+        .now_utc()
+        .checked_add(SignedDuration::from_secs(60))
+        .unwrap()
+        .to_string();
+    let stale_ack = toasty::sql::statement(
+        "UPDATE cadre_outbox SET state = ?1 \
+         WHERE id = ?2 AND generation = ?3 AND state = ?4 AND lease_until > ?5",
+    )
+    .bind(OutboxState::Done.label())
+    .bind(id_i64)
+    .bind(1_i64)
+    .bind(OutboxState::Running.label())
+    .bind(expired_now)
+    .exec(&mut db_a)
+    .await
+    .unwrap();
+    assert_eq!(stale_ack, 0);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
+    let (mut conn, path) = connect_temp_file("sql_and_cursor").await;
+    let clock = TestClock::new(Timestamp::new(1_750_000_000, 0).unwrap());
+
+    // Seed 5 items for tenant 1 and 2 items for tenant 2.
+    let mut item1_id = ItemId(1);
+    for i in 1..=5_u64 {
+        let created = Item::create()
+            .tenant_id(TenantId(1))
+            .sku(format!("T1-{i:02}"))
+            .version(1)
+            .label(format!("item-{i}"))
+            .exec(&mut conn)
+            .await
+            .unwrap();
+        if i == 1 {
+            item1_id = created.id;
+        }
+    }
+    for i in 1..=2_u64 {
+        Item::create()
+            .tenant_id(TenantId(2))
+            .sku(format!("T2-{i:02}"))
+            .version(1)
+            .label(format!("other-{i}"))
+            .exec(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    let data = Data::new(conn.clone())
+        .with_clock(clock.clone())
+        .with_cursor_key([9u8; 32]);
+    let errors = ErrorLayer::new(Profile::Test);
+    let auth = Auth::new(FakeAuthBackend, Profile::Test, "test_session").with_clock(clock);
+
+    #[derive(Debug, Deserialize, Serialize, Validate)]
+    #[serde(deny_unknown_fields)]
+    struct ItemFilter {
+        #[serde(default)]
+        #[garde(dive)]
+        per_page: PerPage<10, 2>,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct PageDto {
+        skus: Vec<String>,
+        next_cursor: Option<String>,
+    }
+
+    let root = Scope::root();
+    let tenant_scope = root.lit("t").param::<u64>("tenant_id");
+    let ep_list = tenant_scope.lit("items").get();
+    let ep_read_sql = tenant_scope.lit("items").param::<u64>("item_id").get();
+    let ep_cas = tenant_scope
+        .lit("items")
+        .param::<u64>("item_id")
+        .lit("bump")
+        .post();
+
+    async fn handle_list(
+        cx: &Cx,
+        tenant_id: u64,
+        ValidatedQuery(q): ValidatedQuery<Paged<ItemFilter>>,
+    ) -> Result<topcoat::router::content::Json<PageDto>> {
+        let q = q.into_inner();
+        let tenant = TenantId(tenant_id);
+        let binding = (tenant, "items-v1", &q.filter, "id", "asc");
+        let mut handle = db(cx)?;
+        let mut query = Item::filter(Item::fields().tenant_id().eq(tenant))
+            .order_by(Item::fields().id().asc())
+            .paginate(q.filter.per_page.as_usize());
+        if let Some(token) = q.cursor.as_deref() {
+            let after = open_cursor(cx, &binding, token)?;
+            query = query.after(after);
+        }
+        let page = query.exec(&mut handle).await?;
+        let next = next_cursor(cx, &binding, &page)?;
+        Ok(topcoat::router::content::Json(PageDto {
+            skus: page.items.into_iter().map(|i| i.sku).collect(),
+            next_cursor: next,
+        }))
+    }
+
+    async fn handle_read_sql(cx: &Cx, (tenant_id, item_id): (u64, u64)) -> Result<String> {
+        let mut handle = db(cx)?;
+        let item = Item::filter(Item::fields().tenant_id().eq(TenantId(tenant_id)))
+            .filter(Item::fields().id().eq(ItemId(item_id)))
+            .exec(&mut handle)
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        let read_proof = Auth::<FakeAuthBackend>::authorize_read(cx, ReadItem, &item)?;
+        let rows = sql_query(
+            &read_proof,
+            "SELECT sku FROM test_items WHERE tenant_id = {tenant} AND id = {1}",
+        )
+        .bind(i64::try_from(item_id).unwrap())
+        .exec(&mut handle)
+        .await?;
+        Ok(format!("rows={}", rows.len()))
+    }
+
+    async fn handle_cas(
+        cx: &Cx,
+        (tenant_id, item_id): (u64, u64),
+        body: Body,
+    ) -> Result<&'static str> {
+        let expected_ver: i64 =
+            String::from_utf8(body.collect().await.unwrap().to_bytes().to_vec())
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+        let mut handle = db(cx)?;
+        let mut tx = begin_immediate(cx, &mut handle).await?;
+        let item = Item::filter(Item::fields().tenant_id().eq(TenantId(tenant_id)))
+            .filter(Item::fields().id().eq(ItemId(item_id)))
+            .exec(&mut tx)
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        let proof =
+            Auth::<FakeAuthBackend>::authorize_in_tx(cx, &mut tx, UpdateItem, &item).await?;
+        sql(
+            &proof,
+            "UPDATE test_items SET version = {1} WHERE tenant_id = {tenant} AND id = {2} AND version = {3}",
+        )
+        .bind(expected_ver + 1)
+        .bind(i64::try_from(item_id).unwrap())
+        .bind(expected_ver)
+        .exec_one_or(&mut tx, || CasConflict)
+        .await?;
+        tx.commit().await?;
+        Ok("bumped")
+    }
+
+    let router = Router::builder()
+        .mount(&data)
+        .mount(&errors)
+        .mount(&auth)
+        .mount(
+            ep_list
+                .route(handle_list)
+                .protected(Guard::Bearer, Access::Authenticated)
+                .format(Format::Json),
+        )
+        .mount(
+            ep_read_sql
+                .route(handle_read_sql)
+                .protected(Guard::Bearer, Access::Authenticated)
+                .format(Format::Json),
+        )
+        .mount(
+            ep_cas
+                .route(handle_cas)
+                .protected(Guard::Bearer, Access::Authenticated)
+                .format(Format::Json),
+        )
+        .build();
+    root.assert_all_mounted(&router);
+    auth.assert_policies_valid(&router);
+    errors.assert_formats_valid(&router);
+
+    // 1. Page through all 5 items in tenant 1 (per_page=2 -> 2, 2, 1):
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut saved_t1_cursor = String::new();
+    loop {
+        let uri = match &cursor {
+            Some(c) => format!("https://app.test/t/1/items?per_page=2&cursor={c}"),
+            None => "https://app.test/t/1/items?per_page=2".to_owned(),
+        };
+        let res = router
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(&uri)
+                    .header(header::HOST, "app.test")
+                    .header(header::AUTHORIZATION, "Bearer tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let page: PageDto = serde_json::from_str(&body_string(res).await).unwrap();
+        collected.extend(page.skus);
+        if saved_t1_cursor.is_empty()
+            && let Some(c) = &page.next_cursor
+        {
+            saved_t1_cursor = c.clone();
+        }
+        if page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    assert_eq!(collected, vec!["T1-01", "T1-02", "T1-03", "T1-04", "T1-05"]);
+
+    // 2. Replaying tenant 1's cursor on tenant 2 -> 400 Bad Request!
+    let cross_tenant = router
+        .handle(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "https://app.test/t/2/items?per_page=2&cursor={saved_t1_cursor}"
+                ))
+                .header(header::HOST, "app.test")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(cross_tenant.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Replaying cursor with different per_page -> 400 Bad Request!
+    let diff_per_page = router
+        .handle(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "https://app.test/t/1/items?per_page=3&cursor={saved_t1_cursor}"
+                ))
+                .header(header::HOST, "app.test")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(diff_per_page.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Out-of-bounds per_page=0 or per_page=11 -> 400 Bad Request!
+    for bad_pp in ["0", "11"] {
+        let res = router
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("https://app.test/t/1/items?per_page={bad_pp}"))
+                    .header(header::HOST, "app.test")
+                    .header(header::AUTHORIZATION, "Bearer tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "per_page={bad_pp}");
+    }
+
+    // 5. Proof-bound read SQL works with ReadProof!
+    let read_res = router
+        .handle(
+            ep_read_sql
+                .url((1, item1_id.0))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(read_res.status(), StatusCode::OK);
+    assert_eq!(body_string(read_res).await, "rows=1");
+
+    // 6. Proof-bound CAS succeeds on version=1, and stale version=1 fails cleanly!
+    let cas_ok = router
+        .handle(
+            ep_cas
+                .url((1, item1_id.0))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::from("1"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(cas_ok.status(), StatusCode::OK);
+
+    let cas_stale = router
+        .handle(
+            ep_cas
+                .url((1, item1_id.0))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::from("1"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(cas_stale.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let _ = std::fs::remove_file(&path);
+}

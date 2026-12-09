@@ -1,4 +1,5 @@
-//! Backroom handlers ported onto `cadre-route` (M1) + `cadre-auth` (M2) + `cadre-forms` (M3).
+//! Backroom handlers ported onto `cadre-route` (M1) + `cadre-auth` (M2) + `cadre-forms` (M3)
+//! + `cadre-data` (M4).
 //!
 //! Notice what disappeared compared to `examples/backroom-raw/src/handlers.rs`:
 //! - Zero hardcoded route URL strings or `parse_path_id` helpers (M1).
@@ -8,20 +9,25 @@
 //!   hand-written in-transaction session/bearer/membership recheck boilerplate (M2).
 //! - Zero `problem_response(...)` helper, zero `.validate()` boilerplate, and zero
 //!   `Result<Response>` return wrappers forced by manual error responses (M3).
+//! - Zero `AppDb`, zero `TransactionMode::Immediate`, zero raw SQLite `?1..6` CAS SQL,
+//!   zero `Timestamp::now()`, zero ad-hoc `OutboxJob` rows, and zero duplicated refund
+//!   transaction logic across HTML & JSON endpoints (M4).
 //!
-//! Modules #4–#6 (tx/CAS/outbox, workers/shutdown, testkit) remain raw until their turn.
+//! Modules #5–#6 (workers/shutdown, testkit) remain raw until their turn.
 
 use std::fmt;
 
-use cadre_forms::{ValidatedForm, ValidatedJson};
+use cadre_data::{
+    OutboxJob, Paged, PerPage, begin_immediate, db, enqueue, next_cursor, open_cursor, sql,
+};
+use cadre_forms::{Validated, ValidatedForm, ValidatedJson};
 use garde::Validate;
-use jiff::Timestamp;
+use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use toasty_core::driver::operation::TransactionMode;
 use topcoat::{
     Result,
-    context::{Cx, context},
+    context::Cx,
     router::{
         content::Json,
         error::{SeeOther, bad_request, not_found},
@@ -31,7 +37,7 @@ use topcoat::{
 
 use crate::{
     auth::{AppAuth, RefundOrder},
-    models::{Order, OrderId, OrderStatus, OrgId, OutboxJob, Refund, RefundId, User},
+    models::{Order, OrderId, OrderStatus, OrgId, Refund, RefundId, User},
     routes::{AppRoutes, OrdersRoutes},
 };
 
@@ -55,8 +61,18 @@ impl fmt::Display for BackroomError {
 
 impl std::error::Error for BackroomError {}
 
-#[derive(Clone)]
-pub struct AppDb(pub toasty::Db);
+/// Typed transactional outbox job enqueued atomically with every committed refund.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotifyRefund {
+    pub refund_id: RefundId,
+}
+
+impl OutboxJob for NotifyRefund {
+    const NAME: &'static str = "backroom.notify_refund";
+    const VERSION: u32 = 1;
+    const MAX_ATTEMPTS: u32 = 5;
+    const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
+}
 
 #[derive(Deserialize, Validate)]
 pub struct LoginForm {
@@ -83,6 +99,14 @@ pub struct ApiRefundInput {
     pub reason: String,
 }
 
+#[derive(Debug, Default, Serialize, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct OrderFilter {
+    #[serde(default)]
+    #[garde(dive)]
+    pub per_page: PerPage<50, 25>,
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct RefundDto {
     pub refund_id: RefundId,
@@ -106,7 +130,7 @@ pub fn home(cx: &Cx) -> BoxView<'_> {
     view! {
         <html>
             <body>
-                <h1>"Backroom (Module 3: cadre-forms)"</h1>
+                <h1>"Backroom (Module 4: cadre-data)"</h1>
                 <p>(greeting)</p>
             </body>
         </html>
@@ -119,9 +143,9 @@ pub async fn login(
     routes: AppRoutes,
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
-    let mut db = context::<AppDb>(cx).0.clone();
+    let mut handle = db(cx)?;
     let users = User::filter(User::fields().email().eq(input.email.clone()))
-        .exec(&mut db)
+        .exec(&mut handle)
         .await?;
     let Some(user) = users.into_iter().next() else {
         return Err(BackroomError::InvalidCredentials.into());
@@ -141,13 +165,21 @@ pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
 
 pub fn orders_index(cx: &Cx, org_id: OrgId, routes: OrdersRoutes) -> BoxView<'_> {
     view! {
-        let mut db = context::<AppDb>(cx).0.clone();
-        let page = Order::filter(Order::fields().org_id().eq(org_id))
+        let q: Validated<Paged<OrderFilter>> = Validated::from_query(cx)?;
+        let q = q.into_inner();
+        let binding = (org_id, "active-orders-v1", &q.filter, "id", "desc");
+
+        let mut handle = db(cx)?;
+        let query = Order::filter(Order::fields().org_id().eq(org_id))
             .filter(Order::fields().status().ne(OrderStatus::Archived))
             .order_by(Order::fields().id().desc())
-            .paginate(25)
-            .exec(&mut db)
-            .await?;
+            .paginate(q.filter.per_page.as_usize());
+        let page = match q.cursor.as_deref() {
+            Some(token) => query.after(open_cursor(cx, &binding, token)?).exec(&mut handle).await?,
+            None => query.exec(&mut handle).await?,
+        };
+        let next = next_cursor(cx, &binding, &page)?;
+        let index_base = routes.index.url(org_id)?.to_string();
 
         <html>
             <body>
@@ -162,6 +194,13 @@ pub fn orders_index(cx: &Cx, org_id: OrgId, routes: OrdersRoutes) -> BoxView<'_>
                         </li>
                     }
                 </ul>
+                if let Some(cursor_token) = next {
+                    let next_href = format!(
+                        "{index_base}?per_page={}&cursor={cursor_token}",
+                        q.filter.per_page.as_u32()
+                    );
+                    <a rel="next" href=(next_href)>"Next"</a>
+                }
             </body>
         </html>
     }
@@ -174,10 +213,10 @@ pub fn order_show(
     routes: OrdersRoutes,
 ) -> BoxView<'_> {
     view! {
-        let mut db = context::<AppDb>(cx).0.clone();
+        let mut handle = db(cx)?;
         let order = Order::filter(Order::fields().org_id().eq(org_id))
             .filter(Order::fields().id().eq(order_id))
-            .exec(&mut db)
+            .exec(&mut handle)
             .await?
             .into_iter()
             .next()
@@ -205,18 +244,16 @@ pub fn order_show(
     .boxed()
 }
 
-pub async fn order_refund_form(
+/// Shared atomic refund domain service used by both HTML form and JSON API handlers.
+async fn refund_order(
     cx: &Cx,
-    (org_id, order_id): (OrgId, OrderId),
-    routes: OrdersRoutes,
-    ValidatedForm(input): ValidatedForm<RefundFormInput>,
-) -> Result<SeeOther> {
-    let mut db = context::<AppDb>(cx).0.clone();
-    let mut tx = db
-        .transaction_builder()
-        .mode(TransactionMode::Immediate)
-        .begin()
-        .await?;
+    org_id: OrgId,
+    order_id: OrderId,
+    amount_cents: i64,
+    reason: String,
+) -> Result<RefundDto> {
+    let mut handle = db(cx)?;
+    let mut tx = begin_immediate(cx, &mut handle).await?;
 
     let live_order = Order::filter(Order::fields().org_id().eq(org_id))
         .filter(Order::fields().id().eq(order_id))
@@ -226,7 +263,7 @@ pub async fn order_refund_form(
         .next()
         .ok_or_else(not_found)?;
 
-    // Authoritative 1-step in-transaction check of live session + live membership + live order.
+    // Authoritative 1-step in-transaction check of live session/bearer + membership + order.
     let proof = AppAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &live_order).await?;
 
     let prior_refunds = Refund::filter(Refund::fields().org_id().eq(org_id))
@@ -238,7 +275,7 @@ pub async fn order_refund_form(
         .try_fold(0_i64, |acc, r| acc.checked_add(r.amount_cents))
         .ok_or_else(|| bad_request("refund total overflow"))?;
     let new_total = already_refunded
-        .checked_add(input.amount_cents)
+        .checked_add(amount_cents)
         .ok_or_else(|| bad_request("refund total overflow"))?;
     if new_total > live_order.total_cents {
         return Err(BackroomError::RefundExceedsTotal.into());
@@ -254,42 +291,56 @@ pub async fn order_refund_form(
         .checked_add(1)
         .ok_or_else(|| bad_request("version overflow"))?;
 
-    let changed = toasty::sql::statement(
-        "UPDATE orders SET status = ?1, version = ?2 \
-         WHERE org_id = ?3 AND id = ?4 AND status = ?5 AND version = ?6",
+    sql(
+        &proof,
+        "UPDATE orders SET status = {1}, version = {2} \
+         WHERE org_id = {tenant} AND id = {3} AND status = {4} AND version = {5}",
     )
     .bind(next_status.label())
     .bind(next_version)
-    .bind(org_id.as_i64()?)
     .bind(order_id.as_i64()?)
     .bind(live_order.status.label())
     .bind(live_order.version)
-    .exec(&mut tx)
+    .exec_one_or(&mut tx, || BackroomError::OrderConflict)
     .await?;
-    if changed != 1 {
-        return Err(BackroomError::OrderConflict.into());
-    }
 
-    let now = Timestamp::now();
+    let now = tx.now_utc();
     let refund = Refund::create()
         .org_id(org_id)
         .order_id(order_id)
         .actor_id(proof.user().id)
-        .amount_cents(input.amount_cents)
-        .reason(input.reason.clone())
+        .amount_cents(amount_cents)
+        .reason(reason)
         .created_at(now)
         .exec(&mut tx)
         .await?;
 
-    OutboxJob::create()
-        .job_name("backroom.notify_refund".to_string())
-        .payload_json(serde_json::json!({ "refund_id": refund.id }).to_string())
-        .created_at(now)
-        .exec(&mut tx)
-        .await?;
+    enqueue(
+        &mut tx,
+        &NotifyRefund {
+            refund_id: refund.id,
+        },
+    )
+    .await?;
 
     tx.commit().await?;
 
+    Ok(RefundDto {
+        refund_id: refund.id,
+        order_id,
+        amount_cents: refund.amount_cents,
+        status: next_status,
+    })
+}
+
+pub async fn order_refund_form(
+    cx: &Cx,
+    (org_id, order_id): (OrgId, OrderId),
+    routes: OrdersRoutes,
+    ValidatedForm(input): ValidatedForm<RefundFormInput>,
+) -> Result<SeeOther> {
+    let input = input.into_inner();
+    refund_order(cx, org_id, order_id, input.amount_cents, input.reason).await?;
     Ok(routes.show.url((org_id, order_id))?.see_other())
 }
 
@@ -298,89 +349,7 @@ pub async fn api_refund_json(
     (org_id, order_id): (OrgId, OrderId),
     ValidatedJson(input): ValidatedJson<ApiRefundInput>,
 ) -> Result<Json<RefundDto>> {
-    let mut db = context::<AppDb>(cx).0.clone();
-    let mut tx = db
-        .transaction_builder()
-        .mode(TransactionMode::Immediate)
-        .begin()
-        .await?;
-
-    let live_order = Order::filter(Order::fields().org_id().eq(org_id))
-        .filter(Order::fields().id().eq(order_id))
-        .exec(&mut tx)
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(not_found)?;
-
-    // Authoritative 1-step in-transaction check of live bearer + scopes + live membership + live order.
-    let proof = AppAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &live_order).await?;
-
-    let prior_refunds = Refund::filter(Refund::fields().org_id().eq(org_id))
-        .filter(Refund::fields().order_id().eq(order_id))
-        .exec(&mut tx)
-        .await?;
-    let already_refunded: i64 = prior_refunds
-        .iter()
-        .try_fold(0_i64, |acc, r| acc.checked_add(r.amount_cents))
-        .ok_or_else(|| bad_request("refund total overflow"))?;
-    let new_total = already_refunded
-        .checked_add(input.amount_cents)
-        .ok_or_else(|| bad_request("refund total overflow"))?;
-    if new_total > live_order.total_cents {
-        return Err(BackroomError::RefundExceedsTotal.into());
-    }
-
-    let next_status = if new_total == live_order.total_cents {
-        OrderStatus::Refunded
-    } else {
-        OrderStatus::Paid
-    };
-    let next_version = live_order
-        .version
-        .checked_add(1)
-        .ok_or_else(|| bad_request("version overflow"))?;
-
-    let changed = toasty::sql::statement(
-        "UPDATE orders SET status = ?1, version = ?2 \
-         WHERE org_id = ?3 AND id = ?4 AND status = ?5 AND version = ?6",
-    )
-    .bind(next_status.label())
-    .bind(next_version)
-    .bind(org_id.as_i64()?)
-    .bind(order_id.as_i64()?)
-    .bind(live_order.status.label())
-    .bind(live_order.version)
-    .exec(&mut tx)
-    .await?;
-    if changed != 1 {
-        return Err(BackroomError::OrderConflict.into());
-    }
-
-    let now = Timestamp::now();
-    let refund = Refund::create()
-        .org_id(org_id)
-        .order_id(order_id)
-        .actor_id(proof.user().id)
-        .amount_cents(input.amount_cents)
-        .reason(input.reason.clone())
-        .created_at(now)
-        .exec(&mut tx)
-        .await?;
-
-    OutboxJob::create()
-        .job_name("backroom.notify_refund".to_string())
-        .payload_json(serde_json::json!({ "refund_id": refund.id }).to_string())
-        .created_at(now)
-        .exec(&mut tx)
-        .await?;
-
-    tx.commit().await?;
-
-    Ok(Json(RefundDto {
-        refund_id: refund.id,
-        order_id,
-        amount_cents: refund.amount_cents,
-        status: next_status,
-    }))
+    let input = input.into_inner();
+    let dto = refund_order(cx, org_id, order_id, input.amount_cents, input.reason).await?;
+    Ok(Json(dto))
 }

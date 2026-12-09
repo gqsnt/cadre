@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/cadre-auth",
     "crates/cadre-core",
+    "crates/cadre-data",
     "crates/cadre-forms",
     "crates/cadre-route",
     "examples/backroom",

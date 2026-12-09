@@ -2,10 +2,11 @@ use backroom::{
     auth::{AppAuth, BackroomAuth, RefundOrder, SESSION_COOKIE_BASE},
     build_app, build_app_with, connect_file, connect_memory,
     handlers::{RefundDto, hash_secret},
-    models::{BearerTokenRow, Membership, Order, OrderStatus, Org, OutboxJob, Refund, Role, User},
+    models::{BearerTokenRow, Membership, Order, OrderStatus, Org, Refund, Role, User},
     routes::AppRoutes,
 };
-use cadre_auth::{Access, BindingPolicyExt, Guard, Profile, TenantScope, TestClock};
+use cadre_auth::{Access, BindingPolicyExt, Clock, Guard, Profile, TenantScope, TestClock};
+use cadre_data::{Data, OutboxEntry, OutboxState, begin_immediate};
 use cadre_forms::ProblemBody;
 use cadre_route::{RouterBuilderExt, Scope};
 use http::{Method, Request, StatusCode, header};
@@ -227,11 +228,18 @@ async fn refund_happy_path_redirects_and_enqueues_atomically() {
     assert_eq!(refunds.len(), 1);
     assert_eq!(refunds[0].amount_cents, 1_000);
 
-    let jobs = OutboxJob::filter(OutboxJob::fields().job_name().eq("backroom.notify_refund"))
-        .exec(&mut db)
-        .await
-        .unwrap();
+    let jobs = OutboxEntry::filter(
+        OutboxEntry::fields()
+            .job_name()
+            .eq("backroom.notify_refund"),
+    )
+    .exec(&mut db)
+    .await
+    .unwrap();
     assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].state, OutboxState::Ready);
+    assert_eq!(jobs[0].generation, 0);
+    assert!(jobs[0].deadline_utc.is_some());
 }
 
 #[tokio::test]
@@ -546,11 +554,15 @@ async fn over_refund_is_409_and_rolls_back_outbox_cleanly() {
             .is_empty()
     );
     assert!(
-        OutboxJob::filter(OutboxJob::fields().job_name().eq("backroom.notify_refund"))
-            .exec(&mut db)
-            .await
-            .unwrap()
-            .is_empty()
+        OutboxEntry::filter(
+            OutboxEntry::fields()
+                .job_name()
+                .eq("backroom.notify_refund")
+        )
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .is_empty()
     );
 }
 
@@ -828,11 +840,7 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
         }
 
         let mut db_a = st.db_a.clone();
-        let mut tx = db_a
-            .transaction_builder()
-            .mode(TransactionMode::Immediate)
-            .begin()
-            .await?;
+        let mut tx = begin_immediate(cx, &mut db_a).await?;
 
         // Single-step authorize_in_tx must fail closed before any refund row is written!
         let proof = AppAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &st.order).await?;
@@ -843,7 +851,7 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
             .actor_id(proof.user().id)
             .amount_cents(500)
             .reason("should never commit".to_owned())
-            .created_at(Timestamp::now())
+            .created_at(tx.now_utc())
             .exec(&mut tx)
             .await?;
         tx.commit().await?;
@@ -871,6 +879,7 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
         Ok(AppAuth::csrf_token(cx)?.to_owned())
     }
 
+    let data = Data::new(db_a.clone());
     let auth = AppAuth::new(
         BackroomAuth::new(db_a.clone()),
         Profile::Test,
@@ -883,6 +892,7 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
         admin_id: s.admin.id,
     };
     let router = Router::builder()
+        .mount(&data)
         .mount(&auth)
         .mount(
             ep_login
@@ -1118,4 +1128,151 @@ async fn subsecond_sqlite_session_rotation_works_inside_final_second() {
         )
         .await;
     assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+}
+
+fn extract_next_href(html: &str) -> Option<String> {
+    let marker = "rel=\"next\" href=\"";
+    let start = html.find(marker)? + marker.len();
+    let end = html[start..].find('"')? + start;
+    Some(html[start..end].replace("&amp;", "&"))
+}
+
+#[tokio::test]
+async fn orders_index_cursor_pagination_and_test_clock_outbox_timestamps() {
+    let mut db = connect_memory().await.unwrap();
+    let s = seed(&mut db).await;
+    let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
+
+    // Seed 27 additional orders for org 1 (28 total -> spans 2 default pages of 25).
+    for i in 2..=28 {
+        Order::create()
+            .org_id(s.org.id)
+            .reference(format!("INV-{i:04}"))
+            .status(OrderStatus::Paid)
+            .total_cents(1_000)
+            .version(1)
+            .created_at(clock.now_utc())
+            .exec(&mut db)
+            .await
+            .unwrap();
+    }
+    // Give admin membership in other_org so we can test cross-tenant cursor replay cleanly.
+    Membership::create()
+        .org_id(s.other_org.id)
+        .user_id(s.admin.id)
+        .role(Role::Admin)
+        .exec(&mut db)
+        .await
+        .unwrap();
+
+    let (router, routes) = build_app_with(db.clone(), Profile::Test, clock.clone());
+    let cookie = login_cookie(&router, &routes, &s.admin.email, "correct-horse").await;
+
+    // 1. Page through all 28 orders on BOTH `/orgs/{org_id}/orders` and `/legacy/orgs/{org_id}/orders`.
+    let mut captured_org1_cursor = String::new();
+    for prefix in [
+        format!("/orgs/{}/orders", s.org.id),
+        format!("/legacy/orgs/{}/orders", s.org.id),
+    ] {
+        let p1 = router
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{ORIGIN}{prefix}"))
+                    .header(header::HOST, "backroom.test")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(p1.status(), StatusCode::OK);
+        let html1 = body_string(p1).await;
+        let next_href = extract_next_href(&html1).expect("page 1 must render rel=next link");
+        assert!(
+            next_href.starts_with(&format!("{prefix}?per_page=25&cursor=")),
+            "unexpected next link: {next_href}"
+        );
+        if captured_org1_cursor.is_empty() {
+            captured_org1_cursor = next_href
+                .split("cursor=")
+                .nth(1)
+                .expect("cursor param")
+                .to_owned();
+        }
+        assert!(html1.contains("INV-0028"));
+        assert!(!html1.contains("INV-1001"));
+
+        let p2 = router
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{ORIGIN}{next_href}"))
+                    .header(header::HOST, "backroom.test")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(p2.status(), StatusCode::OK);
+        let html2 = body_string(p2).await;
+        assert!(html2.contains("INV-1001"));
+        assert!(
+            extract_next_href(&html2).is_none(),
+            "page 2 is the last page"
+        );
+    }
+
+    // 2. Replaying org 1's cursor against org 2 must fail with 400 Bad Request!
+    let cross_tenant = router
+        .handle(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "{ORIGIN}/orgs/{}/orders?per_page=25&cursor={captured_org1_cursor}",
+                    s.other_org.id
+                ))
+                .header(header::HOST, "backroom.test")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(cross_tenant.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Refund via Bearer API uses TestClock for both Refund.created_at and OutboxEntry timestamps!
+    let api_res = router
+        .handle(
+            routes
+                .api_refund_json
+                .url((s.org.id, s.order.id))
+                .unwrap()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::AUTHORIZATION, format!("Bearer {}", s.bearer_raw))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"amount_cents":500,"reason":"partial"}"#))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(api_res.status(), StatusCode::OK);
+
+    let jobs = OutboxEntry::filter(
+        OutboxEntry::fields()
+            .job_name()
+            .eq("backroom.notify_refund"),
+    )
+    .exec(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].created_at, clock.now_utc());
+    assert_eq!(
+        jobs[0].deadline_utc,
+        Some(
+            clock
+                .now_utc()
+                .checked_add(SignedDuration::from_hours(23))
+                .unwrap()
+        )
+    );
 }

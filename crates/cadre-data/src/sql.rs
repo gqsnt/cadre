@@ -1,0 +1,570 @@
+//! Proof-bound, dialect-portable tenant SQL (`sql` for writes, `sql_query` for reads)
+//! and non-omittable affected-row CAS helpers (`exec_one_or`).
+
+use std::fmt::Write as _;
+
+use cadre_auth::{
+    Action, AuthBackend, Proof, ReadProof, Resource, TenantAction, TenantProof, TenantReadProof,
+};
+use toasty::Executor;
+use toasty_core::{
+    driver::SqlPlaceholder,
+    schema::db,
+    stmt::{self, Value},
+};
+use topcoat::{Error, Result};
+
+use crate::tx::Tx;
+
+/// Converts a tenant identifier into a [`toasty_core::stmt::Value`] for binding `{tenant}` in
+/// proof-bound SQL templates.
+///
+/// Built-in implementations check signed-`i64` bounds on `u64` (never using wrapping `as i64`).
+pub trait TenantKey {
+    /// Converts `self` into a SQL bind value.
+    fn to_sql_value(&self) -> Result<Value>;
+}
+
+impl TenantKey for i64 {
+    fn to_sql_value(&self) -> Result<Value> {
+        Ok(Value::from(*self))
+    }
+}
+
+impl TenantKey for i32 {
+    fn to_sql_value(&self) -> Result<Value> {
+        Ok(Value::from(*self))
+    }
+}
+
+impl TenantKey for u64 {
+    fn to_sql_value(&self) -> Result<Value> {
+        let signed = i64::try_from(*self)
+            .map_err(|_| Error::msg("tenant ID exceeds SQLite signed i64 range"))?;
+        Ok(Value::from(signed))
+    }
+}
+
+impl TenantKey for String {
+    fn to_sql_value(&self) -> Result<Value> {
+        Ok(Value::from(self.clone()))
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Any authorization proof capable of supplying an authorized `{tenant}` bind value for SQL queries.
+pub trait TenantAuthority: sealed::Sealed {
+    /// Returns the authorized tenant bind value, failing closed if the proof has no tenant.
+    fn authorized_tenant_value(&self) -> Result<Value>;
+}
+
+/// Write-capable in-transaction authorization proof (`Proof` or `TenantProof` only).
+///
+/// Deliberately NOT implemented for `ReadProof` or `TenantReadProof`, so mutating
+/// [`sql`] statements fail to compile if handed a non-transactional read proof.
+pub trait WriteAuthority: TenantAuthority {}
+
+impl<B, R, A> sealed::Sealed for Proof<'_, B, R, A>
+where
+    B: AuthBackend,
+    B::TenantId: TenantKey,
+    R: Resource<TenantId = B::TenantId>,
+    A: Action<B, R>,
+{
+}
+
+impl<B, R, A> TenantAuthority for Proof<'_, B, R, A>
+where
+    B: AuthBackend,
+    B::TenantId: TenantKey,
+    R: Resource<TenantId = B::TenantId>,
+    A: Action<B, R>,
+{
+    fn authorized_tenant_value(&self) -> Result<Value> {
+        let tenant = self.tenant_id().ok_or_else(|| {
+            Error::msg("cannot bind `{tenant}` from a proof over a non-tenant resource")
+        })?;
+        tenant.to_sql_value()
+    }
+}
+
+impl<B, R, A> WriteAuthority for Proof<'_, B, R, A>
+where
+    B: AuthBackend,
+    B::TenantId: TenantKey,
+    R: Resource<TenantId = B::TenantId>,
+    A: Action<B, R>,
+{
+}
+
+impl<B, A> sealed::Sealed for TenantProof<'_, B, A>
+where
+    B: AuthBackend,
+    B::TenantId: TenantKey,
+    A: TenantAction<B>,
+{
+}
+
+impl<B, A> TenantAuthority for TenantProof<'_, B, A>
+where
+    B: AuthBackend,
+    B::TenantId: TenantKey,
+    A: TenantAction<B>,
+{
+    fn authorized_tenant_value(&self) -> Result<Value> {
+        self.tenant_id().to_sql_value()
+    }
+}
+
+impl<B, A> WriteAuthority for TenantProof<'_, B, A>
+where
+    B: AuthBackend,
+    B::TenantId: TenantKey,
+    A: TenantAction<B>,
+{
+}
+
+impl<B, R, A> sealed::Sealed for ReadProof<'_, B, R, A>
+where
+    B: AuthBackend,
+    B::TenantId: TenantKey,
+    R: Resource<TenantId = B::TenantId>,
+    A: Action<B, R>,
+{
+}
+
+impl<B, R, A> TenantAuthority for ReadProof<'_, B, R, A>
+where
+    B: AuthBackend,
+    B::TenantId: TenantKey,
+    R: Resource<TenantId = B::TenantId>,
+    A: Action<B, R>,
+{
+    fn authorized_tenant_value(&self) -> Result<Value> {
+        let tenant = self.tenant_id().ok_or_else(|| {
+            Error::msg("cannot bind `{tenant}` from a read proof over a non-tenant resource")
+        })?;
+        tenant.to_sql_value()
+    }
+}
+
+impl<B, A> sealed::Sealed for TenantReadProof<'_, B, A>
+where
+    B: AuthBackend,
+    B::TenantId: TenantKey,
+    A: TenantAction<B>,
+{
+}
+
+impl<B, A> TenantAuthority for TenantReadProof<'_, B, A>
+where
+    B: AuthBackend,
+    B::TenantId: TenantKey,
+    A: TenantAction<B>,
+{
+    fn authorized_tenant_value(&self) -> Result<Value> {
+        self.tenant_id().to_sql_value()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum BindParam {
+    Infer(Value),
+    Typed(Value, db::Type),
+}
+
+/// Starts a proof-bound mutating SQL statement (`UPDATE` / `DELETE` / `INSERT`) that:
+/// - requires a compile-time write proof ([`Proof`] or [`TenantProof`]),
+/// - requires a static SQL template (`&'static str`),
+/// - requires `{tenant}` to appear in `template` and binds it from `proof`,
+/// - rewrites `{tenant}` and `{1}`, `{2}`, ... to the active driver's placeholder syntax, and
+/// - executes ONLY inside a guarded [`Tx`].
+///
+/// Note: `{tenant}` presence is enforced automatically, while the SQL semantics of the `WHERE`
+/// clause remain the caller's responsibility.
+#[must_use]
+pub fn sql<A: WriteAuthority>(proof: &A, template: &'static str) -> TenantStatement {
+    TenantStatement {
+        template,
+        tenant: proof.authorized_tenant_value(),
+        params: Vec::new(),
+    }
+}
+
+/// Starts a proof-bound SQL query (`SELECT`) accepting either a read or write proof.
+#[must_use]
+pub fn sql_query<A: TenantAuthority>(proof: &A, template: &'static str) -> TenantQuery {
+    TenantQuery {
+        template,
+        tenant: proof.authorized_tenant_value(),
+        params: Vec::new(),
+        column_types: None,
+    }
+}
+
+/// Builder for a proof-bound tenant SQL statement returning an affected-row count.
+pub struct TenantStatement {
+    template: &'static str,
+    tenant: Result<Value>,
+    params: Vec<BindParam>,
+}
+
+impl TenantStatement {
+    /// Binds positional parameter `{1}`, `{2}`, ... in call order.
+    #[must_use]
+    pub fn bind(mut self, value: impl Into<Value>) -> Self {
+        self.params.push(BindParam::Infer(value.into()));
+        self
+    }
+
+    /// Binds positional parameter `{1}`, `{2}`, ... with an explicit database column type.
+    #[must_use]
+    pub fn bind_typed(mut self, value: impl Into<Value>, ty: db::Type) -> Self {
+        self.params.push(BindParam::Typed(value.into(), ty));
+        self
+    }
+
+    /// Executes the statement inside `tx` and returns the affected-row count.
+    pub async fn exec(self, tx: &mut Tx<'_>) -> Result<u64> {
+        let tenant_val = self.tenant?;
+        let placeholder = tx.capability().sql_placeholder.ok_or_else(|| {
+            Error::msg("active database driver does not support SQL placeholders")
+        })?;
+        let (rendered_sql, ordered_params) =
+            render_tenant_sql(self.template, placeholder, tenant_val, &self.params)?;
+
+        let mut stmt = toasty::sql::statement(rendered_sql);
+        for param in ordered_params {
+            stmt = match param {
+                BindParam::Infer(v) => stmt.bind(v),
+                BindParam::Typed(v, ty) => stmt.bind_typed(v, ty),
+            };
+        }
+        let changed = stmt.exec(tx).await?;
+        Ok(changed)
+    }
+
+    /// Executes a conditional/CAS statement inside `tx` and requires **exactly one** affected row:
+    /// - `1` → `Ok(())`
+    /// - `0` → `Err(on_miss().into())` (typically a domain conflict error like `OrderConflict`)
+    /// - `> 1` → `500` internal error (invariant violation; `tx` will roll back on drop)
+    pub async fn exec_one_or<E>(self, tx: &mut Tx<'_>, on_miss: impl FnOnce() -> E) -> Result<()>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let changed = self.exec(tx).await?;
+        match changed {
+            1 => Ok(()),
+            0 => Err(on_miss().into()),
+            other => Err(Error::msg(format!(
+                "expected conditional SQL statement to update 1 row, but it updated {other} rows"
+            ))),
+        }
+    }
+}
+
+/// Builder for a proof-bound tenant SQL query returning dynamic [`Value`] rows.
+pub struct TenantQuery {
+    template: &'static str,
+    tenant: Result<Value>,
+    params: Vec<BindParam>,
+    column_types: Option<Vec<stmt::Type>>,
+}
+
+impl TenantQuery {
+    /// Binds positional parameter `{1}`, `{2}`, ... in call order.
+    #[must_use]
+    pub fn bind(mut self, value: impl Into<Value>) -> Self {
+        self.params.push(BindParam::Infer(value.into()));
+        self
+    }
+
+    /// Binds positional parameter `{1}`, `{2}`, ... with an explicit database column type.
+    #[must_use]
+    pub fn bind_typed(mut self, value: impl Into<Value>, ty: db::Type) -> Self {
+        self.params.push(BindParam::Typed(value.into(), ty));
+        self
+    }
+
+    /// Supplies explicit result column types when driver inference is ambiguous.
+    #[must_use]
+    pub fn column_types(mut self, types: impl Into<Vec<stmt::Type>>) -> Self {
+        self.column_types = Some(types.into());
+        self
+    }
+
+    /// Executes the query on `executor` (`Db`, `Connection`, or `Tx`) and returns dynamic rows.
+    pub async fn exec(self, executor: &mut dyn Executor) -> Result<Vec<Value>> {
+        let tenant_val = self.tenant?;
+        let placeholder = executor.capability().sql_placeholder.ok_or_else(|| {
+            Error::msg("active database driver does not support SQL placeholders")
+        })?;
+        let (rendered_sql, ordered_params) =
+            render_tenant_sql(self.template, placeholder, tenant_val, &self.params)?;
+
+        let mut query = toasty::sql::query(rendered_sql);
+        if let Some(types) = self.column_types {
+            query = query.column_types(types);
+        }
+        for param in ordered_params {
+            query = match param {
+                BindParam::Infer(v) => query.bind(v),
+                BindParam::Typed(v, ty) => query.bind_typed(v, ty),
+            };
+        }
+        let rows = query.exec(executor).await?;
+        Ok(rows)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TemplateError {
+    MissingTenant,
+    MalformedBrace,
+    UnknownPlaceholder(String),
+    OutOfRangePlaceholder { index: usize, bound: usize },
+    UnusedBind { index: usize },
+}
+
+impl std::fmt::Display for TemplateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingTenant => {
+                f.write_str("tenant SQL template must reference `{tenant}` at least once")
+            }
+            Self::MalformedBrace => {
+                f.write_str("tenant SQL template contains unmatched `{` or `}`")
+            }
+            Self::UnknownPlaceholder(tok) => {
+                write!(
+                    f,
+                    "unknown placeholder `{{{tok}}}` in tenant SQL template (expected `{{tenant}}` or `{{1}}`, `{{2}}`, ...)"
+                )
+            }
+            Self::OutOfRangePlaceholder { index, bound } => {
+                write!(
+                    f,
+                    "placeholder `{{{index}}}` out of range: only {bound} parameter(s) were bound"
+                )
+            }
+            Self::UnusedBind { index } => {
+                write!(
+                    f,
+                    "bound parameter `{{{index}}}` is never referenced in tenant SQL template"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for TemplateError {}
+
+fn render_tenant_sql(
+    template: &str,
+    style: SqlPlaceholder,
+    tenant_val: Value,
+    params: &[BindParam],
+) -> Result<(String, Vec<BindParam>)> {
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut saw_tenant = false;
+    let mut used = vec![false; params.len()];
+    let mut positional_binds: Vec<BindParam> = Vec::new();
+
+    let bytes = template.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    out.push('{');
+                    i += 2;
+                    continue;
+                }
+                let Some(rel_end) = template[i + 1..].find('}') else {
+                    return Err(TemplateError::MalformedBrace.into());
+                };
+                let token = &template[i + 1..i + 1 + rel_end];
+                if token == "tenant" {
+                    saw_tenant = true;
+                    match style {
+                        SqlPlaceholder::NumberedQuestionMark => out.push_str("?1"),
+                        SqlPlaceholder::DollarNumber => out.push_str("$1"),
+                        SqlPlaceholder::QuestionMark => {
+                            out.push('?');
+                            positional_binds.push(BindParam::Infer(tenant_val.clone()));
+                        }
+                    }
+                } else if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
+                    let idx: usize = token
+                        .parse()
+                        .map_err(|_| TemplateError::UnknownPlaceholder(token.to_owned()))?;
+                    if idx == 0 || idx > params.len() {
+                        return Err(TemplateError::OutOfRangePlaceholder {
+                            index: idx,
+                            bound: params.len(),
+                        }
+                        .into());
+                    }
+                    used[idx - 1] = true;
+                    match style {
+                        SqlPlaceholder::NumberedQuestionMark => {
+                            let _ = write!(out, "?{}", idx + 1);
+                        }
+                        SqlPlaceholder::DollarNumber => {
+                            let _ = write!(out, "${}", idx + 1);
+                        }
+                        SqlPlaceholder::QuestionMark => {
+                            out.push('?');
+                            positional_binds.push(params[idx - 1].clone());
+                        }
+                    }
+                } else {
+                    return Err(TemplateError::UnknownPlaceholder(token.to_owned()).into());
+                }
+                i += rel_end + 2;
+            }
+            b'}' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                    out.push('}');
+                    i += 2;
+                } else {
+                    return Err(TemplateError::MalformedBrace.into());
+                }
+            }
+            _ => {
+                let ch = template[i..].chars().next().expect("valid utf8");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    if !saw_tenant {
+        return Err(TemplateError::MissingTenant.into());
+    }
+    for (idx, was_used) in used.iter().enumerate() {
+        if !was_used {
+            return Err(TemplateError::UnusedBind { index: idx + 1 }.into());
+        }
+    }
+
+    let ordered = match style {
+        SqlPlaceholder::NumberedQuestionMark | SqlPlaceholder::DollarNumber => {
+            let mut v = Vec::with_capacity(1 + params.len());
+            v.push(BindParam::Infer(tenant_val));
+            v.extend(params.iter().cloned());
+            v
+        }
+        SqlPlaceholder::QuestionMark => positional_binds,
+    };
+
+    Ok((out, ordered))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_sqlite_postgres_and_mysql_placeholders_accurately() {
+        let params = vec![
+            BindParam::Infer(Value::from("refunded")),
+            BindParam::Infer(Value::from(2_i64)),
+            BindParam::Infer(Value::from(99_i64)),
+        ];
+        let tpl = "UPDATE orders SET status = {1}, version = {2} WHERE org_id = {tenant} AND id = {3} AND org_id = {tenant}";
+
+        let (sqlite, sqlite_binds) = render_tenant_sql(
+            tpl,
+            SqlPlaceholder::NumberedQuestionMark,
+            Value::from(7_i64),
+            &params,
+        )
+        .unwrap();
+        assert_eq!(
+            sqlite,
+            "UPDATE orders SET status = ?2, version = ?3 WHERE org_id = ?1 AND id = ?4 AND org_id = ?1"
+        );
+        assert_eq!(sqlite_binds.len(), 4);
+
+        let (pg, pg_binds) = render_tenant_sql(
+            tpl,
+            SqlPlaceholder::DollarNumber,
+            Value::from(7_i64),
+            &params,
+        )
+        .unwrap();
+        assert_eq!(
+            pg,
+            "UPDATE orders SET status = $2, version = $3 WHERE org_id = $1 AND id = $4 AND org_id = $1"
+        );
+        assert_eq!(pg_binds.len(), 4);
+
+        let (mysql, mysql_binds) = render_tenant_sql(
+            tpl,
+            SqlPlaceholder::QuestionMark,
+            Value::from(7_i64),
+            &params,
+        )
+        .unwrap();
+        assert_eq!(
+            mysql,
+            "UPDATE orders SET status = ?, version = ? WHERE org_id = ? AND id = ? AND org_id = ?"
+        );
+        // Positional `?` duplicates `{tenant}` in textual order: [status, version, tenant, id, tenant].
+        assert_eq!(mysql_binds.len(), 5);
+    }
+
+    #[test]
+    fn rejects_invalid_templates_before_execution() {
+        let p1 = vec![BindParam::Infer(Value::from(1_i64))];
+        assert!(
+            render_tenant_sql(
+                "UPDATE orders SET version = {1}",
+                SqlPlaceholder::NumberedQuestionMark,
+                Value::from(1_i64),
+                &p1,
+            )
+            .is_err()
+        );
+        assert!(
+            render_tenant_sql(
+                "UPDATE orders SET version = {2} WHERE org_id = {tenant}",
+                SqlPlaceholder::NumberedQuestionMark,
+                Value::from(1_i64),
+                &p1,
+            )
+            .is_err()
+        );
+        assert!(
+            render_tenant_sql(
+                "SELECT id FROM orders WHERE org_id = {tenant}",
+                SqlPlaceholder::NumberedQuestionMark,
+                Value::from(1_i64),
+                &p1,
+            )
+            .is_err()
+        );
+        assert!(
+            render_tenant_sql(
+                "SELECT id FROM orders WHERE org_id = {tenant} AND x = {bogus}",
+                SqlPlaceholder::NumberedQuestionMark,
+                Value::from(1_i64),
+                &[],
+            )
+            .is_err()
+        );
+        assert!(
+            render_tenant_sql(
+                "SELECT id FROM orders WHERE org_id = {tenant",
+                SqlPlaceholder::NumberedQuestionMark,
+                Value::from(1_i64),
+                &[],
+            )
+            .is_err()
+        );
+    }
+}

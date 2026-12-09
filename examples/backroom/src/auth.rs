@@ -253,10 +253,10 @@ impl AuthBackend for BackroomAuth {
     }
 }
 
-impl AuthRecheck<toasty::Transaction<'_>> for BackroomAuth {
+impl AuthRecheck<cadre_data::Tx<'_>> for BackroomAuth {
     async fn recheck_session_in_tx(
         &self,
-        tx: &mut toasty::Transaction<'_>,
+        tx: &mut cadre_data::Tx<'_>,
         token_hash: &TokenHash,
     ) -> Result<Option<SessionRecord<User>>> {
         load_session_exec(tx, token_hash).await
@@ -264,7 +264,7 @@ impl AuthRecheck<toasty::Transaction<'_>> for BackroomAuth {
 
     async fn recheck_bearer_in_tx(
         &self,
-        tx: &mut toasty::Transaction<'_>,
+        tx: &mut cadre_data::Tx<'_>,
         token_hash: &BearerHash,
     ) -> Result<Option<BearerRecord<User, BearerScopes>>> {
         load_bearer_exec(tx, token_hash).await
@@ -272,7 +272,7 @@ impl AuthRecheck<toasty::Transaction<'_>> for BackroomAuth {
 
     async fn load_membership_in_tx(
         &self,
-        tx: &mut toasty::Transaction<'_>,
+        tx: &mut cadre_data::Tx<'_>,
         tenant_id: &OrgId,
         user: &User,
     ) -> Result<Option<Membership>> {
