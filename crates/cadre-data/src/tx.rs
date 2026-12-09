@@ -94,8 +94,11 @@ impl std::fmt::Debug for Data {
 }
 
 impl Data {
-    /// Creates a new [`Data`] handle backed by `db`, [`SystemClock`], and a freshly generated
-    /// cryptographically random cursor HMAC key.
+    /// Creates a new [`Data`] handle backed by `db`, [`SystemClock`], and an ephemeral
+    /// per-process random cursor HMAC key.
+    ///
+    /// For multi-instance deployments or cursors that must survive process restarts, configure
+    /// a persistent secret key via [`Data::with_cursor_key`].
     ///
     /// # Panics
     ///

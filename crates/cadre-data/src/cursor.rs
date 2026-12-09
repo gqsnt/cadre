@@ -48,6 +48,9 @@ const TAG_STRING: u8 = 10;
 const TAG_BYTES: u8 = 11;
 const TAG_TIMESTAMP: u8 = 12;
 const TAG_RECORD: u8 = 13;
+const TAG_UUID: u8 = 14;
+const TAG_F32: u8 = 15;
+const TAG_F64: u8 = 16;
 
 /// Bounded page-size scalar for query DTOs (`1..=MAX`, defaulting to `DEFAULT`).
 ///
@@ -647,6 +650,26 @@ fn encode_value(value: &Value, depth: usize, out: &mut Vec<u8>) -> Result<()> {
                 encode_value(field, depth + 1, out)?;
             }
         }
+        Value::Uuid(id) => {
+            out.push(TAG_UUID);
+            out.extend_from_slice(id.as_bytes());
+        }
+        Value::F32(n) => {
+            if n.is_nan() {
+                return Err(Error::msg("cursor cannot encode NaN float"));
+            }
+            let normalized = if *n == 0.0 { 0.0_f32 } else { *n };
+            out.push(TAG_F32);
+            out.extend_from_slice(&normalized.to_be_bytes());
+        }
+        Value::F64(n) => {
+            if n.is_nan() {
+                return Err(Error::msg("cursor cannot encode NaN float"));
+            }
+            let normalized = if *n == 0.0 { 0.0_f64 } else { *n };
+            out.push(TAG_F64);
+            out.extend_from_slice(&normalized.to_be_bytes());
+        }
         other => {
             return Err(Error::msg(format!(
                 "unsupported Toasty cursor Value variant: {other:?}"
@@ -728,6 +751,24 @@ fn decode_value(buf: &[u8], pos: &mut usize, depth: usize) -> std::result::Resul
             }
             Ok(Value::Record(ValueRecord::from_vec(fields)))
         }
+        TAG_UUID => {
+            let bytes: [u8; 16] = read_bytes(buf, pos, 16)?.try_into().map_err(|_| ())?;
+            Ok(Value::Uuid(uuid::Uuid::from_bytes(bytes)))
+        }
+        TAG_F32 => {
+            let n = f32::from_be_bytes(read_bytes(buf, pos, 4)?.try_into().map_err(|_| ())?);
+            if n.is_nan() {
+                return Err(());
+            }
+            Ok(Value::F32(n))
+        }
+        TAG_F64 => {
+            let n = f64::from_be_bytes(read_bytes(buf, pos, 8)?.try_into().map_err(|_| ())?);
+            if n.is_nan() {
+                return Err(());
+            }
+            Ok(Value::F64(n))
+        }
         _ => Err(()),
     }
 }
@@ -744,6 +785,10 @@ mod tests {
             Value::I64(42),
             Value::String("ORD-042".into()),
             Value::Timestamp(ts),
+            Value::Uuid(uuid::Uuid::from_u128(
+                0x0192_8374_6556_4738_92a1_b2c3_d4e5_f607,
+            )),
+            Value::F64(12.5),
             Value::Null,
             Value::Bool(true),
         ]));
@@ -785,8 +830,9 @@ mod tests {
         assert_eq!(default_parsed.cursor, None);
         assert_eq!(default_parsed.filter.per_page.as_u32(), 25);
 
-        // Out-of-bounds per_page fails cleanly!
+        // Out-of-bounds per_page and duplicate cursor query parameters fail cleanly!
         assert!(serde_urlencoded::from_str::<Paged<Filter>>("per_page=0").is_err());
         assert!(serde_urlencoded::from_str::<Paged<Filter>>("per_page=51").is_err());
+        assert!(serde_urlencoded::from_str::<Paged<Filter>>("cursor=a&cursor=b").is_err());
     }
 }

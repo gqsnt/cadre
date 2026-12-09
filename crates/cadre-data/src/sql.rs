@@ -194,7 +194,13 @@ pub fn sql<A: WriteAuthority>(proof: &A, template: &'static str) -> TenantStatem
     }
 }
 
-/// Starts a proof-bound SQL query (`SELECT`) accepting either a read or write proof.
+/// Starts a proof-bound read-only SQL query (`SELECT` / `WITH ... SELECT`) accepting either
+/// a read or write proof.
+///
+/// Pre-execution validation enforces that `template` begins with `SELECT` or `WITH`, contains
+/// no top-level statement separator (`;`), and contains no mutating DML/DDL keywords outside
+/// string literals or comments (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `DROP`, `ALTER`,
+/// `CREATE`, `ATTACH`, `DETACH`, `PRAGMA`, `VACUUM`, `REINDEX`).
 #[must_use]
 pub fn sql_query<A: TenantAuthority>(proof: &A, template: &'static str) -> TenantQuery {
     TenantQuery {
@@ -298,6 +304,7 @@ impl TenantQuery {
 
     /// Executes the query on `executor` (`Db`, `Connection`, or `Tx`) and returns dynamic rows.
     pub async fn exec(self, executor: &mut dyn Executor) -> Result<Vec<Value>> {
+        validate_read_only_query(self.template)?;
         let tenant_val = self.tenant?;
         let placeholder = executor.capability().sql_placeholder.ok_or_else(|| {
             Error::msg("active database driver does not support SQL placeholders")
@@ -327,6 +334,8 @@ pub(crate) enum TemplateError {
     UnknownPlaceholder(String),
     OutOfRangePlaceholder { index: usize, bound: usize },
     UnusedBind { index: usize },
+    NonReadOnlyQuery,
+    U64OutOfSignedRange(u64),
 }
 
 impl std::fmt::Display for TemplateError {
@@ -356,11 +365,147 @@ impl std::fmt::Display for TemplateError {
                     "bound parameter `{{{index}}}` is never referenced in tenant SQL template"
                 )
             }
+            Self::NonReadOnlyQuery => f.write_str(
+                "sql_query only accepts single read-only SELECT/WITH queries; use `cadre_data::sql` inside a write `Tx` for mutations",
+            ),
+            Self::U64OutOfSignedRange(val) => write!(
+                f,
+                "bound u64 value {val} exceeds SQLite signed i64::MAX range (use checked i64::try_from)"
+            ),
         }
     }
 }
 
 impl std::error::Error for TemplateError {}
+
+fn validate_bind_value(value: &Value) -> Result<()> {
+    match value {
+        Value::U64(n) => {
+            if i64::try_from(*n).is_err() {
+                return Err(TemplateError::U64OutOfSignedRange(*n).into());
+            }
+        }
+        Value::List(items) => {
+            for item in items {
+                validate_bind_value(item)?;
+            }
+        }
+        Value::Record(rec) => {
+            for field in &rec.fields {
+                validate_bind_value(field)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_read_only_query(template: &str) -> Result<()> {
+    const FORBIDDEN: &[&str] = &[
+        "INSERT", "UPDATE", "DELETE", "REPLACE", "DROP", "ALTER", "CREATE", "ATTACH", "DETACH",
+        "PRAGMA", "VACUUM", "REINDEX",
+    ];
+
+    let bytes = template.as_bytes();
+    let mut i = 0;
+    let mut first_word: Option<String> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(TemplateError::NonReadOnlyQuery.into());
+            }
+            continue;
+        }
+        if b == b'\'' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(TemplateError::NonReadOnlyQuery.into());
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(TemplateError::NonReadOnlyQuery.into());
+            }
+            continue;
+        }
+        if b == b';' {
+            return Err(TemplateError::NonReadOnlyQuery.into());
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = template[start..i].to_ascii_uppercase();
+            if first_word.is_none() {
+                if word != "SELECT" && word != "WITH" {
+                    return Err(TemplateError::NonReadOnlyQuery.into());
+                }
+                first_word = Some(word);
+            } else if FORBIDDEN.contains(&word.as_str()) {
+                return Err(TemplateError::NonReadOnlyQuery.into());
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    if first_word.is_none() {
+        return Err(TemplateError::NonReadOnlyQuery.into());
+    }
+    Ok(())
+}
 
 fn render_tenant_sql(
     template: &str,
@@ -368,6 +513,12 @@ fn render_tenant_sql(
     tenant_val: Value,
     params: &[BindParam],
 ) -> Result<(String, Vec<BindParam>)> {
+    validate_bind_value(&tenant_val)?;
+    for p in params {
+        match p {
+            BindParam::Infer(v) | BindParam::Typed(v, _) => validate_bind_value(v)?,
+        }
+    }
     let mut out = String::with_capacity(template.len() + 16);
     let mut saw_tenant = false;
     let mut used = vec![false; params.len()];
@@ -514,8 +665,75 @@ mod tests {
             mysql,
             "UPDATE orders SET status = ?, version = ? WHERE org_id = ? AND id = ? AND org_id = ?"
         );
-        // Positional `?` duplicates `{tenant}` in textual order: [status, version, tenant, id, tenant].
-        assert_eq!(mysql_binds.len(), 5);
+        // Positional `?` duplicates `{tenant}` in exact textual occurrence order:
+        // [status, version, tenant, id, tenant].
+        let mysql_values: Vec<Value> = mysql_binds
+            .into_iter()
+            .map(|b| match b {
+                BindParam::Infer(v) | BindParam::Typed(v, _) => v,
+            })
+            .collect();
+        assert_eq!(
+            mysql_values,
+            vec![
+                Value::from("refunded"),
+                Value::from(2_i64),
+                Value::from(7_i64),
+                Value::from(99_i64),
+                Value::from(7_i64),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_u64_overflow_and_mutating_read_queries() {
+        // u64 above i64::MAX must be rejected before reaching SQLite's wrapping cast.
+        assert!(
+            render_tenant_sql(
+                "UPDATE orders SET total = {1} WHERE org_id = {tenant}",
+                SqlPlaceholder::NumberedQuestionMark,
+                Value::from(1_i64),
+                &[BindParam::Infer(Value::U64(u64::MAX))],
+            )
+            .is_err()
+        );
+        assert!(
+            render_tenant_sql(
+                "UPDATE orders SET total = {1} WHERE org_id = {tenant}",
+                SqlPlaceholder::NumberedQuestionMark,
+                Value::from(1_i64),
+                &[BindParam::Infer(Value::U64(i64::MAX as u64))],
+            )
+            .is_ok()
+        );
+
+        // Read-only query guard allows SELECT / WITH...SELECT (even with 'update' inside string literal)
+        assert!(
+            validate_read_only_query(
+                "/* comment */ SELECT id FROM orders WHERE org_id = {tenant} AND note = 'update delete'"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_read_only_query(
+                "WITH active AS (SELECT id FROM orders WHERE org_id = {tenant}) SELECT id FROM active"
+            )
+            .is_ok()
+        );
+
+        // Read-only query guard blocks UPDATE...RETURNING, writable CTEs, and multi-statement SQL!
+        for bad in [
+            "UPDATE orders SET status = 'refunded' WHERE org_id = {tenant} RETURNING id",
+            "DELETE FROM orders WHERE org_id = {tenant} RETURNING id",
+            "WITH x AS (DELETE FROM orders WHERE org_id = {tenant} RETURNING id) SELECT id FROM x",
+            "SELECT id FROM orders WHERE org_id = {tenant}; DROP TABLE orders",
+            "PRAGMA user_version",
+        ] {
+            assert!(
+                validate_read_only_query(bad).is_err(),
+                "expected non-read-only query to be rejected: {bad}"
+            );
+        }
     }
 
     #[test]

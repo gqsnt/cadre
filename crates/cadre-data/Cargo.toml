@@ -27,6 +27,7 @@ subtle = "2.6"
 toasty = { version = "=0.11.0", default-features = false, features = ["jiff"] }
 toasty-core = { version = "=0.11.0", default-features = false, features = ["jiff"] }
 topcoat = { version = "=0.12.1", default-features = false, features = ["router"] }
+uuid = "1"
 
 [dev-dependencies]
 cadre-forms = { path = "../cadre-forms" }

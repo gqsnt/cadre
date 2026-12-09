@@ -8,8 +8,8 @@ use cadre_core::{Clock, Format, TestClock};
 use cadre_data::{
     Data, EnqueueOptions, ModelMergeError, OutboxEntry, OutboxId, OutboxJob, OutboxState, Paged,
     PerPage, TenantKey, ToastyErrorExt, Tx, begin, begin_immediate, db, enqueue, enqueue_with,
-    is_busy_or_locked, is_unique_violation, next_cursor, now_utc, open_cursor, sql, sql_query,
-    with_framework_models,
+    is_busy_or_locked, is_foreign_key_violation, is_unique_violation, next_cursor, now_utc,
+    open_cursor, sql, sql_query, with_framework_models,
 };
 use cadre_forms::{BindingFormatExt, ErrorLayer, ValidatedQuery};
 use cadre_route::{RouterBuilderExt, Scope};
@@ -665,6 +665,266 @@ async fn real_sqlite_unique_violation_two_conn_busy_and_outbox_fenced_claim_spik
     assert_eq!(stale_ack, 0);
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn prism_review_regressions_readonly_sql_fk_outbox_options_exec_one_gt1_and_u64_overflow() {
+    let mut conn = connect_memory().await;
+    let clock = TestClock::new(Timestamp::new(1_750_000_000, 0).unwrap());
+
+    let item1 = Item::create()
+        .tenant_id(TenantId(1))
+        .sku("R-01".to_owned())
+        .version(1)
+        .label("one".to_owned())
+        .exec(&mut conn)
+        .await
+        .unwrap();
+    Item::create()
+        .tenant_id(TenantId(1))
+        .sku("R-02".to_owned())
+        .version(1)
+        .label("two".to_owned())
+        .exec(&mut conn)
+        .await
+        .unwrap();
+
+    // 1. Real SQLite FOREIGN KEY violation classifies cleanly via typed rusqlite downcast!
+    let _ = toasty::sql::statement("PRAGMA foreign_keys = ON")
+        .exec(&mut conn)
+        .await
+        .unwrap();
+    let _ = toasty::sql::statement("CREATE TABLE fk_parent (id INTEGER PRIMARY KEY)")
+        .exec(&mut conn)
+        .await
+        .unwrap();
+    let _ = toasty::sql::statement(
+        "CREATE TABLE fk_child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES fk_parent(id))",
+    )
+    .exec(&mut conn)
+    .await
+    .unwrap();
+    let fk_err = toasty::sql::statement("INSERT INTO fk_child (id, parent_id) VALUES (1, 999)")
+        .exec(&mut conn)
+        .await
+        .expect_err("missing parent must trigger FOREIGN KEY violation");
+    assert!(
+        is_foreign_key_violation(&fk_err) && fk_err.is_foreign_key_violation(),
+        "expected typed SQLITE_CONSTRAINT_FOREIGNKEY classification, got: {fk_err:?}"
+    );
+    assert!(!is_unique_violation(&fk_err));
+
+    // 2. Outbox EnqueueOptions::run_at & max_attempts validation (including run_at >= deadline_utc and max_attempts == 0).
+    {
+        let mut tx = Tx::begin_immediate_detached(&mut conn, clock.clone())
+            .await
+            .unwrap();
+        // run_at >= deadline_utc (12h) must fail closed before insert!
+        let bad_run_at = clock
+            .now_utc()
+            .checked_add(SignedDuration::from_hours(12))
+            .unwrap();
+        assert!(
+            enqueue_with(
+                &mut tx,
+                &NotifyItemJob {
+                    item_id: item1.id,
+                    note: "past-deadline".into(),
+                },
+                EnqueueOptions::default().run_at(bad_run_at),
+            )
+            .await
+            .is_err()
+        );
+        // max_attempts == 0 must fail closed!
+        assert!(
+            enqueue_with(
+                &mut tx,
+                &NotifyItemJob {
+                    item_id: item1.id,
+                    note: "zero-attempts".into(),
+                },
+                EnqueueOptions::default().max_attempts(0),
+            )
+            .await
+            .is_err()
+        );
+        // Valid delayed run_at (< deadline_utc) + custom max_attempts persists exact values!
+        let valid_run_at = clock
+            .now_utc()
+            .checked_add(SignedDuration::from_hours(1))
+            .unwrap();
+        let id = enqueue_with(
+            &mut tx,
+            &NotifyItemJob {
+                item_id: item1.id,
+                note: "scheduled".into(),
+            },
+            EnqueueOptions::default()
+                .run_at(valid_run_at)
+                .max_attempts(7),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let saved = OutboxEntry::filter(OutboxEntry::fields().id().eq(id))
+            .exec(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].run_at, valid_run_at);
+        assert_eq!(saved[0].max_attempts, 7);
+    }
+
+    // 3. Runtime router checks for:
+    //    (a) sql_query(&read_proof, "UPDATE ... RETURNING ...") rejected with zero writes!
+    //    (b) exec_one_or fails with 500 when >1 rows match and rolls back!
+    //    (c) out-of-range u64::MAX bind rejected before touching SQLite!
+    //    (d) duplicate cursor query param returns 400!
+    let data = Data::new(conn.clone())
+        .with_clock(clock.clone())
+        .with_cursor_key([55u8; 32]);
+    let errors = ErrorLayer::new(Profile::Development);
+    let auth = Auth::new(FakeAuthBackend, Profile::Test, "test_session").with_clock(clock);
+
+    let root = Scope::root();
+    let ep_mutating_read = root.lit("mutating-read").get();
+    let ep_multi_row_cas = root.lit("multi-cas").post();
+    let ep_u64_overflow = root.lit("u64-overflow").post();
+
+    async fn handle_mutating_read(cx: &Cx) -> Result<&'static str> {
+        let mut handle = db(cx)?;
+        let item = Item::filter(Item::fields().tenant_id().eq(TenantId(1)))
+            .exec(&mut handle)
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        let read_proof = Auth::<FakeAuthBackend>::authorize_read(cx, ReadItem, &item)?;
+        let _ = sql_query(
+            &read_proof,
+            "UPDATE test_items SET version = 99 WHERE tenant_id = {tenant} RETURNING id",
+        )
+        .exec(&mut handle)
+        .await?;
+        Ok("unreachable")
+    }
+
+    async fn handle_multi_row_cas(cx: &Cx) -> Result<&'static str> {
+        let mut handle = db(cx)?;
+        let mut tx = begin_immediate(cx, &mut handle).await?;
+        let item = Item::filter(Item::fields().tenant_id().eq(TenantId(1)))
+            .exec(&mut tx)
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        let proof =
+            Auth::<FakeAuthBackend>::authorize_in_tx(cx, &mut tx, UpdateItem, &item).await?;
+        // Matches BOTH rows (R-01 and R-02) -> exec_one_or MUST error 500 and drop/rollback tx!
+        sql(
+            &proof,
+            "UPDATE test_items SET version = {1} WHERE tenant_id = {tenant}",
+        )
+        .bind(77_i64)
+        .exec_one_or(&mut tx, || CasConflict)
+        .await?;
+        tx.commit().await?;
+        Ok("unreachable")
+    }
+
+    async fn handle_u64_overflow(cx: &Cx) -> Result<&'static str> {
+        let mut handle = db(cx)?;
+        let mut tx = begin_immediate(cx, &mut handle).await?;
+        let item = Item::filter(Item::fields().tenant_id().eq(TenantId(1)))
+            .exec(&mut tx)
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        let proof =
+            Auth::<FakeAuthBackend>::authorize_in_tx(cx, &mut tx, UpdateItem, &item).await?;
+        sql(
+            &proof,
+            "UPDATE test_items SET version = {1} WHERE tenant_id = {tenant} AND id = {2}",
+        )
+        .bind(u64::MAX)
+        .bind(i64::try_from(item.id.0).unwrap())
+        .exec_one_or(&mut tx, || CasConflict)
+        .await?;
+        tx.commit().await?;
+        Ok("unreachable")
+    }
+
+    let router = Router::builder()
+        .mount(&data)
+        .mount(&errors)
+        .mount(&auth)
+        .mount(
+            ep_mutating_read
+                .route(handle_mutating_read)
+                .protected(Guard::Bearer, Access::Authenticated)
+                .format(Format::Json),
+        )
+        .mount(
+            ep_multi_row_cas
+                .route(handle_multi_row_cas)
+                .protected(Guard::Bearer, Access::Authenticated)
+                .format(Format::Json),
+        )
+        .mount(
+            ep_u64_overflow
+                .route(handle_u64_overflow)
+                .protected(Guard::Bearer, Access::Authenticated)
+                .format(Format::Json),
+        )
+        .build();
+
+    let res_mut_read = router
+        .handle(
+            ep_mutating_read
+                .url_static()
+                .request("https://app.test")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res_mut_read.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let res_multi = router
+        .handle(
+            ep_multi_row_cas
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res_multi.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let res_u64 = router
+        .handle(
+            ep_u64_overflow
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res_u64.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Verify ZERO rows were mutated by any of the three rejected calls!
+    let live_items = Item::filter(Item::fields().tenant_id().eq(TenantId(1)))
+        .exec(&mut conn)
+        .await
+        .unwrap();
+    assert!(live_items.iter().all(|i| i.version == 1));
 }
 
 #[tokio::test]

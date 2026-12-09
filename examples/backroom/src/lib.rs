@@ -70,6 +70,8 @@ pub async fn connect_file(path: &Path) -> toasty::Result<toasty::Db> {
     Ok(db)
 }
 
+const BACKROOM_CURSOR_KEY: [u8; 32] = *b"backroom-stable-cursor-key-32b!!";
+
 pub fn build_app(db: toasty::Db) -> (Router, AppRoutes) {
     build_app_with(db, Profile::Test, SystemClock)
 }
@@ -80,7 +82,9 @@ pub fn build_app_with<C: Clock + Clone>(
     clock: C,
 ) -> (Router, AppRoutes) {
     let routes = AppRoutes::new();
-    let data = Data::new(db.clone()).with_clock(clock.clone());
+    let data = Data::new(db.clone())
+        .with_clock(clock.clone())
+        .with_cursor_key(BACKROOM_CURSOR_KEY);
     let errors = ErrorLayer::new(profile).with_mapper(BackroomErrorMapper);
     let auth = AppAuth::new(BackroomAuth::new(db), profile, SESSION_COOKIE_BASE).with_clock(clock);
     let router = Router::builder()

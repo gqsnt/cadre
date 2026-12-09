@@ -457,6 +457,7 @@ dependencies = [
  "toasty-core",
  "tokio",
  "topcoat",
+ "uuid",
 ]
 
 [[package]]

@@ -197,6 +197,14 @@ pub async fn enqueue_with<J: OutboxJob>(
         None => None,
     };
     let run_at = options.run_at.unwrap_or(now);
+    if let Some(deadline) = deadline_utc
+        && run_at >= deadline
+    {
+        return Err(Error::msg(format!(
+            "outbox job `{}` run_at ({run_at}) must be strictly before deadline_utc ({deadline})",
+            J::NAME,
+        )));
+    }
 
     let entry = OutboxEntry::create()
         .state(OutboxState::Ready)
