@@ -20,7 +20,7 @@ serde_json = "1"
 sha2 = "0.10"
 toasty = { version = "=0.11.0", features = ["sqlite", "jiff"] }
 toasty-core = "=0.11.0"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 topcoat = { version = "=0.12.1", default-features = false, features = ["cookie", "router", "session", "view"] }
 
 [dev-dependencies]

@@ -1,13 +1,14 @@
 //! Backroom reference app adopting Cadre modules one at a time.
 //!
 //! Currently on **Module #1 (`cadre-route`), Module #2 (`cadre-auth`), Module #3 (`cadre-forms`),
-//! and Module #4 (`cadre-data`)**: typed path scopes, compile-time checked URLs/links/forms/redirects, reusable
+//! Module #4 (`cadre-data`), and Module #5 (`cadre-jobs`)**: typed path scopes, compile-time checked URLs/links/forms/redirects, reusable
 //! double-mounted `OrdersRoutes`, deny-by-default route policies, explicit
 //! session/bearer guards, constant-time CSRF with `_csrf` stripping, unforgeable
 //! single-step transactional authorization proofs, `Validated<T>` input proofs & extractors,
 //! format-aware `ErrorLayer` (HTML + RFC 9457 Problem Details + 500 redaction),
 //! guarded `Data` / `Tx` transactions with active-tx escape guard, proof-bound tenant SQL/CAS,
-//! transactional outbox persistence (`cadre_outbox`), and bound HMAC cursor pagination
+//! transactional outbox persistence (`cadre_outbox`), bound HMAC cursor pagination,
+//! delegated jobs, durable cron, and supervised shutdown
 //! over Topcoat 0.12.1 + Toasty 0.11.0.
 
 pub mod auth;
@@ -16,12 +17,15 @@ pub mod jobs;
 pub mod models;
 pub mod routes;
 
+pub use auth::ArchiveOrderAction;
+pub use jobs::ArchiveOrder;
+
 use std::path::Path;
 
 use cadre_auth::{Clock, Profile, SystemClock};
 use cadre_data::{CadreApp, with_framework_models};
 use cadre_forms::{ErrorMapper, Problem};
-use cadre_jobs::{CadreAppJobsExt, JobRegistry, SupervisorHandle};
+use cadre_jobs::{CadreAppJobsExt, JobRegistry, Secret, SupervisorHandle};
 use topcoat::{Error, context::Cx, router::Router};
 
 use crate::{
@@ -67,12 +71,19 @@ pub async fn connect_memory() -> toasty::Result<toasty::Db> {
     Ok(db)
 }
 
+/// Opens Backroom's SQLite database and creates the schema on first startup.
 pub async fn connect_file(path: &Path) -> toasty::Result<toasty::Db> {
     let models = with_framework_models(toasty::models!(crate::*))
         .expect("Backroom models must merge cleanly with Cadre framework models");
     let url = format!("sqlite://{}", path.display());
-    let db = toasty::Db::builder().models(models).connect(&url).await?;
-    db.push_schema().await?;
+    let mut db = toasty::Db::builder().models(models).connect(&url).await?;
+    let initialized =
+        toasty::sql::query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'orders'")
+            .exec(&mut db)
+            .await?;
+    if initialized.is_empty() {
+        db.push_schema().await?;
+    }
     Ok(db)
 }
 
@@ -104,12 +115,51 @@ pub fn build_app_with_runtime<C: Clock + Clone>(
     clock: C,
     mail: MailProvider,
 ) -> (Router, AppRoutes, SupervisorHandle, JobRegistry) {
+    build_runtime(
+        CadreApp::new(db.clone(), profile).with_clock(clock),
+        db,
+        mail,
+    )
+}
+
+/// Persistent production signing keys with redacted debug output.
+#[derive(Debug)]
+pub struct ProductionKeys {
+    pub cursor_key: Secret<[u8; 32]>,
+    pub flash_key: Secret<[u8; 32]>,
+}
+
+/// Builds Backroom for `Profile::Production` with persistent cursor and flash keys.
+pub fn build_production_app(db: toasty::Db, keys: ProductionKeys) -> (Router, AppRoutes) {
+    let (router, routes, _, _) =
+        build_production_app_with_runtime(db, keys, SystemClock, MailProvider::new());
+    (router, routes)
+}
+
+/// Builds Backroom's production router, routes, supervisor handle, and job registry.
+pub fn build_production_app_with_runtime<C: Clock + Clone>(
+    db: toasty::Db,
+    keys: ProductionKeys,
+    clock: C,
+    mail: MailProvider,
+) -> (Router, AppRoutes, SupervisorHandle, JobRegistry) {
+    let app = CadreApp::new(db.clone(), Profile::Production)
+        .with_clock(clock)
+        .with_cursor_key(*keys.cursor_key.expose())
+        .with_flash_key(*keys.flash_key.expose());
+    build_runtime(app, db, mail)
+}
+
+fn build_runtime<C: Clock + Clone>(
+    app: CadreApp<C>,
+    db: toasty::Db,
+    mail: MailProvider,
+) -> (Router, AppRoutes, SupervisorHandle, JobRegistry) {
     let routes = AppRoutes::new();
     let supervisor = SupervisorHandle::new();
     let jobs =
         build_job_registry(db.clone(), mail).expect("Backroom JobRegistry must configure cleanly");
-    let router = CadreApp::new(db, profile)
-        .with_clock(clock)
+    let router = app
         .with_auth(BackroomAuth::new, SESSION_COOKIE_BASE)
         .with_error_mapper(BackroomErrorMapper)
         .with_jobs(jobs.clone())
@@ -117,26 +167,4 @@ pub fn build_app_with_runtime<C: Clock + Clone>(
         .routes(routes.clone())
         .build_or_panic();
     (router, routes, supervisor, jobs)
-}
-
-/// Builds Backroom for `Profile::Production` with explicit persistent 32-byte cursor and flash keys.
-pub fn build_production_app(
-    db: toasty::Db,
-    cursor_key: [u8; 32],
-    flash_key: [u8; 32],
-) -> (Router, AppRoutes) {
-    let routes = AppRoutes::new();
-    let supervisor = SupervisorHandle::new();
-    let jobs = build_job_registry(db.clone(), MailProvider::new())
-        .expect("Backroom JobRegistry must configure cleanly");
-    let router = CadreApp::new(db, Profile::Production)
-        .with_cursor_key(cursor_key)
-        .with_flash_key(flash_key)
-        .with_auth(BackroomAuth::new, SESSION_COOKIE_BASE)
-        .with_error_mapper(BackroomErrorMapper)
-        .with_jobs(jobs)
-        .with_supervisor(supervisor)
-        .routes(routes.clone())
-        .build_or_panic();
-    (router, routes)
 }

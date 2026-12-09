@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use topcoat::Result;
 
 use crate::{
-    auth::BackroomAuth,
-    models::{Membership, Order, OrgId, Refund, RefundId, User, UserId},
+    auth::{ArchiveOrderAction, BackroomAuth},
+    models::{Membership, Order, OrderId, OrderStatus, OrgId, Refund, RefundId, User, UserId},
 };
 
 /// Recorded idempotent outbound mail dispatch (deduplicated by `delivery.idempotency_key()`).
@@ -167,6 +167,66 @@ impl Job for SendWelcomeEmail {
     }
 }
 
+/// Archives an order under the live authority of the delegated actor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveOrder {
+    pub org_id: OrgId,
+    pub order_id: OrderId,
+}
+
+impl Job for ArchiveOrder {
+    const NAME: &'static str = "backroom.archive_order";
+    const VERSION: u32 = 1;
+    const MAX_ATTEMPTS: u32 = 3;
+
+    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
+        let mut db = cx.db();
+        let order = Order::filter(Order::fields().org_id().eq(self.org_id))
+            .filter(Order::fields().id().eq(self.order_id))
+            .exec(&mut db)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| JobError::dead_letter("order_not_found"))?;
+        let proof = cx
+            .authorize_delegated::<BackroomAuth, Order, ArchiveOrderAction>(
+                ArchiveOrderAction,
+                &order,
+            )
+            .await?;
+
+        let mut tx = cx.begin_immediate(&mut db).await?;
+        // Check the order version and live role again at the write boundary.
+        let next_version = order
+            .version
+            .checked_add(1)
+            .ok_or_else(|| JobError::dead_letter("order_version_overflow"))?;
+        let changed = toasty::sql::statement(
+            "UPDATE orders SET status = ?1, version = ?2
+             WHERE org_id = ?3 AND id = ?4 AND version = ?5 AND status = ?6
+               AND EXISTS (
+                   SELECT 1 FROM memberships JOIN users ON users.id = memberships.user_id
+                   WHERE memberships.org_id = ?3 AND memberships.user_id = ?7
+                     AND memberships.role = 'admin'
+               )",
+        )
+        .bind(OrderStatus::Archived.label())
+        .bind(next_version)
+        .bind(order.org_id.as_i64()?)
+        .bind(order.id.as_i64()?)
+        .bind(order.version)
+        .bind(order.status.label())
+        .bind(proof.user().id.as_i64()?)
+        .exec(&mut tx)
+        .await?;
+        if changed != 1 {
+            return Err(JobError::retryable("order_or_authority_changed").into());
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
 /// Periodic maintenance job sweeping expired rows from `cadre_flash` (`ToastyFlashStore::purge_expired`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PurgeExpiredFlash;
@@ -237,6 +297,7 @@ pub fn build_job_registry(db: toasty::Db, mail: MailProvider) -> Result<JobRegis
     JobRegistry::builder()
         .register::<NotifyRefund>()
         .register::<SendWelcomeEmail>()
+        .register::<ArchiveOrder>()
         .register::<PurgeExpiredFlash>()
         .with_service(mail)
         .with_delegated_auth::<BackroomAuth, _>(BackroomDelegatedAuth::new(db))

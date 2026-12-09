@@ -78,6 +78,32 @@ impl Action<BackroomAuth, Order> for RefundOrder {
     }
 }
 
+/// Authorization rule for archiving an order in a delegated job.
+#[derive(Debug, Clone, Copy)]
+pub struct ArchiveOrderAction;
+
+impl Action<BackroomAuth, Order> for ArchiveOrderAction {
+    type Kind = Write;
+
+    fn decide(
+        self,
+        _user: &User,
+        membership: Option<&Membership>,
+        _grant: CredentialGrant<'_, BearerScopes>,
+        order: &Order,
+    ) -> Decision {
+        match membership {
+            None => Decision::Hide,
+            Some(membership)
+                if membership.role == Role::Admin && order.status != OrderStatus::Archived =>
+            {
+                Decision::Allow
+            }
+            Some(_) => Decision::Deny,
+        }
+    }
+}
+
 /// Toasty-backed `AuthBackend` + `AuthRecheck<toasty::Transaction<'_>>` for Backroom.
 #[derive(Clone)]
 pub struct BackroomAuth {

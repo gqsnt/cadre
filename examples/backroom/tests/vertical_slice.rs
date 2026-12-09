@@ -1,6 +1,8 @@
 use backroom::{
+    ArchiveOrder, ProductionKeys,
     auth::{AppAuth, BackroomAuth, RefundOrder, SESSION_COOKIE_BASE},
-    build_app, build_app_with, build_app_with_runtime, connect_file, connect_memory,
+    build_app, build_app_with, build_app_with_runtime, build_production_app, connect_file,
+    connect_memory,
     handlers::{RefundDto, hash_secret},
     jobs::{MailProvider, build_cron_schedules},
     models::{
@@ -11,9 +13,10 @@ use backroom::{
 };
 use cadre_auth::{Access, BindingPolicyExt, Clock, Guard, Profile, TenantScope, TestClock};
 use cadre_data::{
-    CadreApp, Data, FlashEntry, OutboxEntry, OutboxState, StartupErrors, begin_immediate,
+    CadreApp, Data, FlashEntry, OutboxEntry, OutboxState, StartupErrors, Tx, begin_immediate,
 };
 use cadre_forms::ProblemBody;
+use cadre_jobs::{ActorId, CancellationToken, JobEnqueueOptions, ProcessOutcome, Secret};
 use cadre_route::{RouterBuilderExt, Scope};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
@@ -1767,4 +1770,140 @@ async fn m5_cadre_app_rejects_duplicate_service_registration() {
         "errors={:?}",
         errors.errors()
     );
+}
+
+#[tokio::test]
+async fn m5_production_keys_are_redacted_and_boot_the_app() {
+    let keys = ProductionKeys {
+        cursor_key: Secret::new([42; 32]),
+        flash_key: Secret::new([73; 32]),
+    };
+    assert_eq!(
+        format!("{keys:?}"),
+        "ProductionKeys { cursor_key: [REDACTED], flash_key: [REDACTED] }"
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("backroom.db");
+    let mut db = connect_file(&path).await.unwrap();
+    let seeded = seed(&mut db).await;
+    drop(db);
+
+    let mut db = connect_file(&path).await.unwrap();
+    let orders = Order::all().exec(&mut db).await.unwrap();
+    assert!(orders.iter().any(|order| order.id == seeded.order.id));
+    let (router, _) = build_production_app(db, keys);
+    let req = Request::builder()
+        .uri(format!("{ORIGIN}/readyz"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(router.handle(req).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn m5_archive_order_requires_live_delegated_admin_authority() {
+    #[derive(Debug, Clone, Copy)]
+    enum Authority {
+        Admin,
+        DemotedAfterEnqueue,
+        OtherTenant,
+        Service,
+    }
+
+    for (authority, expected_error) in [
+        (Authority::Admin, None),
+        (
+            Authority::DemotedAfterEnqueue,
+            Some("delegated_authorization_denied"),
+        ),
+        (
+            Authority::OtherTenant,
+            Some("delegated_authorization_hidden"),
+        ),
+        (Authority::Service, Some("delegated_authority_required")),
+    ] {
+        let mut db = connect_memory().await.unwrap();
+        let s = seed(&mut db).await;
+        let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
+        let (_, _, _, jobs) = build_app_with_runtime(
+            db.clone(),
+            Profile::Test,
+            clock.clone(),
+            MailProvider::new(),
+        );
+        let order = match authority {
+            Authority::OtherTenant => s.foreign_order,
+            _ => s.order,
+        };
+        let options = match authority {
+            Authority::Service => JobEnqueueOptions::default(),
+            _ => JobEnqueueOptions::default().delegated(ActorId::new(s.admin.id.to_string())),
+        };
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = jobs
+            .enqueue_in(
+                &mut tx,
+                ArchiveOrder {
+                    org_id: order.org_id,
+                    order_id: order.id,
+                },
+                options,
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        if matches!(authority, Authority::DemotedAfterEnqueue) {
+            let changed = toasty::sql::statement(
+                "UPDATE memberships SET role = 'staff' WHERE user_id = ?1 AND org_id = ?2",
+            )
+            .bind(s.admin.id.as_i64().unwrap())
+            .bind(s.org.id.as_i64().unwrap())
+            .exec(&mut db)
+            .await
+            .unwrap();
+            assert_eq!(changed, 1);
+        }
+
+        let outcome = worker_pool(&db, &clock, &jobs)
+            .process_one(CancellationToken::new())
+            .await
+            .unwrap();
+        let outbox = OutboxEntry::filter(OutboxEntry::fields().id().eq(id))
+            .exec(&mut db)
+            .await
+            .unwrap()
+            .remove(0);
+        let stored_order = Order::filter(Order::fields().id().eq(order.id))
+            .exec(&mut db)
+            .await
+            .unwrap()
+            .remove(0);
+
+        if let Some(expected_error) = expected_error {
+            assert_eq!(
+                outcome,
+                ProcessOutcome::DeadLettered { id },
+                "{authority:?}"
+            );
+            assert_eq!(outbox.state, OutboxState::Dead);
+            assert!(
+                outbox
+                    .last_error
+                    .as_deref()
+                    .unwrap()
+                    .starts_with(&format!("dead_letter: {expected_error}")),
+                "{authority:?}: {:?}",
+                outbox.last_error
+            );
+            assert_eq!(stored_order.status, order.status);
+            assert_eq!(stored_order.version, order.version);
+        } else {
+            assert_eq!(outcome, ProcessOutcome::Acked { id });
+            assert_eq!(outbox.state, OutboxState::Done);
+            assert_eq!(stored_order.status, OrderStatus::Archived);
+        }
+    }
 }
