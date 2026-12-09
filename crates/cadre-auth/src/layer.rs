@@ -551,7 +551,7 @@ impl<B: AuthBackend> Auth<B> {
     /// injected `Clock`. Persist `pending.token_hash()` inside your own transaction, call
     /// `tx.commit().await?`, and **only after commit succeeds** call `pending.commit_cookie(cx)?`.
     /// Dropping `PendingLogin` without calling `commit_cookie(cx)` stages **no** cookie.
-    pub fn prepare_login(cx: &Cx, user: &B::User) -> Result<PendingLogin<B>> {
+    pub fn prepare_login<'cx>(cx: &'cx Cx, user: &B::User) -> Result<PendingLogin<'cx, B>> {
         let frame = Self::frame(cx)?;
         if frame.transition.get().is_some() {
             return Err(Error::msg(
@@ -564,7 +564,8 @@ impl<B: AuthBackend> Auth<B> {
         let created_at = frame.inner.clock.now_utc();
         let expires_at = created_at + frame.inner.session_ttl;
         Ok(PendingLogin {
-            frame_id: std::ptr::from_ref(frame) as usize,
+            cx,
+            frame,
             user: user.clone(),
             token,
             token_hash,
@@ -578,9 +579,9 @@ impl<B: AuthBackend> Auth<B> {
     ///
     /// Inspect [`PendingRotation::old_token_hash`] and [`PendingRotation::new_token_hash`] to
     /// atomically revoke the old row and insert the replacement (with any custom columns/audit rows)
-    /// inside your transaction. Call `pending.commit_cookie(cx)?` **only after** `tx.commit().await?`
+    /// inside your transaction. Call `pending.commit_cookie()?` **only after** `tx.commit().await?`
     /// succeeds and confirms the old row was live and revoked.
-    pub fn prepare_rotate(cx: &Cx) -> Result<PendingRotation<B>> {
+    pub fn prepare_rotate<'cx>(cx: &'cx Cx) -> Result<PendingRotation<'cx, B>> {
         let frame = Self::frame(cx)?;
         if frame.transition.get().is_some() {
             return Err(Error::msg(
@@ -602,7 +603,8 @@ impl<B: AuthBackend> Auth<B> {
         let now = frame.inner.clock.now_utc();
         let expires_at = now + frame.inner.session_ttl;
         Ok(PendingRotation {
-            frame_id: std::ptr::from_ref(frame) as usize,
+            cx,
+            frame,
             user: resolved.user().clone(),
             old_token_hash,
             token,
@@ -616,10 +618,10 @@ impl<B: AuthBackend> Auth<B> {
     /// Prepares an atomic session logout inside your own database transaction (e.g., revoking the
     /// session row + writing an audit event or revoking device tokens atomically in one `Tx`).
     ///
-    /// Call `pending.commit_cookie(cx)?` **only after** `tx.commit().await?` succeeds and confirms
+    /// Call `pending.commit_cookie()?` **only after** `tx.commit().await?` succeeds and confirms
     /// the session row was revoked; otherwise fail closed with `401` and drop `PendingLogout`
     /// without staging any cookie.
-    pub fn prepare_logout(cx: &Cx) -> Result<PendingLogout<B>> {
+    pub fn prepare_logout<'cx>(cx: &'cx Cx) -> Result<PendingLogout<'cx, B>> {
         let frame = Self::frame(cx)?;
         if frame.transition.get().is_some() {
             return Err(Error::msg(
@@ -637,7 +639,8 @@ impl<B: AuthBackend> Auth<B> {
         };
         let now = frame.inner.clock.now_utc();
         Ok(PendingLogout {
-            frame_id: std::ptr::from_ref(frame) as usize,
+            cx,
+            frame,
             user: resolved.user().clone(),
             token_hash,
             now,
@@ -667,7 +670,7 @@ impl<B: AuthBackend> Auth<B> {
             })
             .await?;
 
-        pending.commit_cookie(cx)
+        pending.commit_cookie()
     }
 
     /// Rotates the active session (default 1-line path): atomically revokes the old session and
@@ -696,7 +699,7 @@ impl<B: AuthBackend> Auth<B> {
             .await?;
 
         match outcome {
-            RotateOutcome::Rotated => pending.commit_cookie(cx),
+            RotateOutcome::Rotated => pending.commit_cookie(),
             RotateOutcome::StaleOrRevoked => Err(unauthorized().into()),
         }
     }
@@ -720,19 +723,21 @@ impl<B: AuthBackend> Auth<B> {
             return Err(unauthorized().into());
         }
 
-        pending.commit_cookie(cx)
+        pending.commit_cookie()
     }
 }
 
 /// Prepared login handle returned by [`Auth::prepare_login`] for custom transactional session
 /// persistence (e.g. atomic `signup`, custom `SessionRow` columns, or per-login TTL).
 ///
-/// The raw cookie secret stays private inside `PendingLogin`; application code only ever sees
+/// Lifetime-bound to `&'cx Cx` so it can never outlive or cross into another request. The raw
+/// cookie secret stays private inside `PendingLogin`; application code only ever sees
 /// [`token_hash`](Self::token_hash). Dropping `PendingLogin` without calling
 /// [`commit_cookie`](Self::commit_cookie) stages zero cookies.
-#[must_use = "call commit_cookie(cx) only after your DB transaction commits"]
-pub struct PendingLogin<B: AuthBackend> {
-    frame_id: usize,
+#[must_use = "call commit_cookie() only after your DB transaction commits"]
+pub struct PendingLogin<'cx, B: AuthBackend> {
+    cx: &'cx Cx,
+    frame: &'cx AuthFrame<B>,
     user: B::User,
     token: Token,
     token_hash: TokenHash,
@@ -741,7 +746,7 @@ pub struct PendingLogin<B: AuthBackend> {
     expires_at: Timestamp,
 }
 
-impl<B: AuthBackend> fmt::Debug for PendingLogin<B>
+impl<B: AuthBackend> fmt::Debug for PendingLogin<'_, B>
 where
     B::User: fmt::Debug,
 {
@@ -757,7 +762,7 @@ where
     }
 }
 
-impl<B: AuthBackend> PendingLogin<B> {
+impl<B: AuthBackend> PendingLogin<'_, B> {
     /// Overrides the session lifetime for this login (e.g. 30-day "Remember me" or short elevated session).
     pub fn with_ttl(mut self, ttl: SignedDuration) -> Result<Self> {
         if ttl <= SignedDuration::ZERO {
@@ -805,14 +810,8 @@ impl<B: AuthBackend> PendingLogin<B> {
     /// Stages the session `Set-Cookie` and updates the request's auth frame.
     ///
     /// **Call ONLY after your database transaction has committed!**
-    pub fn commit_cookie(self, cx: &Cx) -> Result<()> {
-        let frame = Auth::<B>::frame(cx)?;
-        if std::ptr::from_ref(frame) as usize != self.frame_id {
-            return Err(Error::msg(
-                "PendingLogin::commit_cookie called with a different request Cx",
-            ));
-        }
-        frame
+    pub fn commit_cookie(self) -> Result<()> {
+        self.frame
             .transition
             .set(SessionTransition::Active(ResolvedAuth {
                 user: self.user,
@@ -824,17 +823,19 @@ impl<B: AuthBackend> PendingLogin<B> {
             .map_err(|_| {
                 Error::msg("session lifecycle (login/rotate/logout) may only run once per request")
             })?;
-        let cookie = frame.inner.build_session_cookie(self.token.encode());
-        cookies(cx).add(cookie);
+        let cookie = self.frame.inner.build_session_cookie(self.token.encode());
+        cookies(self.cx).add(cookie);
         Ok(())
     }
 }
 
 /// Prepared rotation handle returned by [`Auth::prepare_rotate`] for custom transactional session
-/// rotation. Dropping without calling [`commit_cookie`](Self::commit_cookie) stages zero cookies.
-#[must_use = "call commit_cookie(cx) only after your DB transaction commits"]
-pub struct PendingRotation<B: AuthBackend> {
-    frame_id: usize,
+/// rotation. Lifetime-bound to `&'cx Cx`; dropping without calling
+/// [`commit_cookie`](Self::commit_cookie) stages zero cookies.
+#[must_use = "call commit_cookie() only after your DB transaction commits"]
+pub struct PendingRotation<'cx, B: AuthBackend> {
+    cx: &'cx Cx,
+    frame: &'cx AuthFrame<B>,
     user: B::User,
     old_token_hash: TokenHash,
     token: Token,
@@ -844,7 +845,7 @@ pub struct PendingRotation<B: AuthBackend> {
     expires_at: Timestamp,
 }
 
-impl<B: AuthBackend> fmt::Debug for PendingRotation<B>
+impl<B: AuthBackend> fmt::Debug for PendingRotation<'_, B>
 where
     B::User: fmt::Debug,
 {
@@ -861,7 +862,7 @@ where
     }
 }
 
-impl<B: AuthBackend> PendingRotation<B> {
+impl<B: AuthBackend> PendingRotation<'_, B> {
     /// Overrides the replacement session lifetime.
     pub fn with_ttl(mut self, ttl: SignedDuration) -> Result<Self> {
         if ttl <= SignedDuration::ZERO {
@@ -916,14 +917,8 @@ impl<B: AuthBackend> PendingRotation<B> {
     ///
     /// **Call ONLY after your database transaction has atomically revoked the old row, inserted the
     /// replacement, and committed!**
-    pub fn commit_cookie(self, cx: &Cx) -> Result<()> {
-        let frame = Auth::<B>::frame(cx)?;
-        if std::ptr::from_ref(frame) as usize != self.frame_id {
-            return Err(Error::msg(
-                "PendingRotation::commit_cookie called with a different request Cx",
-            ));
-        }
-        frame
+    pub fn commit_cookie(self) -> Result<()> {
+        self.frame
             .transition
             .set(SessionTransition::Active(ResolvedAuth {
                 user: self.user,
@@ -935,23 +930,25 @@ impl<B: AuthBackend> PendingRotation<B> {
             .map_err(|_| {
                 Error::msg("session lifecycle (login/rotate/logout) may only run once per request")
             })?;
-        let cookie = frame.inner.build_session_cookie(self.token.encode());
-        cookies(cx).add(cookie);
+        let cookie = self.frame.inner.build_session_cookie(self.token.encode());
+        cookies(self.cx).add(cookie);
         Ok(())
     }
 }
 
 /// Prepared logout handle returned by [`Auth::prepare_logout`] for custom transactional session
 /// revocation (e.g. writing an audit row or revoking push tokens atomically in the same `Tx`).
-#[must_use = "call commit_cookie(cx) only after your DB transaction commits"]
-pub struct PendingLogout<B: AuthBackend> {
-    frame_id: usize,
+/// Lifetime-bound to `&'cx Cx`.
+#[must_use = "call commit_cookie() only after your DB transaction commits"]
+pub struct PendingLogout<'cx, B: AuthBackend> {
+    cx: &'cx Cx,
+    frame: &'cx AuthFrame<B>,
     user: B::User,
     token_hash: TokenHash,
     now: Timestamp,
 }
 
-impl<B: AuthBackend> fmt::Debug for PendingLogout<B>
+impl<B: AuthBackend> fmt::Debug for PendingLogout<'_, B>
 where
     B::User: fmt::Debug,
 {
@@ -964,7 +961,7 @@ where
     }
 }
 
-impl<B: AuthBackend> PendingLogout<B> {
+impl<B: AuthBackend> PendingLogout<'_, B> {
     /// SHA-256 hash of the active session row to revoke.
     #[must_use]
     pub fn token_hash(&self) -> &TokenHash {
@@ -986,20 +983,14 @@ impl<B: AuthBackend> PendingLogout<B> {
     /// Clears the request's auth frame and stages the explicit `Max-Age=0` expiry `Set-Cookie`.
     ///
     /// **Call ONLY after your database transaction has confirmed revocation and committed!**
-    pub fn commit_cookie(self, cx: &Cx) -> Result<()> {
-        let frame = Auth::<B>::frame(cx)?;
-        if std::ptr::from_ref(frame) as usize != self.frame_id {
-            return Err(Error::msg(
-                "PendingLogout::commit_cookie called with a different request Cx",
-            ));
-        }
-        frame
+    pub fn commit_cookie(self) -> Result<()> {
+        self.frame
             .transition
             .set(SessionTransition::LoggedOut)
             .map_err(|_| {
                 Error::msg("session lifecycle (login/rotate/logout) may only run once per request")
             })?;
-        cookies(cx).add(frame.inner.build_expired_cookie());
+        cookies(self.cx).add(self.frame.inner.build_expired_cookie());
         Ok(())
     }
 }

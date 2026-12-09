@@ -1722,7 +1722,7 @@ async fn prepared_session_handles_support_custom_ttl_abort_without_cookie_and_gr
                 revoked_at: None,
             },
         );
-        pending.commit_cookie(cx)?;
+        pending.commit_cookie()?;
         Ok(TestAuth::csrf_token(cx)?.to_owned())
     }
 
@@ -1745,7 +1745,7 @@ async fn prepared_session_handles_support_custom_ttl_abort_without_cookie_and_gr
             },
         );
         drop(st);
-        pending.commit_cookie(cx)?;
+        pending.commit_cookie()?;
         Ok(TestAuth::csrf_token(cx)?.to_owned())
     }
 
@@ -1756,7 +1756,7 @@ async fn prepared_session_handles_support_custom_ttl_abort_without_cookie_and_gr
             row.revoked_at = Some(pending.now());
         }
         drop(st);
-        pending.commit_cookie(cx)?;
+        pending.commit_cookie()?;
         Ok("bye")
     }
 

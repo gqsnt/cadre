@@ -252,7 +252,7 @@ pub async fn signup(
     .await?;
 
     tx.commit().await?;
-    pending.commit_cookie(cx)?;
+    pending.commit_cookie()?;
 
     Ok(routes.orders.index.url(org.id)?.see_other())
 }
@@ -310,7 +310,7 @@ pub async fn login(
         .await?;
 
     tx.commit().await?;
-    pending.commit_cookie(cx)?;
+    pending.commit_cookie()?;
 
     Ok(routes.home.url_static().see_other())
 }
@@ -344,7 +344,7 @@ pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
         .await?;
 
     tx.commit().await?;
-    pending.commit_cookie(cx)?;
+    pending.commit_cookie()?;
 
     Ok(routes.home.url_static().see_other())
 }

@@ -133,6 +133,31 @@
 //!     requires_tx_proof(read);
 //! }
 //! ```
+//!
+//! 5. `PendingLogin<'cx, B>` is lifetime-bound to `cx` — it cannot escape its request (`'static` fails to compile):
+//!
+//! ```compile_fail
+//! use cadre_auth::{Auth, AuthBackend, BearerHash, BearerRecord, NewSession, PendingLogin, RotateOutcome, SessionRecord};
+//! use jiff::Timestamp;
+//! use topcoat::{Result, context::Cx, session::TokenHash};
+//!
+//! struct Backend;
+//! impl AuthBackend for Backend {
+//!     type User = u64;
+//!     type TenantId = u64;
+//!     type Membership = ();
+//!     type BearerGrant = ();
+//!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
+//!     async fn create_session(&self, _: NewSession<'_, u64>) -> Result<()> { Ok(()) }
+//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
+//!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
+//! }
+//! fn escape(cx: &Cx) -> Result<PendingLogin<'static, Backend>> {
+//!     Auth::<Backend>::prepare_login(cx, &1)
+//! }
+//! ```
 
 mod action;
 mod backend;
