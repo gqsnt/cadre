@@ -81,6 +81,7 @@
 
 mod cursor;
 mod error;
+mod flash_store;
 mod models;
 mod outbox;
 mod sql;
@@ -93,9 +94,10 @@ pub use error::{
     is_foreign_key_violation, is_record_not_found, is_serialization_failure,
     is_transaction_timeout, is_unique_violation,
 };
+pub use flash_store::{FlashEntry, FlashId, ToastyFlashStore};
 pub use models::{
-    MissingFrameworkModelsError, ModelMergeError, OUTBOX_TABLE_NAME, framework_models,
-    with_framework_models,
+    FLASH_TABLE_NAME, MissingFrameworkModelsError, ModelMergeError, OUTBOX_TABLE_NAME,
+    framework_models, with_framework_models,
 };
 pub use outbox::{
     EnqueueOptions, OutboxEntry, OutboxId, OutboxJob, OutboxState, enqueue, enqueue_with,

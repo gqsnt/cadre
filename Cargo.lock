@@ -464,18 +464,22 @@ dependencies = [
 name = "cadre-forms"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "cadre-auth",
  "cadre-core",
  "cadre-route",
  "garde",
  "getrandom 0.4.4",
  "hex",
+ "hmac 0.12.1",
  "http",
  "http-body-util",
  "jiff",
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "sha2 0.10.9",
+ "subtle",
  "tokio",
  "topcoat",
 ]

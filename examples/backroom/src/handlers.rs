@@ -22,7 +22,10 @@ use cadre_data::{
     OutboxJob, Paged, PerPage, ToastyErrorExt, begin_immediate, db, enqueue, next_cursor,
     open_cursor, sql,
 };
-use cadre_forms::{Validated, ValidatedForm, ValidatedJson};
+use cadre_forms::{
+    Flash, FlashOldInput, FlashPayload, Flashable, Validated, ValidatedForm, ValidatedJson,
+    flash_field_errors, flash_message, flash_old,
+};
 use garde::Validate;
 use http::header;
 use jiff::SignedDuration;
@@ -128,6 +131,13 @@ pub struct RefundFormInput {
     pub amount_cents: i64,
     #[garde(length(min = 3, max = 500))]
     pub reason: String,
+}
+
+impl Flashable for RefundFormInput {
+    fn write_flash_old_input(&self, out: &mut FlashOldInput) {
+        out.insert("amount_cents", self.amount_cents.to_string());
+        out.insert("reason", &self.reason);
+    }
 }
 
 #[derive(Deserialize, Validate)]
@@ -255,7 +265,12 @@ pub async fn signup(
     tx.commit().await?;
     cookie.stage()?;
 
-    Ok(routes.orders.index.url(org.id)?.see_other())
+    Flash::put_redirect(
+        cx,
+        routes.orders.index.url(org.id)?,
+        FlashPayload::message("Welcome to Backroom!"),
+    )
+    .await
 }
 
 /// Realistic atomic login: updates `last_login_at`, persists session with custom `SessionMeta`
@@ -353,10 +368,14 @@ pub fn orders_index(cx: &Cx, org_id: OrgId, routes: OrdersRoutes) -> BoxView<'_>
         };
         let next = next_cursor(cx, &binding, &page)?;
         let index_base = routes.index.url(org_id)?.to_string();
+        let banner = flash_message(cx).map(str::to_owned);
 
         <html>
             <body>
                 <h1>"Orders"</h1>
+                if let Some(msg) = banner {
+                    <p data-flash="message">(msg)</p>
+                }
                 <ul>
                     for order in page.items {
                         let show_url = routes.show.url((org_id, order.id))?;
@@ -398,16 +417,36 @@ pub fn order_show(
         let can_refund = AppAuth::can(cx, RefundOrder, &order)?;
         let csrf = AppAuth::csrf_field(cx)?;
         let refund_form = routes.refund_form.url((org_id, order_id))?.form_attrs();
+        let banner = flash_message(cx).map(str::to_owned);
+        let old_amount = flash_old(cx, "amount_cents").to_owned();
+        let old_reason = flash_old(cx, "reason").to_owned();
+        let amount_errs: Vec<String> = flash_field_errors(cx, "amount_cents")
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let reason_errs: Vec<String> = flash_field_errors(cx, "reason")
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
 
         <html>
             <body>
                 <h1>(order.reference)</h1>
+                if let Some(msg) = banner {
+                    <p data-flash="message">(msg)</p>
+                }
                 <p>(order.total_cents) " cents - " (order.status.label())</p>
                 if can_refund {
                     <form (refund_form)>
                         (csrf)
-                        <input name="amount_cents" type="number" min="1">
-                        <input name="reason" type="text">
+                        for err in amount_errs {
+                            <p data-flash-error="amount_cents">(err)</p>
+                        }
+                        <input name="amount_cents" type="number" min="1" value=(old_amount)>
+                        for err in reason_errs {
+                            <p data-flash-error="reason">(err)</p>
+                        }
+                        <input name="reason" type="text" value=(old_reason)>
                         <button type="submit">"Refund"</button>
                     </form>
                 }
@@ -514,7 +553,12 @@ pub async fn order_refund_form(
 ) -> Result<SeeOther> {
     let input = input.into_inner();
     refund_order(cx, org_id, order_id, input.amount_cents, input.reason).await?;
-    Ok(routes.show.url((org_id, order_id))?.see_other())
+    Flash::put_redirect(
+        cx,
+        routes.show.url((org_id, order_id))?,
+        FlashPayload::message("Refund recorded."),
+    )
+    .await
 }
 
 pub async fn api_refund_json(

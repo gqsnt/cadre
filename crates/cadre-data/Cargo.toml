@@ -14,6 +14,7 @@ async-trait = "0.1"
 base64 = "0.22"
 cadre-auth = { path = "../cadre-auth" }
 cadre-core = { path = "../cadre-core" }
+cadre-forms = { path = "../cadre-forms" }
 cadre-route = { path = "../cadre-route" }
 garde = "0.22"
 getrandom = "0.4"
@@ -30,7 +31,6 @@ topcoat = { version = "=0.12.1", default-features = false, features = ["router"]
 uuid = "1"
 
 [dev-dependencies]
-cadre-forms = { path = "../cadre-forms" }
 garde = { version = "0.22", features = ["derive"] }
 http = "1"
 http-body-util = "0.1"

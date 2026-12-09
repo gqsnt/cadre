@@ -18,8 +18,8 @@ pub mod routes;
 use std::path::Path;
 
 use cadre_auth::{Clock, Profile, SystemClock};
-use cadre_data::{Data, with_framework_models};
-use cadre_forms::{ErrorLayer, ErrorMapper, Problem};
+use cadre_data::{Data, ToastyFlashStore, with_framework_models};
+use cadre_forms::{ErrorLayer, ErrorMapper, Flash, Problem};
 use cadre_route::RouterBuilderExt;
 use topcoat::{Error, context::Cx, router::Router};
 
@@ -75,6 +75,7 @@ pub async fn connect_file(path: &Path) -> toasty::Result<toasty::Db> {
 }
 
 const BACKROOM_CURSOR_KEY: [u8; 32] = *b"backroom-stable-cursor-key-32b!!";
+const BACKROOM_FLASH_KEY: [u8; 32] = *b"backroom-stable-flash-key-32by!!";
 
 pub fn build_app(db: toasty::Db) -> (Router, AppRoutes) {
     build_app_with(db, Profile::Test, SystemClock)
@@ -89,11 +90,15 @@ pub fn build_app_with<C: Clock + Clone>(
     let data = Data::new(db.clone())
         .with_clock(clock.clone())
         .with_cursor_key(BACKROOM_CURSOR_KEY);
+    let flash = Flash::new(ToastyFlashStore::new(db.clone()), profile)
+        .with_clock(clock.clone())
+        .with_key(BACKROOM_FLASH_KEY);
     let errors = ErrorLayer::new(profile).with_mapper(BackroomErrorMapper);
     let auth = AppAuth::new(BackroomAuth::new(db), profile, SESSION_COOKIE_BASE).with_clock(clock);
     let router = Router::builder()
         .mount(&data)
         .mount(&errors)
+        .mount(&flash)
         .mount(&auth)
         .mount(&routes)
         .build();

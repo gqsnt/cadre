@@ -18,9 +18,11 @@
 mod clock;
 mod format;
 mod profile;
+mod recipient;
 mod tx_tracker;
 
 pub use clock::{Clock, SystemClock, TestClock};
 pub use format::Format;
 pub use profile::Profile;
+pub use recipient::RequestRecipient;
 pub use tx_tracker::{TxTracker, TxTrackerGuard};

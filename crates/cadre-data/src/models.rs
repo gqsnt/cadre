@@ -4,10 +4,13 @@ use std::fmt;
 
 use toasty_core::schema::app::{Model, ModelId, ModelSet};
 
-use crate::outbox::OutboxEntry;
+use crate::{flash_store::FlashEntry, outbox::OutboxEntry};
 
 /// Physical table name owned by `cadre-data`'s transactional outbox model.
 pub const OUTBOX_TABLE_NAME: &str = "cadre_outbox";
+
+/// Physical table name owned by `cadre-data`'s server-side PRG flash model.
+pub const FLASH_TABLE_NAME: &str = "cadre_flash";
 
 /// Error returned by [`with_framework_models`] when an application model set
 /// collides with a `cadre-data` framework model or physical table name.
@@ -80,7 +83,7 @@ impl std::error::Error for MissingFrameworkModelsError {}
 /// Returns the Toasty [`ModelSet`] containing all framework models owned by `cadre-data`.
 #[must_use]
 pub fn framework_models() -> ModelSet {
-    toasty::models!(OutboxEntry)
+    toasty::models!(OutboxEntry, FlashEntry)
 }
 
 /// Merges `cadre-data`'s framework models into an application's [`ModelSet`], failing loudly
@@ -124,7 +127,7 @@ pub fn with_framework_models(mut app_models: ModelSet) -> Result<ModelSet, Model
 }
 
 pub(crate) fn verify_db_models(db: &toasty::Db) -> Result<(), MissingFrameworkModelsError> {
-    let required = [OUTBOX_TABLE_NAME];
+    let required = [OUTBOX_TABLE_NAME, FLASH_TABLE_NAME];
     let schema = db.schema();
     let missing_tables: Vec<&'static str> = required
         .into_iter()

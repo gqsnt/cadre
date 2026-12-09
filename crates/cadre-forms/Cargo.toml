@@ -6,16 +6,21 @@ rust-version = "1.99"
 publish = false
 
 [dependencies]
+base64 = "0.22"
 cadre-core = { path = "../cadre-core" }
 cadre-route = { path = "../cadre-route" }
 garde = "0.22"
 getrandom = "0.4"
 hex = "0.4"
+hmac = "0.12"
 http = "1"
+jiff = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_urlencoded = "0.7"
-topcoat = { version = "=0.12.1", default-features = false, features = ["router"] }
+sha2 = "0.10"
+subtle = "2.6"
+topcoat = { version = "=0.12.1", default-features = false, features = ["cookie", "router"] }
 
 [dev-dependencies]
 cadre-auth = { path = "../cadre-auth" }

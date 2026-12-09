@@ -1313,20 +1313,47 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
     );
     let signup_cookie = extract_cookie_pair(&signup_res, SESSION_COOKIE)
         .expect("signup must stage session cookie after tx commit");
+    let flash_cookie = extract_cookie_pair(&signup_res, "__Host-cadre_flash")
+        .expect("signup must stage authenticated flash nonce cookie");
 
-    // Newly signed-up user can immediately access their new org's orders page!
+    // Newly signed-up user immediately sees the consume-once welcome flash banner bound to their new session!
     let orders_res = router
         .handle(
             Request::builder()
                 .method(Method::GET)
                 .uri(format!("{ORIGIN}{redirect_loc}"))
                 .header(header::HOST, "backroom.test")
-                .header(header::COOKIE, &signup_cookie)
+                .header(header::COOKIE, format!("{signup_cookie}; {flash_cookie}"))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
     assert_eq!(orders_res.status(), StatusCode::OK);
+    let orders_html = body_string(orders_res).await;
+    assert!(
+        orders_html.contains("Welcome to Backroom!"),
+        "expected signup flash banner on first GET, got: {orders_html}"
+    );
+
+    // Replaying the same flash cookie on a second GET discloses NOTHING (consume-once)!
+    let orders_replay = router
+        .handle(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("{ORIGIN}{redirect_loc}"))
+                .header(header::HOST, "backroom.test")
+                .header(header::COOKIE, format!("{signup_cookie}; {flash_cookie}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(orders_replay.status(), StatusCode::OK);
+    assert!(
+        !body_string(orders_replay)
+            .await
+            .contains("Welcome to Backroom!"),
+        "replayed flash cookie must disclose nothing"
+    );
 
     // Custom SessionRow metadata (user_agent), AuditEvent, and welcome Outbox all persisted atomically!
     let sessions = SessionRow::filter(SessionRow::fields().user_agent().eq("CadreBrowser/1.0"))

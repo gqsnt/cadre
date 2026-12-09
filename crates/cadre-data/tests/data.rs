@@ -8,11 +8,14 @@ use cadre_auth::{
 use cadre_core::{Clock, Format, TestClock};
 use cadre_data::{
     Data, EnqueueOptions, ModelMergeError, OutboxEntry, OutboxId, OutboxJob, OutboxState, Paged,
-    PerPage, TenantKey, ToastyErrorExt, Tx, begin, begin_immediate, db, enqueue, enqueue_with,
-    is_busy_or_locked, is_foreign_key_violation, is_unique_violation, next_cursor, now_utc,
-    open_cursor, sql, sql_query, with_framework_models,
+    PerPage, TenantKey, ToastyErrorExt, ToastyFlashStore, Tx, begin, begin_immediate, db, enqueue,
+    enqueue_with, is_busy_or_locked, is_foreign_key_violation, is_unique_violation, next_cursor,
+    now_utc, open_cursor, sql, sql_query, with_framework_models,
 };
-use cadre_forms::{BindingFormatExt, ErrorLayer, ValidatedQuery};
+use cadre_forms::{
+    BindingFormatExt, ErrorLayer, Flash, FlashForm, FlashOldInput, FlashPayload, Flashable,
+    ValidatedQuery, flash_field_errors, flash_message, flash_old,
+};
 use cadre_route::{RouterBuilderExt, Scope};
 use garde::Validate;
 use http::{Method, Request, StatusCode, header};
@@ -314,7 +317,7 @@ async fn framework_model_merge_catches_duplicate_id_table_collision_and_unregist
     let err = data
         .verify_models()
         .expect_err("unregistered framework model must be caught at startup");
-    assert_eq!(err.missing_tables(), &["cadre_outbox"]);
+    assert_eq!(err.missing_tables(), &["cadre_outbox", "cadre_flash"]);
 }
 
 #[tokio::test]
@@ -1330,6 +1333,312 @@ async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
         )
         .await;
     assert_eq!(cas_stale.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn prg_flash_two_connection_sqlite_atomic_consume_once_recipient_destination_expiry_and_sensitive_strip()
+ {
+    fn extract_cookie_pair(res: &Response, name: &str) -> Option<String> {
+        for val in res.headers().get_all(header::SET_COOKIE) {
+            let s = val.to_str().ok()?;
+            let pair = s.split(';').next()?.trim();
+            if pair.starts_with(&format!("{name}=")) {
+                return Some(pair.to_owned());
+            }
+        }
+        None
+    }
+
+    #[derive(Deserialize, Validate)]
+    struct ContactForm {
+        #[garde(email)]
+        email: String,
+        #[garde(length(min = 5))]
+        note: String,
+        #[garde(length(min = 8))]
+        password: String,
+    }
+
+    impl Flashable for ContactForm {
+        fn write_flash_old_input(&self, out: &mut FlashOldInput) {
+            out.insert("email", &self.email);
+            out.insert("note", &self.note);
+            // Deliberately try to leak sensitive fields -> FlashOldInput MUST strip all of them!
+            out.insert("password", &self.password);
+            out.insert("api_token", "sk_live_secret");
+            out.insert("_csrf", "csrf_secret");
+        }
+    }
+
+    let (db_a, path) = connect_temp_file("prg_flash").await;
+    let url = format!("sqlite://{}", path.display());
+    let models = with_framework_models(toasty::models!(Item)).unwrap();
+    let db_b = toasty::Db::builder()
+        .models(models)
+        .connect(&url)
+        .await
+        .expect("connect second sqlite handle");
+
+    let clock = TestClock::new(Timestamp::new(1_750_000_000, 0).unwrap());
+    let key = [77u8; 32];
+
+    let build_router = |conn: toasty::Db, clk: TestClock| {
+        let data = Data::new(conn.clone()).with_clock(clk.clone());
+        let flash = Flash::new(ToastyFlashStore::new(conn), Profile::Test)
+            .with_clock(clk.clone())
+            .with_key(key)
+            .with_ttl(SignedDuration::from_secs(120));
+        let auth = Auth::new(FakeAuthBackend, Profile::Test, "test_session").with_clock(clk);
+        let errors = ErrorLayer::new(Profile::Development);
+
+        let root = Scope::root();
+        let ep_form = root.lit("contact").get();
+        let ep_other = root.lit("other").get();
+        let ep_submit = root.lit("contact").post();
+        let ep_flash_in_tx = root.lit("flash-in-tx").post();
+
+        async fn show_form(cx: &Cx) -> Result<String> {
+            let msg = flash_message(cx).unwrap_or("");
+            let email = flash_old(cx, "email");
+            let note = flash_old(cx, "note");
+            let pwd = flash_old(cx, "password");
+            let tok = flash_old(cx, "api_token");
+            let csrf = flash_old(cx, "_csrf");
+            let email_errs = flash_field_errors(cx, "email").len();
+            let note_errs = flash_field_errors(cx, "note").len();
+            Ok(format!(
+                "msg={msg}|email={email}|note={note}|pwd={pwd}|tok={tok}|csrf={csrf}|errs={email_errs},{note_errs}"
+            ))
+        }
+
+        async fn show_other(cx: &Cx) -> Result<String> {
+            Ok(format!("other_email={}", flash_old(cx, "email")))
+        }
+
+        async fn submit_form(
+            cx: &Cx,
+            target: cadre_route::Endpoint<cadre_route::Get>,
+            form: FlashForm<ContactForm>,
+        ) -> Result<topcoat::router::error::SeeOther> {
+            match form.validate() {
+                Ok(_valid) => {
+                    Flash::put_redirect(cx, target.url_static(), FlashPayload::message("Saved!"))
+                        .await
+                }
+                Err(invalid) => Flash::redirect_invalid(cx, target.url_static(), invalid).await,
+            }
+        }
+
+        async fn flash_inside_tx(
+            cx: &Cx,
+            target: cadre_route::Endpoint<cadre_route::Get>,
+        ) -> Result<topcoat::router::error::SeeOther> {
+            let mut handle = db(cx)?;
+            let _tx = begin_immediate(cx, &mut handle).await?;
+            Flash::put_redirect(cx, target.url_static(), FlashPayload::message("bad")).await
+        }
+
+        let router = Router::builder()
+            .mount(&data)
+            .mount(&errors)
+            .mount(&flash)
+            .mount(&auth)
+            .mount(
+                ep_form
+                    .route(show_form)
+                    .protected(Guard::None, Access::Public)
+                    .format(Format::Html),
+            )
+            .mount(
+                ep_other
+                    .route(show_other)
+                    .protected(Guard::None, Access::Public)
+                    .format(Format::Html),
+            )
+            .mount(
+                ep_submit
+                    .route_with(ep_form.clone(), submit_form)
+                    .protected(Guard::None, Access::Public)
+                    .format(Format::Html),
+            )
+            .mount(
+                ep_flash_in_tx
+                    .route_with(ep_form.clone(), flash_inside_tx)
+                    .protected(Guard::None, Access::Public)
+                    .format(Format::Html),
+            )
+            .build();
+        (router, ep_form, ep_other, ep_submit, ep_flash_in_tx)
+    };
+
+    let (router_a, ep_form, ep_other, ep_submit, ep_flash_in_tx) =
+        build_router(db_a.clone(), clock.clone());
+    let (router_b, _, _, _, _) = build_router(db_b.clone(), clock.clone());
+
+    // 1. Invalid guest form POST -> 303 See Other with __Host-cadre_guest + __Host-cadre_flash cookies.
+    let post_res = router_a
+        .handle(
+            ep_submit
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "email=not-an-email&note=hi&password=super-secret-password",
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(post_res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(post_res.headers()[header::LOCATION], "/contact");
+    let guest_cookie =
+        extract_cookie_pair(&post_res, "__Host-cadre_guest").expect("signed guest cookie");
+    let flash_cookie =
+        extract_cookie_pair(&post_res, "__Host-cadre_flash").expect("sealed flash nonce cookie");
+    // Sensitive payload MUST NOT be inside the cookie itself!
+    assert!(!flash_cookie.contains("not-an-email"));
+    assert!(!flash_cookie.contains("super-secret-password"));
+    let cookie_hdr = format!("{guest_cookie}; {flash_cookie}");
+
+    // 2. Wrong destination GET /other discloses NOTHING and does NOT delete the DB entry!
+    let other_res = router_a
+        .handle(
+            ep_other
+                .url_static()
+                .request("https://app.test")
+                .header(header::COOKIE, &cookie_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(other_res.status(), StatusCode::OK);
+    assert_eq!(body_string(other_res).await, "other_email=");
+
+    // 3. Wrong recipient (missing guest cookie) on GET /contact discloses NOTHING and preserves the entry!
+    let wrong_recipient = router_a
+        .handle(
+            ep_form
+                .url_static()
+                .request("https://app.test")
+                .header(header::COOKIE, &flash_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(wrong_recipient.status(), StatusCode::OK);
+    assert_eq!(
+        body_string(wrong_recipient).await,
+        "msg=|email=|note=|pwd=|tok=|csrf=|errs=0,0"
+    );
+
+    // 4. Two concurrent GET /contact requests across TWO independent SQLite connections:
+    //    EXACTLY ONE wins disclosure, the other gets empty (at-most-once K18)!
+    let req1 = ep_form
+        .url_static()
+        .request("https://app.test")
+        .header(header::COOKIE, &cookie_hdr)
+        .body(Body::empty())
+        .unwrap();
+    let req2 = ep_form
+        .url_static()
+        .request("https://app.test")
+        .header(header::COOKIE, &cookie_hdr)
+        .body(Body::empty())
+        .unwrap();
+    let (r1, r2) = tokio::join!(router_a.handle(req1), router_b.handle(req2));
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r2.status(), StatusCode::OK);
+    let b1 = body_string(r1).await;
+    let b2 = body_string(r2).await;
+
+    let expected_disclosed = "msg=|email=not-an-email|note=hi|pwd=|tok=|csrf=|errs=1,1";
+    let expected_empty = "msg=|email=|note=|pwd=|tok=|csrf=|errs=0,0";
+    assert!(
+        (b1 == expected_disclosed && b2 == expected_empty)
+            || (b2 == expected_disclosed && b1 == expected_empty),
+        "expected exactly ONE concurrent disclosure with sensitive fields stripped; b1={b1}, b2={b2}"
+    );
+
+    // 5. Expiry via TestClock: a flash entry expired past TTL (120s) discloses nothing!
+    let post2 = router_a
+        .handle(
+            ep_submit
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::COOKIE, &guest_cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "email=good%40test.dev&note=valid+note&password=long-enough-pw",
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(post2.status(), StatusCode::SEE_OTHER);
+    let flash2 = extract_cookie_pair(&post2, "__Host-cadre_flash").unwrap();
+    clock.advance(SignedDuration::from_secs(120));
+    let expired_get = router_a
+        .handle(
+            ep_form
+                .url_static()
+                .request("https://app.test")
+                .header(header::COOKIE, format!("{guest_cookie}; {flash2}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(body_string(expired_get).await, expected_empty);
+
+    // 6. Calling Flash::put_redirect while a Tx is open fails closed 500!
+    let in_tx_res = router_a
+        .handle(
+            ep_flash_in_tx
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(in_tx_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(body_string(in_tx_res).await.contains("Flash::put_redirect"));
+
+    // 7. Mounting Flash AFTER Auth (outside CookieLayer) fails closed 500 naming exact fix!
+    let bad_flash = Flash::new(ToastyFlashStore::new(db_a.clone()), Profile::Test).with_key(key);
+    let bad_auth = Auth::new(FakeAuthBackend, Profile::Test, "test_session");
+    let bad_errors = ErrorLayer::new(Profile::Development);
+    let bad_ep = Scope::root().lit("misordered").get();
+    async fn noop(_cx: &Cx) -> Result<&'static str> {
+        Ok("ok")
+    }
+    let bad_router = Router::builder()
+        .mount(&bad_errors)
+        .mount(&bad_auth)
+        .mount(&bad_flash)
+        .mount(
+            bad_ep
+                .route(noop)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .build();
+    let misordered = bad_router
+        .handle(
+            bad_ep
+                .url_static()
+                .request("https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(misordered.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        body_string(misordered)
+            .await
+            .contains("mount `.mount(&flash)` BEFORE `.mount(&auth)`")
+    );
 
     let _ = std::fs::remove_file(&path);
 }

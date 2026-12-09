@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use cadre_core::{Clock, Profile, SystemClock, TxTracker};
+use cadre_core::{Clock, Profile, RequestRecipient, SystemClock, TxTracker};
 use cadre_route::Mountable;
 use http::header;
 use jiff::{SignedDuration, Timestamp};
@@ -34,7 +34,7 @@ use crate::{
     },
     backend::{AuthBackend, AuthRecheck, AuthSessionTx, NewSession, Resource, RotateOutcome},
     policy::{Access, Guard, PolicyErrors, RoutePolicy, verify_router_policies},
-    token::{BearerHash, constant_time_eq, generate_csrf_token, generate_token},
+    token::{BearerHash, constant_time_eq, generate_csrf_token, generate_token, token_hash_hex},
 };
 
 const DEFAULT_SESSION_TTL_HOURS: i64 = 24;
@@ -113,6 +113,7 @@ struct AuthFrame<B: AuthBackend> {
     is_safe: bool,
     resolved: Option<ResolvedAuth<B>>,
     transition: OnceLock<SessionTransition<B>>,
+    recipient: RequestRecipient,
     tenant_id: Option<B::TenantId>,
     membership: Option<B::Membership>,
 }
@@ -1050,6 +1051,12 @@ impl<B: AuthBackend> SessionCookie<'_, B> {
         )?;
         match self.action {
             CookieAction::Set { token, resolved } => {
+                let next_recipient = match &resolved.credential {
+                    ResolvedCredential::Session { token_hash, .. } => {
+                        Some(format!("sess:{}", token_hash_hex(token_hash)))
+                    }
+                    ResolvedCredential::Bearer { .. } => None,
+                };
                 self.frame
                     .transition
                     .set(SessionTransition::Active(resolved))
@@ -1058,6 +1065,7 @@ impl<B: AuthBackend> SessionCookie<'_, B> {
                             "session lifecycle (login/rotate/logout) may only run once per request",
                         )
                     })?;
+                self.frame.recipient.set(next_recipient);
                 let cookie = self.frame.inner.build_session_cookie(token.encode());
                 cookies(self.cx).add(cookie);
             }
@@ -1070,6 +1078,7 @@ impl<B: AuthBackend> SessionCookie<'_, B> {
                             "session lifecycle (login/rotate/logout) may only run once per request",
                         )
                     })?;
+                self.frame.recipient.set(None);
                 cookies(self.cx).add(self.frame.inner.build_expired_cookie());
             }
         }
@@ -1218,15 +1227,23 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
                 (None, _) => None,
             };
 
+            let initial_recipient = resolved.as_ref().and_then(|r| match &r.credential {
+                ResolvedCredential::Session { token_hash, .. } => {
+                    Some(format!("sess:{}", token_hash_hex(token_hash)))
+                }
+                ResolvedCredential::Bearer { .. } => None,
+            });
+            let recipient = RequestRecipient::new(initial_recipient);
             let frame = AuthFrame {
                 inner: Arc::clone(&self.inner),
                 is_safe: policy.is_safe(),
                 resolved,
                 transition: OnceLock::new(),
+                recipient: recipient.clone(),
                 tenant_id,
                 membership,
             };
-            let child = cx.with(frame);
+            let child = cx.with(frame).with(recipient);
             next.run(&child, body).await
         })
     }

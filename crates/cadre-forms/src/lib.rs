@@ -81,14 +81,32 @@
 //! let ep = Scope::root().lit("bad").post();
 //! let _ = ep.route(handler);
 //! ```
+//!
+//! 7. `Flash::put_redirect` requires `RouteUrl<Get>` — redirecting to a `POST` endpoint fails to compile:
+//!
+//! ```compile_fail
+//! use cadre_forms::{Flash, FlashPayload};
+//! use cadre_route::Scope;
+//! use topcoat::context::Cx;
+//!
+//! async fn bad_redirect(cx: &Cx) {
+//!     let post_ep = Scope::root().lit("submit").post();
+//!     let _ = Flash::put_redirect(cx, post_ep.url_static(), FlashPayload::message("hi")).await;
+//! }
+//! ```
 
 mod error_layer;
+mod flash;
 mod format;
 mod problem;
 mod validated;
 
 pub use cadre_core::{Format, Profile};
 pub use error_layer::{ErrorLayer, ErrorMapper, ErrorObserver, HtmlErrorRenderer};
+pub use flash::{
+    Flash, FlashForm, FlashOldInput, FlashPayload, FlashStore, Flashable, InvalidForm,
+    NewFlashEntry, flash_field_errors, flash_message, flash_old, flash_payload,
+};
 pub use format::{BindingFormatExt, FormatErrors, MissingFormatError, resolve_format};
 pub use problem::{FieldError, Problem, ProblemBody, escape_html};
 pub use validated::{Validated, ValidatedForm, ValidatedJson, ValidatedQuery, ValidationError};
