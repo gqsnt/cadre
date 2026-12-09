@@ -68,8 +68,15 @@ fn encode_one<T: ParamSegment>(
 ) -> std::result::Result<String, UrlError> {
     let formatted = value.to_string();
     let encoded = encode_segment(name, &formatted)?;
-    // Verify round-trip against `T::from_str` so values like `OrgId(0)` cannot mint broken URLs.
-    if formatted.parse::<T>().is_err() {
+    // Verify canonical round-trip against `T::from_str` + `Display` so invalid or non-canonical
+    // values (e.g. `OrgId(0)` or leading-zero strings) cannot mint ambiguous or broken URLs.
+    let Ok(parsed) = formatted.parse::<T>() else {
+        return Err(UrlError::InvalidValue {
+            name,
+            value: formatted,
+        });
+    };
+    if parsed.to_string() != formatted {
         return Err(UrlError::InvalidValue {
             name,
             value: formatted,

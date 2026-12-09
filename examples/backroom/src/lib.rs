@@ -18,13 +18,12 @@ pub mod routes;
 use std::path::Path;
 
 use cadre_auth::{Clock, Profile, SystemClock};
-use cadre_data::{Data, ToastyFlashStore, with_framework_models};
-use cadre_forms::{ErrorLayer, ErrorMapper, Flash, Problem};
-use cadre_route::RouterBuilderExt;
+use cadre_data::{CadreApp, with_framework_models};
+use cadre_forms::{ErrorMapper, Problem};
 use topcoat::{Error, context::Cx, router::Router};
 
 use crate::{
-    auth::{AppAuth, BackroomAuth, SESSION_COOKIE_BASE},
+    auth::{BackroomAuth, SESSION_COOKIE_BASE},
     handlers::BackroomError,
     routes::AppRoutes,
 };
@@ -74,37 +73,44 @@ pub async fn connect_file(path: &Path) -> toasty::Result<toasty::Db> {
     Ok(db)
 }
 
-const BACKROOM_CURSOR_KEY: [u8; 32] = *b"backroom-stable-cursor-key-32b!!";
-const BACKROOM_FLASH_KEY: [u8; 32] = *b"backroom-stable-flash-key-32by!!";
-
+/// Builds Backroom in `Profile::Test` using [`CadreApp`] (ephemeral signing keys allowed in
+/// Test/Development; all 6 startup checks run automatically inside `build_or_panic`).
 pub fn build_app(db: toasty::Db) -> (Router, AppRoutes) {
     build_app_with(db, Profile::Test, SystemClock)
 }
 
+/// Builds Backroom with explicit `profile` and `clock`.
+///
+/// Note: in `Profile::Production`, `CadreApp` refuses to boot with ephemeral random keys —
+/// use [`build_production_app`] with persistent secret keys loaded from your environment.
 pub fn build_app_with<C: Clock + Clone>(
     db: toasty::Db,
     profile: Profile,
     clock: C,
 ) -> (Router, AppRoutes) {
     let routes = AppRoutes::new();
-    let data = Data::new(db.clone())
-        .with_clock(clock.clone())
-        .with_cursor_key(BACKROOM_CURSOR_KEY);
-    let flash = Flash::new(ToastyFlashStore::new(db.clone()), profile)
-        .with_clock(clock.clone())
-        .with_key(BACKROOM_FLASH_KEY);
-    let errors = ErrorLayer::new(profile).with_mapper(BackroomErrorMapper);
-    let auth = AppAuth::new(BackroomAuth::new(db), profile, SESSION_COOKIE_BASE).with_clock(clock);
-    let router = Router::builder()
-        .mount(&data)
-        .mount(&errors)
-        .mount(&flash)
-        .mount(&auth)
-        .mount(&routes)
-        .build();
-    data.assert_models_registered();
-    routes.assert_all_mounted(&router);
-    auth.assert_policies_valid(&router);
-    errors.assert_formats_valid(&router);
+    let router = CadreApp::new(db, profile)
+        .with_clock(clock)
+        .with_auth(BackroomAuth::new, SESSION_COOKIE_BASE)
+        .with_error_mapper(BackroomErrorMapper)
+        .routes(routes.clone())
+        .build_or_panic();
+    (router, routes)
+}
+
+/// Builds Backroom for `Profile::Production` with explicit persistent 32-byte cursor and flash keys.
+pub fn build_production_app(
+    db: toasty::Db,
+    cursor_key: [u8; 32],
+    flash_key: [u8; 32],
+) -> (Router, AppRoutes) {
+    let routes = AppRoutes::new();
+    let router = CadreApp::new(db, Profile::Production)
+        .with_cursor_key(cursor_key)
+        .with_flash_key(flash_key)
+        .with_auth(BackroomAuth::new, SESSION_COOKIE_BASE)
+        .with_error_mapper(BackroomErrorMapper)
+        .routes(routes.clone())
+        .build_or_panic();
     (router, routes)
 }

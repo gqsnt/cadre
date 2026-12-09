@@ -2,6 +2,9 @@
 //! - [`Clock`], [`SystemClock`], [`TestClock`] (injected UTC wall time)
 //! - [`Profile`] (explicit deployment profile with no `Default`)
 //! - [`Format`] (explicit wire format: HTML vs. JSON / RFC 9457 Problem Details)
+//! - [`TxTracker`], [`CommitWitness`], [`AfterCommit`] (ORM-free commit-coupled hooks)
+//! - [`RequestRecipient`] (session-to-flash recipient handoff & pending-transition guard)
+//! - [`WwwAuthenticate`] (RFC 9110 `WWW-Authenticate` challenge metadata shared between auth & errors)
 //!
 //! `cadre-core` has a single dependency (`jiff`), zero proc macros, and zero HTTP or ORM dependencies.
 //!
@@ -25,4 +28,23 @@ pub use clock::{Clock, SystemClock, TestClock};
 pub use format::Format;
 pub use profile::Profile;
 pub use recipient::RequestRecipient;
-pub use tx_tracker::{TxTracker, TxTrackerGuard};
+pub use tx_tracker::{
+    AfterCommit, AfterCommitError, CommitWitness, SavepointGuard, TxTracker, TxTrackerGuard,
+};
+
+/// RFC 9110 `WWW-Authenticate` challenge header value attached to route metadata (e.g., `"Bearer"`
+/// on `Guard::Bearer` routes) so `ErrorLayer` emits the challenge on `401 Unauthorized` responses
+/// without coupling `cadre-forms` to `cadre-auth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WwwAuthenticate(pub &'static str);
+
+impl WwwAuthenticate {
+    /// Standard RFC 6750 Bearer token authentication challenge (`WWW-Authenticate: Bearer`).
+    pub const BEARER: Self = Self("Bearer");
+
+    /// Returns the raw header value string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}

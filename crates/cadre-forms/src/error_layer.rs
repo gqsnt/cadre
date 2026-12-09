@@ -5,12 +5,12 @@
 
 use std::sync::Arc;
 
-use cadre_core::{Format, Profile};
-use cadre_route::Mountable;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use cadre_core::{Format, Profile, WwwAuthenticate};
+use cadre_route::{Get, Mountable, RouteUrl};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use topcoat::{
     Error, Result,
-    context::Cx,
+    context::{ContextMap, Cx, try_context},
     router::{
         Body, Layer, LayerFuture, Next, Path, RouterBuilder,
         error::{
@@ -18,9 +18,13 @@ use topcoat::{
             NotFoundError, RedirectError, RewriteError, SeeOther, ServiceUnavailableError,
             TooManyRequestsError, UnauthorizedError,
         },
+        request::method,
         response::{IntoResponse, Response},
     },
 };
+
+#[derive(Clone, Copy)]
+struct ErrorLayerMounted;
 
 use crate::{
     format::{FormatErrors, resolve_format, verify_router_formats},
@@ -34,11 +38,16 @@ const X_CORRELATION_ID: HeaderName = HeaderName::from_static("x-correlation-id")
 /// errors not already claimed by security, redirect, rewrite, validation, or Topcoat
 /// protocol errors.
 ///
-/// An `ErrorMapper` can therefore map custom domain errors (e.g. `BillingError::OverRefund` -> `409`)
-/// without ever being able to downgrade `401`/`403`/`404`/`405`/`413`/`429`/`503`, redirects,
-/// rewrites, or un-redact a `5xx` response in `Production`/`Test`.
+/// Multiple mappers may be registered via [`ErrorLayer::with_mapper`] and are tried in
+/// registration order (first `Some(Problem)` wins).
+///
+/// An `ErrorMapper` can therefore map custom domain and database errors (e.g.
+/// `BillingError::OverRefund` -> `409` or `DataErrorMapper`) without ever being able to
+/// hijack or downgrade `401`/`403`/`404`/`405`/`413`/`429`/`503`, redirects, rewrites,
+/// or un-redact a `5xx` response in `Production`/`Test`.
 pub trait ErrorMapper: Send + Sync + 'static {
-    /// Returns `Some(Problem)` to claim `error`, or `None` to fall through to redacted `500`.
+    /// Returns `Some(Problem)` to claim `error`, or `None` to fall through to subsequent mappers
+    /// or redacted `500`.
     fn map(&self, cx: &Cx, error: &Error) -> Option<Problem>;
 }
 
@@ -76,9 +85,10 @@ where
 #[derive(Clone)]
 struct ErrorLayerInner {
     profile: Profile,
-    mapper: Option<Arc<dyn ErrorMapper>>,
+    mappers: Vec<Arc<dyn ErrorMapper>>,
     html_renderer: Option<Arc<dyn HtmlErrorRenderer>>,
     observer: Option<Arc<dyn ErrorObserver>>,
+    html_unauthorized_redirect: Option<RouteUrl<Get>>,
 }
 
 /// Pathless Topcoat [`Layer`] (`path() == None`) rendering errors in the route's authoritative
@@ -112,17 +122,32 @@ impl ErrorLayer {
         Self {
             inner: Arc::new(ErrorLayerInner {
                 profile,
-                mapper: None,
+                mappers: Vec::new(),
                 html_renderer: None,
                 observer: None,
+                html_unauthorized_redirect: None,
             }),
         }
     }
 
-    /// Installs a custom domain [`ErrorMapper`] for otherwise-unclassified errors.
+    /// Appends a custom [`ErrorMapper`] to the mapper chain (tried in registration order;
+    /// calling `with_mapper` multiple times composes mappers instead of overwriting earlier ones).
     #[must_use]
     pub fn with_mapper<M: ErrorMapper>(mut self, mapper: M) -> Self {
-        Arc::make_mut(&mut self.inner).mapper = Some(Arc::new(mapper));
+        Arc::make_mut(&mut self.inner)
+            .mappers
+            .push(Arc::new(mapper));
+        self
+    }
+
+    /// Redirects unauthenticated HTML `GET`/`HEAD` requests (`401 Unauthorized`) to a typed
+    /// `RouteUrl<Get>` login destination (`303 See Other`).
+    ///
+    /// Never affects `Format::Json` APIs, unsafe methods (`POST`/`PUT`/`PATCH`/`DELETE`), or
+    /// `403`/`404`/`405`/`429`/`5xx` responses.
+    #[must_use]
+    pub fn with_html_unauthorized_redirect(mut self, login_url: RouteUrl<Get>) -> Self {
+        Arc::make_mut(&mut self.inner).html_unauthorized_redirect = Some(login_url);
         self
     }
 
@@ -300,7 +325,7 @@ impl ErrorLayer {
             return Ok(self.build_response(cx, &safe, HeaderMap::new()));
         }
 
-        // Step 5: Concrete Topcoat protocol errors (preserving `Allow` / `Retry-After`).
+        // Step 5: Concrete Topcoat protocol errors (preserving `WWW-Authenticate` / `Allow` / `Retry-After`).
         let mut extra_headers = HeaderMap::new();
         if let Some(bad) = error.downcast_ref::<BadRequestError>() {
             let mut problem = Problem::bad_request("bad_request", bad.description());
@@ -310,6 +335,18 @@ impl ErrorLayer {
             return Ok(self.build_response(cx, &problem, extra_headers));
         }
         if error.is::<UnauthorizedError>() {
+            // Optional typed HTML `401 -> login` redirect on safe GET/HEAD requests.
+            if let Some(login_url) = &self.inner.html_unauthorized_redirect
+                && resolve_format(cx) == Format::Html
+                && matches!(*method(cx), Method::GET | Method::HEAD)
+            {
+                return login_url.see_other().into_response(cx);
+            }
+            if let Some(challenge) = try_context::<WwwAuthenticate>(cx)
+                && let Ok(val) = HeaderValue::from_str(challenge.as_str())
+            {
+                extra_headers.insert(header::WWW_AUTHENTICATE, val);
+            }
             let problem = Problem::unauthorized("unauthorized", "Authentication required.");
             return Ok(self.build_response(cx, &problem, extra_headers));
         }
@@ -373,13 +410,21 @@ impl ErrorLayer {
             return Ok(self.build_response(cx, &problem, extra_headers));
         }
 
-        // Step 6: Custom `ErrorMapper` for unclassified application/domain errors.
-        // Cannot downgrade steps 1-5 and cannot un-redact any 5xx in non-Development profiles.
-        if let Some(mapper) = &self.inner.mapper
-            && let Some(mapped) = mapper.map(cx, &error)
-        {
-            let safe = self.sanitize_problem(cx, &mapped, &error);
-            return Ok(self.build_response(cx, &safe, HeaderMap::new()));
+        // Step 6: Chainable `ErrorMapper`s for unclassified application/database errors.
+        // Cannot hijack steps 1-5, cannot downgrade to < 400, and cannot un-redact 5xx.
+        for mapper in &self.inner.mappers {
+            if let Some(mapped) = mapper.map(cx, &error) {
+                if !mapped.status().is_client_error() && !mapped.status().is_server_error() {
+                    let invalid = Error::msg(format!(
+                        "ErrorMapper attempted to downgrade error to non-error status {}",
+                        mapped.status()
+                    ));
+                    let problem = self.internal_problem(cx, &invalid);
+                    return Ok(self.build_response(cx, &problem, HeaderMap::new()));
+                }
+                let safe = self.sanitize_problem(cx, &mapped, &error);
+                return Ok(self.build_response(cx, &safe, HeaderMap::new()));
+            }
         }
 
         // Step 7: Fallback 500 (redacted + observed with correlation ID in Production/Test; detailed in Development).
@@ -391,6 +436,12 @@ impl ErrorLayer {
 impl Layer for ErrorLayer {
     fn path(&self) -> Option<&Path> {
         None
+    }
+
+    fn context(&self) -> ContextMap {
+        let mut map = ContextMap::new();
+        map.insert(ErrorLayerMounted);
+        map
     }
 
     fn handle<'a>(&'a self, cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {

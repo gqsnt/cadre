@@ -56,6 +56,8 @@ impl fmt::Debug for ToastyFlashStore {
     }
 }
 
+use crate::models::FLASH_TABLE_NAME;
+
 impl ToastyFlashStore {
     /// Creates a new [`ToastyFlashStore`] backed by `db` (must include `FlashEntry` via
     /// [`with_framework_models`](crate::with_framework_models)).
@@ -63,14 +65,55 @@ impl ToastyFlashStore {
     pub fn new(db: toasty::Db) -> Self {
         Self { db }
     }
+
+    /// Deletes all expired rows (`expires_at <= now`) from `cadre_flash`, returning the deleted
+    /// row count. Safe to call both opportunistically and from a periodic cleanup job.
+    pub async fn purge_expired(&self, now: Timestamp) -> Result<u64> {
+        let mut db = self.db.clone();
+        let cap = db.capability();
+        let sql = match cap.sql_placeholder {
+            Some(SqlPlaceholder::NumberedQuestionMark) => {
+                format!("DELETE FROM {FLASH_TABLE_NAME} WHERE expires_at <= ?1")
+            }
+            Some(SqlPlaceholder::DollarNumber) => {
+                format!("DELETE FROM {FLASH_TABLE_NAME} WHERE expires_at <= $1")
+            }
+            Some(SqlPlaceholder::QuestionMark) => {
+                format!("DELETE FROM {FLASH_TABLE_NAME} WHERE expires_at <= ?")
+            }
+            None => {
+                return Err(Error::msg(
+                    "ToastyFlashStore::purge_expired requires a SQL driver with placeholder support",
+                ));
+            }
+        };
+        let now_val = timestamp_bind_value(cap.native_timestamp, now);
+        let deleted = toasty::sql::statement(sql)
+            .bind(now_val)
+            .exec(&mut db)
+            .await?;
+        Ok(deleted)
+    }
 }
 
-fn format_sqlite_timestamp(ts: Timestamp) -> String {
-    format!("{ts:.9}")
+/// Formats `ts` for raw SQL binding according to the active Toasty driver's storage convention:
+/// - Native timestamp drivers (e.g. PostgreSQL `TIMESTAMPTZ`) bind `Value::Timestamp(ts)`.
+/// - Text-timestamp drivers (SQLite, matching `toasty_core::stmt::ty_jiff`) bind fixed 9-digit
+///   nanosecond UTC RFC 3339 text (`format!("{ts:.9}")`) so lexicographical comparison is exact.
+fn timestamp_bind_value(native_timestamp: bool, ts: Timestamp) -> Value {
+    if native_timestamp {
+        Value::Timestamp(ts)
+    } else {
+        Value::String(format!("{ts:.9}"))
+    }
 }
 
 impl FlashStore for ToastyFlashStore {
     async fn put(&self, entry: NewFlashEntry) -> Result<()> {
+        // Opportunistically clean up expired rows (indexed on `expires_at`) so guest-driven
+        // flash writes cannot grow `cadre_flash` without bound.
+        let _ = self.purge_expired(entry.created_at).await;
+
         let mut db = self.db.clone();
         FlashEntry::create()
             .nonce_hash(entry.nonce_hash)
@@ -92,17 +135,19 @@ impl FlashStore for ToastyFlashStore {
         now: Timestamp,
     ) -> Result<Option<String>> {
         let mut db = self.db.clone();
-        let sql = match db.capability().sql_placeholder {
-            Some(SqlPlaceholder::NumberedQuestionMark) => {
-                "DELETE FROM cadre_flash \
+        let cap = db.capability();
+        let native_ts = cap.native_timestamp;
+        let sql = match cap.sql_placeholder {
+            Some(SqlPlaceholder::NumberedQuestionMark) => format!(
+                "DELETE FROM {FLASH_TABLE_NAME} \
                  WHERE nonce_hash = ?1 AND recipient_hash = ?2 AND destination = ?3 AND expires_at > ?4 \
                  RETURNING payload_json"
-            }
-            Some(SqlPlaceholder::DollarNumber) => {
-                "DELETE FROM cadre_flash \
+            ),
+            Some(SqlPlaceholder::DollarNumber) => format!(
+                "DELETE FROM {FLASH_TABLE_NAME} \
                  WHERE nonce_hash = $1 AND recipient_hash = $2 AND destination = $3 AND expires_at > $4 \
                  RETURNING payload_json"
-            }
+            ),
             _ => {
                 return Err(Error::msg(
                     "ToastyFlashStore::consume requires a SQL driver supporting DELETE ... RETURNING (SQLite/PostgreSQL)",
@@ -114,7 +159,7 @@ impl FlashStore for ToastyFlashStore {
             .bind(nonce_hash.to_owned())
             .bind(recipient_hash.to_owned())
             .bind(destination.to_owned())
-            .bind(format_sqlite_timestamp(now))
+            .bind(timestamp_bind_value(native_ts, now))
             .exec(&mut db)
             .await?;
 

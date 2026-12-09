@@ -9,7 +9,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use cadre_core::{Clock, SystemClock, TxTracker, TxTrackerGuard};
+use cadre_core::{
+    AfterCommit, Clock, CommitWitness, Profile, SavepointGuard, SystemClock, TxTracker,
+    TxTrackerGuard,
+};
 use cadre_route::Mountable;
 use jiff::Timestamp;
 use toasty::{Executor, Transaction};
@@ -23,11 +26,14 @@ use toasty_core::{
 };
 use topcoat::{
     Error, Result,
-    context::{Cx, try_context},
+    context::{ContextMap, Cx, try_context},
     router::{Body, Layer, Next, Path, RouteFuture, RouterBuilder},
 };
 
 use crate::models::{MissingFrameworkModelsError, verify_db_models};
+
+#[derive(Clone, Copy)]
+pub(crate) struct DataLayerMounted;
 
 trait DynClock: Send + Sync + 'static {
     fn now_utc_dyn(&self) -> Timestamp;
@@ -44,6 +50,7 @@ struct DataConfig {
     db: toasty::Db,
     clock: Arc<dyn DynClock>,
     cursor_key: [u8; 32],
+    explicit_cursor_key: bool,
 }
 
 /// Per-dispatch request frame installed by [`Data`]'s pathless layer.
@@ -97,8 +104,9 @@ impl Data {
     /// Creates a new [`Data`] handle backed by `db`, [`SystemClock`], and an ephemeral
     /// per-process random cursor HMAC key.
     ///
-    /// For multi-instance deployments or cursors that must survive process restarts, configure
-    /// a persistent secret key via [`Data::with_cursor_key`].
+    /// For `Profile::Production` (multi-instance deployments or cursors that survive restarts),
+    /// configure a persistent 32-byte key via [`Data::with_cursor_key`] — [`Data::verify_for_profile`]
+    /// and [`CadreApp::build`](crate::CadreApp::build) fail loudly if Production uses an ephemeral key.
     ///
     /// # Panics
     ///
@@ -112,6 +120,7 @@ impl Data {
                 db,
                 clock: Arc::new(SystemClock),
                 cursor_key,
+                explicit_cursor_key: false,
             }),
         }
     }
@@ -125,12 +134,20 @@ impl Data {
     }
 
     /// Installs an explicit 32-byte secret key for sealing and authenticating pagination cursors
-    /// (use a persistent secret across instances in multi-node deployments or a fixed key in tests).
+    /// (required in `Profile::Production`).
     #[must_use]
     pub fn with_cursor_key(mut self, key: [u8; 32]) -> Self {
         let cfg = Arc::make_mut(&mut self.config);
         cfg.cursor_key = key;
+        cfg.explicit_cursor_key = true;
         self
+    }
+
+    /// Returns whether an explicit persistent cursor signing key was configured via
+    /// [`Data::with_cursor_key`].
+    #[must_use]
+    pub fn has_explicit_cursor_key(&self) -> bool {
+        self.config.explicit_cursor_key
     }
 
     /// Returns a clone of the underlying [`toasty::Db`] handle.
@@ -139,10 +156,22 @@ impl Data {
         self.config.db.clone()
     }
 
-    /// Verifies that every `cadre-data` framework model (such as `cadre_outbox`) is present
-    /// in the connected `toasty::Db`'s compiled schema.
+    /// Verifies that every `cadre-data` framework model (such as `cadre_outbox` and `cadre_flash`)
+    /// is present in the connected `toasty::Db`'s compiled schema.
     pub fn verify_models(&self) -> std::result::Result<(), MissingFrameworkModelsError> {
         verify_db_models(&self.config.db)
+    }
+
+    /// Verifies both registered framework models and that `Profile::Production` has an explicit
+    /// cursor signing key configured.
+    pub fn verify_for_profile(&self, profile: Profile) -> Result<()> {
+        self.verify_models()?;
+        if profile == Profile::Production && !self.config.explicit_cursor_key {
+            return Err(Error::msg(
+                "Profile::Production requires an explicit persistent 32-byte cursor key via `Data::with_cursor_key(...)` (ephemeral random keys break multi-instance deploys and restarts)",
+            ));
+        }
+        Ok(())
     }
 
     /// Panics at startup if any `cadre-data` framework table is missing from the connected `Db`.
@@ -162,6 +191,12 @@ struct DataLayer {
 impl Layer for DataLayer {
     fn path(&self) -> Option<&Path> {
         None
+    }
+
+    fn context(&self) -> ContextMap {
+        let mut map = ContextMap::new();
+        map.insert(DataLayerMounted);
+        map
     }
 
     fn handle<'cx>(&'cx self, cx: &'cx Cx, body: Body, next: Next<'cx>) -> RouteFuture<'cx> {
@@ -198,14 +233,14 @@ impl Mountable for &Data {
 fn acquire_tx_guard(
     cx: &Cx,
     caller: &'static Location<'static>,
-) -> Result<(TxTrackerGuard, Arc<dyn DynClock>)> {
+) -> Result<(TxTrackerGuard, TxTracker, Arc<dyn DynClock>)> {
     let frame = data_frame(cx)?;
     let guard = frame.tx_tracker.enter(caller).map_err(|started_at| {
         Error::msg(format!(
             "nested `cadre_data::begin*` at {caller} while transaction started at {started_at} is still active; use `tx.savepoint()` or pass `&mut tx` instead"
         ))
     })?;
-    Ok((guard, Arc::clone(&frame.clock)))
+    Ok((guard, frame.tx_tracker.clone(), Arc::clone(&frame.clock)))
 }
 
 /// Returns an owned [`toasty::Db`] handle for the current request.
@@ -246,18 +281,28 @@ pub fn now_utc(cx: &Cx) -> Result<Timestamp> {
 pub struct Tx<'a> {
     inner: Transaction<'a>,
     clock: Arc<dyn DynClock>,
+    tx_id: Option<u64>,
+    is_savepoint: bool,
+    tracker: Option<TxTracker>,
     _guard: Option<TxTrackerGuard>,
+    _savepoint_guard: Option<SavepointGuard>,
 }
 
 impl std::fmt::Debug for Tx<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tx")
-            .field("request_guarded", &self._guard.is_some())
+            .field("request_guarded", &self.tx_id.is_some())
+            .field("tx_id", &self.tx_id)
+            .field("is_savepoint", &self.is_savepoint)
             .finish()
     }
 }
 
 impl<'a> Tx<'a> {
+    pub(crate) fn tx_id(&self) -> Option<u64> {
+        self.tx_id
+    }
+
     /// Begins a deferred transaction outside an HTTP request (for background workers and tests).
     pub async fn begin_detached<C: Clock>(
         db: &'a mut toasty::Db,
@@ -267,7 +312,11 @@ impl<'a> Tx<'a> {
         Ok(Self {
             inner,
             clock: Arc::new(clock),
+            tx_id: None,
+            is_savepoint: false,
+            tracker: None,
             _guard: None,
+            _savepoint_guard: None,
         })
     }
 
@@ -284,7 +333,11 @@ impl<'a> Tx<'a> {
         Ok(Self {
             inner,
             clock: Arc::new(clock),
+            tx_id: None,
+            is_savepoint: false,
+            tracker: None,
             _guard: None,
+            _savepoint_guard: None,
         })
     }
 
@@ -296,26 +349,74 @@ impl<'a> Tx<'a> {
 
     /// Starts a nested savepoint inside this transaction without clearing the outer request guard.
     pub async fn savepoint(&mut self) -> toasty::Result<Tx<'_>> {
+        let sp_guard = self.tracker.as_ref().map(TxTracker::enter_savepoint);
         let inner = self.inner.transaction().await?;
         Ok(Tx {
             inner,
             clock: Arc::clone(&self.clock),
+            tx_id: self.tx_id,
+            is_savepoint: true,
+            tracker: self.tracker.clone(),
             _guard: None,
+            _savepoint_guard: sp_guard,
         })
     }
 
     /// Commits the transaction and clears the active-transaction request guard.
     pub async fn commit(self) -> toasty::Result<()> {
-        let Self { inner, _guard, .. } = self;
+        let Self {
+            inner,
+            _guard,
+            _savepoint_guard,
+            ..
+        } = self;
         let res = inner.commit().await;
+        drop(_savepoint_guard);
         drop(_guard);
         res
     }
 
+    /// Commits the outer transaction and, **ONLY** if `commit()` succeeds, runs the post-commit
+    /// effect `after` (such as a `cadre_auth::SessionCookie`, `Option<SessionCookie>`, or tuple of
+    /// post-commit effects).
+    ///
+    /// - If `commit()` fails, `after` is dropped untouched (zero cookies staged).
+    /// - Refuses to run on nested savepoints (`tx.savepoint()`), since savepoint release does not
+    ///   guarantee outer commit.
+    pub async fn commit_and<A: AfterCommit>(self, after: A) -> Result<()> {
+        if self.is_savepoint {
+            return Err(Error::msg(
+                "cannot call `Tx::commit_and` on a nested savepoint; commit post-commit effects on the outer `Tx` instead",
+            ));
+        }
+        let Self {
+            inner,
+            tx_id,
+            _guard,
+            _savepoint_guard,
+            ..
+        } = self;
+        let res = inner.commit().await;
+        drop(_savepoint_guard);
+        drop(_guard);
+        res?;
+        let witness = match tx_id {
+            Some(id) => CommitWitness::for_tracked_tx(id),
+            None => CommitWitness::for_external_commit(),
+        };
+        after.run_after_commit(witness).map_err(Into::into)
+    }
+
     /// Explicitly rolls back the transaction and clears the active-transaction request guard.
     pub async fn rollback(self) -> toasty::Result<()> {
-        let Self { inner, _guard, .. } = self;
+        let Self {
+            inner,
+            _guard,
+            _savepoint_guard,
+            ..
+        } = self;
         let res = inner.rollback().await;
+        drop(_savepoint_guard);
         drop(_guard);
         res
     }
@@ -369,12 +470,17 @@ pub fn begin<'a>(
 ) -> impl Future<Output = Result<Tx<'a>>> + Send + 'a {
     let caller = Location::caller();
     async move {
-        let (guard, clock) = acquire_tx_guard(cx, caller)?;
+        let (guard, tracker, clock) = acquire_tx_guard(cx, caller)?;
+        let tx_id = guard.tx_id();
         let inner = db.transaction().await?;
         Ok(Tx {
             inner,
             clock,
+            tx_id: Some(tx_id),
+            is_savepoint: false,
+            tracker: Some(tracker),
             _guard: Some(guard),
+            _savepoint_guard: None,
         })
     }
 }
@@ -391,7 +497,8 @@ pub fn begin_immediate<'a>(
 ) -> impl Future<Output = Result<Tx<'a>>> + Send + 'a {
     let caller = Location::caller();
     async move {
-        let (guard, clock) = acquire_tx_guard(cx, caller)?;
+        let (guard, tracker, clock) = acquire_tx_guard(cx, caller)?;
+        let tx_id = guard.tx_id();
         let inner = db
             .transaction_builder()
             .mode(TransactionMode::Immediate)
@@ -400,7 +507,11 @@ pub fn begin_immediate<'a>(
         Ok(Tx {
             inner,
             clock,
+            tx_id: Some(tx_id),
+            is_savepoint: false,
+            tracker: Some(tracker),
             _guard: Some(guard),
+            _savepoint_guard: None,
         })
     }
 }

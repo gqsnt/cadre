@@ -16,14 +16,14 @@
 //! 2. Mutating [`sql`] rejects a read-only [`cadre_auth::ReadProof`] at compile time:
 //!
 //! ```compile_fail
-//! use cadre_auth::{Action, AuthBackend, CredentialGrant, Decision, ReadProof, Resource};
+//! use cadre_auth::{Action, AuthBackend, CredentialGrant, Decision, Read, ReadProof, Resource};
 //! use cadre_data::sql;
 //!
 //! fn bad<B, R, A>(read_proof: &ReadProof<'_, B, R, A>)
 //! where
 //!     B: AuthBackend<TenantId = i64>,
 //!     R: Resource<TenantId = i64>,
-//!     A: Action<B, R>,
+//!     A: Action<B, R, Kind = Read>,
 //! {
 //!     let _ = sql(read_proof, "UPDATE orders SET status = 'archived' WHERE org_id = {tenant}");
 //! }
@@ -32,14 +32,14 @@
 //! 3. [`sql`] requires a `&'static str` template — dynamic SQL strings fail to compile:
 //!
 //! ```compile_fail
-//! use cadre_auth::{Action, AuthBackend, Proof, Resource};
+//! use cadre_auth::{Action, AuthBackend, Proof, Resource, Write};
 //! use cadre_data::sql;
 //!
 //! fn bad<B, R, A>(proof: &Proof<'_, B, R, A>, user_input: String)
 //! where
 //!     B: AuthBackend<TenantId = i64>,
 //!     R: Resource<TenantId = i64>,
-//!     A: Action<B, R>,
+//!     A: Action<B, R, Kind = Write>,
 //! {
 //!     let dynamic = format!("DELETE FROM orders WHERE org_id = {{tenant}} AND ref = '{user_input}'");
 //!     let _ = sql(proof, &dynamic);
@@ -66,19 +66,20 @@
 //! 5. [`TenantStatement::exec`] requires `&mut Tx<'_>` — passing a raw `toasty::Db` fails to compile:
 //!
 //! ```compile_fail
-//! use cadre_auth::{Action, AuthBackend, Proof, Resource};
+//! use cadre_auth::{Action, AuthBackend, Proof, Resource, Write};
 //! use cadre_data::sql;
 //!
 //! async fn bad<B, R, A>(db: &mut toasty::Db, proof: &Proof<'_, B, R, A>)
 //! where
 //!     B: AuthBackend<TenantId = i64>,
 //!     R: Resource<TenantId = i64>,
-//!     A: Action<B, R>,
+//!     A: Action<B, R, Kind = Write>,
 //! {
 //!     let _ = sql(proof, "UPDATE orders SET version = 2 WHERE org_id = {tenant}").exec(db).await;
 //! }
 //! ```
 
+mod app;
 mod cursor;
 mod error;
 mod flash_store;
@@ -87,12 +88,13 @@ mod outbox;
 mod sql;
 mod tx;
 
-pub use cadre_core::{Clock, SystemClock, TestClock};
+pub use app::{CadreApp, StartupErrors};
+pub use cadre_core::{AfterCommit, AfterCommitError, Clock, CommitWitness, SystemClock, TestClock};
 pub use cursor::{Paged, PerPage, next_cursor, open_cursor};
 pub use error::{
-    ToastyErrorExt, find_toasty_error, is_busy_or_locked, is_condition_failed,
-    is_foreign_key_violation, is_record_not_found, is_serialization_failure,
-    is_transaction_timeout, is_unique_violation,
+    ConstraintKind, DataErrorMapper, ToastyErrorExt, classify_constraint, find_toasty_error,
+    is_busy_or_locked, is_condition_failed, is_foreign_key_violation, is_record_not_found,
+    is_serialization_failure, is_transaction_timeout, is_unique_violation,
 };
 pub use flash_store::{FlashEntry, FlashId, ToastyFlashStore};
 pub use models::{

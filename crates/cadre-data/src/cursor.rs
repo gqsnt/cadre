@@ -181,11 +181,8 @@ pub struct Paged<F> {
     pub cursor: Option<String>,
 }
 
-impl<F> Validate for Paged<F>
-where
-    F: Validate<Context = ()>,
-{
-    type Context = ();
+impl<F: Validate> Validate for Paged<F> {
+    type Context = F::Context;
 
     fn validate_into(
         &self,
@@ -194,6 +191,36 @@ where
         report: &mut garde::Report,
     ) {
         self.filter.validate_into(ctx, parent, report);
+    }
+}
+
+impl<F: Serialize> Serialize for Paged<F> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{Error as SerError, SerializeMap};
+
+        let val = serde_json::to_value(&self.filter)
+            .map_err(|e| SerError::custom(format!("failed to serialize Paged filter: {e}")))?;
+        let obj = val.as_object().ok_or_else(|| {
+            SerError::custom("Paged filter must serialize to a flat key/value struct or map")
+        })?;
+        let mut map = serializer.serialize_map(None)?;
+        for (k, v) in obj {
+            if k == "cursor" {
+                return Err(SerError::custom(
+                    "Paged filter must not contain a reserved `cursor` field",
+                ));
+            }
+            if !v.is_null() {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        if let Some(cursor) = &self.cursor {
+            map.serialize_entry("cursor", cursor)?;
+        }
+        map.end()
     }
 }
 

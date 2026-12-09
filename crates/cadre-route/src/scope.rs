@@ -601,6 +601,7 @@ impl<M: MethodMarker, P: Params> Endpoint<M, P> {
             endpoint,
             state: (),
             context: ContextMap::new(),
+            pre_checks: Vec::new(),
             handler: Arc::new(move |cx, params, (), body| {
                 Arc::clone(&handler).call(cx, params, body)
             }),
@@ -623,6 +624,7 @@ impl<M: MethodMarker, P: Params> Endpoint<M, P> {
             endpoint,
             state,
             context: ContextMap::new(),
+            pre_checks: Vec::new(),
             handler: Arc::new(move |cx, params, st, body| {
                 Arc::clone(&handler).call(cx, params, st, body)
             }),
@@ -644,6 +646,7 @@ impl<P: Params> Endpoint<Get, P> {
             endpoint: self.clone(),
             state: (),
             context: ContextMap::new(),
+            pre_checks: Vec::new(),
             render: Arc::new(move |cx, params, ()| render.render(cx, params)),
         }
     }
@@ -662,6 +665,7 @@ impl<P: Params> Endpoint<Get, P> {
             endpoint: self.clone(),
             state,
             context: ContextMap::new(),
+            pre_checks: Vec::new(),
             render: Arc::new(move |cx, params, st| render.render(cx, params, st)),
         }
     }
@@ -1171,6 +1175,8 @@ impl RouterBuilderExt for RouterBuilder {
 type BoxedRouteHandler<V, S> =
     Arc<dyn for<'cx> Fn(&'cx Cx, V, S, Body) -> RouteFuture<'cx> + Send + Sync>;
 
+type PreCheckFn = Arc<dyn Fn(&Cx) -> Result<()> + Send + Sync>;
+
 /// A pending route registration returned by [`Endpoint::route`] / [`Endpoint::route_with`].
 ///
 /// Attach route-level metadata with [`.with(value)`](Self::with) (readable from
@@ -1180,6 +1186,7 @@ pub struct RouteBinding<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'st
     endpoint: Endpoint<M, P>,
     state: S,
     context: ContextMap,
+    pre_checks: Vec<PreCheckFn>,
     handler: BoxedRouteHandler<P::Value, S>,
 }
 
@@ -1202,6 +1209,17 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteBinding<
         self.context.insert(value);
         self
     }
+
+    /// Attaches a fail-closed pre-dispatch check executed before parameter extraction or the handler.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_precheck(
+        mut self,
+        check: impl Fn(&Cx) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.pre_checks.push(Arc::new(check));
+        self
+    }
 }
 
 impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> Mountable
@@ -1212,6 +1230,7 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> Mountable
             endpoint: self.endpoint,
             state: self.state,
             context: self.context,
+            pre_checks: self.pre_checks.into_boxed_slice(),
             handler: self.handler,
         })
     }
@@ -1221,6 +1240,7 @@ struct RouteAdapter<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static
     endpoint: Endpoint<M, P>,
     state: S,
     context: ContextMap,
+    pre_checks: Box<[PreCheckFn]>,
     handler: BoxedRouteHandler<P::Value, S>,
 }
 
@@ -1252,6 +1272,9 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> Route for Rou
 
     fn handle<'cx>(&'cx self, cx: &'cx Cx, body: Body) -> RouteFuture<'cx> {
         Box::pin(async move {
+            for check in &self.pre_checks {
+                check(cx)?;
+            }
             let params = self.endpoint.extract(cx)?;
             (self.handler)(cx, params, self.state.clone(), body).await
         })
@@ -1268,13 +1291,14 @@ struct ExtractedParams<P: Params> {
 
 /// A pending page registration returned by [`Endpoint::page`] / [`Endpoint::page_with`].
 ///
-/// When `P::ARITY > 0`, mounting also installs a `RouteId`-gated extraction layer
-/// at the page's path so invalid captures return `400 Bad Request` **before** any
-/// Topcoat layout or page begins rendering.
+/// Mounting installs a `RouteId`-gated layer at the page's path whenever `P::ARITY > 0`
+/// or pre-dispatch checks (such as fail-closed auth admission verification) are attached,
+/// so failures return **before** any Topcoat layout or page begins rendering.
 pub struct PageBinding<P: Params, S: Clone + Send + Sync + 'static> {
     endpoint: Endpoint<Get, P>,
     state: S,
     context: ContextMap,
+    pre_checks: Vec<PreCheckFn>,
     render: BoxedPageRenderer<P::Value, S>,
 }
 
@@ -1297,19 +1321,42 @@ impl<P: Params, S: Clone + Send + Sync + 'static> PageBinding<P, S> {
         self.context.insert(value);
         self
     }
+
+    /// Attaches a fail-closed pre-dispatch check executed before any layout or page renders.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_precheck(
+        mut self,
+        check: impl Fn(&Cx) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.pre_checks.push(Arc::new(check));
+        self
+    }
 }
 
 impl<P: Params, S: Clone + Send + Sync + 'static> Mountable for PageBinding<P, S> {
     fn mount_into(self, mut builder: RouterBuilder) -> RouterBuilder {
-        if P::ARITY > 0 {
-            builder = builder.layer(PageExtractLayer {
-                endpoint: self.endpoint.clone(),
-            });
-        }
+        let is_root = self.endpoint.path().as_str().is_empty();
+        // Non-root pages (path.len() > 0) always sort strictly inside root `Some("/")` layers
+        // (CookieLayer, AuthLayer, FlashLayer) and before Layouts, so run pre_checks in the
+        // pre-layout layer. Root pages (`/`) share path length 0 with `Some("/")` layers (where
+        // Topcoat's LIFO would run a later layer OUTSIDE AuthLayer), so check them at render entry.
+        let adapter_pre_checks = if is_root {
+            self.pre_checks.into_boxed_slice()
+        } else {
+            if P::ARITY > 0 || !self.pre_checks.is_empty() {
+                builder = builder.layer(PageExtractLayer {
+                    endpoint: self.endpoint.clone(),
+                    pre_checks: self.pre_checks.into_boxed_slice(),
+                });
+            }
+            Box::new([])
+        };
         builder.page(PageAdapter {
             endpoint: self.endpoint,
             state: self.state,
             context: self.context,
+            pre_checks: adapter_pre_checks,
             render: self.render,
         })
     }
@@ -1317,6 +1364,7 @@ impl<P: Params, S: Clone + Send + Sync + 'static> Mountable for PageBinding<P, S
 
 struct PageExtractLayer<P: Params> {
     endpoint: Endpoint<Get, P>,
+    pre_checks: Box<[PreCheckFn]>,
 }
 
 impl<P: Params> Layer for PageExtractLayer<P> {
@@ -1328,6 +1376,12 @@ impl<P: Params> Layer for PageExtractLayer<P> {
         Box::pin(async move {
             // Prefix layers also match sibling methods and descendants: only run for our exact RouteId.
             if !self.endpoint.is_current(cx) {
+                return next.run(cx, body).await;
+            }
+            for check in &self.pre_checks {
+                check(cx)?;
+            }
+            if P::ARITY == 0 {
                 return next.run(cx, body).await;
             }
             let params = self.endpoint.extract(cx)?;
@@ -1344,6 +1398,7 @@ struct PageAdapter<P: Params, S: Clone + Send + Sync + 'static> {
     endpoint: Endpoint<Get, P>,
     state: S,
     context: ContextMap,
+    pre_checks: Box<[PreCheckFn]>,
     render: BoxedPageRenderer<P::Value, S>,
 }
 
@@ -1365,6 +1420,15 @@ impl<P: Params, S: Clone + Send + Sync + 'static> Page for PageAdapter<P, S> {
     }
 
     fn render<'a>(&'a self, cx: &'a Cx, _body: Body) -> BoxView<'a> {
+        if !self.pre_checks.is_empty() {
+            for check in &self.pre_checks {
+                if let Err(err) = check(cx) {
+                    return topcoat::view::ViewExt::boxed(topcoat::view::view! {
+                        let () = Result::<()>::Err(err)?;
+                    });
+                }
+            }
+        }
         let params = if P::ARITY == 0 {
             P::decode(&[], &[]).expect("0-arity decode is infallible")
         } else {
@@ -1374,5 +1438,185 @@ impl<P: Params, S: Clone + Send + Sync + 'static> Page for PageAdapter<P, S> {
             extracted.params.clone()
         };
         (self.render)(cx, params, self.state.clone())
+    }
+}
+
+/// A [`Mountable`] route tree that also exposes its root [`Scope<()>`] so unified startup
+/// builders (such as `cadre_data::CadreApp`) can automatically verify that every declared
+/// [`Endpoint`] in the tree was mounted onto the [`Router`].
+pub trait RouteTree: Mountable {
+    /// Returns the root [`Scope<()>`] whose endpoint registry tracks this route tree.
+    fn root_scope(&self) -> &Scope<()>;
+}
+
+/// One router-level conflict detected by [`verify_route_conflicts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteConflict {
+    /// A static path shadows a parameterized sibling for an HTTP method the static path does
+    /// not handle (Topcoat matches path before method, turning that method into `405`).
+    StaticShadowsCaptureMethod {
+        static_path: String,
+        capture_path: String,
+        shadowed_method: Method,
+    },
+}
+
+impl fmt::Display for RouteConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaticShadowsCaptureMethod {
+                static_path,
+                capture_path,
+                shadowed_method,
+            } => write!(
+                f,
+                "static route `{static_path}` shadows `{shadowed_method} {capture_path}` (Topcoat matches paths before methods, returning 405 for `{shadowed_method} {static_path}`)"
+            ),
+        }
+    }
+}
+
+/// Collection of route conflicts detected by [`verify_route_conflicts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteConflicts {
+    conflicts: Vec<RouteConflict>,
+}
+
+impl RouteConflicts {
+    /// All detected route conflicts.
+    #[must_use]
+    pub fn conflicts(&self) -> &[RouteConflict] {
+        &self.conflicts
+    }
+}
+
+impl fmt::Display for RouteConflicts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{} route conflict(s):", self.conflicts.len())?;
+        for c in &self.conflicts {
+            writeln!(f, "  - {c}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RouteConflicts {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedSeg<'a> {
+    Lit(&'a str),
+    Param,
+}
+
+fn parse_registered_segments(path: &str) -> Vec<ParsedSeg<'_>> {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    trimmed
+        .split('/')
+        .map(|seg| {
+            if seg.starts_with('{') && seg.ends_with('}') {
+                ParsedSeg::Param
+            } else {
+                ParsedSeg::Lit(seg)
+            }
+        })
+        .collect()
+}
+
+fn is_strict_static_shadow(static_segs: &[ParsedSeg<'_>], capture_segs: &[ParsedSeg<'_>]) -> bool {
+    if static_segs.len() != capture_segs.len() {
+        return false;
+    }
+    let mut strictly_more_static = false;
+    for (s, c) in static_segs.iter().zip(capture_segs.iter()) {
+        match (s, c) {
+            (ParsedSeg::Lit(a), ParsedSeg::Lit(b)) if a == b => {}
+            (ParsedSeg::Param, ParsedSeg::Param) => {}
+            (ParsedSeg::Lit(_), ParsedSeg::Param) => strictly_more_static = true,
+            _ => return false,
+        }
+    }
+    strictly_more_static
+}
+
+/// Inspects all routes registered on `router` for cross-method static-over-capture shadowing
+/// (e.g., `GET /orders/new` alongside `POST /orders/{id}` where Topcoat matches `/orders/new`
+/// before checking the method and returns `405`).
+pub fn verify_route_conflicts(router: &Router) -> std::result::Result<(), RouteConflicts> {
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct PathMethods {
+        all: bool,
+        only: HashSet<Method>,
+    }
+
+    let mut by_path: BTreeMap<String, PathMethods> = BTreeMap::new();
+    for route in router.routes() {
+        let raw = route.path().as_str();
+        let norm = if raw.is_empty() {
+            "/".to_owned()
+        } else {
+            raw.to_owned()
+        };
+        let entry = by_path.entry(norm).or_default();
+        match route.methods() {
+            Methods::Any => entry.all = true,
+            Methods::Only(methods) => {
+                for m in methods {
+                    entry.only.insert(m.clone());
+                    if m == Method::GET {
+                        entry.only.insert(Method::HEAD);
+                    }
+                }
+            }
+        }
+    }
+
+    let entries: Vec<(String, Vec<ParsedSeg<'_>>, &PathMethods)> = by_path
+        .iter()
+        .map(|(p, m)| (p.clone(), parse_registered_segments(p), m))
+        .collect();
+
+    let mut conflicts = Vec::new();
+    for (static_path, static_segs, static_methods) in &entries {
+        if static_methods.all {
+            continue;
+        }
+        for (capture_path, capture_segs, capture_methods) in &entries {
+            if !is_strict_static_shadow(static_segs, capture_segs) {
+                continue;
+            }
+            if capture_methods.all {
+                conflicts.push(RouteConflict::StaticShadowsCaptureMethod {
+                    static_path: static_path.clone(),
+                    capture_path: capture_path.clone(),
+                    shadowed_method: Method::POST,
+                });
+            } else {
+                let mut shadowed: Vec<Method> = capture_methods
+                    .only
+                    .iter()
+                    .filter(|m| !static_methods.only.contains(*m))
+                    .cloned()
+                    .collect();
+                shadowed.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+                for m in shadowed {
+                    conflicts.push(RouteConflict::StaticShadowsCaptureMethod {
+                        static_path: static_path.clone(),
+                        capture_path: capture_path.clone(),
+                        shadowed_method: m,
+                    });
+                }
+            }
+        }
+    }
+
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(RouteConflicts { conflicts })
     }
 }

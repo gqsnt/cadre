@@ -1,41 +1,88 @@
-//! Request-scoped active-transaction tracker shared across Cadre crates without ORM coupling.
+//! Request-scoped active-transaction tracker and commit-coupled post-commit hook primitives
+//! shared across Cadre crates without ORM coupling.
 //!
-//! `cadre-data` installs a fresh [`TxTracker`] per HTTP request and marks it while a guarded
-//! database transaction (`Tx`) is open. Both `cadre-data` (guarding `db(cx)` / nested `begin*`)
-//! and `cadre-auth` (guarding non-tx `login`/`logout` and pre-commit `SessionCookie::stage()`)
-//! inspect it via `topcoat::context::try_context::<TxTracker>(cx)`.
+//! - [`TxTracker`] tracks the active guarded database transaction (`tx_id` + call site) and
+//!   active savepoint depth for a single HTTP request.
+//! - [`CommitWitness`] and [`AfterCommit`] let transaction adapters (such as `cadre-data`'s
+//!   `Tx::commit_and`) execute post-commit side effects (such as staging a `cadre-auth`
+//!   `SessionCookie`) **only** after the outer database transaction commits successfully.
 
 use std::{
+    fmt,
     panic::Location,
     sync::{Arc, Mutex},
 };
 
-/// Shared per-request slot recording the call site of any currently open database transaction.
-#[derive(Clone, Default)]
-pub struct TxTracker {
-    slot: Arc<Mutex<Option<&'static Location<'static>>>>,
+#[derive(Default)]
+struct TxTrackerState {
+    next_tx_id: u64,
+    active: Option<(u64, &'static Location<'static>)>,
+    savepoint_depth: usize,
 }
 
-impl std::fmt::Debug for TxTracker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+/// Shared per-request slot recording the active guarded database transaction (`tx_id` + source
+/// location) and savepoint depth.
+#[derive(Clone, Default)]
+pub struct TxTracker {
+    state: Arc<Mutex<TxTrackerState>>,
+}
+
+impl fmt::Debug for TxTracker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         f.debug_struct("TxTracker")
-            .field("active_at", &self.active_location())
+            .field("active_tx_id", &guard.active.map(|(id, _)| id))
+            .field("active_at", &guard.active.map(|(_, loc)| loc))
+            .field("savepoint_depth", &guard.savepoint_depth)
             .finish()
     }
 }
 
-/// RAII guard clearing [`TxTracker`] when dropped (on `commit`, `rollback`, or early `?` drop).
+/// RAII guard clearing [`TxTracker`]'s active transaction slot when dropped (on `commit`,
+/// `rollback`, or early `?` drop).
+#[must_use = "dropping TxTrackerGuard immediately clears the active transaction guard"]
 pub struct TxTrackerGuard {
-    slot: Arc<Mutex<Option<&'static Location<'static>>>>,
+    tx_id: u64,
+    state: Arc<Mutex<TxTrackerState>>,
+}
+
+impl TxTrackerGuard {
+    /// Returns the request-unique monotonic transaction ID assigned when this transaction began.
+    #[must_use]
+    pub const fn tx_id(&self) -> u64 {
+        self.tx_id
+    }
 }
 
 impl Drop for TxTrackerGuard {
     fn drop(&mut self) {
         let mut guard = self
-            .slot
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = None;
+        if guard.active.is_some_and(|(id, _)| id == self.tx_id) {
+            guard.active = None;
+            guard.savepoint_depth = 0;
+        }
+    }
+}
+
+/// RAII guard tracking an active nested savepoint inside the outer request transaction.
+#[must_use = "dropping SavepointGuard immediately decrements the active savepoint depth"]
+pub struct SavepointGuard {
+    state: Arc<Mutex<TxTrackerState>>,
+}
+
+impl Drop for SavepointGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.savepoint_depth = guard.savepoint_depth.saturating_sub(1);
     }
 }
 
@@ -49,28 +96,161 @@ impl TxTracker {
     /// Returns the source location where the active transaction began, if one is currently open.
     #[must_use]
     pub fn active_location(&self) -> Option<&'static Location<'static>> {
-        *self
-            .slot
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .map(|(_, loc)| loc)
     }
 
-    /// Marks a transaction active at `caller`, returning an RAII guard, or `Err(existing_caller)`
-    /// if a transaction is already active on this request.
+    /// Returns the monotonic request-scoped ID of the currently active transaction, if any.
+    #[must_use]
+    pub fn active_tx_id(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .map(|(id, _)| id)
+    }
+
+    /// Returns `true` if execution is currently inside an uncommitted nested savepoint.
+    #[must_use]
+    pub fn in_savepoint(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .savepoint_depth
+            > 0
+    }
+
+    /// Marks a transaction active at `caller`, returning an RAII guard carrying its unique
+    /// `tx_id`, or `Err(existing_caller)` if a transaction is already active on this request.
     pub fn enter(
         &self,
         caller: &'static Location<'static>,
     ) -> Result<TxTrackerGuard, &'static Location<'static>> {
         let mut guard = self
-            .slot
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = *guard {
+        if let Some((_, existing)) = guard.active {
             return Err(existing);
         }
-        *guard = Some(caller);
+        guard.next_tx_id = guard.next_tx_id.wrapping_add(1).max(1);
+        let tx_id = guard.next_tx_id;
+        guard.active = Some((tx_id, caller));
+        guard.savepoint_depth = 0;
         Ok(TxTrackerGuard {
-            slot: Arc::clone(&self.slot),
+            tx_id,
+            state: Arc::clone(&self.state),
         })
+    }
+
+    /// Increments the active savepoint depth, returning an RAII guard that decrements it on drop.
+    pub fn enter_savepoint(&self) -> SavepointGuard {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.savepoint_depth += 1;
+        SavepointGuard {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+/// Witness proving that a database transaction has committed successfully.
+///
+/// - `cadre-data`'s `Tx::commit_and` constructs [`CommitWitness::for_tracked_tx`] with the
+///   committed transaction's exact `tx_id` **only** after `commit().await` returns `Ok(())`.
+/// - Custom non-`cadre-data` transaction adapters may construct
+///   [`CommitWitness::for_external_commit`] immediately after their own commit succeeds; effects
+///   minted inside a tracked `cadre-data` transaction reject external witnesses so callers cannot
+///   bypass `Tx::commit_and`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitWitness {
+    tx_id: Option<u64>,
+}
+
+impl CommitWitness {
+    /// Creates a witness for a committed `TxTracker`-tracked transaction with ID `tx_id`.
+    #[must_use]
+    pub const fn for_tracked_tx(tx_id: u64) -> Self {
+        Self { tx_id: Some(tx_id) }
+    }
+
+    /// Creates a witness for a committed custom/external transaction outside `cadre-data`.
+    #[must_use]
+    pub const fn for_external_commit() -> Self {
+        Self { tx_id: None }
+    }
+
+    /// Returns the tracked transaction ID if this witness came from a tracked transaction.
+    #[must_use]
+    pub const fn tx_id(&self) -> Option<u64> {
+        self.tx_id
+    }
+}
+
+/// Error returned when a post-commit effect fails to run (e.g., `tx_id` mismatch or missing
+/// cookie layer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfterCommitError(String);
+
+impl AfterCommitError {
+    /// Creates a new post-commit error message.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for AfterCommitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AfterCommitError {}
+
+/// Synchronous post-commit effect executed **only** after a database transaction commits.
+///
+/// Implemented by `cadre_auth::SessionCookie`, `()`, `Option<T>`, and tuples `(A, B)` / `(A, B, C)`
+/// so `tx.commit_and(session_cookie).await?` commits the DB write and publishes the HTTP cookie in
+/// a single call, while rollback or early `?` cleanly drops the effect without publishing anything.
+pub trait AfterCommit: Sized {
+    /// Runs the post-commit effect using `witness` from the committed transaction.
+    fn run_after_commit(self, witness: CommitWitness) -> Result<(), AfterCommitError>;
+}
+
+impl AfterCommit for () {
+    fn run_after_commit(self, _witness: CommitWitness) -> Result<(), AfterCommitError> {
+        Ok(())
+    }
+}
+
+impl<T: AfterCommit> AfterCommit for Option<T> {
+    fn run_after_commit(self, witness: CommitWitness) -> Result<(), AfterCommitError> {
+        if let Some(effect) = self {
+            effect.run_after_commit(witness)?;
+        }
+        Ok(())
+    }
+}
+
+impl<A: AfterCommit, B: AfterCommit> AfterCommit for (A, B) {
+    fn run_after_commit(self, witness: CommitWitness) -> Result<(), AfterCommitError> {
+        self.0.run_after_commit(witness)?;
+        self.1.run_after_commit(witness)?;
+        Ok(())
+    }
+}
+
+impl<A: AfterCommit, B: AfterCommit, C: AfterCommit> AfterCommit for (A, B, C) {
+    fn run_after_commit(self, witness: CommitWitness) -> Result<(), AfterCommitError> {
+        self.0.run_after_commit(witness)?;
+        self.1.run_after_commit(witness)?;
+        self.2.run_after_commit(witness)?;
+        Ok(())
     }
 }

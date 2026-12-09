@@ -889,3 +889,98 @@ async fn scope_extract_prefix_supports_tenancy_layers_and_fails_closed() {
         .await;
     assert_eq!(outside_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
+
+#[test]
+fn with_query_serializes_typed_query_and_canonical_round_trip_rejects_non_canonical_params() {
+    #[derive(serde::Serialize)]
+    struct ListQuery {
+        per_page: u32,
+        cursor: Option<String>,
+    }
+
+    let list = Scope::root()
+        .lit("orgs")
+        .param::<OrgId>("org_id")
+        .lit("orders")
+        .get();
+    let base = list.url(OrgId(7)).unwrap();
+    let with_q = base
+        .with_query(&ListQuery {
+            per_page: 25,
+            cursor: Some("abc+1/2".to_owned()),
+        })
+        .unwrap();
+    assert_eq!(
+        with_q.as_str(),
+        "/orgs/7/orders?per_page=25&cursor=abc%2B1%2F2"
+    );
+
+    // Empty optional query leaves URL unchanged.
+    #[derive(serde::Serialize)]
+    struct EmptyQ {
+        cursor: Option<String>,
+    }
+    assert_eq!(
+        base.with_query(&EmptyQ { cursor: None }).unwrap().as_str(),
+        "/orgs/7/orders"
+    );
+
+    // Non-canonical ParamSegment (Display "01" -> FromStr -> Display "1") is rejected!
+    #[derive(Clone)]
+    struct LeadingZeroId(String);
+    impl fmt::Display for LeadingZeroId {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+    impl FromStr for LeadingZeroId {
+        type Err = std::num::ParseIntError;
+        fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+            let n: u64 = s.parse()?;
+            Ok(Self(n.to_string()))
+        }
+    }
+    let ep = Scope::root()
+        .lit("items")
+        .param::<LeadingZeroId>("id")
+        .get();
+    assert!(ep.url(LeadingZeroId("42".into())).is_ok());
+    assert!(
+        ep.url(LeadingZeroId("042".into())).is_err(),
+        "non-canonical round-trip must be rejected"
+    );
+}
+
+#[test]
+fn verify_route_conflicts_detects_static_over_capture_cross_method_shadowing() {
+    async fn ok_0(_cx: &Cx) -> Result<&'static str> {
+        Ok("ok")
+    }
+    async fn ok_1(_cx: &Cx, _id: String) -> Result<&'static str> {
+        Ok("ok")
+    }
+
+    let root = Scope::root();
+    let static_get = root.lit("orders").lit("new").get();
+    let capture_post = root.lit("orders").param::<String>("id").post();
+    let bad_router = Router::builder()
+        .mount(static_get.route(ok_0))
+        .mount(capture_post.route(ok_1))
+        .build();
+
+    let err = cadre_route::verify_route_conflicts(&bad_router)
+        .expect_err("GET /orders/new shadows POST /orders/{id}");
+    assert_eq!(err.conflicts().len(), 1);
+    assert!(err.to_string().contains("/orders/new"));
+    assert!(err.to_string().contains("POST /orders/{id}"));
+
+    // Same-method static + capture (GET /orders/new + GET /orders/{id}) is NOT a conflict!
+    let root2 = Scope::root();
+    let s_get = root2.lit("orders").lit("new").get();
+    let c_get = root2.lit("orders").param::<String>("id").get();
+    let ok_router = Router::builder()
+        .mount(s_get.route(ok_0))
+        .mount(c_get.route(ok_1))
+        .build();
+    cadre_route::verify_route_conflicts(&ok_router).expect("same-method static sibling is valid");
+}

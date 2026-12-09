@@ -6,17 +6,20 @@ use std::{
     fmt,
     future::Future,
     panic::Location,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
-use cadre_core::{Clock, Profile, RequestRecipient, SystemClock, TxTracker};
+use cadre_core::{
+    AfterCommit, AfterCommitError, Clock, CommitWitness, Profile, RequestRecipient, SystemClock,
+    TxTracker,
+};
 use cadre_route::Mountable;
 use http::header;
 use jiff::{SignedDuration, Timestamp};
 use topcoat::{
     Error, Result,
-    context::{Cx, try_context},
-    cookie::{Cookie, CookieLayer, Cookies, SameSite, cookies},
+    context::{ContextMap, Cx, try_context},
+    cookie::{Cookie, CookieLayer, Cookies, SameSite, try_cookies},
     router::{
         Body, Layer, LayerFuture, Next, Path, Router, RouterBuilder,
         error::{forbidden, not_found, unauthorized},
@@ -29,11 +32,14 @@ use topcoat::{
 
 use crate::{
     action::{
-        Action, CredentialGrant, Decision, Proof, ReadProof, TenantAction, TenantProof,
-        TenantReadProof, check_read_only_action, check_write_on_safe_method, decision_to_result,
+        Action, CredentialGrant, Decision, Proof, Read, ReadProof, TenantAction, TenantProof,
+        TenantReadProof, Write, check_write_on_safe_method, decision_to_result,
     },
     backend::{AuthBackend, AuthRecheck, AuthSessionTx, NewSession, Resource, RotateOutcome},
-    policy::{Access, Guard, PolicyErrors, RoutePolicy, verify_router_policies},
+    policy::{
+        Access, AuthAdmitted, AuthLayerMounted, Guard, PolicyErrors, RoutePolicy,
+        verify_router_policies,
+    },
     token::{BearerHash, constant_time_eq, generate_csrf_token, generate_token, token_hash_hex},
 };
 
@@ -48,12 +54,13 @@ struct AuthInner<B: AuthBackend> {
 }
 
 impl<B: AuthBackend> AuthInner<B> {
-    fn build_session_cookie(&self, raw_token: String) -> Cookie<'static> {
+    fn build_session_cookie(&self, raw_token: String, ttl: SignedDuration) -> Cookie<'static> {
         Cookie::build((self.cookie_name.clone(), raw_token))
             .path("/")
             .http_only(true)
             .secure(self.profile.secure_cookies())
             .same_site(SameSite::Lax)
+            .max_age(topcoat::cookie::time::Duration::seconds(ttl.as_secs()))
             .build()
     }
 
@@ -103,8 +110,16 @@ enum LiveGrant<G> {
 }
 
 enum SessionTransition<B: AuthBackend> {
-    Active(ResolvedAuth<B>),
+    LoggedIn(ResolvedAuth<B>),
+    Rotated(ResolvedAuth<B>),
     LoggedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReservationState {
+    Idle,
+    Reserved { tx_id: Option<u64> },
+    Committed,
 }
 
 /// Private request-scoped admission frame installed exclusively by [`AuthLayer`].
@@ -112,6 +127,7 @@ struct AuthFrame<B: AuthBackend> {
     inner: Arc<AuthInner<B>>,
     is_safe: bool,
     resolved: Option<ResolvedAuth<B>>,
+    reservation: Mutex<ReservationState>,
     transition: OnceLock<SessionTransition<B>>,
     recipient: RequestRecipient,
     tenant_id: Option<B::TenantId>,
@@ -121,17 +137,108 @@ struct AuthFrame<B: AuthBackend> {
 impl<B: AuthBackend> AuthFrame<B> {
     fn current_resolved(&self) -> Option<&ResolvedAuth<B>> {
         match self.transition.get() {
-            Some(SessionTransition::Active(resolved)) => Some(resolved),
+            Some(SessionTransition::LoggedIn(resolved) | SessionTransition::Rotated(resolved)) => {
+                Some(resolved)
+            }
             Some(SessionTransition::LoggedOut) => None,
             None => self.resolved.as_ref(),
         }
     }
 
     fn current_membership(&self) -> Option<&B::Membership> {
-        if matches!(self.transition.get(), Some(SessionTransition::LoggedOut)) {
+        // Logging in as a (potentially different) user or logging out invalidates the
+        // pre-transition admission membership snapshot so a new user never inherits the old role.
+        if matches!(
+            self.transition.get(),
+            Some(SessionTransition::LoggedIn(_) | SessionTransition::LoggedOut)
+        ) {
             return None;
         }
         self.membership.as_ref()
+    }
+
+    fn reserve_transition(&self, tx_id: Option<u64>) -> Result<ReservationGuard<'_, B>> {
+        let mut slot = self
+            .reservation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *slot != ReservationState::Idle {
+            return Err(Error::msg(
+                "session lifecycle (login/rotate/logout) may only run once per request",
+            ));
+        }
+        *slot = ReservationState::Reserved { tx_id };
+        drop(slot);
+        self.recipient.set_pending_transition(true);
+        Ok(ReservationGuard {
+            frame: self,
+            tx_id,
+            active: true,
+        })
+    }
+
+    fn abort_reservation(&self, expected_tx_id: Option<u64>) {
+        let mut slot = self
+            .reservation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *slot
+            == (ReservationState::Reserved {
+                tx_id: expected_tx_id,
+            })
+        {
+            *slot = ReservationState::Idle;
+            drop(slot);
+            self.recipient.set_pending_transition(false);
+        }
+    }
+
+    fn commit_transition(
+        &self,
+        expected_tx_id: Option<u64>,
+        next: SessionTransition<B>,
+    ) -> std::result::Result<(), AfterCommitError> {
+        let mut slot = self
+            .reservation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *slot
+            != (ReservationState::Reserved {
+                tx_id: expected_tx_id,
+            })
+        {
+            return Err(AfterCommitError::new(
+                "session lifecycle (login/rotate/logout) may only run once per request",
+            ));
+        }
+        *slot = ReservationState::Committed;
+        drop(slot);
+        self.transition.set(next).map_err(|_| {
+            AfterCommitError::new(
+                "session lifecycle (login/rotate/logout) may only run once per request",
+            )
+        })?;
+        Ok(())
+    }
+}
+
+struct ReservationGuard<'a, B: AuthBackend> {
+    frame: &'a AuthFrame<B>,
+    tx_id: Option<u64>,
+    active: bool,
+}
+
+impl<B: AuthBackend> ReservationGuard<'_, B> {
+    fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl<B: AuthBackend> Drop for ReservationGuard<'_, B> {
+    fn drop(&mut self) {
+        if self.active {
+            self.frame.abort_reservation(self.tx_id);
+        }
     }
 }
 
@@ -316,7 +423,6 @@ impl<B: AuthBackend> Auth<B> {
         B: AuthRecheck<Tx>,
     {
         let resolved = frame.current_resolved().ok_or_else(unauthorized)?;
-        let now = frame.inner.clock.now_utc();
         match &resolved.credential {
             ResolvedCredential::Session { token_hash, .. } => {
                 let rec = frame
@@ -325,6 +431,7 @@ impl<B: AuthBackend> Auth<B> {
                     .recheck_session_in_tx(tx, token_hash)
                     .await?
                     .ok_or_else(unauthorized)?;
+                let now = frame.inner.clock.now_utc();
                 if rec.revoked_at.is_some() || now >= rec.expires_at {
                     return Err(unauthorized().into());
                 }
@@ -337,6 +444,7 @@ impl<B: AuthBackend> Auth<B> {
                     .recheck_bearer_in_tx(tx, token_hash)
                     .await?
                     .ok_or_else(unauthorized)?;
+                let now = frame.inner.clock.now_utc();
                 if rec.revoked_at.is_some() || rec.expires_at.is_some_and(|exp| now >= exp) {
                     return Err(unauthorized().into());
                 }
@@ -345,14 +453,29 @@ impl<B: AuthBackend> Auth<B> {
         }
     }
 
-    /// Authoritatively authorizes `action` against the **live** `resource` inside an open
-    /// write transaction `tx`, returning an unforgeable [`Proof`] in one step:
+    fn require_tracked_tx_id_if_present(cx: &Cx, api_name: &str) -> Result<Option<u64>> {
+        let Some(tracker) = try_context::<TxTracker>(cx) else {
+            return Ok(None);
+        };
+        let tx_id = tracker.active_tx_id().ok_or_else(|| {
+            Error::msg(format!(
+                "`{api_name}` requires an active guarded `cadre_data::Tx` (begin one with `cadre_data::begin_immediate(cx, &mut db).await?`)"
+            ))
+        })?;
+        Ok(Some(tx_id))
+    }
+
+    /// Authoritatively authorizes a mutating (`A::WRITES == true`) `action` against the **live**
+    /// `resource` inside an open write transaction `tx`, returning an unforgeable [`Proof`] in one step:
     ///
-    /// 1. Enforces `A::WRITES` guard (`500` if minting a write proof during `GET`/`HEAD`/`OPTIONS`).
-    /// 2. Enforces the One-Target Rule (`404` if `resource.tenant_id()` does not match the route's bound tenant).
-    /// 3. Reloads the live credential (session or bearer, checking expiry + revocation) inside `tx` (`401`).
-    /// 4. Reloads route-bound tenant membership inside `tx` (`404` if missing on tenant routes; `None` on non-tenant routes).
-    /// 5. Evaluates `action.decide(&live_user, live_membership, live_grant, resource)` against the live state.
+    /// 1. Enforces `A::WRITES == true` **at compile time** (read-only actions cannot mint write proofs).
+    /// 2. Rejects safe HTTP methods (`GET`, `HEAD`, `OPTIONS`) with `500`.
+    /// 3. Enforces the One-Target Rule (`404` if `resource.tenant_id()` does not match the route's bound tenant).
+    /// 4. Reloads the live credential (session or bearer, checking expiry + revocation) inside `tx` (`401`).
+    /// 5. Reloads route-bound tenant membership inside `tx` (`404` if missing on tenant routes; `None` on non-tenant routes).
+    /// 6. Evaluates `action.decide(&live_user, live_membership, live_grant, resource)` against the live state.
+    /// 7. Binds the returned [`Proof`] to the active `Tx` ID so `cadre_data::sql` rejects proofs
+    ///    used after commit/rollback or on another transaction.
     ///
     /// Because `B: AuthRecheck<Tx>` is implemented only for your database transaction type
     /// (e.g. `toasty::Transaction<'_>`), passing a pool/handle like `&mut db` fails at compile time.
@@ -367,10 +490,11 @@ impl<B: AuthBackend> Auth<B> {
         Tx: ?Sized,
         B: AuthRecheck<Tx>,
         R: Resource<TenantId = B::TenantId>,
-        A: Action<B, R>,
+        A: Action<B, R, Kind = Write>,
     {
         let frame = Self::frame(cx)?;
-        check_write_on_safe_method(A::WRITES, frame.is_safe)?;
+        check_write_on_safe_method(frame.is_safe)?;
+        let tx_id = Self::require_tracked_tx_id_if_present(cx, "Auth::authorize_in_tx")?;
         if let Some(route_tenant) = &frame.tenant_id
             && resource.tenant_id() != Some(route_tenant)
         {
@@ -402,12 +526,19 @@ impl<B: AuthBackend> Auth<B> {
             resource,
         ))?;
 
-        Ok(Proof::new(cx, live_user, live_membership, resource))
+        Ok(Proof::new(
+            cx,
+            live_user,
+            live_membership,
+            resource,
+            frame.tenant_id.clone(),
+            tx_id,
+        ))
     }
 
-    /// Authoritatively authorizes a [`TenantAction`] inside an open write transaction `tx`
-    /// on a tenant-bound route (e.g. `CreateOrder` where no individual record exists yet),
-    /// returning an unforgeable [`TenantProof`].
+    /// Authoritatively authorizes a mutating (`Kind = Write`) [`TenantAction`] inside an open
+    /// write transaction `tx` on a tenant-bound route (e.g. `CreateOrder` where no individual
+    /// record exists yet), returning an unforgeable [`TenantProof`].
     pub async fn authorize_tenant_in_tx<'r, Tx, A>(
         cx: &'r Cx,
         tx: &mut Tx,
@@ -416,10 +547,11 @@ impl<B: AuthBackend> Auth<B> {
     where
         Tx: ?Sized,
         B: AuthRecheck<Tx>,
-        A: TenantAction<B>,
+        A: TenantAction<B, Kind = Write>,
     {
         let frame = Self::frame(cx)?;
-        check_write_on_safe_method(A::WRITES, frame.is_safe)?;
+        check_write_on_safe_method(frame.is_safe)?;
+        let tx_id = Self::require_tracked_tx_id_if_present(cx, "Auth::authorize_tenant_in_tx")?;
         let tenant_id = frame.tenant_id.as_ref().ok_or_else(|| {
             Error::msg("authorize_tenant_in_tx called on a route that is not tenant-bound")
         })?;
@@ -438,14 +570,19 @@ impl<B: AuthBackend> Auth<B> {
         };
         decision_to_result(action.decide(&live_user, &live_membership, grant_ref))?;
 
-        Ok(TenantProof::new(cx, live_user, live_membership, tenant_id))
+        Ok(TenantProof::new(
+            cx,
+            live_user,
+            live_membership,
+            tenant_id,
+            tx_id,
+        ))
     }
 
-    /// Evaluates a read-only (`A::WRITES == false`) [`Action`] against `resource` using
+    /// Evaluates a read-only (`Kind = Read`) [`Action`] against `resource` using
     /// the request-admission frame and mints a [`ReadProof`].
     ///
-    /// Fails closed (`500`) if `A::WRITES == true` — mutating actions must use
-    /// [`Auth::authorize_in_tx`] inside a write transaction.
+    /// Fails **at type-check time** (`cargo check` & `rust-analyzer`) if handed a [`Write`] action.
     pub fn authorize_read<'r, R, A>(
         cx: &'r Cx,
         action: A,
@@ -453,10 +590,9 @@ impl<B: AuthBackend> Auth<B> {
     ) -> Result<ReadProof<'r, B, R, A>>
     where
         R: Resource<TenantId = B::TenantId>,
-        A: Action<B, R>,
+        A: Action<B, R, Kind = Read>,
     {
         let frame = Self::frame(cx)?;
-        check_read_only_action(A::WRITES)?;
         let resolved = frame.current_resolved().ok_or_else(unauthorized)?;
         if let Some(route_tenant) = &frame.tenant_id
             && resource.tenant_id() != Some(route_tenant)
@@ -465,20 +601,24 @@ impl<B: AuthBackend> Auth<B> {
         }
         let membership = frame.current_membership();
         decision_to_result(action.decide(resolved.user(), membership, resolved.grant(), resource))?;
-        Ok(ReadProof::new(cx, resolved.user(), membership, resource))
+        Ok(ReadProof::new(
+            cx,
+            resolved.user(),
+            membership,
+            resource,
+            frame.tenant_id.as_ref(),
+        ))
     }
 
-    /// Evaluates a read-only (`A::WRITES == false`) [`TenantAction`] on a tenant-bound
+    /// Evaluates a read-only (`Kind = Read`) [`TenantAction`] on a tenant-bound
     /// route using the request-admission frame and mints a [`TenantReadProof`].
     ///
-    /// Fails closed (`500`) if `A::WRITES == true` — mutating tenant actions must use
-    /// [`Auth::authorize_tenant_in_tx`] inside a write transaction.
+    /// Fails **at type-check time** (`cargo check` & `rust-analyzer`) if handed a [`Write`] action.
     pub fn authorize_tenant_read<'r, A>(cx: &'r Cx, action: A) -> Result<TenantReadProof<'r, B, A>>
     where
-        A: TenantAction<B>,
+        A: TenantAction<B, Kind = Read>,
     {
         let frame = Self::frame(cx)?;
-        check_read_only_action(A::WRITES)?;
         let resolved = frame.current_resolved().ok_or_else(unauthorized)?;
         let tenant_id = frame.tenant_id.as_ref().ok_or_else(|| {
             Error::msg("authorize_tenant_read called on a route that is not tenant-bound")
@@ -564,7 +704,7 @@ impl<B: AuthBackend> Auth<B> {
         frame: &AuthFrame<B>,
         now: Timestamp,
         ttl_override: Option<SignedDuration>,
-    ) -> Result<Timestamp> {
+    ) -> Result<(SignedDuration, Timestamp)> {
         let ttl = match ttl_override {
             Some(custom) => {
                 if custom <= SignedDuration::ZERO {
@@ -576,19 +716,52 @@ impl<B: AuthBackend> Auth<B> {
             }
             None => frame.inner.session_ttl,
         };
-        now.checked_add(ttl)
-            .map_err(|e| Error::msg(format!("session expires_at overflow: {e}")))
+        let expires_at = now
+            .checked_add(ttl)
+            .map_err(|e| Error::msg(format!("session expires_at overflow: {e}")))?;
+        Ok((ttl, expires_at))
+    }
+
+    fn ensure_unsafe_method_for_session(frame: &AuthFrame<B>, api_name: &str) -> Result<()> {
+        if frame.is_safe {
+            return Err(Error::msg(format!(
+                "`{api_name}` is forbidden on safe HTTP methods (GET/HEAD/OPTIONS); mutate session state only on POST/PUT/PATCH/DELETE"
+            )));
+        }
+        Ok(())
+    }
+
+    fn ensure_cookie_jar_mounted(cx: &Cx, api_name: &str) -> Result<()> {
+        if try_cookies(cx).is_none() {
+            return Err(Error::msg(format!(
+                "`{api_name}` requires CookieLayer — mount `&auth` on RouterBuilder (or install `CookieLayer` outside `AuthLayer`)"
+            )));
+        }
+        Ok(())
+    }
+
+    fn require_outer_tx_id_for_session(cx: &Cx, api_name: &str) -> Result<Option<u64>> {
+        let Some(tracker) = try_context::<TxTracker>(cx) else {
+            return Ok(None);
+        };
+        if tracker.in_savepoint() {
+            return Err(Error::msg(format!(
+                "`{api_name}` cannot run inside a nested savepoint because savepoint rollback cannot be distinguished from outer commit; call `{api_name}` on the outer `Tx`"
+            )));
+        }
+        let tx_id = tracker.active_tx_id().ok_or_else(|| {
+            Error::msg(format!(
+                "`{api_name}` requires an active guarded `cadre_data::Tx` (open with `cadre_data::begin_immediate(cx, &mut db).await?`)"
+            ))
+        })?;
+        Ok(Some(tx_id))
     }
 
     fn active_session_for_transition<'a>(
         frame: &'a AuthFrame<B>,
         api_name: &str,
     ) -> Result<(&'a B::User, &'a TokenHash)> {
-        if frame.transition.get().is_some() {
-            return Err(Error::msg(
-                "session lifecycle (login/rotate/logout) may only run once per request",
-            ));
-        }
+        Self::ensure_unsafe_method_for_session(frame, api_name)?;
         let resolved = frame.current_resolved().ok_or_else(unauthorized)?;
         let token_hash = match &resolved.credential {
             ResolvedCredential::Session { token_hash, .. } => token_hash,
@@ -604,8 +777,10 @@ impl<B: AuthBackend> Auth<B> {
     /// Issues a fresh session (1-line default path when `B::SessionMeta: Default` and no outer
     /// database transaction is open).
     ///
-    /// Fails fast with `500` if a `cadre-data` transaction is active on `cx` — use
-    /// [`Auth::login_in_tx`] / [`Auth::login_in_tx_with`] inside open transactions instead.
+    /// Automatically revokes any well-formed prior session cookie presented on the request,
+    /// fails closed on safe HTTP methods (`GET`/`HEAD`/`OPTIONS`), and fails fast with `500`
+    /// if a `cadre-data` transaction is active on `cx` — use [`Auth::login_in_tx`] /
+    /// [`Auth::login_in_tx_with`] inside open transactions instead.
     #[track_caller]
     pub fn login<'a>(cx: &'a Cx, user: &'a B::User) -> impl Future<Output = Result<()>> + Send + 'a
     where
@@ -640,16 +815,26 @@ impl<B: AuthBackend> Auth<B> {
             caller,
         )?;
         let frame = Self::frame(cx)?;
-        if frame.transition.get().is_some() {
-            return Err(Error::msg(
-                "session lifecycle (login/rotate/logout) may only run once per request",
-            ));
-        }
+        Self::ensure_unsafe_method_for_session(frame, "Auth::login")?;
+        Self::ensure_cookie_jar_mounted(cx, "Auth::login")?;
+        let reservation = frame.reserve_transition(None)?;
+
         let token = generate_token()?;
         let token_hash = token.hash();
         let csrf_token = generate_csrf_token()?;
         let created_at = frame.inner.clock.now_utc();
-        let expires_at = Self::resolve_expiry(frame, created_at, options.ttl)?;
+        let (ttl, expires_at) = Self::resolve_expiry(frame, created_at, options.ttl)?;
+
+        // Best-effort revoke any well-formed prior session cookie on re-login so old sessions
+        // cannot linger after a fresh login. Malformed cookies are ignored so users can recover.
+        if let Ok(Some(prev_token)) = extract_raw_session_token(cx, &frame.inner.cookie_name) {
+            let prev_hash = prev_token.hash();
+            let _ = frame
+                .inner
+                .backend
+                .revoke_session(&prev_hash, created_at)
+                .await?;
+        }
 
         frame
             .inner
@@ -664,11 +849,16 @@ impl<B: AuthBackend> Auth<B> {
             })
             .await?;
 
-        SessionCookie {
+        reservation.disarm();
+        let cookie = SessionCookie {
             cx,
             frame,
+            tx_id: None,
+            staged: false,
             action: CookieAction::Set {
                 token,
+                ttl,
+                kind: SetKind::Login,
                 resolved: ResolvedAuth {
                     user: user.clone(),
                     credential: ResolvedCredential::Session {
@@ -677,15 +867,18 @@ impl<B: AuthBackend> Auth<B> {
                     },
                 },
             },
-        }
-        .stage()
+        };
+        cookie
+            .run_after_commit(CommitWitness::for_external_commit())
+            .map_err(Into::into)
     }
 
-    /// Persists a fresh session inside the caller's open write transaction `tx` (default metadata
-    /// and TTL) and returns a [`SessionCookie`] handle.
+    /// Persists a fresh session inside the caller's open outer write transaction `tx` (default
+    /// metadata and TTL) and returns a [`SessionCookie`] handle.
     ///
-    /// Call `cookie.stage()?` **only after** `tx.commit().await?` succeeds. Calling `stage()`
-    /// while `tx` is still open fails fast (`500`); dropping `cookie` on rollback stages nothing.
+    /// Pass the returned handle to `tx.commit_and(session_cookie).await?` so the cookie is staged
+    /// **only** after `tx` commits successfully. Dropping `session_cookie` on rollback or early `?`
+    /// stages nothing and releases the per-request session transition slot.
     pub async fn login_in_tx<'cx, Tx: ?Sized>(
         cx: &'cx Cx,
         tx: &mut Tx,
@@ -699,8 +892,8 @@ impl<B: AuthBackend> Auth<B> {
     }
 
     /// Persists a fresh session with explicit [`LoginOptions`] (custom `SessionMeta` and/or TTL)
-    /// inside the caller's open write transaction `tx`, returning a [`SessionCookie`] handle to
-    /// call `.stage()?` on **after** `tx.commit().await?`.
+    /// inside the caller's open outer write transaction `tx`, returning a [`SessionCookie`] handle
+    /// to pass into `tx.commit_and(session_cookie).await?`.
     pub async fn login_in_tx_with<'cx, Tx: ?Sized>(
         cx: &'cx Cx,
         tx: &mut Tx,
@@ -711,16 +904,26 @@ impl<B: AuthBackend> Auth<B> {
         B: AuthSessionTx<Tx>,
     {
         let frame = Self::frame(cx)?;
-        if frame.transition.get().is_some() {
-            return Err(Error::msg(
-                "session lifecycle (login/rotate/logout) may only run once per request",
-            ));
-        }
+        Self::ensure_unsafe_method_for_session(frame, "Auth::login_in_tx")?;
+        Self::ensure_cookie_jar_mounted(cx, "Auth::login_in_tx")?;
+        let tx_id = Self::require_outer_tx_id_for_session(cx, "Auth::login_in_tx")?;
+        let reservation = frame.reserve_transition(tx_id)?;
+
         let token = generate_token()?;
         let token_hash = token.hash();
         let csrf_token = generate_csrf_token()?;
         let created_at = frame.inner.clock.now_utc();
-        let expires_at = Self::resolve_expiry(frame, created_at, options.ttl)?;
+        let (ttl, expires_at) = Self::resolve_expiry(frame, created_at, options.ttl)?;
+
+        // Atomically revoke any well-formed prior session cookie inside the same write tx.
+        if let Ok(Some(prev_token)) = extract_raw_session_token(cx, &frame.inner.cookie_name) {
+            let prev_hash = prev_token.hash();
+            let _ = frame
+                .inner
+                .backend
+                .revoke_session_in_tx(tx, &prev_hash, created_at)
+                .await?;
+        }
 
         frame
             .inner
@@ -738,11 +941,16 @@ impl<B: AuthBackend> Auth<B> {
             )
             .await?;
 
+        reservation.disarm();
         Ok(SessionCookie {
             cx,
             frame,
+            tx_id,
+            staged: false,
             action: CookieAction::Set {
                 token,
+                ttl,
+                kind: SetKind::Login,
                 resolved: ResolvedAuth {
                     user: user.clone(),
                     credential: ResolvedCredential::Session {
@@ -788,12 +996,15 @@ impl<B: AuthBackend> Auth<B> {
             caller,
         )?;
         let frame = Self::frame(cx)?;
+        Self::ensure_cookie_jar_mounted(cx, "Auth::rotate")?;
         let (user, old_hash) = Self::active_session_for_transition(frame, "Auth::rotate")?;
+        let reservation = frame.reserve_transition(None)?;
+
         let token = generate_token()?;
         let new_hash = token.hash();
         let csrf_token = generate_csrf_token()?;
         let now = frame.inner.clock.now_utc();
-        let expires_at = Self::resolve_expiry(frame, now, options.ttl)?;
+        let (ttl, expires_at) = Self::resolve_expiry(frame, now, options.ttl)?;
 
         let outcome = frame
             .inner
@@ -813,27 +1024,36 @@ impl<B: AuthBackend> Auth<B> {
             .await?;
 
         match outcome {
-            RotateOutcome::Rotated => SessionCookie {
-                cx,
-                frame,
-                action: CookieAction::Set {
-                    token,
-                    resolved: ResolvedAuth {
-                        user: user.clone(),
-                        credential: ResolvedCredential::Session {
-                            token_hash: new_hash,
-                            csrf_token,
+            RotateOutcome::Rotated => {
+                reservation.disarm();
+                let cookie = SessionCookie {
+                    cx,
+                    frame,
+                    tx_id: None,
+                    staged: false,
+                    action: CookieAction::Set {
+                        token,
+                        ttl,
+                        kind: SetKind::Rotate,
+                        resolved: ResolvedAuth {
+                            user: user.clone(),
+                            credential: ResolvedCredential::Session {
+                                token_hash: new_hash,
+                                csrf_token,
+                            },
                         },
                     },
-                },
+                };
+                cookie
+                    .run_after_commit(CommitWitness::for_external_commit())
+                    .map_err(Into::into)
             }
-            .stage(),
             RotateOutcome::StaleOrRevoked => Err(unauthorized().into()),
         }
     }
 
-    /// Atomically rotates the active session inside the caller's open write transaction `tx`,
-    /// returning a [`SessionCookie`] handle to call `.stage()?` on **after** `tx.commit().await?`.
+    /// Atomically rotates the active session inside the caller's open outer write transaction `tx`,
+    /// returning a [`SessionCookie`] handle to pass into `tx.commit_and(session_cookie).await?`.
     pub async fn rotate_in_tx<'cx, Tx: ?Sized>(
         cx: &'cx Cx,
         tx: &mut Tx,
@@ -846,7 +1066,7 @@ impl<B: AuthBackend> Auth<B> {
     }
 
     /// Atomically rotates the active session with explicit [`LoginOptions`] inside `tx`, returning
-    /// a [`SessionCookie`] handle to call `.stage()?` on **after** `tx.commit().await?`.
+    /// a [`SessionCookie`] handle to pass into `tx.commit_and(session_cookie).await?`.
     pub async fn rotate_in_tx_with<'cx, Tx: ?Sized>(
         cx: &'cx Cx,
         tx: &mut Tx,
@@ -856,12 +1076,16 @@ impl<B: AuthBackend> Auth<B> {
         B: AuthSessionTx<Tx>,
     {
         let frame = Self::frame(cx)?;
+        Self::ensure_cookie_jar_mounted(cx, "Auth::rotate_in_tx")?;
         let (user, old_hash) = Self::active_session_for_transition(frame, "Auth::rotate_in_tx")?;
+        let tx_id = Self::require_outer_tx_id_for_session(cx, "Auth::rotate_in_tx")?;
+        let reservation = frame.reserve_transition(tx_id)?;
+
         let token = generate_token()?;
         let new_hash = token.hash();
         let csrf_token = generate_csrf_token()?;
         let now = frame.inner.clock.now_utc();
-        let expires_at = Self::resolve_expiry(frame, now, options.ttl)?;
+        let (ttl, expires_at) = Self::resolve_expiry(frame, now, options.ttl)?;
 
         let outcome = frame
             .inner
@@ -882,20 +1106,27 @@ impl<B: AuthBackend> Auth<B> {
             .await?;
 
         match outcome {
-            RotateOutcome::Rotated => Ok(SessionCookie {
-                cx,
-                frame,
-                action: CookieAction::Set {
-                    token,
-                    resolved: ResolvedAuth {
-                        user: user.clone(),
-                        credential: ResolvedCredential::Session {
-                            token_hash: new_hash,
-                            csrf_token,
+            RotateOutcome::Rotated => {
+                reservation.disarm();
+                Ok(SessionCookie {
+                    cx,
+                    frame,
+                    tx_id,
+                    staged: false,
+                    action: CookieAction::Set {
+                        token,
+                        ttl,
+                        kind: SetKind::Rotate,
+                        resolved: ResolvedAuth {
+                            user: user.clone(),
+                            credential: ResolvedCredential::Session {
+                                token_hash: new_hash,
+                                csrf_token,
+                            },
                         },
                     },
-                },
-            }),
+                })
+            }
             RotateOutcome::StaleOrRevoked => Err(unauthorized().into()),
         }
     }
@@ -913,24 +1144,33 @@ impl<B: AuthBackend> Auth<B> {
                 caller,
             )?;
             let frame = Self::frame(cx)?;
+            Self::ensure_cookie_jar_mounted(cx, "Auth::logout")?;
             let (_, token_hash) = Self::active_session_for_transition(frame, "Auth::logout")?;
+            let reservation = frame.reserve_transition(None)?;
+
             let now = frame.inner.clock.now_utc();
             let revoked = frame.inner.backend.revoke_session(token_hash, now).await?;
             if !revoked {
                 return Err(unauthorized().into());
             }
-            SessionCookie {
+
+            reservation.disarm();
+            let cookie = SessionCookie {
                 cx,
                 frame,
+                tx_id: None,
+                staged: false,
                 action: CookieAction::Clear,
-            }
-            .stage()
+            };
+            cookie
+                .run_after_commit(CommitWitness::for_external_commit())
+                .map_err(Into::into)
         }
     }
 
-    /// Revokes the active session inside the caller's open write transaction `tx` (failing closed
-    /// with `401` if already revoked), returning a [`SessionCookie`] handle to call `.stage()?` on
-    /// **after** `tx.commit().await?`.
+    /// Revokes the active session inside the caller's open outer write transaction `tx` (failing
+    /// closed with `401` if already revoked), returning a [`SessionCookie`] handle to pass into
+    /// `tx.commit_and(session_cookie).await?`.
     pub async fn logout_in_tx<'cx, Tx: ?Sized>(
         cx: &'cx Cx,
         tx: &mut Tx,
@@ -939,7 +1179,11 @@ impl<B: AuthBackend> Auth<B> {
         B: AuthSessionTx<Tx>,
     {
         let frame = Self::frame(cx)?;
+        Self::ensure_cookie_jar_mounted(cx, "Auth::logout_in_tx")?;
         let (_, token_hash) = Self::active_session_for_transition(frame, "Auth::logout_in_tx")?;
+        let tx_id = Self::require_outer_tx_id_for_session(cx, "Auth::logout_in_tx")?;
+        let reservation = frame.reserve_transition(tx_id)?;
+
         let now = frame.inner.clock.now_utc();
         let revoked = frame
             .inner
@@ -949,9 +1193,13 @@ impl<B: AuthBackend> Auth<B> {
         if !revoked {
             return Err(unauthorized().into());
         }
+
+        reservation.disarm();
         Ok(SessionCookie {
             cx,
             frame,
+            tx_id,
+            staged: false,
             action: CookieAction::Clear,
         })
     }
@@ -998,29 +1246,48 @@ impl<M> LoginOptions<M> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SetKind {
+    Login,
+    Rotate,
+}
+
 enum CookieAction<B: AuthBackend> {
     Set {
         token: Token,
+        ttl: SignedDuration,
+        kind: SetKind,
         resolved: ResolvedAuth<B>,
     },
     Clear,
+    Consumed,
 }
 
-/// Unforgeable post-commit session cookie handle returned exclusively by
+/// Unforgeable commit-coupled session cookie handle returned exclusively by
 /// [`Auth::login_in_tx`], [`Auth::login_in_tx_with`], [`Auth::rotate_in_tx`],
 /// [`Auth::rotate_in_tx_with`], and [`Auth::logout_in_tx`] **after** the session DB write
 /// succeeded inside `tx`.
 ///
-/// - Lifetime-bound to `&'cx Cx` (cannot outlive or cross into another request).
-/// - Calling [`stage`](Self::stage) while a `cadre-data` transaction is still open on `cx` fails
-///   fast with `500` naming both call sites — call `tx.commit().await?` first!
-/// - Dropping `SessionCookie` without calling [`stage`](Self::stage) (e.g., on `tx` rollback or
-///   early `?`) stages **zero** cookies.
-#[must_use = "call cookie.stage()? after tx.commit().await? so the browser receives the session cookie"]
+/// - Pass to `tx.commit_and(session_cookie).await?` (via [`AfterCommit`]) so the `Set-Cookie`
+///   header and request auth state are published **only** after the outer DB transaction commits.
+/// - Cannot be staged after `tx.rollback()` or against a different transaction (`tx_id` checked).
+/// - Dropping `SessionCookie` without committing stages **zero** cookies and cleanly releases the
+///   per-request transition reservation and `Flash` pending-transition guard.
+#[must_use = "pass session_cookie to tx.commit_and(session_cookie).await? so the browser receives the session cookie after commit"]
 pub struct SessionCookie<'cx, B: AuthBackend> {
     cx: &'cx Cx,
     frame: &'cx AuthFrame<B>,
+    tx_id: Option<u64>,
+    staged: bool,
     action: CookieAction<B>,
+}
+
+impl<B: AuthBackend> Drop for SessionCookie<'_, B> {
+    fn drop(&mut self) {
+        if !self.staged {
+            self.frame.abort_reservation(self.tx_id);
+        }
+    }
 }
 
 impl<B: AuthBackend> fmt::Debug for SessionCookie<'_, B> {
@@ -1028,58 +1295,82 @@ impl<B: AuthBackend> fmt::Debug for SessionCookie<'_, B> {
         let kind = match self.action {
             CookieAction::Set { .. } => "Set([REDACTED])",
             CookieAction::Clear => "Clear",
+            CookieAction::Consumed => "Consumed",
         };
         f.debug_struct("SessionCookie")
             .field("action", &kind)
+            .field("tx_id", &self.tx_id)
             .finish()
     }
 }
 
 impl<B: AuthBackend> SessionCookie<'_, B> {
-    /// Updates the request's auth frame and stages the `Set-Cookie` header.
-    ///
-    /// **Must be called ONLY after `tx.commit().await?` succeeds.** Fails fast with `500` naming
-    /// both call sites if a `cadre-data` transaction is still open on `cx`.
-    #[track_caller]
-    pub fn stage(self) -> Result<()> {
-        let caller = Location::caller();
-        Auth::<B>::ensure_no_active_tx(
-            self.cx,
-            "SessionCookie::stage()",
-            "call `tx.commit().await?` before staging the session cookie",
-            caller,
-        )?;
-        match self.action {
-            CookieAction::Set { token, resolved } => {
+    /// Escape hatch for custom non-`cadre-data` transaction adapters after their own commit
+    /// succeeds. Fails closed if this `SessionCookie` was minted inside a `cadre-data` `Tx`
+    /// (which must use `tx.commit_and(session_cookie).await?`).
+    pub fn stage_after_external_commit(self, witness: CommitWitness) -> Result<()> {
+        self.run_after_commit(witness).map_err(Into::into)
+    }
+}
+
+impl<B: AuthBackend> AfterCommit for SessionCookie<'_, B> {
+    fn run_after_commit(
+        mut self,
+        witness: CommitWitness,
+    ) -> std::result::Result<(), AfterCommitError> {
+        if self.tx_id != witness.tx_id() {
+            return Err(AfterCommitError::new(format!(
+                "SessionCookie commit witness mismatch (minted in tx {:?}, committed tx {:?}); pass this cookie directly to `tx.commit_and(session_cookie).await?` on the same outer Tx",
+                self.tx_id,
+                witness.tx_id(),
+            )));
+        }
+        if let Some(started_at) =
+            try_context::<TxTracker>(self.cx).and_then(TxTracker::active_location)
+        {
+            return Err(AfterCommitError::new(format!(
+                "cannot publish SessionCookie while database transaction started at {started_at} is still active; commit via `tx.commit_and(session_cookie).await?`"
+            )));
+        }
+        let jar = try_cookies(self.cx).ok_or_else(|| {
+            AfterCommitError::new(
+                "cannot stage SessionCookie without CookieLayer mounted on RouterBuilder",
+            )
+        })?;
+
+        let action = std::mem::replace(&mut self.action, CookieAction::Consumed);
+        match action {
+            CookieAction::Set {
+                token,
+                ttl,
+                kind,
+                resolved,
+            } => {
                 let next_recipient = match &resolved.credential {
                     ResolvedCredential::Session { token_hash, .. } => {
                         Some(format!("sess:{}", token_hash_hex(token_hash)))
                     }
                     ResolvedCredential::Bearer { .. } => None,
                 };
-                self.frame
-                    .transition
-                    .set(SessionTransition::Active(resolved))
-                    .map_err(|_| {
-                        Error::msg(
-                            "session lifecycle (login/rotate/logout) may only run once per request",
-                        )
-                    })?;
+                let transition = match kind {
+                    SetKind::Login => SessionTransition::LoggedIn(resolved),
+                    SetKind::Rotate => SessionTransition::Rotated(resolved),
+                };
+                self.frame.commit_transition(self.tx_id, transition)?;
+                self.staged = true;
                 self.frame.recipient.set(next_recipient);
-                let cookie = self.frame.inner.build_session_cookie(token.encode());
-                cookies(self.cx).add(cookie);
+                let cookie = self.frame.inner.build_session_cookie(token.encode(), ttl);
+                jar.add(cookie);
             }
             CookieAction::Clear => {
                 self.frame
-                    .transition
-                    .set(SessionTransition::LoggedOut)
-                    .map_err(|_| {
-                        Error::msg(
-                            "session lifecycle (login/rotate/logout) may only run once per request",
-                        )
-                    })?;
+                    .commit_transition(self.tx_id, SessionTransition::LoggedOut)?;
+                self.staged = true;
                 self.frame.recipient.set(None);
-                cookies(self.cx).add(self.frame.inner.build_expired_cookie());
+                jar.add(self.frame.inner.build_expired_cookie());
+            }
+            CookieAction::Consumed => {
+                return Err(AfterCommitError::new("SessionCookie was already consumed"));
             }
         }
         Ok(())
@@ -1114,6 +1405,12 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
         Some(Path::ROOT)
     }
 
+    fn context(&self) -> ContextMap {
+        let mut map = ContextMap::new();
+        map.insert(AuthLayerMounted);
+        map
+    }
+
     fn handle<'a>(&'a self, cx: &'a Cx, mut body: Body, next: Next<'a>) -> LayerFuture<'a> {
         Box::pin(async move {
             // Step 1: Mandatory RoutePolicy lookup + exact RouteId match (deny-by-default -> 500).
@@ -1142,7 +1439,7 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
             };
 
             // Step 4: Resolve credential strictly per Guard (no cross-transport fallback).
-            let now = self.inner.clock.now_utc();
+            // Sample clock AFTER the awaited backend lookup so expiry checks use fresh time.
             let public_safe_session = matches!(policy.access(), Access::Public) && policy.is_safe();
             let resolved = match policy.guard() {
                 Guard::None => None,
@@ -1150,7 +1447,9 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
                     None => None,
                     Some(token) => {
                         let token_hash = token.hash();
-                        match self.inner.backend.load_session(&token_hash).await? {
+                        let loaded = self.inner.backend.load_session(&token_hash).await?;
+                        let now = self.inner.clock.now_utc();
+                        match loaded {
                             Some(rec) if rec.revoked_at.is_none() && now < rec.expires_at => {
                                 Some(ResolvedAuth {
                                     user: rec.user,
@@ -1181,6 +1480,7 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
                             .load_bearer(&token_hash)
                             .await?
                             .ok_or_else(unauthorized)?;
+                        let now = self.inner.clock.now_utc();
                         if rec.revoked_at.is_some() || rec.expires_at.is_some_and(|exp| now >= exp)
                         {
                             return Err(unauthorized().into());
@@ -1238,12 +1538,16 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
                 inner: Arc::clone(&self.inner),
                 is_safe: policy.is_safe(),
                 resolved,
+                reservation: Mutex::new(ReservationState::Idle),
                 transition: OnceLock::new(),
                 recipient: recipient.clone(),
                 tenant_id,
                 membership,
             };
-            let child = cx.with(frame).with(recipient);
+            let child = cx
+                .with(frame)
+                .with(recipient)
+                .with(AuthAdmitted(matched.id()));
             next.run(&child, body).await
         })
     }

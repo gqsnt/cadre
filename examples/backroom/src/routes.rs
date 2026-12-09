@@ -7,7 +7,9 @@
 
 use cadre_auth::{Access, BindingPolicyExt, Format, Guard, PolicyGroup, TenantScope};
 use cadre_forms::BindingFormatExt;
-use cadre_route::{Endpoint, Get, Mountable, Post, RouterBuilderExt, Scope, UnmountedEndpoints};
+use cadre_route::{
+    Endpoint, Get, Mountable, Post, RouteTree, RouterBuilderExt, Scope, UnmountedEndpoints,
+};
 use topcoat::router::{Router, RouterBuilder};
 
 use crate::{
@@ -108,6 +110,18 @@ impl AppRoutes {
     #[track_caller]
     pub fn assert_all_mounted(&self, router: &Router) {
         self.root.assert_all_mounted(router);
+    }
+}
+
+impl Mountable for AppRoutes {
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
+        (&self).mount_into(builder)
+    }
+}
+
+impl RouteTree for AppRoutes {
+    fn root_scope(&self) -> &Scope<()> {
+        &self.root
     }
 }
 

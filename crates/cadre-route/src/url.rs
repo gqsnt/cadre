@@ -180,6 +180,22 @@ impl IntoIterator for &FormAttrs {
 }
 
 impl RouteUrl<Get> {
+    /// Appends a typed, percent-encoded query string serialized via `serde_urlencoded`
+    /// (for pagination links, filters, and typed redirects without string concatenation).
+    ///
+    /// If `query` serializes to an empty string (e.g. all optional fields are `None`), returns
+    /// `self` unchanged. If this URL already contains a query string, appends with `&`.
+    pub fn with_query<Q: serde::Serialize>(&self, query: &Q) -> topcoat::Result<Self> {
+        let encoded = serde_urlencoded::to_string(query).map_err(|err| {
+            topcoat::Error::msg(format!("failed to serialize query string: {err}"))
+        })?;
+        if encoded.is_empty() {
+            return Ok(self.clone());
+        }
+        let sep = if self.path.contains('?') { '&' } else { '?' };
+        Ok(Self::new(format!("{}{sep}{encoded}", self.path)))
+    }
+
     /// Builds a `303 See Other` redirect to this GET endpoint.
     #[must_use]
     pub fn see_other(&self) -> SeeOther {

@@ -19,6 +19,7 @@ cadre-route = { path = "../cadre-route" }
 garde = "0.22"
 getrandom = "0.4"
 hmac = "0.12"
+http = "1"
 jiff = "0.2"
 rusqlite = { version = "0.40", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
@@ -27,7 +28,7 @@ sha2 = "0.10"
 subtle = "2.6"
 toasty = { version = "=0.11.0", default-features = false, features = ["jiff"] }
 toasty-core = { version = "=0.11.0", default-features = false, features = ["jiff"] }
-topcoat = { version = "=0.12.1", default-features = false, features = ["router"] }
+topcoat = { version = "=0.12.1", default-features = false, features = ["cookie", "router"] }
 uuid = "1"
 
 [dev-dependencies]

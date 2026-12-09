@@ -468,6 +468,7 @@ dependencies = [
  "cadre-auth",
  "cadre-core",
  "cadre-route",
+ "form_urlencoded",
  "garde",
  "getrandom 0.4.4",
  "hex",
@@ -490,6 +491,8 @@ version = "0.1.0"
 dependencies = [
  "http",
  "http-body-util",
+ "serde",
+ "serde_urlencoded",
  "tokio",
  "topcoat",
 ]

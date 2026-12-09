@@ -16,7 +16,7 @@
 //! 2. `Proof` has private fields — application code cannot forge an authorization proof:
 //!
 //! ```compile_fail
-//! use cadre_auth::{Action, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Proof, Resource, RotateOutcome, SessionRecord};
+//! use cadre_auth::{Action, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Proof, Resource, RotateOutcome, SessionRecord, Write};
 //! use jiff::Timestamp;
 //! use topcoat::{Result, session::TokenHash};
 //!
@@ -44,6 +44,7 @@
 //! #[derive(Clone, Copy)]
 //! struct EditItem;
 //! impl Action<DummyBackend, Item> for EditItem {
+//!     type Kind = Write;
 //!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
 //! }
 //!
@@ -55,7 +56,7 @@
 //! 3. Calling `Auth::authorize_in_tx(cx, &mut wrong_type, ...)` outside a valid `AuthRecheck<Tx>` transaction fails to compile:
 //!
 //! ```compile_fail
-//! use cadre_auth::{Action, Auth, AuthBackend, AuthRecheck, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Resource, RotateOutcome, SessionRecord};
+//! use cadre_auth::{Action, Auth, AuthBackend, AuthRecheck, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Resource, RotateOutcome, SessionRecord, Write};
 //! use jiff::Timestamp;
 //! use topcoat::{Result, context::Cx, session::TokenHash};
 //!
@@ -90,6 +91,7 @@
 //! #[derive(Clone, Copy)]
 //! struct EditItem;
 //! impl Action<Backend, Item> for EditItem {
+//!     type Kind = Write;
 //!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
 //! }
 //!
@@ -103,7 +105,7 @@
 //! 4. A mutation service accepting `Proof` rejects a non-transactional `ReadProof` at compile time:
 //!
 //! ```compile_fail
-//! use cadre_auth::{Action, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Proof, ReadProof, Resource, RotateOutcome, SessionRecord};
+//! use cadre_auth::{Action, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Proof, Read, ReadProof, Resource, RotateOutcome, SessionRecord, Write};
 //! use jiff::Timestamp;
 //! use topcoat::{Result, session::TokenHash};
 //!
@@ -129,10 +131,16 @@
 //! #[derive(Clone, Copy)]
 //! struct ViewItem;
 //! impl Action<Backend, Item> for ViewItem {
-//!     const WRITES: bool = false;
+//!     type Kind = Read;
 //!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
 //! }
-//! fn requires_tx_proof(_proof: Proof<'_, Backend, Item, ViewItem>) {}
+//! #[derive(Clone, Copy)]
+//! struct EditItem;
+//! impl Action<Backend, Item> for EditItem {
+//!     type Kind = Write;
+//!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
+//! }
+//! fn requires_tx_proof(_proof: Proof<'_, Backend, Item, EditItem>) {}
 //! fn pass_read_proof(read: ReadProof<'_, Backend, Item, ViewItem>) {
 //!     requires_tx_proof(read);
 //! }
@@ -223,6 +231,112 @@
 //!     let _ = Auth::<Backend>::login(cx, &1).await;
 //! }
 //! ```
+//!
+//! 8. A read-only action (`type Kind = Read;`) cannot mint a write `Proof` via `authorize_in_tx` (caught immediately by `cargo check` and `rust-analyzer`):
+//!
+//! ```compile_fail
+//! use cadre_auth::{Action, Auth, AuthBackend, AuthRecheck, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Read, Resource, RotateOutcome, SessionRecord};
+//! use jiff::Timestamp;
+//! use topcoat::{Result, context::Cx, session::TokenHash};
+//!
+//! struct FakeTx;
+//! struct Backend;
+//! impl AuthBackend for Backend {
+//!     type User = u64;
+//!     type TenantId = u64;
+//!     type Membership = ();
+//!     type BearerGrant = ();
+//!     type SessionMeta = ();
+//!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
+//!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
+//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
+//!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
+//! }
+//! impl AuthRecheck<FakeTx> for Backend {
+//!     async fn recheck_session_in_tx(&self, _: &mut FakeTx, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
+//!     async fn recheck_bearer_in_tx(&self, _: &mut FakeTx, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_membership_in_tx(&self, _: &mut FakeTx, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
+//! }
+//! struct Item(u64);
+//! impl Resource for Item {
+//!     type TenantId = u64;
+//!     fn tenant_id(&self) -> Option<&u64> { Some(&self.0) }
+//! }
+//! #[derive(Clone, Copy)]
+//! struct ViewItem;
+//! impl Action<Backend, Item> for ViewItem {
+//!     type Kind = Read;
+//!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
+//! }
+//! async fn bad_write_proof(cx: &Cx, tx: &mut FakeTx, item: &Item) {
+//!     let _ = Auth::<Backend>::authorize_in_tx(cx, tx, ViewItem, item).await;
+//! }
+//! ```
+//!
+//! 9. A mutating action (`type Kind = Write;`) cannot use `authorize_read`:
+//!
+//! ```compile_fail
+//! use cadre_auth::{Action, Auth, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Resource, RotateOutcome, SessionRecord, Write};
+//! use jiff::Timestamp;
+//! use topcoat::{Result, context::Cx, session::TokenHash};
+//!
+//! struct Backend;
+//! impl AuthBackend for Backend {
+//!     type User = u64;
+//!     type TenantId = u64;
+//!     type Membership = ();
+//!     type BearerGrant = ();
+//!     type SessionMeta = ();
+//!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
+//!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
+//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
+//!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
+//! }
+//! struct Item(u64);
+//! impl Resource for Item {
+//!     type TenantId = u64;
+//!     fn tenant_id(&self) -> Option<&u64> { Some(&self.0) }
+//! }
+//! #[derive(Clone, Copy)]
+//! struct EditItem;
+//! impl Action<Backend, Item> for EditItem {
+//!     type Kind = Write;
+//!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
+//! }
+//! fn bad_read_proof(cx: &Cx, item: &Item) {
+//!     let _ = Auth::<Backend>::authorize_read(cx, EditItem, item);
+//! }
+//! ```
+//!
+//! 10. `SessionCookie` has no bare `.stage()` method — it must be committed via `tx.commit_and(cookie)`:
+//!
+//! ```compile_fail
+//! use cadre_auth::{AuthBackend, BearerHash, BearerRecord, NewSession, RotateOutcome, SessionCookie, SessionRecord};
+//! use jiff::Timestamp;
+//! use topcoat::{Result, session::TokenHash};
+//!
+//! struct Backend;
+//! impl AuthBackend for Backend {
+//!     type User = u64;
+//!     type TenantId = u64;
+//!     type Membership = ();
+//!     type BearerGrant = ();
+//!     type SessionMeta = ();
+//!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
+//!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
+//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
+//!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
+//! }
+//! fn stage_after_rollback(cookie: SessionCookie<'_, Backend>) {
+//!     let _ = cookie.stage();
+//! }
+//! ```
 
 mod action;
 mod backend;
@@ -231,13 +345,14 @@ mod policy;
 mod token;
 
 pub use action::{
-    Action, CredentialGrant, Decision, Proof, ReadProof, TenantAction, TenantProof, TenantReadProof,
+    Action, ActionKind, CredentialGrant, Decision, Proof, Read, ReadProof, TenantAction,
+    TenantProof, TenantReadProof, Write,
 };
 pub use backend::{
     AuthBackend, AuthRecheck, AuthSessionTx, BearerRecord, NewSession, Resource, RotateOutcome,
     SessionRecord,
 };
-pub use cadre_core::{Clock, Format, Profile, SystemClock, TestClock};
+pub use cadre_core::{AfterCommit, Clock, CommitWitness, Format, Profile, SystemClock, TestClock};
 pub use layer::{Auth, AuthLayer, LoginOptions, SessionCookie};
 pub use policy::{
     Access, BindingPolicyExt, Guard, PolicyError, PolicyErrors, PolicyGroup, RoutePolicy,

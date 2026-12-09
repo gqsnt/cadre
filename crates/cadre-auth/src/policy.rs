@@ -7,15 +7,26 @@ use std::{
     sync::Arc,
 };
 
-use cadre_core::Format;
+use cadre_core::{Format, WwwAuthenticate};
 use cadre_route::{
     Endpoint, MethodMarker, Mountable, PageBinding, ParamSegment, Params, RouteBinding, Scope,
 };
 use topcoat::{
-    Result,
-    context::Cx,
+    Error, Result,
+    context::{Cx, try_context},
     router::{Path, PathBuf, RouteId, Router, RouterBuilder},
 };
+
+/// Private context marker inserted ONLY by `AuthLayer` after all admission checks pass for a
+/// specific matched `RouteId`. Verified by `.protected(...)`'s per-route pre-check so deleting
+/// `.mount(&auth)` fails closed with `500` before any handler or layout executes.
+#[derive(Clone, Copy)]
+pub(crate) struct AuthAdmitted(pub(crate) RouteId);
+
+/// Private layer-context marker attached by `AuthLayer::context()` so `Auth::verify_policies`
+/// fails at startup if `.mount(&auth)` (or `.layer(auth.layer())`) was omitted.
+#[derive(Clone, Copy)]
+pub(crate) struct AuthLayerMounted;
 
 /// Explicit credential transport for a route.
 ///
@@ -218,8 +229,22 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> BindingPolicy
             "RoutePolicy already attached to route `{}` (cannot silently overwrite an existing policy)",
             display_path(self.endpoint().path()),
         );
+        let expected_id = self.endpoint().id();
+        let path_label = display_path(self.endpoint().path()).to_owned();
         let policy = RoutePolicy::for_endpoint(self.endpoint(), guard, access);
-        self.with(policy)
+        let mut binding = self.with(policy).with_precheck(move |cx| {
+            if try_context::<AuthAdmitted>(cx).is_some_and(|a| a.0 == expected_id) {
+                Ok(())
+            } else {
+                Err(Error::msg(format!(
+                    "protected route `{path_label}` ran without AuthLayer mounted — mount `&auth` on RouterBuilder"
+                )))
+            }
+        });
+        if guard == Guard::Bearer {
+            binding = binding.with(WwwAuthenticate::BEARER);
+        }
+        binding
     }
 
     #[track_caller]
@@ -241,8 +266,22 @@ impl<P: Params, S: Clone + Send + Sync + 'static> BindingPolicyExt for PageBindi
             "RoutePolicy already attached to page `{}` (cannot silently overwrite an existing policy)",
             display_path(self.endpoint().path()),
         );
+        let expected_id = self.endpoint().id();
+        let path_label = display_path(self.endpoint().path()).to_owned();
         let policy = RoutePolicy::for_endpoint(self.endpoint(), guard, access);
-        self.with(policy)
+        let mut binding = self.with(policy).with_precheck(move |cx| {
+            if try_context::<AuthAdmitted>(cx).is_some_and(|a| a.0 == expected_id) {
+                Ok(())
+            } else {
+                Err(Error::msg(format!(
+                    "protected page `{path_label}` ran without AuthLayer mounted — mount `&auth` on RouterBuilder"
+                )))
+            }
+        });
+        if guard == Guard::Bearer {
+            binding = binding.with(WwwAuthenticate::BEARER);
+        }
+        binding
     }
 
     #[track_caller]
@@ -363,6 +402,8 @@ impl Mountable for PolicyGroup {
 /// One startup policy error discovered by [`Auth::verify_policies`](crate::Auth::verify_policies).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyError {
+    /// `AuthLayer` was never mounted onto this `Router` (`.mount(&auth)` missing).
+    AuthLayerNotMounted,
     /// A registered route has no `RoutePolicy` attached (deny-by-default).
     MissingPolicy { path: String },
     /// A route carries a `RoutePolicy` constructed for a different `RouteId`.
@@ -389,6 +430,9 @@ pub enum PolicyError {
 impl fmt::Display for PolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AuthLayerNotMounted => f.write_str(
+                "AuthLayer is not mounted on this Router (call `.mount(&auth)` on RouterBuilder)",
+            ),
             Self::MissingPolicy { path } => {
                 write!(
                     f,
@@ -460,7 +504,14 @@ pub(crate) fn verify_router_policies<TenantId: 'static>(
     let expected_tid = TypeId::of::<TenantId>();
     let expected_label = type_name::<TenantId>();
 
+    let mut any_route = false;
+    let mut auth_mounted = false;
+
     for registered in router.routes() {
+        any_route = true;
+        if registered.context().get::<AuthLayerMounted>().is_some() {
+            auth_mounted = true;
+        }
         let raw_path = registered.path().as_str();
         let path = if raw_path.is_empty() {
             "/".to_owned()
@@ -507,6 +558,10 @@ pub(crate) fn verify_router_policies<TenantId: 'static>(
                 });
             }
         }
+    }
+
+    if any_route && !auth_mounted && router.context().get::<AuthLayerMounted>().is_none() {
+        errors.push(PolicyError::AuthLayerNotMounted);
     }
 
     if errors.is_empty() {

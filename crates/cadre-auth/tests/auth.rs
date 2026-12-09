@@ -4,8 +4,8 @@ use tokio::sync::Mutex;
 use cadre_auth::{
     Access, Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BearerHash, BearerRecord,
     BindingPolicyExt, CredentialGrant, Decision, Guard, LoginOptions, NewSession, PolicyError,
-    PolicyGroup, Profile, Resource, RotateOutcome, SessionRecord, TenantAction, TenantScope,
-    TestClock, token_hash_hex,
+    PolicyGroup, Profile, Read, Resource, RotateOutcome, SessionRecord, TenantAction, TenantScope,
+    TestClock, Write, token_hash_hex,
 };
 use cadre_route::{RouterBuilderExt, Scope};
 use http::{Method, Request, StatusCode, header};
@@ -240,6 +240,8 @@ type TestAuth = Auth<MemBackend>;
 struct RefundOrder;
 
 impl Action<MemBackend, Order> for RefundOrder {
+    type Kind = Write;
+
     fn decide(
         self,
         _user: &TestUser,
@@ -267,7 +269,7 @@ impl Action<MemBackend, Order> for RefundOrder {
 struct ViewOrder;
 
 impl Action<MemBackend, Order> for ViewOrder {
-    const WRITES: bool = false;
+    type Kind = Read;
 
     fn decide(
         self,
@@ -287,7 +289,7 @@ impl Action<MemBackend, Order> for ViewOrder {
 struct ListOrders;
 
 impl TenantAction<MemBackend> for ListOrders {
-    const WRITES: bool = false;
+    type Kind = Read;
 
     fn decide(
         self,
@@ -303,7 +305,8 @@ impl TenantAction<MemBackend> for ListOrders {
 struct CreateOrder;
 
 impl TenantAction<MemBackend> for CreateOrder {
-    // WRITES defaults to `true` (fail-safe against mutations on GET).
+    type Kind = Write;
+
     fn decide(
         self,
         _user: &TestUser,
@@ -321,6 +324,8 @@ impl TenantAction<MemBackend> for CreateOrder {
 struct SuperadminForceRefund;
 
 impl Action<MemBackend, Order> for SuperadminForceRefund {
+    type Kind = Write;
+
     fn decide(
         self,
         user: &TestUser,
@@ -604,7 +609,6 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
     let ep_bearer = orgs.lit("api").post();
     let ep_bad_get_write = orgs.lit("bad-write").get();
     let ep_bad_get_tenant_write = orgs.lit("bad-tenant-write").get();
-    let ep_bad_read_on_write = orgs.lit("bad-read-on-write").post();
     let ep_get_tenant_read = orgs.lit("list-orders").get();
     let ep_create_order = orgs.lit("orders").post();
 
@@ -719,13 +723,6 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
         Ok("never")
     }
 
-    async fn bad_read_on_write(cx: &Cx, org_id: OrgId, _body: Body) -> Result<&'static str> {
-        let order = Order { org_id, paid: true };
-        // Calling authorize_read on WRITES=true RefundOrder must fail closed 500!
-        let _proof = TestAuth::authorize_read(cx, RefundOrder, &order)?;
-        Ok("never")
-    }
-
     async fn get_tenant_read(cx: &Cx, _org_id: OrgId) -> Result<String> {
         // ListOrders sets `const WRITES: bool = false`, so authorize_tenant_read succeeds on GET.
         let proof = TestAuth::authorize_tenant_read(cx, ListOrders)?;
@@ -773,7 +770,6 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
                 .mount(ep_refund.route_with(backend.clone(), refund_post))
                 .mount(ep_bad_get_write.route_with(backend.clone(), bad_get_write))
                 .mount(ep_bad_get_tenant_write.route_with(backend.clone(), bad_get_tenant_write))
-                .mount(ep_bad_read_on_write.route(bad_read_on_write))
                 .mount(ep_get_tenant_read.route(get_tenant_read))
                 .mount(ep_create_order.route_with(backend.clone(), create_order_post)),
         )
@@ -924,22 +920,6 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
         .await;
     assert_eq!(ok_tenant_read.status(), StatusCode::OK);
     assert_eq!(body_string(ok_tenant_read).await, "list:1");
-
-    // Calling authorize_read on WRITES=true RefundOrder fails closed with 500!
-    let bad_read_write = router
-        .handle(
-            ep_bad_read_on_write
-                .url(OrgId(1))
-                .unwrap()
-                .request("https://app.test")
-                .header(header::ORIGIN, "https://app.test")
-                .header(header::COOKIE, &cookie)
-                .header("x-csrf-token", &csrf)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(bad_read_write.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
     // authorize_tenant_in_tx succeeds on POST and returns live membership!
     let ok_create = router
@@ -1786,7 +1766,7 @@ async fn transactional_session_helpers_support_custom_ttl_abort_without_cookie_a
             )
             .await?
         };
-        cookie.stage()?;
+        cookie.stage_after_external_commit(cadre_auth::CommitWitness::for_external_commit())?;
         Ok(TestAuth::csrf_token(cx)?.to_owned())
     }
 
@@ -1796,7 +1776,7 @@ async fn transactional_session_helpers_support_custom_ttl_abort_without_cookie_a
             let mut tx = FakeTx(&mut st);
             TestAuth::rotate_in_tx(cx, &mut tx).await?
         };
-        cookie.stage()?;
+        cookie.stage_after_external_commit(cadre_auth::CommitWitness::for_external_commit())?;
         Ok(TestAuth::csrf_token(cx)?.to_owned())
     }
 
@@ -1806,7 +1786,7 @@ async fn transactional_session_helpers_support_custom_ttl_abort_without_cookie_a
             let mut tx = FakeTx(&mut st);
             TestAuth::logout_in_tx(cx, &mut tx).await?
         };
-        cookie.stage()?;
+        cookie.stage_after_external_commit(cadre_auth::CommitWitness::for_external_commit())?;
         Ok("bye")
     }
 
@@ -1925,5 +1905,302 @@ async fn transactional_session_helpers_support_custom_ttl_abort_without_cookie_a
         set_cookie_headers(&logged_out)
             .iter()
             .any(|h| h.contains("Max-Age=0"))
+    );
+}
+
+#[tokio::test]
+async fn deleting_auth_mount_fails_closed_at_startup_and_runtime_on_routes_and_pages() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use topcoat::router::{Layout, Path};
+    use topcoat::view::Child;
+
+    let clock = TestClock::new(Timestamp::new(1_740_000_000, 0).unwrap());
+    let backend = MemBackend::default();
+    let auth = TestAuth::new(backend, Profile::Test, "app").with_clock(clock);
+
+    let layout_ran = Arc::new(AtomicBool::new(false));
+    struct GuardedLayout(Arc<AtomicBool>);
+    impl Layout for GuardedLayout {
+        fn path(&self) -> &Path {
+            Path::new("/dashboard")
+        }
+        fn render<'a>(&'a self, cx: &'a Cx, slot: Child<'a>) -> BoxView<'a> {
+            self.0.store(true, Ordering::SeqCst);
+            view! { <div class="dash">(slot)</div> }.boxed()
+        }
+    }
+
+    let root = Scope::root();
+    let ep_home = root.get();
+    let ep_dash = root.lit("dashboard").get();
+    let ep_secret = root.lit("secret").get();
+
+    fn home_view(cx: &Cx) -> BoxView<'_> {
+        view! { <p>"home"</p> }.boxed()
+    }
+    fn dash_view(cx: &Cx) -> BoxView<'_> {
+        view! { <p>"secret-dashboard"</p> }.boxed()
+    }
+    async fn secret_route(_cx: &Cx) -> Result<&'static str> {
+        Ok("secret-data")
+    }
+
+    // Deliberately OMIT `.mount(&auth)`!
+    let router = Router::builder()
+        .layout(GuardedLayout(Arc::clone(&layout_ran)))
+        .mount(
+            ep_home
+                .page(home_view)
+                .protected(Guard::Session, Access::Public),
+        )
+        .mount(
+            ep_dash
+                .page(dash_view)
+                .protected(Guard::Session, Access::Authenticated),
+        )
+        .mount(
+            ep_secret
+                .route(secret_route)
+                .protected(Guard::Session, Access::Authenticated),
+        )
+        .build();
+
+    // 1. Startup verifier catches missing AuthLayer!
+    let errs = auth
+        .verify_policies(&router)
+        .expect_err("omitting .mount(&auth) must fail verify_policies");
+    assert!(
+        errs.errors()
+            .iter()
+            .any(|e| matches!(e, PolicyError::AuthLayerNotMounted)),
+        "got: {errs}"
+    );
+
+    // 2. Even if verify_policies is skipped, EVERY protected route & page fails closed 500
+    //    and the layout NEVER executes!
+    for ep_url in [
+        ep_home.url_static(),
+        ep_dash.url_static(),
+        ep_secret.url_static(),
+    ] {
+        let res = router
+            .handle(
+                ep_url
+                    .request("https://app.test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            res.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "missing AuthLayer must fail closed on {}",
+            ep_url.as_str()
+        );
+    }
+    assert!(
+        !layout_ran.load(Ordering::SeqCst),
+        "GuardedLayout must never run when AuthLayer is missing"
+    );
+}
+
+#[tokio::test]
+async fn deep_audit_membership_invalidation_relogin_revocation_get_block_max_age_and_early_reservation()
+ {
+    let clock = TestClock::new(Timestamp::new(1_740_000_000, 0).unwrap());
+    let backend = MemBackend::default();
+    backend
+        .state
+        .lock()
+        .await
+        .memberships
+        .insert((OrgId(1), 1), Role::Admin);
+    // User 2 is NOT a member of Org 1!
+
+    let auth = TestAuth::new(backend.clone(), Profile::Test, "app").with_clock(clock.clone());
+    let root = Scope::root();
+    let orgs = root.lit("orgs").param::<OrgId>("org_id");
+    let tenant = TenantScope::new(&orgs);
+
+    let ep_login = root.lit("login").post();
+    let ep_get_login = root.lit("bad-get-login").get();
+    let ep_switch_user = orgs.lit("switch").post();
+    let ep_double_in_tx = root.lit("double-in-tx").post();
+
+    async fn do_login(cx: &Cx) -> Result<String> {
+        let user = TestUser {
+            id: 1,
+            name: "Ada".into(),
+            is_superadmin: false,
+        };
+        TestAuth::login_with(
+            cx,
+            &user,
+            LoginOptions::new().with_ttl(SignedDuration::from_hours(24 * 30)),
+        )
+        .await?;
+        Ok(TestAuth::csrf_token(cx)?.to_owned())
+    }
+
+    async fn bad_get_login(cx: &Cx) -> Result<&'static str> {
+        let user = TestUser {
+            id: 1,
+            name: "Ada".into(),
+            is_superadmin: false,
+        };
+        TestAuth::login(cx, &user).await?;
+        Ok("unreachable")
+    }
+
+    async fn switch_user(cx: &Cx, org_id: OrgId) -> Result<String> {
+        // Before switching, user 1 is Admin of Org 1.
+        assert_eq!(*TestAuth::membership(cx)?, Role::Admin);
+        let user2 = TestUser {
+            id: 2,
+            name: "Outsider".into(),
+            is_superadmin: false,
+        };
+        TestAuth::login(cx, &user2).await?;
+        // After mid-request login as user 2, admission membership MUST be invalidated!
+        let still_member = TestAuth::membership(cx).is_ok();
+        let can_refund = TestAuth::can(cx, RefundOrder, &Order { org_id, paid: true })?;
+        Ok(format!("member={still_member},can={can_refund}"))
+    }
+
+    async fn double_in_tx(cx: &Cx, backend: MemBackend) -> Result<&'static str> {
+        let user = TestUser {
+            id: 1,
+            name: "Ada".into(),
+            is_superadmin: false,
+        };
+        let mut st = backend.state.lock().await;
+        let mut tx = FakeTx(&mut st);
+        let _c1 = TestAuth::login_in_tx(cx, &mut tx, &user).await?;
+        // Second login_in_tx MUST fail BEFORE inserting a second session row!
+        let _c2 = TestAuth::login_in_tx(cx, &mut tx, &user).await?;
+        Ok("unreachable")
+    }
+
+    let router = Router::builder()
+        .mount(&auth)
+        .mount(
+            ep_login
+                .route(do_login)
+                .protected(Guard::None, Access::Public),
+        )
+        .mount(
+            ep_get_login
+                .route(bad_get_login)
+                .protected(Guard::None, Access::Public),
+        )
+        .mount(
+            ep_switch_user
+                .route(switch_user)
+                .protected(Guard::Session, Access::tenant(&tenant)),
+        )
+        .mount(
+            ep_double_in_tx
+                .route_with(backend.clone(), double_in_tx)
+                .protected(Guard::None, Access::Public),
+        )
+        .build();
+    auth.assert_policies_valid(&router);
+
+    // 1. Login sets persistent Max-Age matching the 30-day TTL!
+    let r1 = router
+        .handle(
+            ep_login
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let max_age_30d = format!("Max-Age={}", 24 * 30 * 3600);
+    assert!(
+        set_cookie_headers(&r1)
+            .iter()
+            .any(|h| h.contains(&max_age_30d)),
+        "expected {max_age_30d}, got: {:?}",
+        set_cookie_headers(&r1)
+    );
+    let cookie1 = extract_cookie_pair(&r1, "__Host-app").unwrap();
+
+    // 2. Re-login while presenting cookie1 automatically revokes cookie1!
+    let r2 = router
+        .handle(
+            ep_login
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::COOKIE, &cookie1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r2.status(), StatusCode::OK);
+    let cookie2 = extract_cookie_pair(&r2, "__Host-app").unwrap();
+    let csrf2 = body_string(r2).await;
+    assert_ne!(cookie1, cookie2);
+    {
+        let st = backend.state.lock().await;
+        assert_eq!(st.sessions.len(), 2);
+        let active_count = st
+            .sessions
+            .values()
+            .filter(|s| s.revoked_at.is_none())
+            .count();
+        assert_eq!(active_count, 1, "re-login must revoke prior session row");
+    }
+
+    // 3. Auth::login on GET fails closed with 500!
+    let bad_get = router
+        .handle(
+            ep_get_login
+                .url_static()
+                .request("https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bad_get.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // 4. Mid-request login as user 2 invalidates user 1's Org 1 Admin membership!
+    let switched = router
+        .handle(
+            ep_switch_user
+                .url(OrgId(1))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::COOKIE, &cookie2)
+                .header("x-csrf-token", &csrf2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(switched.status(), StatusCode::OK);
+    assert_eq!(body_string(switched).await, "member=false,can=false");
+
+    // 5. Duplicate login_in_tx fails BEFORE touching DB a second time!
+    let before = backend.state.lock().await.sessions.len();
+    let dup = router
+        .handle(
+            ep_double_in_tx
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(dup.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let after = backend.state.lock().await.sessions.len();
+    assert_eq!(
+        after - before,
+        1,
+        "second login_in_tx must fail before writing a second session row"
     );
 }

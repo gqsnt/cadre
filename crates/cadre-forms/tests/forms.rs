@@ -1016,3 +1016,489 @@ async fn development_profile_escapes_html_error_chain_and_custom_renderer_hook_w
     );
     let _ = IntoResponse::into_response("ok", &Cx::new());
 }
+
+#[tokio::test]
+async fn flash_hardening_max_age_zero_db_prefilter_fail_open_standalone_flash_form_decode_and_garde_ctx()
+ {
+    use cadre_core::TestClock;
+    use cadre_forms::{
+        Flash, FlashConfigError, FlashForm, FlashOldInput, FlashPayload, FlashStore, Flashable,
+        NewFlashEntry, flash_field_errors, flash_message, flash_old,
+    };
+    use jiff::{SignedDuration, Timestamp};
+    use std::collections::HashMap;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    // 1. Validated::check_with supports dynamic per-tenant garde context!
+    struct OrgLimit {
+        max_cents: i64,
+    }
+    fn check_under_org_limit(value: &i64, ctx: &OrgLimit) -> garde::Result {
+        if *value > ctx.max_cents {
+            return Err(garde::Error::new("exceeds org limit"));
+        }
+        Ok(())
+    }
+    #[derive(Validate)]
+    #[garde(context(OrgLimit))]
+    struct TenantRefund {
+        #[garde(custom(check_under_org_limit))]
+        amount_cents: i64,
+    }
+    assert!(
+        Validated::check_with(
+            TenantRefund { amount_cents: 500 },
+            &OrgLimit { max_cents: 1000 }
+        )
+        .is_ok()
+    );
+    assert!(
+        Validated::check_with(
+            TenantRefund { amount_cents: 1500 },
+            &OrgLimit { max_cents: 1000 }
+        )
+        .is_err()
+    );
+
+    // 2. Counting / injectable-failure in-memory FlashStore.
+    #[derive(Clone, Default)]
+    struct MockStore {
+        rows: Arc<Mutex<HashMap<String, NewFlashEntry>>>,
+        consume_calls: Arc<AtomicUsize>,
+        fail_consume: Arc<AtomicBool>,
+    }
+    impl FlashStore for MockStore {
+        async fn put(&self, entry: NewFlashEntry) -> Result<()> {
+            self.rows
+                .lock()
+                .unwrap()
+                .insert(entry.nonce_hash.clone(), entry);
+            Ok(())
+        }
+        async fn consume(
+            &self,
+            nonce_hash: &str,
+            recipient_hash: &str,
+            destination: &str,
+            now: Timestamp,
+        ) -> Result<Option<String>> {
+            self.consume_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_consume.load(Ordering::SeqCst) {
+                return Err(Error::msg("flash store unavailable"));
+            }
+            let mut map = self.rows.lock().unwrap();
+            let matches = map.get(nonce_hash).is_some_and(|e| {
+                e.recipient_hash == recipient_hash
+                    && e.destination == destination
+                    && e.expires_at > now
+            });
+            if matches {
+                Ok(map.remove(nonce_hash).map(|e| e.payload_json))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    let store = MockStore::default();
+    let clock = TestClock::new(Timestamp::new(1_750_000_000, 0).unwrap());
+
+    // Production profile WITHOUT explicit key fails Flash::verify_config!
+    let prod_ephemeral = Flash::new(store.clone(), Profile::Production);
+    assert_eq!(
+        prod_ephemeral.verify_config(),
+        Err(FlashConfigError::MissingProductionKey)
+    );
+
+    // Standalone Flash WITH `.with_cookie_layer()` works WITHOUT Auth!
+    let observed_errors = Arc::new(AtomicUsize::new(0));
+    let obs_clone = Arc::clone(&observed_errors);
+    let flash = Flash::new(store.clone(), Profile::Test)
+        .with_clock(clock.clone())
+        .with_key([7u8; 32])
+        .with_ttl(SignedDuration::from_secs(120))
+        .with_cookie_layer()
+        .with_error_observer(move |_cx: &Cx, _err: &Error| {
+            obs_clone.fetch_add(1, Ordering::SeqCst);
+        });
+
+    #[derive(Deserialize, Validate)]
+    struct PayForm {
+        #[garde(range(min = 1))]
+        amount_cents: i64,
+        #[garde(length(min = 3))]
+        reason: String,
+        #[serde(default)]
+        #[garde(skip)]
+        #[allow(dead_code)]
+        otp: String,
+    }
+    impl Flashable for PayForm {
+        const ALLOWED_RAW_FIELDS: &'static [&'static str] = &["amount_cents", "reason", "otp"];
+        fn write_flash_old_input(&self, out: &mut FlashOldInput) {
+            let Self {
+                amount_cents,
+                reason,
+                otp,
+            } = self;
+            out.insert("amount_cents", amount_cents.to_string());
+            out.insert("reason", reason);
+            out.insert("otp", otp); // Defense-in-depth MUST strip `otp`!
+        }
+    }
+
+    let root = Scope::root();
+    let ep_dest = root.lit("pay").get();
+    let ep_other = root.lit("other").get();
+    let ep_submit = root.lit("pay").post();
+
+    async fn handle_dest(cx: &Cx) -> Result<String> {
+        Ok(format!(
+            "msg={:?};amt={};reason={};otp={};errs={}",
+            flash_message(cx),
+            flash_old(cx, "amount_cents"),
+            flash_old(cx, "reason"),
+            flash_old(cx, "otp"),
+            flash_field_errors(cx, "_form").len()
+        ))
+    }
+
+    async fn handle_other(cx: &Cx) -> Result<String> {
+        Ok(format!("other={:?}", flash_message(cx)))
+    }
+
+    async fn handle_submit(
+        cx: &Cx,
+        target: cadre_route::RouteUrl<cadre_route::Get>,
+        form: FlashForm<PayForm>,
+    ) -> Result<topcoat::router::error::SeeOther> {
+        match form.validate() {
+            Ok(_) => Flash::put_redirect(cx, target, FlashPayload::message("ok")).await,
+            Err(inv) => Flash::redirect_invalid(cx, target, inv).await,
+        }
+    }
+
+    let router = Router::builder()
+        .mount(ErrorLayer::new(Profile::Test))
+        .mount(&flash)
+        .mount(ep_dest.route(handle_dest).format(Format::Html))
+        .mount(ep_other.route(handle_other).format(Format::Html))
+        .mount(
+            ep_submit
+                .route_with(ep_dest.url_static(), handle_submit)
+                .format(Format::Html),
+        )
+        .build();
+    flash.assert_valid(&router);
+
+    fn extract_cookie_header(
+        res: &topcoat::router::response::Response,
+        name: &str,
+    ) -> Option<String> {
+        for v in res.headers().get_all(header::SET_COOKIE) {
+            let s = v.to_str().ok()?;
+            if s.starts_with(&format!("{name}=")) {
+                return Some(s.to_owned());
+            }
+        }
+        None
+    }
+    fn cookie_pair(set_cookie: &str) -> String {
+        set_cookie.split(';').next().unwrap().trim().to_owned()
+    }
+
+    // 3. FlashForm decode error (`amount_cents=abc`) turns into 303 PRG flash preserving
+    //    allowlisted `amount_cents` & `reason`, stripping `otp`, and setting Max-Age=120!
+    let post_bad = router
+        .handle(
+            ep_submit
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("amount_cents=abc&reason=damaged&otp=999111"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(post_bad.status(), StatusCode::SEE_OTHER);
+    let flash_sc = extract_cookie_header(&post_bad, flash.flash_cookie_name()).unwrap();
+    let guest_sc = extract_cookie_header(&post_bad, flash.guest_cookie_name()).unwrap();
+    assert!(flash_sc.contains("Max-Age=120"), "got: {flash_sc}");
+    let cookies_hdr = format!("{}; {}", cookie_pair(&guest_sc), cookie_pair(&flash_sc));
+
+    // 4. Wrong-destination GET triggers ZERO DB calls and leaves flash untouched!
+    let wrong_dest = router
+        .handle(
+            ep_other
+                .url_static()
+                .request("https://app.test")
+                .header(header::COOKIE, &cookies_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(wrong_dest.status(), StatusCode::OK);
+    assert_eq!(store.consume_calls.load(Ordering::SeqCst), 0);
+
+    // 5. Corrupt/tampered cookie triggers ZERO DB calls and auto-clears with Max-Age=0!
+    let corrupt = router
+        .handle(
+            ep_dest
+                .url_static()
+                .request("https://app.test")
+                .header(
+                    header::COOKIE,
+                    format!("{}=tampered_garbage", flash.flash_cookie_name()),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(corrupt.status(), StatusCode::OK);
+    assert_eq!(store.consume_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        extract_cookie_header(&corrupt, flash.flash_cookie_name())
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+
+    // 6. Store outage during GET fails OPEN (200 OK, observer notified, not 500)!
+    store.fail_consume.store(true, Ordering::SeqCst);
+    let outage = router
+        .handle(
+            ep_dest
+                .url_static()
+                .request("https://app.test")
+                .header(header::COOKIE, &cookies_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(outage.status(), StatusCode::OK);
+    assert_eq!(observed_errors.load(Ordering::SeqCst), 1);
+    store.fail_consume.store(false, Ordering::SeqCst);
+
+    // 7. Real destination GET consumes flash once (preserving reason & amount_cents, stripping otp)!
+    let good_get = router
+        .handle(
+            ep_dest
+                .url_static()
+                .request("https://app.test")
+                .header(header::COOKIE, &cookies_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(good_get.status(), StatusCode::OK);
+    let rendered = body_string(good_get).await;
+    assert!(rendered.contains("amt=abc"), "got: {rendered}");
+    assert!(rendered.contains("reason=damaged"), "got: {rendered}");
+    assert!(
+        rendered.contains("otp=;"),
+        "otp MUST be stripped: {rendered}"
+    );
+    assert!(rendered.contains("errs=1"), "got: {rendered}");
+
+    // 8. Replaying already-consumed cookie hits store once and auto-clears cookie (Max-Age=0)!
+    let replay = router
+        .handle(
+            ep_dest
+                .url_static()
+                .request("https://app.test")
+                .header(header::COOKIE, &cookies_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert!(
+        extract_cookie_header(&replay, flash.flash_cookie_name())
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+
+    // 9. Expired cookie after TTL triggers ZERO DB calls and auto-clears!
+    clock.advance(SignedDuration::from_secs(121));
+    let before = store.consume_calls.load(Ordering::SeqCst);
+    let expired = router
+        .handle(
+            ep_dest
+                .url_static()
+                .request("https://app.test")
+                .header(header::COOKIE, &cookies_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(expired.status(), StatusCode::OK);
+    assert_eq!(store.consume_calls.load(Ordering::SeqCst), before);
+    assert!(
+        extract_cookie_header(&expired, flash.flash_cookie_name())
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+}
+
+#[tokio::test]
+async fn error_layer_bearer_www_authenticate_html_401_redirect_and_chainable_mappers() {
+    #[derive(Debug)]
+    struct DomainA;
+    impl fmt::Display for DomainA {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("domain a")
+        }
+    }
+    impl std::error::Error for DomainA {}
+
+    #[derive(Debug)]
+    struct DomainB;
+    impl fmt::Display for DomainB {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("domain b")
+        }
+    }
+    impl std::error::Error for DomainB {}
+
+    struct MapperA;
+    impl ErrorMapper for MapperA {
+        fn map(&self, _cx: &Cx, err: &Error) -> Option<Problem> {
+            err.is::<DomainA>()
+                .then(|| Problem::conflict("domain_a", "mapped by A"))
+        }
+    }
+    struct MapperB;
+    impl ErrorMapper for MapperB {
+        fn map(&self, _cx: &Cx, err: &Error) -> Option<Problem> {
+            err.is::<DomainB>()
+                .then(|| Problem::unprocessable("domain_b", "mapped by B"))
+        }
+    }
+
+    let root = Scope::root();
+    let ep_login = root.lit("login").get();
+    let ep_html_priv = root.lit("private").get();
+    let ep_html_post = root.lit("private").post();
+    let ep_api_bearer = root.lit("api").lit("secret").get();
+    let ep_a = root.lit("err-a").get();
+    let ep_b = root.lit("err-b").get();
+
+    let auth = Auth::new(NoopAuthBackend, Profile::Test, "app");
+    let errors = ErrorLayer::new(Profile::Test)
+        .with_html_unauthorized_redirect(ep_login.url_static())
+        .with_mapper(MapperA)
+        .with_mapper(MapperB);
+
+    async fn handle_login(_cx: &Cx) -> Result<&'static str> {
+        Ok("login page")
+    }
+    async fn handle_secret(_cx: &Cx) -> Result<&'static str> {
+        Ok("secret")
+    }
+    async fn handle_err_a(_cx: &Cx) -> Result<&'static str> {
+        Err(DomainA.into())
+    }
+    async fn handle_err_b(_cx: &Cx) -> Result<&'static str> {
+        Err(DomainB.into())
+    }
+
+    let router = Router::builder()
+        .mount(&errors)
+        .mount(&auth)
+        .mount(
+            ep_login
+                .route(handle_login)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Html),
+        )
+        .mount(
+            ep_html_priv
+                .route(handle_secret)
+                .protected(Guard::Session, Access::Authenticated)
+                .format(Format::Html),
+        )
+        .mount(
+            ep_html_post
+                .route(handle_secret)
+                .protected(Guard::Session, Access::Authenticated)
+                .format(Format::Html),
+        )
+        .mount(
+            ep_api_bearer
+                .route(handle_secret)
+                .protected(Guard::Bearer, Access::Authenticated)
+                .format(Format::Json),
+        )
+        .mount(
+            ep_a.route(handle_err_a)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .mount(
+            ep_b.route(handle_err_b)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .build();
+
+    // 1. HTML GET 401 redirects to typed `/login`!
+    let html_get = router
+        .handle(
+            ep_html_priv
+                .url_static()
+                .request("https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(html_get.status(), StatusCode::SEE_OTHER);
+    assert_eq!(html_get.headers()[header::LOCATION], "/login");
+
+    // 2. HTML POST 401 does NOT redirect (stays 401)!
+    let html_post = router
+        .handle(
+            ep_html_post
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(html_post.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Bearer API 401 returns 401 Problem JSON WITH `WWW-Authenticate: Bearer`!
+    let api_401 = router
+        .handle(
+            ep_api_bearer
+                .url_static()
+                .request("https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(api_401.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(api_401.headers()[header::WWW_AUTHENTICATE], "Bearer");
+
+    // 4. Chained mappers BOTH run (MapperA is NOT overwritten by MapperB)!
+    let res_a = router
+        .handle(
+            ep_a.url_static()
+                .request("https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res_a.status(), StatusCode::CONFLICT);
+    let res_b = router
+        .handle(
+            ep_b.url_static()
+                .request("https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res_b.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}

@@ -2,8 +2,8 @@ use std::fmt;
 
 use cadre_auth::{
     Access, Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BearerHash, BearerRecord,
-    BindingPolicyExt, CredentialGrant, Decision, Guard, NewSession, Profile, Resource,
-    RotateOutcome, SessionRecord,
+    BindingPolicyExt, CredentialGrant, Decision, Guard, NewSession, Profile, Read, Resource,
+    RotateOutcome, SessionRecord, Write,
 };
 use cadre_core::{Clock, Format, TestClock};
 use cadre_data::{
@@ -35,6 +35,20 @@ use topcoat::{
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Embed,
 )]
 struct TenantId(u64);
+
+impl fmt::Display for TenantId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::str::FromStr for TenantId {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Ok(Self(s.parse()?))
+    }
+}
 
 impl TenantKey for TenantId {
     fn to_sql_value(&self) -> Result<Value> {
@@ -94,7 +108,7 @@ impl std::error::Error for CasConflict {}
 struct UpdateItem;
 
 impl Action<FakeAuthBackend, Item> for UpdateItem {
-    const WRITES: bool = true;
+    type Kind = Write;
 
     fn decide(
         self,
@@ -111,7 +125,7 @@ impl Action<FakeAuthBackend, Item> for UpdateItem {
 struct ReadItem;
 
 impl Action<FakeAuthBackend, Item> for ReadItem {
-    const WRITES: bool = false;
+    type Kind = Read;
 
     fn decide(
         self,
@@ -725,8 +739,9 @@ async fn tx_tracker_blocks_non_tx_login_inside_tx_and_blocks_stage_before_commit
         let mut handle = db(cx)?;
         let mut tx = begin_immediate(cx, &mut handle).await?;
         let cookie = Auth::<FakeAuthBackend>::login_in_tx(cx, &mut tx, &1).await?;
-        // Calling `cookie.stage()` BEFORE `tx.commit()` MUST fail fast 500 and stage ZERO cookies!
-        cookie.stage()?;
+        // Trying to bypass `tx.commit_and(cookie)` with an external witness MUST fail fast 500
+        // and stage ZERO cookies!
+        cookie.stage_after_external_commit(cadre_data::CommitWitness::for_external_commit())?;
         tx.commit().await?;
         Ok("unreachable")
     }
@@ -777,7 +792,7 @@ async fn tx_tracker_blocks_non_tx_login_inside_tx_and_blocks_stage_before_commit
     assert_eq!(res2.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(res2.headers().get_all(header::SET_COOKIE).iter().count() == 0);
     let body2 = body_string(res2).await;
-    assert!(body2.contains("tx.commit().await?"), "got: {body2}");
+    assert!(body2.contains("tx.commit_and"), "got: {body2}");
 }
 
 #[tokio::test]
@@ -902,11 +917,13 @@ async fn prism_review_regressions_readonly_sql_fk_outbox_options_exec_one_gt1_an
     let auth = Auth::new(FakeAuthBackend, Profile::Test, "test_session").with_clock(clock);
 
     let root = Scope::root();
-    let ep_mutating_read = root.lit("mutating-read").get();
-    let ep_multi_row_cas = root.lit("multi-cas").post();
-    let ep_u64_overflow = root.lit("u64-overflow").post();
+    let t_scope = root.lit("t").param::<TenantId>("tenant_id");
+    let t_policy = cadre_auth::TenantScope::new(&t_scope);
+    let ep_mutating_read = t_scope.lit("mutating-read").get();
+    let ep_multi_row_cas = t_scope.lit("multi-cas").post();
+    let ep_u64_overflow = t_scope.lit("u64-overflow").post();
 
-    async fn handle_mutating_read(cx: &Cx) -> Result<&'static str> {
+    async fn handle_mutating_read(cx: &Cx, _tid: TenantId) -> Result<&'static str> {
         let mut handle = db(cx)?;
         let item = Item::filter(Item::fields().tenant_id().eq(TenantId(1)))
             .exec(&mut handle)
@@ -924,7 +941,7 @@ async fn prism_review_regressions_readonly_sql_fk_outbox_options_exec_one_gt1_an
         Ok("unreachable")
     }
 
-    async fn handle_multi_row_cas(cx: &Cx) -> Result<&'static str> {
+    async fn handle_multi_row_cas(cx: &Cx, _tid: TenantId) -> Result<&'static str> {
         let mut handle = db(cx)?;
         let mut tx = begin_immediate(cx, &mut handle).await?;
         let item = Item::filter(Item::fields().tenant_id().eq(TenantId(1)))
@@ -947,7 +964,7 @@ async fn prism_review_regressions_readonly_sql_fk_outbox_options_exec_one_gt1_an
         Ok("unreachable")
     }
 
-    async fn handle_u64_overflow(cx: &Cx) -> Result<&'static str> {
+    async fn handle_u64_overflow(cx: &Cx, _tid: TenantId) -> Result<&'static str> {
         let mut handle = db(cx)?;
         let mut tx = begin_immediate(cx, &mut handle).await?;
         let item = Item::filter(Item::fields().tenant_id().eq(TenantId(1)))
@@ -977,19 +994,19 @@ async fn prism_review_regressions_readonly_sql_fk_outbox_options_exec_one_gt1_an
         .mount(
             ep_mutating_read
                 .route(handle_mutating_read)
-                .protected(Guard::Bearer, Access::Authenticated)
+                .protected(Guard::Bearer, Access::tenant(&t_policy))
                 .format(Format::Json),
         )
         .mount(
             ep_multi_row_cas
                 .route(handle_multi_row_cas)
-                .protected(Guard::Bearer, Access::Authenticated)
+                .protected(Guard::Bearer, Access::tenant(&t_policy))
                 .format(Format::Json),
         )
         .mount(
             ep_u64_overflow
                 .route(handle_u64_overflow)
-                .protected(Guard::Bearer, Access::Authenticated)
+                .protected(Guard::Bearer, Access::tenant(&t_policy))
                 .format(Format::Json),
         )
         .build();
@@ -997,7 +1014,8 @@ async fn prism_review_regressions_readonly_sql_fk_outbox_options_exec_one_gt1_an
     let res_mut_read = router
         .handle(
             ep_mutating_read
-                .url_static()
+                .url(TenantId(1))
+                .unwrap()
                 .request("https://app.test")
                 .header(header::AUTHORIZATION, "Bearer tok")
                 .body(Body::empty())
@@ -1005,11 +1023,14 @@ async fn prism_review_regressions_readonly_sql_fk_outbox_options_exec_one_gt1_an
         )
         .await;
     assert_eq!(res_mut_read.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let mut_read_body = body_string(res_mut_read).await;
+    assert!(mut_read_body.contains("read-only"), "got: {mut_read_body}");
 
     let res_multi = router
         .handle(
             ep_multi_row_cas
-                .url_static()
+                .url(TenantId(1))
+                .unwrap()
                 .request("https://app.test")
                 .header(header::ORIGIN, "https://app.test")
                 .header(header::AUTHORIZATION, "Bearer tok")
@@ -1018,11 +1039,14 @@ async fn prism_review_regressions_readonly_sql_fk_outbox_options_exec_one_gt1_an
         )
         .await;
     assert_eq!(res_multi.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let multi_body = body_string(res_multi).await;
+    assert!(multi_body.contains("updated 2 rows"), "got: {multi_body}");
 
     let res_u64 = router
         .handle(
             ep_u64_overflow
-                .url_static()
+                .url(TenantId(1))
+                .unwrap()
                 .request("https://app.test")
                 .header(header::ORIGIN, "https://app.test")
                 .header(header::AUTHORIZATION, "Bearer tok")
@@ -1031,6 +1055,8 @@ async fn prism_review_regressions_readonly_sql_fk_outbox_options_exec_one_gt1_an
         )
         .await;
     assert_eq!(res_u64.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let u64_body = body_string(res_u64).await;
+    assert!(u64_body.contains("i64::MAX"), "got: {u64_body}");
 
     // Verify ZERO rows were mutated by any of the three rejected calls!
     let live_items = Item::filter(Item::fields().tenant_id().eq(TenantId(1)))
@@ -1092,7 +1118,7 @@ async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
     }
 
     let root = Scope::root();
-    let tenant_scope = root.lit("t").param::<u64>("tenant_id");
+    let tenant_scope = root.lit("t").param::<TenantId>("tenant_id");
     let ep_list = tenant_scope.lit("items").get();
     let ep_read_sql = tenant_scope.lit("items").param::<u64>("item_id").get();
     let ep_cas = tenant_scope
@@ -1103,11 +1129,10 @@ async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
 
     async fn handle_list(
         cx: &Cx,
-        tenant_id: u64,
+        tenant: TenantId,
         ValidatedQuery(q): ValidatedQuery<Paged<ItemFilter>>,
     ) -> Result<topcoat::router::content::Json<PageDto>> {
         let q = q.into_inner();
-        let tenant = TenantId(tenant_id);
         let binding = (tenant, "items-v1", &q.filter, "id", "asc");
         let mut handle = db(cx)?;
         let mut query = Item::filter(Item::fields().tenant_id().eq(tenant))
@@ -1125,9 +1150,9 @@ async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
         }))
     }
 
-    async fn handle_read_sql(cx: &Cx, (tenant_id, item_id): (u64, u64)) -> Result<String> {
+    async fn handle_read_sql(cx: &Cx, (tenant_id, item_id): (TenantId, u64)) -> Result<String> {
         let mut handle = db(cx)?;
-        let item = Item::filter(Item::fields().tenant_id().eq(TenantId(tenant_id)))
+        let item = Item::filter(Item::fields().tenant_id().eq(tenant_id))
             .filter(Item::fields().id().eq(ItemId(item_id)))
             .exec(&mut handle)
             .await?
@@ -1147,7 +1172,7 @@ async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
 
     async fn handle_cas(
         cx: &Cx,
-        (tenant_id, item_id): (u64, u64),
+        (tenant_id, item_id): (TenantId, u64),
         body: Body,
     ) -> Result<&'static str> {
         let expected_ver: i64 =
@@ -1158,7 +1183,7 @@ async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
                 .unwrap();
         let mut handle = db(cx)?;
         let mut tx = begin_immediate(cx, &mut handle).await?;
-        let item = Item::filter(Item::fields().tenant_id().eq(TenantId(tenant_id)))
+        let item = Item::filter(Item::fields().tenant_id().eq(tenant_id))
             .filter(Item::fields().id().eq(ItemId(item_id)))
             .exec(&mut tx)
             .await?
@@ -1180,6 +1205,7 @@ async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
         Ok("bumped")
     }
 
+    let tenant_policy = cadre_auth::TenantScope::new(&tenant_scope);
     let router = Router::builder()
         .mount(&data)
         .mount(&errors)
@@ -1187,19 +1213,19 @@ async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
         .mount(
             ep_list
                 .route(handle_list)
-                .protected(Guard::Bearer, Access::Authenticated)
+                .protected(Guard::Bearer, Access::tenant(&tenant_policy))
                 .format(Format::Json),
         )
         .mount(
             ep_read_sql
                 .route(handle_read_sql)
-                .protected(Guard::Bearer, Access::Authenticated)
+                .protected(Guard::Bearer, Access::tenant(&tenant_policy))
                 .format(Format::Json),
         )
         .mount(
             ep_cas
                 .route(handle_cas)
-                .protected(Guard::Bearer, Access::Authenticated)
+                .protected(Guard::Bearer, Access::tenant(&tenant_policy))
                 .format(Format::Json),
         )
         .build();
@@ -1294,7 +1320,7 @@ async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
     let read_res = router
         .handle(
             ep_read_sql
-                .url((1, item1_id.0))
+                .url((TenantId(1), item1_id.0))
                 .unwrap()
                 .request("https://app.test")
                 .header(header::AUTHORIZATION, "Bearer tok")
@@ -1309,7 +1335,7 @@ async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
     let cas_ok = router
         .handle(
             ep_cas
-                .url((1, item1_id.0))
+                .url((TenantId(1), item1_id.0))
                 .unwrap()
                 .request("https://app.test")
                 .header(header::AUTHORIZATION, "Bearer tok")
@@ -1323,7 +1349,7 @@ async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
     let cas_stale = router
         .handle(
             ep_cas
-                .url((1, item1_id.0))
+                .url((TenantId(1), item1_id.0))
                 .unwrap()
                 .request("https://app.test")
                 .header(header::AUTHORIZATION, "Bearer tok")
@@ -1641,4 +1667,402 @@ async fn prg_flash_two_connection_sqlite_atomic_consume_once_recipient_destinati
     );
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn deep_audit_commit_coupled_session_tx_bound_proof_flash_purge_sql_guard_and_cadre_app() {
+    use cadre_data::{CadreApp, ConstraintKind, FlashEntry, classify_constraint};
+
+    let mut conn = connect_memory().await;
+    let clock = TestClock::new(Timestamp::new(1_760_000_000, 0).unwrap());
+
+    let item = Item::create()
+        .tenant_id(TenantId(1))
+        .sku("SKU-A-1".to_owned())
+        .version(1)
+        .label("alpha".to_owned())
+        .exec(&mut conn)
+        .await
+        .unwrap();
+
+    // 1. ConstraintKind tri-state classification on real SQLite unique violation!
+    let dup_err = Item::create()
+        .tenant_id(TenantId(1))
+        .sku("SKU-A-1".to_owned())
+        .version(1)
+        .label("dup".to_owned())
+        .exec(&mut conn)
+        .await
+        .unwrap_err();
+    assert_eq!(classify_constraint(&dup_err), ConstraintKind::Unique);
+
+    // 2. Bounded ToastyFlashStore: expired rows purged opportunistically on put() + purge_expired!
+    let fstore = ToastyFlashStore::new(conn.clone());
+    let t0 = clock.now_utc();
+    for i in 0..5_u32 {
+        cadre_forms::FlashStore::put(
+            &fstore,
+            cadre_forms::NewFlashEntry {
+                nonce_hash: format!("old-{i}"),
+                recipient_hash: "guest".to_owned(),
+                destination: "/".to_owned(),
+                payload_json: "{}".to_owned(),
+                expires_at: t0.checked_add(SignedDuration::from_secs(60)).unwrap(),
+                created_at: t0,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    clock.advance(SignedDuration::from_secs(120));
+    let t1 = clock.now_utc();
+    // Next put() opportunistically cleans all 5 expired rows, keeping row count bounded to 1!
+    cadre_forms::FlashStore::put(
+        &fstore,
+        cadre_forms::NewFlashEntry {
+            nonce_hash: "fresh-1".to_owned(),
+            recipient_hash: "guest".to_owned(),
+            destination: "/".to_owned(),
+            payload_json: "{}".to_owned(),
+            expires_at: t1.checked_add(SignedDuration::from_secs(60)).unwrap(),
+            created_at: t1,
+        },
+    )
+    .await
+    .unwrap();
+    let remaining = FlashEntry::all().exec(&mut conn).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].nonce_hash, "fresh-1");
+    let purged = fstore
+        .purge_expired(t1.checked_add(SignedDuration::from_secs(60)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(purged, 1);
+
+    // 3. CadreApp in Profile::Production without explicit keys fails build() naming BOTH missing keys!
+    async fn handle_pong(_cx: &Cx) -> Result<&'static str> {
+        Ok("pong")
+    }
+    let prod_root = Scope::root();
+    let prod_ep = prod_root.lit("ping").get();
+    let prod_err = match CadreApp::new(conn.clone(), Profile::Production)
+        .with_auth(|_| FakeAuthBackend, "test_session")
+        .mount(
+            prod_ep
+                .route(handle_pong)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .verify_scope(&prod_root)
+        .build()
+    {
+        Ok(_) => panic!("Production without cursor/flash keys must fail build"),
+        Err(err) => err,
+    };
+    let prod_msg = prod_err.to_string();
+    assert!(
+        prod_msg.contains("Data::with_cursor_key"),
+        "got: {prod_msg}"
+    );
+    assert!(prod_msg.contains("Flash::with_key"), "got: {prod_msg}");
+
+    // 4. CadreApp with `.with_clock` called AFTER `.with_auth` still shares the clock and wires
+    //    DataErrorMapper + canonical layer order + commit-coupled SessionCookie + tx-bound Proof!
+    let root = Scope::root();
+    let t_scope = root.lit("t").param::<TenantId>("tenant_id");
+    let t_policy = cadre_auth::TenantScope::new(&t_scope);
+    let ep_flash_before_commit = root.lit("flash-before-commit").post();
+    let ep_cross_tx_cookie = root.lit("cross-tx-cookie").post();
+    let ep_savepoint_cookie = root.lit("savepoint-cookie").post();
+    let ep_stale_proof = t_scope.lit("stale-proof").post();
+    let ep_replace_fn = t_scope.lit("replace-fn").get();
+    let ep_select_into = t_scope.lit("select-into").get();
+    let ep_for_update = t_scope.lit("for-update").get();
+    let ep_uncaught_unique = root.lit("uncaught-unique").post();
+    let ep_landing = root.lit("landing").get();
+
+    async fn handle_landing(_cx: &Cx) -> Result<&'static str> {
+        Ok("ok")
+    }
+    async fn handle_flash_before_commit(
+        cx: &Cx,
+        target: cadre_route::RouteUrl<cadre_route::Get>,
+    ) -> Result<&'static str> {
+        let mut handle = db(cx)?;
+        let mut tx = begin_immediate(cx, &mut handle).await?;
+        let cookie = Auth::<FakeAuthBackend>::login_in_tx(cx, &mut tx, &1).await?;
+        tx.commit().await?; // committed without staging cookie (pending_transition STILL true!)
+        // Flash BEFORE cookie is staged MUST fail fast!
+        let _ = Flash::put_redirect(cx, target, FlashPayload::message("lost")).await?;
+        drop(cookie);
+        Ok("unreachable")
+    }
+    async fn handle_cross_tx_cookie(cx: &Cx) -> Result<&'static str> {
+        let mut handle = db(cx)?;
+        let mut tx1 = begin_immediate(cx, &mut handle).await?;
+        let cookie_from_tx1 = Auth::<FakeAuthBackend>::login_in_tx(cx, &mut tx1, &1).await?;
+        tx1.rollback().await?;
+        let tx2 = begin_immediate(cx, &mut handle).await?;
+        // Passing cookie from rolled-back tx1 into tx2.commit_and MUST fail closed!
+        tx2.commit_and(cookie_from_tx1).await?;
+        Ok("unreachable")
+    }
+    async fn handle_savepoint_cookie(cx: &Cx) -> Result<&'static str> {
+        let mut handle = db(cx)?;
+        let mut tx = begin_immediate(cx, &mut handle).await?;
+        let mut sp = tx.savepoint().await?;
+        // Minting SessionCookie inside a savepoint MUST fail closed!
+        let _c = Auth::<FakeAuthBackend>::login_in_tx(cx, &mut sp, &1).await?;
+        Ok("unreachable")
+    }
+    async fn handle_stale_proof(cx: &Cx, _tid: TenantId, item: Item) -> Result<&'static str> {
+        let mut handle = db(cx)?;
+        let mut tx1 = begin_immediate(cx, &mut handle).await?;
+        let proof =
+            Auth::<FakeAuthBackend>::authorize_in_tx(cx, &mut tx1, UpdateItem, &item).await?;
+        tx1.commit().await?;
+        // Reusing proof from committed tx1 inside tx2 MUST fail closed!
+        let mut tx2 = begin_immediate(cx, &mut handle).await?;
+        sql(
+            &proof,
+            "UPDATE test_items SET version = 99 WHERE tenant_id = {tenant}",
+        )
+        .exec(&mut tx2)
+        .await?;
+        tx2.commit().await?;
+        Ok("unreachable")
+    }
+    async fn handle_replace_fn(cx: &Cx, tid: TenantId) -> Result<String> {
+        let mut handle = db(cx)?;
+        let it = Item::filter(Item::fields().tenant_id().eq(tid))
+            .exec(&mut handle)
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        let rp = Auth::<FakeAuthBackend>::authorize_read(cx, ReadItem, &it)?;
+        // SQLite read-only string function `replace(...)` MUST be allowed!
+        let rows = sql_query(
+            &rp,
+            "SELECT replace(sku, '-', '_') FROM test_items WHERE tenant_id = {tenant}",
+        )
+        .exec(&mut handle)
+        .await?;
+        Ok(format!("rows={}", rows.len()))
+    }
+    async fn handle_select_into(cx: &Cx, tid: TenantId) -> Result<&'static str> {
+        let mut handle = db(cx)?;
+        let it = Item::filter(Item::fields().tenant_id().eq(tid))
+            .exec(&mut handle)
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        let rp = Auth::<FakeAuthBackend>::authorize_read(cx, ReadItem, &it)?;
+        let _ = sql_query(
+            &rp,
+            "SELECT sku INTO evil_copy FROM test_items WHERE tenant_id = {tenant}",
+        )
+        .exec(&mut handle)
+        .await?;
+        Ok("unreachable")
+    }
+    async fn handle_for_update(cx: &Cx, tid: TenantId) -> Result<&'static str> {
+        let mut handle = db(cx)?;
+        let it = Item::filter(Item::fields().tenant_id().eq(tid))
+            .exec(&mut handle)
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        let rp = Auth::<FakeAuthBackend>::authorize_read(cx, ReadItem, &it)?;
+        let _ = sql_query(
+            &rp,
+            "SELECT sku FROM test_items WHERE tenant_id = {tenant} FOR UPDATE",
+        )
+        .exec(&mut handle)
+        .await?;
+        Ok("unreachable")
+    }
+    async fn handle_uncaught_unique(cx: &Cx) -> Result<&'static str> {
+        let mut handle = db(cx)?;
+        Item::create()
+            .tenant_id(TenantId(1))
+            .sku("SKU-A-1".to_owned())
+            .version(1)
+            .label("dup".to_owned())
+            .exec(&mut handle)
+            .await?;
+        Ok("unreachable")
+    }
+
+    let router = CadreApp::new(conn.clone(), Profile::Test)
+        .with_auth(|_| FakeAuthBackend, "test_session")
+        .with_clock(clock.clone())
+        .mount(
+            ep_landing
+                .route(handle_landing)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Html),
+        )
+        .mount(
+            ep_flash_before_commit
+                .route_with(ep_landing.url_static(), handle_flash_before_commit)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .mount(
+            ep_cross_tx_cookie
+                .route(handle_cross_tx_cookie)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .mount(
+            ep_savepoint_cookie
+                .route(handle_savepoint_cookie)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .mount(
+            ep_stale_proof
+                .route_with(item.clone(), handle_stale_proof)
+                .protected(Guard::Bearer, Access::tenant(&t_policy))
+                .format(Format::Json),
+        )
+        .mount(
+            ep_replace_fn
+                .route(handle_replace_fn)
+                .protected(Guard::Bearer, Access::tenant(&t_policy))
+                .format(Format::Json),
+        )
+        .mount(
+            ep_select_into
+                .route(handle_select_into)
+                .protected(Guard::Bearer, Access::tenant(&t_policy))
+                .format(Format::Json),
+        )
+        .mount(
+            ep_for_update
+                .route(handle_for_update)
+                .protected(Guard::Bearer, Access::tenant(&t_policy))
+                .format(Format::Json),
+        )
+        .mount(
+            ep_uncaught_unique
+                .route(handle_uncaught_unique)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .verify_scope(&root)
+        .build_or_panic();
+
+    // Flash before SessionCookie commit fails closed (500)!
+    let r_flash_early = router
+        .handle(
+            ep_flash_before_commit
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_flash_early.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Cross-tx rolled-back cookie fails closed (500) with ZERO Set-Cookie!
+    let r_cross_tx = router
+        .handle(
+            ep_cross_tx_cookie
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_cross_tx.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        r_cross_tx
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .count(),
+        0
+    );
+
+    // Savepoint SessionCookie fails closed (500)!
+    let r_sp = router
+        .handle(
+            ep_savepoint_cookie
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_sp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Stale Proof from tx1 reused in tx2 fails closed (500) with ZERO writes!
+    let r_stale = router
+        .handle(
+            ep_stale_proof
+                .url(TenantId(1))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_stale.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let check_item = Item::filter(Item::fields().id().eq(item.id))
+        .exec(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(check_item[0].version, 1, "stale proof must never mutate DB");
+
+    // SQL read-only lexer allows `SELECT replace(...)` and rejects `INTO` and `FOR UPDATE`!
+    let r_rep = router
+        .handle(
+            ep_replace_fn
+                .url(TenantId(1))
+                .unwrap()
+                .request("https://app.test")
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_rep.status(), StatusCode::OK);
+    assert_eq!(body_string(r_rep).await, "rows=1");
+
+    for bad_ep in [&ep_select_into, &ep_for_update] {
+        let r = router
+            .handle(
+                bad_ep
+                    .url(TenantId(1))
+                    .unwrap()
+                    .request("https://app.test")
+                    .header(header::AUTHORIZATION, "Bearer tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    // Built-in DataErrorMapper turns uncaught SQLite unique violation into 409 Conflict!
+    let r_uniq = router
+        .handle(
+            ep_uncaught_unique
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r_uniq.status(), StatusCode::CONFLICT);
 }

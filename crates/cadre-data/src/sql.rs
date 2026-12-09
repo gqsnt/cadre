@@ -4,7 +4,8 @@
 use std::fmt::Write as _;
 
 use cadre_auth::{
-    Action, AuthBackend, Proof, ReadProof, Resource, TenantAction, TenantProof, TenantReadProof,
+    Action, AuthBackend, Proof, Read, ReadProof, Resource, TenantAction, TenantProof,
+    TenantReadProof, Write,
 };
 use toasty::Executor;
 use toasty_core::{
@@ -65,14 +66,17 @@ pub trait TenantAuthority: sealed::Sealed {
 ///
 /// Deliberately NOT implemented for `ReadProof` or `TenantReadProof`, so mutating
 /// [`sql`] statements fail to compile if handed a non-transactional read proof.
-pub trait WriteAuthority: TenantAuthority {}
+pub trait WriteAuthority: TenantAuthority {
+    /// Returns the request-scoped guarded `Tx` ID in which this write proof was minted, if any.
+    fn authorized_tx_id(&self) -> Option<u64>;
+}
 
 impl<B, R, A> sealed::Sealed for Proof<'_, B, R, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
     R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R>,
+    A: Action<B, R, Kind = Write>,
 {
 }
 
@@ -81,7 +85,7 @@ where
     B: AuthBackend,
     B::TenantId: TenantKey,
     R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R>,
+    A: Action<B, R, Kind = Write>,
 {
     fn authorized_tenant_value(&self) -> Result<Value> {
         let tenant = self.tenant_id().ok_or_else(|| {
@@ -96,15 +100,18 @@ where
     B: AuthBackend,
     B::TenantId: TenantKey,
     R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R>,
+    A: Action<B, R, Kind = Write>,
 {
+    fn authorized_tx_id(&self) -> Option<u64> {
+        self.tx_id()
+    }
 }
 
 impl<B, A> sealed::Sealed for TenantProof<'_, B, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    A: TenantAction<B>,
+    A: TenantAction<B, Kind = Write>,
 {
 }
 
@@ -112,7 +119,7 @@ impl<B, A> TenantAuthority for TenantProof<'_, B, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    A: TenantAction<B>,
+    A: TenantAction<B, Kind = Write>,
 {
     fn authorized_tenant_value(&self) -> Result<Value> {
         self.tenant_id().to_sql_value()
@@ -123,8 +130,11 @@ impl<B, A> WriteAuthority for TenantProof<'_, B, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    A: TenantAction<B>,
+    A: TenantAction<B, Kind = Write>,
 {
+    fn authorized_tx_id(&self) -> Option<u64> {
+        self.tx_id()
+    }
 }
 
 impl<B, R, A> sealed::Sealed for ReadProof<'_, B, R, A>
@@ -132,7 +142,7 @@ where
     B: AuthBackend,
     B::TenantId: TenantKey,
     R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R>,
+    A: Action<B, R, Kind = Read>,
 {
 }
 
@@ -141,7 +151,7 @@ where
     B: AuthBackend,
     B::TenantId: TenantKey,
     R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R>,
+    A: Action<B, R, Kind = Read>,
 {
     fn authorized_tenant_value(&self) -> Result<Value> {
         let tenant = self.tenant_id().ok_or_else(|| {
@@ -155,7 +165,7 @@ impl<B, A> sealed::Sealed for TenantReadProof<'_, B, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    A: TenantAction<B>,
+    A: TenantAction<B, Kind = Read>,
 {
 }
 
@@ -163,7 +173,7 @@ impl<B, A> TenantAuthority for TenantReadProof<'_, B, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    A: TenantAction<B>,
+    A: TenantAction<B, Kind = Read>,
 {
     fn authorized_tenant_value(&self) -> Result<Value> {
         self.tenant_id().to_sql_value()
@@ -181,7 +191,7 @@ enum BindParam {
 /// - requires a static SQL template (`&'static str`),
 /// - requires `{tenant}` to appear in `template` and binds it from `proof`,
 /// - rewrites `{tenant}` and `{1}`, `{2}`, ... to the active driver's placeholder syntax, and
-/// - executes ONLY inside a guarded [`Tx`].
+/// - executes ONLY inside the **same** guarded [`Tx`] that minted `proof`.
 ///
 /// Note: `{tenant}` presence is enforced automatically, while the SQL semantics of the `WHERE`
 /// clause remain the caller's responsibility.
@@ -190,6 +200,7 @@ pub fn sql<A: WriteAuthority>(proof: &A, template: &'static str) -> TenantStatem
     TenantStatement {
         template,
         tenant: proof.authorized_tenant_value(),
+        proof_tx_id: proof.authorized_tx_id(),
         params: Vec::new(),
     }
 }
@@ -197,10 +208,14 @@ pub fn sql<A: WriteAuthority>(proof: &A, template: &'static str) -> TenantStatem
 /// Starts a proof-bound read-only SQL query (`SELECT` / `WITH ... SELECT`) accepting either
 /// a read or write proof.
 ///
-/// Pre-execution validation enforces that `template` begins with `SELECT` or `WITH`, contains
-/// no top-level statement separator (`;`), and contains no mutating DML/DDL keywords outside
-/// string literals or comments (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `DROP`, `ALTER`,
-/// `CREATE`, `ATTACH`, `DETACH`, `PRAGMA`, `VACUUM`, `REINDEX`).
+/// Because `template` is `&'static str`, the pre-execution validator is a guard against accidental
+/// developer mistakes (mutations or locking clauses in `sql_query`), not a SQL-injection barrier:
+/// - requires `template` to start with `SELECT` or `WITH`,
+/// - forbids top-level statement separators (`;`),
+/// - forbids mutating DML/DDL keywords (`INSERT`, `UPDATE`, `DELETE`, `INTO`, `DROP`, `ALTER`,
+///   `CREATE`, `ATTACH`, `DETACH`, `PRAGMA`, `VACUUM`, `REINDEX`, non-function `REPLACE`) and
+///   locking clauses (`FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`) outside literals/comments,
+///   while allowing read-only string functions like `replace(col, 'a', 'b')`.
 #[must_use]
 pub fn sql_query<A: TenantAuthority>(proof: &A, template: &'static str) -> TenantQuery {
     TenantQuery {
@@ -215,6 +230,7 @@ pub fn sql_query<A: TenantAuthority>(proof: &A, template: &'static str) -> Tenan
 pub struct TenantStatement {
     template: &'static str,
     tenant: Result<Value>,
+    proof_tx_id: Option<u64>,
     params: Vec<BindParam>,
 }
 
@@ -234,7 +250,16 @@ impl TenantStatement {
     }
 
     /// Executes the statement inside `tx` and returns the affected-row count.
+    ///
+    /// Fails closed if `proof` was minted in a different or already-ended transaction.
     pub async fn exec(self, tx: &mut Tx<'_>) -> Result<u64> {
+        if self.proof_tx_id != tx.tx_id() {
+            return Err(Error::msg(format!(
+                "write proof was minted in transaction {:?} and cannot execute on transaction {:?}; re-authorize inside the active `Tx`",
+                self.proof_tx_id,
+                tx.tx_id(),
+            )));
+        }
         let tenant_val = self.tenant?;
         let placeholder = tx.capability().sql_placeholder.ok_or_else(|| {
             Error::msg("active database driver does not support SQL placeholders")
@@ -400,15 +425,23 @@ fn validate_bind_value(value: &Value) -> Result<()> {
     Ok(())
 }
 
+fn next_non_ws_byte(bytes: &[u8], mut i: usize) -> Option<u8> {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    bytes.get(i).copied()
+}
+
 fn validate_read_only_query(template: &str) -> Result<()> {
     const FORBIDDEN: &[&str] = &[
-        "INSERT", "UPDATE", "DELETE", "REPLACE", "DROP", "ALTER", "CREATE", "ATTACH", "DETACH",
+        "INSERT", "UPDATE", "DELETE", "INTO", "DROP", "ALTER", "CREATE", "ATTACH", "DETACH",
         "PRAGMA", "VACUUM", "REINDEX",
     ];
 
     let bytes = template.as_bytes();
     let mut i = 0;
     let mut first_word: Option<String> = None;
+    let mut prev_was_for = false;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -416,6 +449,7 @@ fn validate_read_only_query(template: &str) -> Result<()> {
             i += 1;
             continue;
         }
+        // Line comment: -- ...
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -423,6 +457,7 @@ fn validate_read_only_query(template: &str) -> Result<()> {
             }
             continue;
         }
+        // Block comment: /* ... */
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i += 2;
             let mut closed = false;
@@ -439,7 +474,9 @@ fn validate_read_only_query(template: &str) -> Result<()> {
             }
             continue;
         }
+        // Single-quoted string literal (with '' escape)
         if b == b'\'' {
+            prev_was_for = false;
             i += 1;
             let mut closed = false;
             while i < bytes.len() {
@@ -459,7 +496,9 @@ fn validate_read_only_query(template: &str) -> Result<()> {
             }
             continue;
         }
+        // Double-quoted identifier (with "" escape)
         if b == b'"' {
+            prev_was_for = false;
             i += 1;
             let mut closed = false;
             while i < bytes.len() {
@@ -479,10 +518,104 @@ fn validate_read_only_query(template: &str) -> Result<()> {
             }
             continue;
         }
+        // Backtick-quoted identifier (SQLite/MySQL, with `` escape)
+        if b == b'`' {
+            prev_was_for = false;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(TemplateError::NonReadOnlyQuery.into());
+            }
+            continue;
+        }
+        // Bracket-quoted identifier (SQLite: [column])
+        if b == b'[' {
+            prev_was_for = false;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b']' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(TemplateError::NonReadOnlyQuery.into());
+            }
+            continue;
+        }
+        // PostgreSQL dollar-quoted string: $$...$$ or $tag$...$tag$
+        if b == b'$' {
+            let mut tag_end = i + 1;
+            while tag_end < bytes.len()
+                && (bytes[tag_end].is_ascii_alphanumeric() || bytes[tag_end] == b'_')
+            {
+                tag_end += 1;
+            }
+            if tag_end < bytes.len() && bytes[tag_end] == b'$' {
+                prev_was_for = false;
+                let tag = &bytes[i..=tag_end];
+                i = tag_end + 1;
+                let mut closed = false;
+                while i + tag.len() <= bytes.len() {
+                    if &bytes[i..i + tag.len()] == tag {
+                        i += tag.len();
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err(TemplateError::NonReadOnlyQuery.into());
+                }
+                continue;
+            }
+        }
         if b == b';' {
             return Err(TemplateError::NonReadOnlyQuery.into());
         }
         if b.is_ascii_alphabetic() || b == b'_' {
+            // PostgreSQL C-style escape string: E'...' / e'...'
+            if (b == b'E' || b == b'e') && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                prev_was_for = false;
+                i += 2;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err(TemplateError::NonReadOnlyQuery.into());
+                }
+                continue;
+            }
+
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
@@ -493,11 +626,25 @@ fn validate_read_only_query(template: &str) -> Result<()> {
                     return Err(TemplateError::NonReadOnlyQuery.into());
                 }
                 first_word = Some(word);
+                prev_was_for = false;
             } else if FORBIDDEN.contains(&word.as_str()) {
                 return Err(TemplateError::NonReadOnlyQuery.into());
+            } else if word == "REPLACE" {
+                // Allow SQLite/SQL read-only string function `replace(a, b, c)`, but reject
+                // DML/DDL `REPLACE INTO` or `OR REPLACE`.
+                if next_non_ws_byte(bytes, i) != Some(b'(') {
+                    return Err(TemplateError::NonReadOnlyQuery.into());
+                }
+                prev_was_for = false;
+            } else if prev_was_for && matches!(word.as_str(), "UPDATE" | "SHARE" | "NO" | "KEY") {
+                // Reject row-locking clauses (`FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`).
+                return Err(TemplateError::NonReadOnlyQuery.into());
+            } else {
+                prev_was_for = word == "FOR";
             }
             continue;
         }
+        prev_was_for = false;
         i += 1;
     }
 

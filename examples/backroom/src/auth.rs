@@ -3,7 +3,8 @@
 
 use cadre_auth::{
     Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BearerHash, BearerRecord,
-    CredentialGrant, Decision, NewSession, Resource, RotateOutcome, SessionRecord, token_hash_hex,
+    CredentialGrant, Decision, NewSession, Resource, RotateOutcome, SessionRecord, Write,
+    token_hash_hex,
 };
 use jiff::Timestamp;
 use toasty::Executor;
@@ -50,7 +51,8 @@ impl Resource for Order {
 pub struct RefundOrder;
 
 impl Action<BackroomAuth, Order> for RefundOrder {
-    // `WRITES` defaults to `true`: minting a refund proof during GET/HEAD/OPTIONS fails closed (500).
+    type Kind = Write;
+
     fn decide(
         self,
         _user: &User,

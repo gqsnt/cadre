@@ -134,9 +134,17 @@ pub struct RefundFormInput {
 }
 
 impl Flashable for RefundFormInput {
+    const ALLOWED_RAW_FIELDS: &'static [&'static str] = &["amount_cents", "reason"];
+
     fn write_flash_old_input(&self, out: &mut FlashOldInput) {
-        out.insert("amount_cents", self.amount_cents.to_string());
-        out.insert("reason", &self.reason);
+        // Exhaustive destructure (no `..`): adding a field to `RefundFormInput` forces a compile
+        // error here so sensitive fields are never accidentally flashed or forgotten.
+        let Self {
+            amount_cents,
+            reason,
+        } = self;
+        out.insert("amount_cents", amount_cents.to_string());
+        out.insert("reason", reason);
     }
 }
 
@@ -262,8 +270,7 @@ pub async fn signup(
     )
     .await?;
 
-    tx.commit().await?;
-    cookie.stage()?;
+    tx.commit_and(cookie).await?;
 
     Flash::put_redirect(
         cx,
@@ -319,15 +326,14 @@ pub async fn login(
         .exec(&mut tx)
         .await?;
 
-    tx.commit().await?;
-    cookie.stage()?;
+    tx.commit_and(cookie).await?;
 
     Ok(routes.home.url_static().see_other())
 }
 
 /// Realistic atomic logout: revokes the active session via `AppAuth::logout_in_tx` and records
 /// an `AuditEvent` inside ONE transaction, staging the expired cookie ONLY after commit confirms
-/// revocation (ZERO `SessionRow` SQL in handlers!).
+/// revocation via `tx.commit_and(cookie)` (ZERO `SessionRow` SQL in handlers!).
 pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
     let user_id = AppAuth::user(cx)?.id;
     let mut handle = db(cx)?;
@@ -345,8 +351,7 @@ pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
         .exec(&mut tx)
         .await?;
 
-    tx.commit().await?;
-    cookie.stage()?;
+    tx.commit_and(cookie).await?;
 
     Ok(routes.home.url_static().see_other())
 }
@@ -367,7 +372,6 @@ pub fn orders_index(cx: &Cx, org_id: OrgId, routes: OrdersRoutes) -> BoxView<'_>
             None => query.exec(&mut handle).await?,
         };
         let next = next_cursor(cx, &binding, &page)?;
-        let index_base = routes.index.url(org_id)?.to_string();
         let banner = flash_message(cx).map(str::to_owned);
 
         <html>
@@ -387,10 +391,12 @@ pub fn orders_index(cx: &Cx, org_id: OrgId, routes: OrdersRoutes) -> BoxView<'_>
                     }
                 </ul>
                 if let Some(cursor_token) = next {
-                    let next_href = format!(
-                        "{index_base}?per_page={}&cursor={cursor_token}",
-                        q.filter.per_page.as_u32()
-                    );
+                    let next_href = routes.index.url(org_id)?.with_query(&Paged {
+                        cursor: Some(cursor_token),
+                        filter: OrderFilter {
+                            per_page: q.filter.per_page,
+                        },
+                    })?;
                     <a rel="next" href=(next_href)>"Next"</a>
                 }
             </body>

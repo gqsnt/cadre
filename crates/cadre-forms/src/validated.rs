@@ -123,7 +123,7 @@ impl<T> Validated<T> {
         self.0
     }
 
-    /// Validates an already-constructed `T` synchronously via `garde::Validate`.
+    /// Validates an already-constructed `T` synchronously via `garde::Validate` with default context.
     ///
     /// Useful in pure domain/unit tests without a router or Tokio runtime; returns
     /// `422` [`ValidationError`] on failure.
@@ -132,8 +132,17 @@ impl<T> Validated<T> {
         T: Validate,
         T::Context: Default,
     {
+        Self::check_with(value, &T::Context::default())
+    }
+
+    /// Validates an already-constructed `T` synchronously with an explicit `garde` context
+    /// (e.g., per-tenant limits or currency settings); returns `422` [`ValidationError`] on failure.
+    pub fn check_with(value: T, ctx: &T::Context) -> Result<Self>
+    where
+        T: Validate,
+    {
         value
-            .validate()
+            .validate_with(ctx)
             .map_err(ValidationError::from_body_report)?;
         Ok(Self(value))
     }
@@ -153,6 +162,16 @@ impl<T> Validated<T> {
         Self::check(value)
     }
 
+    /// Extracts an `application/x-www-form-urlencoded` body and validates it with an explicit
+    /// `garde` context `ctx`.
+    pub async fn from_form_with(cx: &Cx, body: Body, ctx: &T::Context) -> Result<Self>
+    where
+        T: DeserializeOwned + Validate,
+    {
+        let Form(value) = Form::<T>::from_request(cx, body).await?;
+        Self::check_with(value, ctx)
+    }
+
     /// Extracts an `application/json` body via Topcoat's [`Json`] extractor
     /// (honoring `BodyLimit` and `Content-Type`) and validates it via `garde`.
     ///
@@ -168,6 +187,15 @@ impl<T> Validated<T> {
         Self::check(value)
     }
 
+    /// Extracts an `application/json` body and validates it with an explicit `garde` context `ctx`.
+    pub async fn from_json_with(cx: &Cx, body: Body, ctx: &T::Context) -> Result<Self>
+    where
+        T: DeserializeOwned + Validate,
+    {
+        let Json(value) = Json::<T>::from_request(cx, body).await?;
+        Self::check_with(value, ctx)
+    }
+
     /// Extracts and validates the URI query string (`?a=1&b=2`) into `T`.
     ///
     /// - Strictly rejects malformed `%XX` escapes and invalid UTF-8 (`400 Bad Request`),
@@ -180,12 +208,20 @@ impl<T> Validated<T> {
         T: DeserializeOwned + Validate,
         T::Context: Default,
     {
+        Self::from_query_with(cx, &T::Context::default())
+    }
+
+    /// Extracts and validates the URI query string into `T` with an explicit `garde` context `ctx`.
+    pub fn from_query_with(cx: &Cx, ctx: &T::Context) -> Result<Self>
+    where
+        T: DeserializeOwned + Validate,
+    {
         let raw_query = uri(cx).query().unwrap_or("");
         validate_query_percent_encoding(raw_query)?;
         let value: T = serde_urlencoded::from_str(raw_query)
             .map_err(|err| bad_request(format!("invalid query parameters: {err}")))?;
         value
-            .validate()
+            .validate_with(ctx)
             .map_err(ValidationError::from_query_report)?;
         Ok(Self(value))
     }

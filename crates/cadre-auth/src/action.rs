@@ -1,15 +1,15 @@
-//! Pure synchronous domain authorization (`Action`, `TenantAction`, `Decision`)
-//! and unforgeable authorization proofs:
+//! Pure synchronous domain authorization (`Action`, `TenantAction`, `ActionKind`, `Write`, `Read`,
+//! `Decision`) and unforgeable authorization proofs:
 //!
-//! - [`Proof`] / [`TenantProof`]: minted **only** inside an open database transaction
-//!   by [`Auth::authorize_in_tx`](crate::Auth::authorize_in_tx) /
-//!   [`Auth::authorize_tenant_in_tx`](crate::Auth::authorize_tenant_in_tx), proving
-//!   live credential, live membership, and live resource checks already ran inside `tx`.
-//! - [`ReadProof`] / [`TenantReadProof`]: minted for non-mutating (`WRITES == false`)
-//!   read handlers by [`Auth::authorize_read`](crate::Auth::authorize_read) /
-//!   [`Auth::authorize_tenant_read`](crate::Auth::authorize_tenant_read). Distinct
-//!   types from [`Proof`] / [`TenantProof`] so a write service accepting `Proof`
-//!   cannot accept a non-transactional read check at compile time.
+//! - [`Proof`] / [`TenantProof`]: minted **only** inside an open database transaction for
+//!   mutating actions (`type Kind = Write;`) by [`Auth::authorize_in_tx`](crate::Auth::authorize_in_tx)
+//!   / [`Auth::authorize_tenant_in_tx`](crate::Auth::authorize_tenant_in_tx), proving live credential,
+//!   live membership, live resource checks, and active `Tx` identity.
+//! - [`ReadProof`] / [`TenantReadProof`]: minted **only** for read-only actions (`type Kind = Read;`)
+//!   by [`Auth::authorize_read`](crate::Auth::authorize_read) /
+//!   [`Auth::authorize_tenant_read`](crate::Auth::authorize_tenant_read). Distinct types from
+//!   [`Proof`] / [`TenantProof`] so write services and `cadre_data::sql` reject read checks at
+//!   compile time (during `cargo check` and in `rust-analyzer`).
 
 use std::marker::PhantomData;
 
@@ -20,6 +20,38 @@ use topcoat::{
 };
 
 use crate::backend::{AuthBackend, Resource};
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Sealed type-level marker distinguishing mutating ([`Write`]) vs. read-only ([`Read`]) actions.
+///
+/// Enforced at type-check time (`cargo check` & `rust-analyzer`):
+/// - `Auth::authorize_in_tx` / `Auth::authorize_tenant_in_tx` accept ONLY `Kind = Write`.
+/// - `Auth::authorize_read` / `Auth::authorize_tenant_read` accept ONLY `Kind = Read`.
+pub trait ActionKind: sealed::Sealed + Copy + Send + Sync + 'static {
+    /// `true` for [`Write`], `false` for [`Read`].
+    const WRITES: bool;
+}
+
+/// Type-level marker for mutating actions (`type Kind = Write;`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Write;
+
+impl sealed::Sealed for Write {}
+impl ActionKind for Write {
+    const WRITES: bool = true;
+}
+
+/// Type-level marker for read-only actions (`type Kind = Read;`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Read;
+
+impl sealed::Sealed for Read {}
+impl ActionKind for Read {
+    const WRITES: bool = false;
+}
 
 /// Synchronous authorization verdict returned by [`Action::decide`] and [`TenantAction::decide`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,16 +75,14 @@ pub enum CredentialGrant<'a, G> {
 
 /// Record-level domain authorization rule (pure, synchronous, zero I/O, independently unit-testable).
 ///
-/// `WRITES` defaults to `true`:
-/// - Minting a write proof during a safe HTTP method (`GET`, `HEAD`, `OPTIONS`) fails closed (`500`).
-/// - Calling [`Auth::authorize_read`](crate::Auth::authorize_read) with a `WRITES = true` action
-///   fails closed (`500`), directing callers to [`Auth::authorize_in_tx`](crate::Auth::authorize_in_tx).
-/// - Read-only actions explicitly set `const WRITES: bool = false;`.
+/// Every implementation declares `type Kind = Write;` (mutating — requires `authorize_in_tx` inside
+/// a write transaction and is blocked on safe `GET`/`HEAD`/`OPTIONS` methods) or `type Kind = Read;`
+/// (read-only — uses `authorize_read` and cannot mint write `Proof`s or `cadre_data::sql`).
 pub trait Action<B: AuthBackend, R: Resource<TenantId = B::TenantId>>:
     Copy + Send + Sync + 'static
 {
-    /// Whether this action mutates state. Defaults to `true` (fail-safe against mutations on GET).
-    const WRITES: bool = true;
+    /// Whether this action mutates state ([`Write`]) or is read-only ([`Read`]).
+    type Kind: ActionKind;
 
     /// Pure decision over already-loaded actor, membership, credential grant, and record.
     fn decide(
@@ -67,12 +97,10 @@ pub trait Action<B: AuthBackend, R: Resource<TenantId = B::TenantId>>:
 /// Tenant-level authorization rule for record creation or collection reads where no
 /// individual record exists yet.
 ///
-/// `WRITES` defaults to `true` (matching [`Action::WRITES`]):
-/// - Minting a write proof during a safe HTTP method (`GET`, `HEAD`, `OPTIONS`) fails closed (`500`).
-/// - Read-only collection actions explicitly set `const WRITES: bool = false;`.
+/// Every implementation declares `type Kind = Write;` or `type Kind = Read;`.
 pub trait TenantAction<B: AuthBackend>: Copy + Send + Sync + 'static {
-    /// Whether this tenant action mutates state. Defaults to `true` (fail-safe against mutations on GET).
-    const WRITES: bool = true;
+    /// Whether this tenant action mutates state ([`Write`]) or is read-only ([`Read`]).
+    type Kind: ActionKind;
 
     /// Pure decision over already-loaded actor, tenant membership, and credential grant.
     fn decide(
@@ -84,35 +112,51 @@ pub trait TenantAction<B: AuthBackend>: Copy + Send + Sync + 'static {
 }
 
 /// Unforgeable, authoritative in-transaction record proof minted **exclusively** by
-/// [`Auth::authorize_in_tx`](crate::Auth::authorize_in_tx).
+/// [`Auth::authorize_in_tx`](crate::Auth::authorize_in_tx) for mutating actions (`Kind = Write`).
 ///
 /// Holding a `Proof<'_, B, R, A>` guarantees at compile time that:
-/// 1. The credential (session or bearer) was re-verified live inside the write transaction.
-/// 2. Route-bound tenant membership was reloaded live inside the write transaction.
-/// 3. The One-Target Rule matched `resource.tenant_id()` against the route tenant.
-/// 4. `A::decide` returned [`Decision::Allow`] against the **live** user, membership, grant, and `resource`.
+/// 1. `A` is a [`Write`] action (read actions cannot even name or construct `Proof`).
+/// 2. The credential (session or bearer) was re-verified live inside the write transaction.
+/// 3. Route-bound tenant membership was reloaded live inside the write transaction.
+/// 4. The One-Target Rule matched `resource.tenant_id()` against the route tenant.
+/// 5. `A::decide` returned [`Decision::Allow`] against the **live** user, membership, grant, and `resource`.
+/// 6. When `cadre-data` is mounted, `tx_id` binds this proof to the exact active `Tx` so `cadre_data::sql`
+///    rejects stale proofs after commit/rollback or across transactions.
 ///
 /// Mutation services accept `proof: Proof<'_, B, R, A>` — there is no separate `.recheck()` step to forget.
-pub struct Proof<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> {
+pub struct Proof<
+    'r,
+    B: AuthBackend,
+    R: Resource<TenantId = B::TenantId>,
+    A: Action<B, R, Kind = Write>,
+> {
     cx: &'r Cx,
     user: B::User,
     membership: Option<B::Membership>,
     resource: &'r R,
+    authorized_tenant: Option<B::TenantId>,
+    tx_id: Option<u64>,
     _action: PhantomData<A>,
 }
 
-impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> Proof<'r, B, R, A> {
+impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R, Kind = Write>>
+    Proof<'r, B, R, A>
+{
     pub(crate) fn new(
         cx: &'r Cx,
         user: B::User,
         membership: Option<B::Membership>,
         resource: &'r R,
+        authorized_tenant: Option<B::TenantId>,
+        tx_id: Option<u64>,
     ) -> Self {
         Self {
             cx,
             user,
             membership,
             resource,
+            authorized_tenant,
+            tx_id,
             _action: PhantomData,
         }
     }
@@ -141,37 +185,49 @@ impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> P
         self.membership.as_ref()
     }
 
-    /// The resource's tenant ID (guaranteed to match the route's tenant on tenant-bound routes).
+    /// The route-verified tenant ID (`Some` ONLY on tenant-bound routes where membership was
+    /// verified live and matched `resource.tenant_id()`; `None` on non-tenant routes).
     #[must_use]
-    pub fn tenant_id(&self) -> Option<&'r B::TenantId> {
-        self.resource.tenant_id()
+    pub fn tenant_id(&self) -> Option<&B::TenantId> {
+        self.authorized_tenant.as_ref()
+    }
+
+    /// Request-scoped ID of the guarded transaction in which this proof was minted (if `TxTracker`
+    /// was active on `cx`), used by `cadre-data` to reject proofs reused after commit or on another `Tx`.
+    #[must_use]
+    pub const fn tx_id(&self) -> Option<u64> {
+        self.tx_id
     }
 }
 
 /// Unforgeable, authoritative in-transaction tenant proof minted **exclusively** by
-/// [`Auth::authorize_tenant_in_tx`](crate::Auth::authorize_tenant_in_tx).
+/// [`Auth::authorize_tenant_in_tx`](crate::Auth::authorize_tenant_in_tx) for mutating tenant actions
+/// (`Kind = Write`).
 ///
 /// Use for tenant-scoped mutations (e.g. `CreateOrder`) where no individual record exists yet.
-pub struct TenantProof<'r, B: AuthBackend, A: TenantAction<B>> {
+pub struct TenantProof<'r, B: AuthBackend, A: TenantAction<B, Kind = Write>> {
     cx: &'r Cx,
     user: B::User,
     membership: B::Membership,
     tenant_id: &'r B::TenantId,
+    tx_id: Option<u64>,
     _action: PhantomData<A>,
 }
 
-impl<'r, B: AuthBackend, A: TenantAction<B>> TenantProof<'r, B, A> {
+impl<'r, B: AuthBackend, A: TenantAction<B, Kind = Write>> TenantProof<'r, B, A> {
     pub(crate) fn new(
         cx: &'r Cx,
         user: B::User,
         membership: B::Membership,
         tenant_id: &'r B::TenantId,
+        tx_id: Option<u64>,
     ) -> Self {
         Self {
             cx,
             user,
             membership,
             tenant_id,
+            tx_id,
             _action: PhantomData,
         }
     }
@@ -199,22 +255,35 @@ impl<'r, B: AuthBackend, A: TenantAction<B>> TenantProof<'r, B, A> {
     pub fn membership(&self) -> &B::Membership {
         &self.membership
     }
+
+    /// Request-scoped ID of the guarded transaction in which this proof was minted (if `TxTracker`
+    /// was active on `cx`).
+    #[must_use]
+    pub const fn tx_id(&self) -> Option<u64> {
+        self.tx_id
+    }
 }
 
 /// Unforgeable read-only record proof minted exclusively by
-/// [`Auth::authorize_read`](crate::Auth::authorize_read) for actions with `WRITES == false`.
+/// [`Auth::authorize_read`](crate::Auth::authorize_read) for read-only actions (`Kind = Read`).
 ///
 /// Deliberately a distinct type from [`Proof`] so mutation services accepting `Proof`
 /// reject non-transactional read checks at compile time.
-pub struct ReadProof<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>> {
+pub struct ReadProof<
+    'r,
+    B: AuthBackend,
+    R: Resource<TenantId = B::TenantId>,
+    A: Action<B, R, Kind = Read>,
+> {
     cx: &'r Cx,
     user: &'r B::User,
     membership: Option<&'r B::Membership>,
     resource: &'r R,
+    authorized_tenant: Option<&'r B::TenantId>,
     _action: PhantomData<A>,
 }
 
-impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>>
+impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R, Kind = Read>>
     ReadProof<'r, B, R, A>
 {
     pub(crate) fn new(
@@ -222,12 +291,14 @@ impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>>
         user: &'r B::User,
         membership: Option<&'r B::Membership>,
         resource: &'r R,
+        authorized_tenant: Option<&'r B::TenantId>,
     ) -> Self {
         Self {
             cx,
             user,
             membership,
             resource,
+            authorized_tenant,
             _action: PhantomData,
         }
     }
@@ -256,16 +327,16 @@ impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>>
         self.membership
     }
 
-    /// The resource's tenant ID.
+    /// The route-verified tenant ID (`Some` ONLY on tenant-bound routes).
     #[must_use]
     pub fn tenant_id(&self) -> Option<&'r B::TenantId> {
-        self.resource.tenant_id()
+        self.authorized_tenant
     }
 }
 
 /// Unforgeable read-only tenant proof minted exclusively by
-/// [`Auth::authorize_tenant_read`](crate::Auth::authorize_tenant_read) for actions with `WRITES == false`.
-pub struct TenantReadProof<'r, B: AuthBackend, A: TenantAction<B>> {
+/// [`Auth::authorize_tenant_read`](crate::Auth::authorize_tenant_read) for read-only actions (`Kind = Read`).
+pub struct TenantReadProof<'r, B: AuthBackend, A: TenantAction<B, Kind = Read>> {
     cx: &'r Cx,
     user: &'r B::User,
     membership: &'r B::Membership,
@@ -273,7 +344,7 @@ pub struct TenantReadProof<'r, B: AuthBackend, A: TenantAction<B>> {
     _action: PhantomData<A>,
 }
 
-impl<'r, B: AuthBackend, A: TenantAction<B>> TenantReadProof<'r, B, A> {
+impl<'r, B: AuthBackend, A: TenantAction<B, Kind = Read>> TenantReadProof<'r, B, A> {
     pub(crate) fn new(
         cx: &'r Cx,
         user: &'r B::User,
@@ -322,19 +393,10 @@ pub(crate) fn decision_to_result(decision: Decision) -> Result<()> {
     }
 }
 
-pub(crate) fn check_write_on_safe_method(writes: bool, is_safe: bool) -> Result<()> {
-    if writes && is_safe {
+pub(crate) fn check_write_on_safe_method(is_safe: bool) -> Result<()> {
+    if is_safe {
         return Err(Error::msg(
             "refused to mint a write authorization proof during a safe (GET/HEAD/OPTIONS) request",
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn check_read_only_action(writes: bool) -> Result<()> {
-    if writes {
-        return Err(Error::msg(
-            "mutating action (`WRITES = true`) cannot use `authorize_read`; use `authorize_in_tx(cx, &mut tx, action, &live_resource)` inside a write transaction",
         ));
     }
     Ok(())
