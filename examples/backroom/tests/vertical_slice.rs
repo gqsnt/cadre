@@ -1,7 +1,8 @@
 use backroom::{
     auth::{AppAuth, BackroomAuth, RefundOrder, SESSION_COOKIE_BASE},
-    build_app, build_app_with, connect_file, connect_memory,
+    build_app, build_app_with, build_app_with_runtime, connect_file, connect_memory,
     handlers::{RefundDto, hash_secret},
+    jobs::{MailProvider, build_cron_schedules},
     models::{
         AuditEvent, BearerTokenRow, Membership, Order, OrderStatus, Org, Refund, Role, SessionRow,
         User,
@@ -9,7 +10,9 @@ use backroom::{
     routes::AppRoutes,
 };
 use cadre_auth::{Access, BindingPolicyExt, Clock, Guard, Profile, TenantScope, TestClock};
-use cadre_data::{Data, OutboxEntry, OutboxState, begin_immediate};
+use cadre_data::{
+    CadreApp, Data, FlashEntry, OutboxEntry, OutboxState, StartupErrors, begin_immediate,
+};
 use cadre_forms::ProblemBody;
 use cadre_route::{RouterBuilderExt, Scope};
 use http::{Method, Request, StatusCode, header};
@@ -1477,4 +1480,291 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
     assert!(actions.contains(&"signup"), "audits={actions:?}");
     assert!(actions.contains(&"login"), "audits={actions:?}");
     assert!(actions.contains(&"logout"), "audits={actions:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Module #5 (`cadre-jobs`) end-to-end vertical slice.
+// ---------------------------------------------------------------------------
+
+fn worker_pool(
+    db: &toasty::Db,
+    clock: &TestClock,
+    jobs: &cadre_jobs::JobRegistry,
+) -> cadre_jobs::WorkerPool {
+    cadre_jobs::WorkerPool::new(
+        db.clone(),
+        clock.clone(),
+        jobs.clone(),
+        cadre_jobs::WorkerConfig::default(),
+    )
+    .expect("valid WorkerConfig")
+}
+
+async fn notify_refund_jobs(db: &mut toasty::Db) -> Vec<OutboxEntry> {
+    OutboxEntry::filter(
+        OutboxEntry::fields()
+            .job_name()
+            .eq("backroom.notify_refund"),
+    )
+    .exec(db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn m5_livez_and_readyz_flip_on_supervisor_drain() {
+    let db = connect_memory().await.unwrap();
+    let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
+    let (router, _routes, supervisor, _jobs) =
+        build_app_with_runtime(db, Profile::Test, clock, MailProvider::new());
+
+    // Independent literal wire paths (not derived from `routes`).
+    let get = |path: &str| {
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("{ORIGIN}{path}"))
+            .header(header::HOST, "backroom.test")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    assert_eq!(router.handle(get("/livez")).await.status(), StatusCode::OK);
+    assert_eq!(router.handle(get("/readyz")).await.status(), StatusCode::OK);
+
+    supervisor.mark_draining();
+
+    assert_eq!(
+        router.handle(get("/readyz")).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(router.handle(get("/livez")).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn m5_html_refund_enqueues_notify_refund_and_worker_delivers_exactly_once() {
+    let mut db = connect_memory().await.unwrap();
+    let s = seed(&mut db).await;
+    let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
+    let mail = MailProvider::new();
+    let (router, routes, _supervisor, jobs) =
+        build_app_with_runtime(db.clone(), Profile::Test, clock.clone(), mail.clone());
+
+    let cookie = login_cookie(&router, &routes, &s.admin.email, "correct-horse").await;
+    let show_res = router
+        .handle(
+            routes
+                .orders
+                .show
+                .url((s.org.id, s.order.id))
+                .unwrap()
+                .request(ORIGIN)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(show_res.status(), StatusCode::OK);
+    let csrf = extract_hidden_csrf(&body_string(show_res).await);
+
+    let refund_res = router
+        .handle(
+            routes
+                .orders
+                .refund_form
+                .url((s.org.id, s.order.id))
+                .unwrap()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&amount_cents=1000&reason=damaged+item"
+                )))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(refund_res.status(), StatusCode::SEE_OTHER);
+
+    let queued = notify_refund_jobs(&mut db).await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].state, OutboxState::Ready);
+    assert_eq!(mail.dispatch_attempts(), 0);
+
+    let pool = worker_pool(&db, &clock, &jobs);
+    let outcome = pool
+        .process_one(cadre_jobs::CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, cadre_jobs::ProcessOutcome::Acked { .. }),
+        "expected Acked, got {outcome:?}"
+    );
+    // Nothing else left to claim; the acked job never re-runs.
+    let idle = pool
+        .process_one(cadre_jobs::CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(idle, cadre_jobs::ProcessOutcome::Idle),
+        "got {idle:?}"
+    );
+
+    let sent = mail.sent_messages();
+    assert_eq!(sent.len(), 1, "exactly one deduplicated receipt");
+    assert!(sent[0].subject.contains("INV-1001"), "got {:?}", sent[0]);
+    assert!(sent[0].body.contains("1000"), "got {:?}", sent[0]);
+    assert_eq!(mail.dispatch_attempts(), 1);
+
+    let done = notify_refund_jobs(&mut db).await;
+    assert_eq!(done[0].state, OutboxState::Done);
+}
+
+#[tokio::test]
+async fn m5_notify_refund_past_max_age_dead_letters_with_zero_dispatches() {
+    let mut db = connect_memory().await.unwrap();
+    let s = seed(&mut db).await;
+    let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
+    let mail = MailProvider::new();
+    let (router, routes, _supervisor, jobs) =
+        build_app_with_runtime(db.clone(), Profile::Test, clock.clone(), mail.clone());
+
+    let api_res = router
+        .handle(
+            routes
+                .api_refund_json
+                .url((s.org.id, s.order.id))
+                .unwrap()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::AUTHORIZATION, format!("Bearer {}", s.bearer_raw))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"amount_cents":500,"reason":"partial"}"#))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(api_res.status(), StatusCode::OK);
+
+    let queued = notify_refund_jobs(&mut db).await;
+    assert_eq!(queued.len(), 1);
+    let deadline = queued[0].deadline_utc.expect("NotifyRefund has MAX_AGE");
+    assert_eq!(
+        deadline,
+        clock
+            .now_utc()
+            .checked_add(SignedDuration::from_hours(23))
+            .unwrap()
+    );
+
+    // Advance past the 23h MAX_AGE deadline before any worker claims the job.
+    clock.advance(SignedDuration::from_hours(23) + SignedDuration::from_secs(1));
+    assert!(clock.now_utc() > deadline);
+
+    let pool = worker_pool(&db, &clock, &jobs);
+    let outcome = pool
+        .process_one(cadre_jobs::CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            cadre_jobs::ProcessOutcome::DeadLetteredAtClaim { .. }
+                | cadre_jobs::ProcessOutcome::DeadLettered { .. }
+        ),
+        "expected dead-letter, got {outcome:?}"
+    );
+
+    assert_eq!(mail.dispatch_attempts(), 0);
+    assert!(mail.sent_messages().is_empty());
+    let dead = notify_refund_jobs(&mut db).await;
+    assert_eq!(dead[0].state, OutboxState::Dead);
+}
+
+#[tokio::test]
+async fn m5_cron_purge_expired_flash_sweeps_only_expired_rows() {
+    let mut db = connect_memory().await.unwrap();
+    let t0 = "2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap();
+    let clock = TestClock::new(t0);
+    let (_router, _routes, _supervisor, jobs) = build_app_with_runtime(
+        db.clone(),
+        Profile::Test,
+        clock.clone(),
+        MailProvider::new(),
+    );
+
+    let expired = FlashEntry::create()
+        .nonce_hash("expired-nonce")
+        .recipient_hash("r")
+        .destination("/")
+        .payload_json("{}")
+        .expires_at(t0.checked_add(SignedDuration::from_mins(5)).unwrap())
+        .created_at(t0)
+        .exec(&mut db)
+        .await
+        .unwrap();
+    let alive = FlashEntry::create()
+        .nonce_hash("alive-nonce")
+        .recipient_hash("r")
+        .destination("/")
+        .payload_json("{}")
+        .expires_at(t0.checked_add(SignedDuration::from_hours(2)).unwrap())
+        .created_at(t0)
+        .exec(&mut db)
+        .await
+        .unwrap();
+
+    let schedules = build_cron_schedules().unwrap();
+    assert_eq!(schedules.len(), 1);
+    let schedule_id = schedules[0].id().to_owned();
+    let scheduler = cadre_jobs::CronScheduler::new(
+        db.clone(),
+        clock.clone(),
+        jobs.clone(),
+        schedules,
+        cadre_jobs::CronConfig {
+            owner_id: "backroom-test-scheduler".to_owned(),
+            ..cadre_jobs::CronConfig::default()
+        },
+    )
+    .unwrap();
+    scheduler.seed_cursor(&schedule_id, t0).await.unwrap();
+
+    // Advance one full 15-minute period: the first flash row has expired, the second has not.
+    clock.advance(SignedDuration::from_mins(15));
+    let report = scheduler.tick_once().await.unwrap();
+    assert_eq!(report.committed.len(), 1, "report={report:?}");
+    assert_eq!(report.committed[0].0, schedule_id);
+
+    let pool = worker_pool(&db, &clock, &jobs);
+    let outcome = pool
+        .process_one(cadre_jobs::CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, cadre_jobs::ProcessOutcome::Acked { .. }),
+        "expected Acked, got {outcome:?}"
+    );
+
+    let remaining = FlashEntry::all().exec(&mut db).await.unwrap();
+    assert_eq!(remaining.len(), 1, "only the non-expired row survives");
+    assert_eq!(remaining[0].id, alive.id);
+    assert_ne!(remaining[0].id, expired.id);
+    assert_eq!(remaining[0].nonce_hash, "alive-nonce");
+}
+
+#[tokio::test]
+async fn m5_cadre_app_rejects_duplicate_service_registration() {
+    let db = connect_memory().await.unwrap();
+    let result = CadreApp::new(db, Profile::Test)
+        .with(MailProvider::new())
+        .with(MailProvider::new())
+        .build();
+    let Err(errors) = result else {
+        panic!("duplicate service registration must fail startup");
+    };
+    let errors: StartupErrors = errors;
+    assert!(
+        errors.errors().iter().any(|e| e.contains("MailProvider")),
+        "errors={:?}",
+        errors.errors()
+    );
 }

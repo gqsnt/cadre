@@ -109,3 +109,4 @@ pub use supervisor::{
     Supervisor, SupervisorHandle, TrackedWebSocket, default_response_finalizer, livez, readyz,
     shutdown_signal, shutdown_token, tracked_upgrade, try_supervisor_handle,
 };
+pub use tokio_util::sync::CancellationToken;
