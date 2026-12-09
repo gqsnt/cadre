@@ -5,6 +5,7 @@ members = [
     "crates/cadre-core",
     "crates/cadre-data",
     "crates/cadre-forms",
+    "crates/cadre-jobs",
     "crates/cadre-route",
     "examples/backroom",
     "examples/backroom-raw",

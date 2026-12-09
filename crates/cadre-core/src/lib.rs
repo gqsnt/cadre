@@ -22,12 +22,15 @@ mod clock;
 mod format;
 mod profile;
 mod recipient;
+mod secret;
 mod tx_tracker;
 
 pub use clock::{Clock, SystemClock, TestClock};
 pub use format::Format;
+pub use jiff;
 pub use profile::Profile;
 pub use recipient::RequestRecipient;
+pub use secret::{Secret, redact_diagnostic};
 pub use tx_tracker::{
     AfterCommit, AfterCommitError, CommitWitness, SavepointGuard, TxTracker, TxTrackerGuard,
 };

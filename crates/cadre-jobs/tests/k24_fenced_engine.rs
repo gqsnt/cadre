@@ -1,0 +1,976 @@
+//! K24 fenced claim engine, pre-send deadline guard, idempotency replay, diagnostic redaction,
+//! registered-only enqueue, and sealed `JobAuth` (Service + Delegated) integration tests.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use cadre_auth::{
+    Action, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession,
+    Resource, RotateOutcome, SessionRecord, Write,
+};
+use cadre_core::TestClock;
+use cadre_data::{OutboxEntry, OutboxState, Tx, with_framework_models};
+use cadre_jobs::{
+    ActorId, BackoffPolicy, ClaimOutcome, DelegatedAuthBackend, DelegatedGrant, Delivery,
+    FailOutcome, FencedOutcome, Job, JobAuthKind, JobCx, JobEnqueueOptions, JobError, JobRegistry,
+    OutboxEngine, ProcessOutcome, WorkerConfig, WorkerPool,
+};
+use jiff::{SignedDuration, Timestamp};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+use topcoat::{Error, Result, session::TokenHash};
+
+async fn fresh_db() -> toasty::Db {
+    let models = with_framework_models(toasty::models!()).expect("framework models");
+    let db = toasty::Db::builder()
+        .models(models)
+        .connect("sqlite::memory:")
+        .await
+        .expect("connect sqlite");
+    db.push_schema().await.expect("push schema");
+    db
+}
+
+fn t0() -> Timestamp {
+    "2026-06-01T12:00:00Z".parse().unwrap()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UnregisteredJob {
+    note: String,
+}
+
+impl Job for UnregisteredJob {
+    const NAME: &'static str = "test.unregistered";
+    async fn run(self, _cx: &JobCx, _delivery: Delivery) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReceiptJob {
+    order_id: u64,
+    #[serde(default)]
+    fail_mode: String,
+}
+
+impl Job for ReceiptJob {
+    const NAME: &'static str = "test.receipt";
+    const VERSION: u32 = 1;
+    const MAX_ATTEMPTS: u32 = 3;
+    const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(1));
+
+    async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
+        let provider = cx.service::<FakeProvider>()?;
+        match self.fail_mode.as_str() {
+            "advance_past_deadline_before_send" => {
+                // Simulate slow DB loads/token refresh pushing clock past deadline_utc BEFORE send.
+                if let Some(clock) = cx.try_service::<TestClock>() {
+                    clock.advance(SignedDuration::from_hours(2));
+                }
+                provider.send(cx, &delivery, self.order_id)
+            }
+            "advance_past_deadline_after_confirmed_send" => {
+                // Send happens strictly before deadline_utc, then clock crosses deadline_utc before ack!
+                provider.send(cx, &delivery, self.order_id)?;
+                if let Some(clock) = cx.try_service::<TestClock>() {
+                    // Advance past deadline_utc (1h), while keeping lease_until (e.g. 2h) still valid!
+                    clock.advance(SignedDuration::from_mins(70));
+                }
+                Ok(())
+            }
+            "fail_with_secret" => Err(Error::msg(
+                "upstream 500 Authorization: Bearer top_secret_bearer_xyz api_key=key_999 \
+                 https://svc:superpass99@mail.example.test/send?sig=deadbeef",
+            )),
+            "terminal_error" => Err(JobError::dead_letter("permanent_invalid_recipient").into()),
+            _ => provider.send(cx, &delivery, self.order_id),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeProvider {
+    unique_keys: Arc<Mutex<HashSet<String>>>,
+    call_count: Arc<AtomicUsize>,
+}
+
+impl FakeProvider {
+    fn send(&self, cx: &JobCx, delivery: &Delivery, _order_id: u64) -> Result<()> {
+        // Final pre-send deadline guard right at provider boundary!
+        delivery.ensure_before_deadline(cx)?;
+        self.call_count.fetch_add(1, Ordering::SeqCst);
+        self.unique_keys
+            .lock()
+            .unwrap()
+            .insert(delivery.idempotency_key());
+        Ok(())
+    }
+
+    fn calls(&self) -> usize {
+        self.call_count.load(Ordering::SeqCst)
+    }
+
+    fn unique_effects(&self) -> usize {
+        self.unique_keys.lock().unwrap().len()
+    }
+}
+
+#[tokio::test]
+async fn unregistered_job_fails_in_tx_and_options_enforce_max_age_and_rollback() {
+    let mut db = fresh_db().await;
+    let clock = TestClock::new(t0());
+    let provider = FakeProvider::default();
+    let registry = JobRegistry::builder()
+        .register::<ReceiptJob>()
+        .with_service(provider)
+        .build()
+        .unwrap();
+
+    // 1. Unregistered job fails inside tx and leaves zero rows.
+    {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let err = registry
+            .enqueue_in(
+                &mut tx,
+                UnregisteredJob { note: "bad".into() },
+                JobEnqueueOptions::default(),
+            )
+            .await
+            .expect_err("unregistered job must fail inside business tx");
+        assert!(err.to_string().contains("not registered"), "{err}");
+        tx.rollback().await.unwrap();
+    }
+    let rows = OutboxEntry::all().exec(&mut db).await.unwrap();
+    assert!(rows.is_empty());
+
+    // 2. Lengthening MAX_AGE fails inside tx; shortening succeeds; rollback leaves zero rows.
+    {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let err = registry
+            .enqueue_in(
+                &mut tx,
+                ReceiptJob {
+                    order_id: 1,
+                    fail_mode: String::new(),
+                },
+                JobEnqueueOptions::default().max_age(SignedDuration::from_hours(2)),
+            )
+            .await
+            .expect_err("cannot lengthen Job::MAX_AGE");
+        assert!(err.to_string().contains("cannot lengthen"), "{err}");
+
+        // Shortening MAX_AGE succeeds, but rolling back leaves zero rows!
+        let _id = registry
+            .enqueue_in(
+                &mut tx,
+                ReceiptJob {
+                    order_id: 1,
+                    fail_mode: String::new(),
+                },
+                JobEnqueueOptions::default().max_age(SignedDuration::from_mins(30)),
+            )
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+    }
+    let rows = OutboxEntry::all().exec(&mut db).await.unwrap();
+    assert!(rows.is_empty(), "rolled-back tx must leave zero outbox rows");
+}
+
+#[tokio::test]
+async fn lease_expiry_without_reclaim_rejects_all_five_worker_transitions() {
+    let mut db = fresh_db().await;
+    let clock = TestClock::new(t0());
+    let registry = JobRegistry::builder()
+        .register::<ReceiptJob>()
+        .with_service(FakeProvider::default())
+        .build()
+        .unwrap();
+    let engine = OutboxEngine::new(db.clone(), clock.clone());
+
+    // Enqueue 5 jobs, claim each (gen 1, lease = 30s), advance clock 30s WITHOUT reclaiming,
+    // and verify every single worker transition (renew, ack, retry, dead_letter_exhausted,
+    // dead_letter_terminal) matches 0 rows (FenceLost).
+    let lease = SignedDuration::from_secs(30);
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(
+                &mut tx,
+                ReceiptJob {
+                    order_id: i,
+                    fail_mode: String::new(),
+                },
+                JobEnqueueOptions::default().max_attempts(1),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        ids.push(id);
+    }
+
+    let mut claimed = Vec::new();
+    for _ in 0..5 {
+        let ClaimOutcome::Claimed(job) = engine.claim_next("default", lease).await.unwrap() else {
+            panic!("expected claimed job");
+        };
+        assert_eq!(job.generation, 1);
+        assert_eq!(job.attempt, 1);
+        claimed.push(*job);
+    }
+
+    // Expire leases WITHOUT any peer reclaiming them (`now == lease_until`).
+    clock.advance(lease);
+    let next_run = clock
+        .now_utc()
+        .checked_add(SignedDuration::from_secs(5))
+        .unwrap();
+
+    // Transition 5: renew -> FenceLost
+    assert_eq!(
+        engine.renew(claimed[0].id, 1, lease).await.unwrap(),
+        FencedOutcome::FenceLost
+    );
+    // Transition 6: ack -> FenceLost
+    assert_eq!(
+        engine.ack(claimed[1].id, 1).await.unwrap(),
+        FencedOutcome::FenceLost
+    );
+    // Transition 7: retry -> FenceLost
+    assert_eq!(
+        engine
+            .retry(claimed[2].id, 1, next_run, "err")
+            .await
+            .unwrap(),
+        FencedOutcome::FenceLost
+    );
+    // Transition 8: dead-letter (exhausted/deadline) -> FenceLost
+    assert_eq!(
+        engine
+            .dead_letter_exhausted_or_past_deadline(claimed[3].id, 1, next_run, "err")
+            .await
+            .unwrap(),
+        FencedOutcome::FenceLost
+    );
+    // Transition 9: dead-letter (fenced terminal) -> FenceLost
+    assert_eq!(
+        engine
+            .dead_letter_terminal(claimed[4].id, 1, "err")
+            .await
+            .unwrap(),
+        FencedOutcome::FenceLost
+    );
+
+    // Every row remained untouched (`running`, `generation = 1`).
+    for id in ids {
+        let row = OutboxEntry::filter(OutboxEntry::fields().id().eq(id))
+            .exec(&mut db)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(row.state, OutboxState::Running);
+        assert_eq!(row.generation, 1);
+    }
+}
+
+#[tokio::test]
+async fn exhausted_expired_lease_goes_straight_to_dead_at_claim() {
+    let mut db = fresh_db().await;
+    let clock = TestClock::new(t0());
+    let provider = FakeProvider::default();
+    let registry = JobRegistry::builder()
+        .register::<ReceiptJob>()
+        .with_service(provider.clone())
+        .build()
+        .unwrap();
+    let engine = OutboxEngine::new(db.clone(), clock.clone());
+    let lease = SignedDuration::from_secs(30);
+
+    // max_attempts = 2
+    let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+        .await
+        .unwrap();
+    let id = registry
+        .enqueue_in(
+            &mut tx,
+            ReceiptJob {
+                order_id: 99,
+                fail_mode: String::new(),
+            },
+            JobEnqueueOptions::default().max_attempts(2),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Claim attempt 1 (gen 1), then let lease expire -> Transition 3 reclaims to attempt 2 (gen 2).
+    let ClaimOutcome::Claimed(c1) = engine.claim_next("default", lease).await.unwrap() else {
+        panic!("expected first claim");
+    };
+    assert_eq!(c1.attempt, 1);
+    assert_eq!(c1.generation, 1);
+
+    clock.advance(lease);
+    let ClaimOutcome::Claimed(c2) = engine.claim_next("default", lease).await.unwrap() else {
+        panic!("expected reclaim for attempt 2");
+    };
+    assert_eq!(c2.attempt, 2);
+    assert_eq!(c2.generation, 2);
+
+    // Stale worker 1 holding gen 1 cannot ack even while gen 2 has a valid lease!
+    assert_eq!(engine.ack(id, 1).await.unwrap(), FencedOutcome::FenceLost);
+
+    // Attempt 2 also crashes and its lease expires (attempt == max_attempts == 2).
+    // Next claim MUST execute Transition 4 -> dead directly (never dispatched to worker!).
+    clock.advance(lease);
+    let outcome = engine.claim_next("default", lease).await.unwrap();
+    assert!(
+        matches!(
+            outcome,
+            ClaimOutcome::DeadLetteredAtClaim {
+                id: dead_id,
+                generation: 3,
+                ..
+            } if dead_id == id
+        ),
+        "expected DeadLetteredAtClaim gen=3, got {outcome:?}"
+    );
+    assert_eq!(provider.calls(), 0);
+
+    let row = OutboxEntry::filter(OutboxEntry::fields().id().eq(id))
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(row.state, OutboxState::Dead);
+    assert_eq!(row.generation, 3);
+}
+
+#[tokio::test]
+async fn all_three_deadline_utc_boundary_paths_and_retry_two_sided_check() {
+    let mut db = fresh_db().await;
+    let clock = TestClock::new(t0());
+    let provider = FakeProvider::default();
+    let registry = JobRegistry::builder()
+        .register::<ReceiptJob>()
+        .with_service(provider.clone())
+        .with_service(clock.clone())
+        .build()
+        .unwrap();
+
+    // Lease of 2 hours > MAX_AGE of 1 hour so we can test (b) and (c) under a VALID lease!
+    let pool = WorkerPool::new(
+        db.clone(),
+        clock.clone(),
+        registry.clone(),
+        WorkerConfig {
+            lease_duration: SignedDuration::from_hours(2),
+            renew_interval: Duration::from_secs(600),
+            backoff: BackoffPolicy::fixed(SignedDuration::from_mins(10)),
+            ..WorkerConfig::default()
+        },
+    )
+    .unwrap();
+
+    // --- Path (a): ready row at now >= deadline_utc goes straight to dead with ZERO sends ---
+    let id_a = {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(
+                &mut tx,
+                ReceiptJob {
+                    order_id: 1,
+                    fail_mode: String::new(),
+                },
+                JobEnqueueOptions::default(),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    clock.advance(SignedDuration::from_hours(1)); // now == deadline_utc
+    let out_a = pool.process_one(CancellationToken::new()).await.unwrap();
+    assert_eq!(out_a, ProcessOutcome::DeadLetteredAtClaim { id: id_a });
+    assert_eq!(provider.calls(), 0);
+
+    // --- Path (b): valid lease crosses deadline_utc before provider call -> fenced terminal dead ---
+    let id_b = {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(
+                &mut tx,
+                ReceiptJob {
+                    order_id: 2,
+                    fail_mode: "advance_past_deadline_before_send".into(),
+                },
+                JobEnqueueOptions::default(),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    let out_b = pool.process_one(CancellationToken::new()).await.unwrap();
+    assert_eq!(out_b, ProcessOutcome::DeadLettered { id: id_b });
+    assert_eq!(provider.calls(), 0, "pre-send deadline guard must emit zero sends");
+    let row_b = OutboxEntry::filter(OutboxEntry::fields().id().eq(id_b))
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(row_b.state, OutboxState::Dead);
+    assert_eq!(row_b.attempt, 1, "still had attempts remaining (1 of 3)");
+    assert!(
+        row_b
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("idempotency_window_expired")
+    );
+
+    // --- Path (c): send confirmed at now < deadline_utc, clock crosses deadline_utc before ack
+    //               while lease_until > now -> ack STILL transitions to done! ---
+    let id_c = {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(
+                &mut tx,
+                ReceiptJob {
+                    order_id: 3,
+                    fail_mode: "advance_past_deadline_after_confirmed_send".into(),
+                },
+                JobEnqueueOptions::default(),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    let out_c = pool.process_one(CancellationToken::new()).await.unwrap();
+    assert_eq!(out_c, ProcessOutcome::Acked { id: id_c });
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(provider.unique_effects(), 1);
+    let row_c = OutboxEntry::filter(OutboxEntry::fields().id().eq(id_c))
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(row_c.state, OutboxState::Done);
+
+    // --- Retry checks BOTH `now < deadline_utc` AND `next_run_at < deadline_utc` ---
+    let engine = pool.engine();
+    // Case 1: now < deadline_utc, but next_run_at >= deadline_utc -> retry rejected, dead-lettered!
+    let id_r1 = {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(
+                &mut tx,
+                ReceiptJob {
+                    order_id: 4,
+                    fail_mode: String::new(),
+                },
+                JobEnqueueOptions::default().max_age(SignedDuration::from_mins(5)),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    let ClaimOutcome::Claimed(c_r1) = engine
+        .claim_next("default", SignedDuration::from_mins(30))
+        .await
+        .unwrap()
+    else {
+        panic!("expected claim");
+    };
+    // Backoff of 10 mins lands past the 5-min deadline_utc -> Transition 8 dead-letters!
+    assert_eq!(
+        engine
+            .fail_retryable(c_r1.id, c_r1.generation, SignedDuration::from_mins(10), "transient")
+            .await
+            .unwrap(),
+        FailOutcome::DeadLettered
+    );
+    let row_r1 = OutboxEntry::filter(OutboxEntry::fields().id().eq(id_r1))
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(row_r1.state, OutboxState::Dead);
+
+    // Case 2: now >= deadline_utc, even if next_run_at < deadline_utc -> retry rejected!
+    let id_r2 = {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(
+                &mut tx,
+                ReceiptJob {
+                    order_id: 5,
+                    fail_mode: String::new(),
+                },
+                JobEnqueueOptions::default().max_age(SignedDuration::from_mins(5)),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    let ClaimOutcome::Claimed(c_r2) = engine
+        .claim_next("default", SignedDuration::from_mins(30))
+        .await
+        .unwrap()
+    else {
+        panic!("expected claim");
+    };
+    let earlier_than_deadline = clock.now_utc();
+    clock.advance(SignedDuration::from_mins(6)); // now > deadline_utc, lease still valid (30m)
+    assert_eq!(
+        engine
+            .retry(c_r2.id, c_r2.generation, earlier_than_deadline, "err")
+            .await
+            .unwrap(),
+        FencedOutcome::FenceLost,
+        "retry must fail when now >= deadline_utc even if next_run_at < deadline_utc"
+    );
+    assert_eq!(
+        engine
+            .dead_letter_exhausted_or_past_deadline(
+                c_r2.id,
+                c_r2.generation,
+                earlier_than_deadline,
+                "err"
+            )
+            .await
+            .unwrap(),
+        FencedOutcome::Applied(())
+    );
+    let row_r2 = OutboxEntry::filter(OutboxEntry::fields().id().eq(id_r2))
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(row_r2.state, OutboxState::Dead);
+}
+
+#[tokio::test]
+async fn crash_after_send_replays_idempotently_and_redacts_secrets_in_diagnostics() {
+    let mut db = fresh_db().await;
+    let clock = TestClock::new(t0());
+    let provider = FakeProvider::default();
+    let registry = JobRegistry::builder()
+        .register::<ReceiptJob>()
+        .with_service(provider.clone())
+        .build()
+        .unwrap();
+    let engine = OutboxEngine::new(db.clone(), clock.clone());
+    let lease = SignedDuration::from_secs(30);
+
+    // 1. Crash after external send, before ack -> reclaim + idempotent replay -> 1 unique effect.
+    let job_id = {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(
+                &mut tx,
+                ReceiptJob {
+                    order_id: 77,
+                    fail_mode: String::new(),
+                },
+                JobEnqueueOptions::default(),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+
+    // Worker 1 claims (gen 1) and sends externally, then crashes without calling ack.
+    let ClaimOutcome::Claimed(c1) = engine.claim_next("default", lease).await.unwrap() else {
+        panic!("expected claim");
+    };
+    let d1 = c1.delivery();
+    // Simulate Worker 1 calling provider directly before crashing.
+    provider
+        .unique_keys
+        .lock()
+        .unwrap()
+        .insert(d1.idempotency_key());
+    provider.call_count.fetch_add(1, Ordering::SeqCst);
+
+    // Lease expires; Worker 2 reclaims and runs normally via WorkerPool -> deduplicates!
+    clock.advance(lease);
+    let pool = WorkerPool::new(
+        db.clone(),
+        clock.clone(),
+        registry.clone(),
+        WorkerConfig {
+            lease_duration: lease,
+            renew_interval: Duration::from_secs(10),
+            backoff: BackoffPolicy::fixed(SignedDuration::from_secs(5)),
+            ..WorkerConfig::default()
+        },
+    )
+    .unwrap();
+    let res = pool.process_one(CancellationToken::new()).await.unwrap();
+    assert_eq!(res, ProcessOutcome::Acked { id: job_id });
+    assert_eq!(provider.calls(), 2, "two attempts reached provider boundary");
+    assert_eq!(
+        provider.unique_effects(),
+        1,
+        "stable Delivery::idempotency_key deduplicated to exactly 1 effect"
+    );
+    // Late ack from Worker 1 (gen 1) is rejected by the fence.
+    assert_eq!(engine.ack(job_id, 1).await.unwrap(), FencedOutcome::FenceLost);
+
+    // 2. Failure diagnostic containing secrets is redacted before storing in `cadre_outbox.last_error`.
+    let secret_id = {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(
+                &mut tx,
+                ReceiptJob {
+                    order_id: 88,
+                    fail_mode: "fail_with_secret".into(),
+                },
+                JobEnqueueOptions::default().max_attempts(1),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    let out = pool.process_one(CancellationToken::new()).await.unwrap();
+    assert_eq!(out, ProcessOutcome::DeadLettered { id: secret_id });
+    let row = OutboxEntry::filter(OutboxEntry::fields().id().eq(secret_id))
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let diag = row.last_error.expect("last_error persisted");
+    assert!(!diag.contains("top_secret_bearer_xyz"), "{diag}");
+    assert!(!diag.contains("key_999"), "{diag}");
+    assert!(!diag.contains("superpass99"), "{diag}");
+    assert!(!diag.contains("deadbeef"), "{diag}");
+    assert!(diag.contains("[REDACTED]"), "{diag}");
+}
+
+// --- Sealed JobAuth (Service vs Delegated) tests ---
+
+#[derive(Debug, Clone)]
+struct TestUser {
+    id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestRole {
+    Admin,
+    Staff,
+}
+
+#[derive(Debug, Clone)]
+struct TestRecord {
+    tenant: u64,
+}
+
+impl Resource for TestRecord {
+    type TenantId = u64;
+    fn tenant_id(&self) -> Option<&u64> {
+        Some(&self.tenant)
+    }
+}
+
+#[derive(Clone, Default)]
+struct MemAuthBackend {
+    users: Arc<Mutex<HashMap<u64, TestUser>>>,
+    roles: Arc<Mutex<HashMap<(u64, u64), TestRole>>>, // (tenant, user_id) -> role
+}
+
+impl AuthBackend for MemAuthBackend {
+    type User = TestUser;
+    type TenantId = u64;
+    type Membership = TestRole;
+    type BearerGrant = ();
+    type SessionMeta = ();
+
+    async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<TestUser>>> {
+        Ok(None)
+    }
+    async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<TestUser, ()>>> {
+        Ok(None)
+    }
+    async fn load_membership(&self, tid: &u64, user: &TestUser) -> Result<Option<TestRole>> {
+        Ok(self.roles.lock().unwrap().get(&(*tid, user.id)).copied())
+    }
+    async fn create_session(&self, _: NewSession<'_, TestUser, ()>) -> Result<()> {
+        Ok(())
+    }
+    async fn rotate_session(
+        &self,
+        _: &TokenHash,
+        _: NewSession<'_, TestUser, ()>,
+        _: Timestamp,
+    ) -> Result<RotateOutcome> {
+        Ok(RotateOutcome::StaleOrRevoked)
+    }
+    async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+impl DelegatedAuthBackend<MemAuthBackend> for MemAuthBackend {
+    async fn load_delegated_actor(
+        &self,
+        actor_id: &ActorId,
+    ) -> Result<Option<DelegatedGrant<MemAuthBackend>>> {
+        let Ok(id) = actor_id.as_str().parse::<u64>() else {
+            return Ok(None);
+        };
+        Ok(self
+            .users
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .map(|user| DelegatedGrant { user, grant: None }))
+    }
+
+    async fn load_delegated_membership(
+        &self,
+        tenant_id: &u64,
+        user: &TestUser,
+    ) -> Result<Option<TestRole>> {
+        Ok(self
+            .roles
+            .lock()
+            .unwrap()
+            .get(&(*tenant_id, user.id))
+            .copied())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ArchiveRecord;
+
+impl Action<MemAuthBackend, TestRecord> for ArchiveRecord {
+    type Kind = Write;
+    fn decide(
+        self,
+        _user: &TestUser,
+        membership: Option<&TestRole>,
+        _grant: CredentialGrant<'_, ()>,
+        _record: &TestRecord,
+    ) -> Decision {
+        match membership {
+            Some(TestRole::Admin) => Decision::Allow,
+            Some(TestRole::Staff) => Decision::Deny,
+            None => Decision::Hide,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DelegatedArchiveJob {
+    record_tenant: u64,
+}
+
+impl Job for DelegatedArchiveJob {
+    const NAME: &'static str = "test.delegated_archive";
+    const MAX_ATTEMPTS: u32 = 3;
+
+    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
+        let record = TestRecord {
+            tenant: self.record_tenant,
+        };
+        let proof = cx
+            .authorize_delegated::<MemAuthBackend, _, _>(ArchiveRecord, &record)
+            .await?;
+        assert_eq!(proof.tenant_id(), Some(&self.record_tenant));
+        cx.service::<AtomicUsize>()?.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ServiceCheckJob;
+
+impl Job for ServiceCheckJob {
+    const NAME: &'static str = "test.service_check";
+    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
+        assert_eq!(cx.auth().kind(), JobAuthKind::Service);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn jobcx_service_and_delegated_authority_reloads_fresh_grants() {
+    let mut db = fresh_db().await;
+    let clock = TestClock::new(t0());
+    let auth = MemAuthBackend::default();
+    auth.users.lock().unwrap().insert(10, TestUser { id: 10 });
+    auth.roles.lock().unwrap().insert((1, 10), TestRole::Admin); // Admin in tenant 1 ONLY
+
+    let executed = Arc::new(AtomicUsize::new(0));
+    let registry = JobRegistry::builder()
+        .register::<ServiceCheckJob>()
+        .register::<DelegatedArchiveJob>()
+        .with_delegated_auth::<MemAuthBackend, _>(auth.clone())
+        .with_service(AtomicUsize::new(0))
+        .build()
+        .unwrap();
+    let _ = executed;
+
+    let pool = WorkerPool::new(
+        db.clone(),
+        clock.clone(),
+        registry.clone(),
+        WorkerConfig::default(),
+    )
+    .unwrap();
+
+    // 1. Service job sees JobAuthKind::Service.
+    let sid = {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(&mut tx, ServiceCheckJob, JobEnqueueOptions::default())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    assert_eq!(
+        pool.process_one(CancellationToken::new()).await.unwrap(),
+        ProcessOutcome::Acked { id: sid }
+    );
+
+    // 2. Service-authorized row trying to call authorize_delegated fails closed -> dead-letter!
+    let bad_svc = {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(
+                &mut tx,
+                DelegatedArchiveJob { record_tenant: 1 },
+                JobEnqueueOptions::default(), // Service, NOT Delegated!
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    assert_eq!(
+        pool.process_one(CancellationToken::new()).await.unwrap(),
+        ProcessOutcome::DeadLettered { id: bad_svc }
+    );
+
+    // 3. Delegated job for Admin in tenant 1 on tenant 1 record -> succeeds!
+    let ok_id = {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(
+                &mut tx,
+                DelegatedArchiveJob { record_tenant: 1 },
+                JobEnqueueOptions::default().delegated(ActorId::new("10")),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    assert_eq!(
+        pool.process_one(CancellationToken::new()).await.unwrap(),
+        ProcessOutcome::Acked { id: ok_id }
+    );
+
+    // 4. Delegated job for Admin in tenant 1 targeting tenant 2 record -> dead-letters (Hide)!
+    let cross_tenant_id = {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(
+                &mut tx,
+                DelegatedArchiveJob { record_tenant: 2 },
+                JobEnqueueOptions::default().delegated(ActorId::new("10")),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    assert_eq!(
+        pool.process_one(CancellationToken::new()).await.unwrap(),
+        ProcessOutcome::DeadLettered {
+            id: cross_tenant_id
+        }
+    );
+
+    // 5. Enqueue while Admin, then demote actor 10 -> Staff before worker runs -> fresh reload
+    //    rejects and dead-letters immediately!
+    let demoted_id = {
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(
+                &mut tx,
+                DelegatedArchiveJob { record_tenant: 1 },
+                JobEnqueueOptions::default().delegated(ActorId::new("10")),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    auth.roles.lock().unwrap().insert((1, 10), TestRole::Staff);
+    assert_eq!(
+        pool.process_one(CancellationToken::new()).await.unwrap(),
+        ProcessOutcome::DeadLettered { id: demoted_id }
+    );
+}

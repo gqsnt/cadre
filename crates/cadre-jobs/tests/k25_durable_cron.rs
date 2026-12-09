@@ -1,0 +1,447 @@
+//! K25 durable cron leases, persisted scheduling cursors, explicit missed-tick policies
+//! (`Skip`, `RunLatest`, bounded `CatchUp { max }`), IANA DST gap/fold handling, racing
+//! schedulers, and commit-phase cancellation (both before and after Toasty `COMMIT` dispatch).
+
+use std::{
+    future::Future,
+    num::NonZeroU32,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use cadre_core::TestClock;
+use cadre_data::{CronTick, OutboxEntry, Tx, with_framework_models};
+use cadre_jobs::{
+    CronConfig, CronSchedule, CronScheduler, Delivery, Job, JobCx, JobRegistry, MissedTickPolicy,
+    ScheduleExpr, SingleTickOutcome, cron_tick_key, resolve_civil_in_tz,
+};
+use jiff::{SignedDuration, Timestamp, civil::date, tz::TimeZone};
+use serde::{Deserialize, Serialize};
+use topcoat::Result;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ScheduledPing {
+    scheduled_for: String,
+}
+
+impl Job for ScheduledPing {
+    const NAME: &'static str = "test.scheduled_ping";
+    async fn run(self, _cx: &JobCx, _delivery: Delivery) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn fresh_memory_db() -> toasty::Db {
+    let models = with_framework_models(toasty::models!()).unwrap();
+    let db = toasty::Db::builder()
+        .models(models)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db.push_schema().await.unwrap();
+    db
+}
+
+fn registry() -> JobRegistry {
+    JobRegistry::builder()
+        .register::<ScheduledPing>()
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn restart_missed_ticks_under_all_three_policies_and_catchup_exceeding_max() {
+    let mut db = fresh_memory_db().await;
+    let start: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let clock = TestClock::new(start);
+    let reg = registry();
+
+    let sched_skip = CronSchedule::new(
+        "s.skip",
+        ScheduleExpr::every(SignedDuration::from_mins(1)).unwrap(),
+        |ts| ScheduledPing {
+            scheduled_for: ts.to_string(),
+        },
+    )
+    .missed_policy(MissedTickPolicy::Skip);
+
+    let sched_latest = CronSchedule::new(
+        "s.latest",
+        ScheduleExpr::every(SignedDuration::from_mins(1)).unwrap(),
+        |ts| ScheduledPing {
+            scheduled_for: ts.to_string(),
+        },
+    )
+    .missed_policy(MissedTickPolicy::RunLatest);
+
+    let sched_catchup = CronSchedule::new(
+        "s.catchup",
+        ScheduleExpr::every(SignedDuration::from_mins(1)).unwrap(),
+        |ts| ScheduledPing {
+            scheduled_for: ts.to_string(),
+        },
+    )
+    .missed_policy(MissedTickPolicy::CatchUp {
+        max: NonZeroU32::new(2).unwrap(),
+    });
+
+    let scheduler = CronScheduler::new(
+        db.clone(),
+        clock.clone(),
+        reg.clone(),
+        vec![sched_skip, sched_latest, sched_catchup],
+        CronConfig::default(),
+    )
+    .unwrap();
+
+    // Seed all three cursors at 12:00:00Z (as committed before process crash/downtime).
+    scheduler.seed_cursor("s.skip", start).await.unwrap();
+    scheduler.seed_cursor("s.latest", start).await.unwrap();
+    scheduler.seed_cursor("s.catchup", start).await.unwrap();
+
+    // Process is down for 5 full minutes (5 missed ticks: 12:01, 12:02, 12:03, 12:04, 12:05).
+    clock.advance(SignedDuration::from_mins(5));
+    let now = clock.now_utc();
+
+    // Simulate a fresh restarted scheduler process with a new owner_id.
+    let restarted = CronScheduler::new(
+        db.clone(),
+        clock.clone(),
+        reg,
+        vec![
+            CronSchedule::new(
+                "s.skip",
+                ScheduleExpr::every(SignedDuration::from_mins(1)).unwrap(),
+                |ts| ScheduledPing {
+                    scheduled_for: ts.to_string(),
+                },
+            )
+            .missed_policy(MissedTickPolicy::Skip),
+            CronSchedule::new(
+                "s.latest",
+                ScheduleExpr::every(SignedDuration::from_mins(1)).unwrap(),
+                |ts| ScheduledPing {
+                    scheduled_for: ts.to_string(),
+                },
+            )
+            .missed_policy(MissedTickPolicy::RunLatest),
+            CronSchedule::new(
+                "s.catchup",
+                ScheduleExpr::every(SignedDuration::from_mins(1)).unwrap(),
+                |ts| ScheduledPing {
+                    scheduled_for: ts.to_string(),
+                },
+            )
+            .missed_policy(MissedTickPolicy::CatchUp {
+                max: NonZeroU32::new(2).unwrap(),
+            }),
+        ],
+        CronConfig {
+            owner_id: "restarted-node".into(),
+            ..CronConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Wait past old lease (15s) or advance 0s since we only test cursor recovery after 5m downtime.
+    let report = restarted.tick_once().await.unwrap();
+
+    // Skip: 0 committed, 5 skipped, cursor advanced to `now` (12:05:00Z).
+    let skip_ticks: Vec<_> = report
+        .committed
+        .iter()
+        .filter(|(id, _, _)| id == "s.skip")
+        .collect();
+    assert!(skip_ticks.is_empty());
+    assert_eq!(
+        restarted
+            .load_cursor("s.skip")
+            .await
+            .unwrap()
+            .unwrap()
+            .last_scheduled_for_utc,
+        Some(now)
+    );
+
+    // RunLatest: 1 committed (12:05:00Z), 4 skipped, cursor at 12:05:00Z.
+    let latest_ticks: Vec<_> = report
+        .committed
+        .iter()
+        .filter(|(id, _, _)| id == "s.latest")
+        .collect();
+    assert_eq!(latest_ticks.len(), 1);
+    assert_eq!(latest_ticks[0].1, "2026-06-01T12:05:00Z".parse::<Timestamp>().unwrap());
+
+    // CatchUp { max: 2 }: skipped oldest 3 (12:01..=12:03), enqueued 12:04 then 12:05 oldest-first!
+    let catchup_ticks: Vec<_> = report
+        .committed
+        .iter()
+        .filter(|(id, _, _)| id == "s.catchup")
+        .collect();
+    assert_eq!(catchup_ticks.len(), 2);
+    assert_eq!(catchup_ticks[0].1, "2026-06-01T12:04:00Z".parse::<Timestamp>().unwrap());
+    assert_eq!(catchup_ticks[1].1, "2026-06-01T12:05:00Z".parse::<Timestamp>().unwrap());
+    assert_eq!(report.skipped_count, 5 + 4 + 3);
+
+    // A second tick_once at the same timestamp commits ZERO additional ticks (no backfill loop!).
+    let report2 = restarted.tick_once().await.unwrap();
+    assert!(report2.committed.is_empty());
+    assert_eq!(report2.skipped_count, 0);
+
+    let all_jobs = OutboxEntry::all().exec(&mut db).await.unwrap();
+    assert_eq!(all_jobs.len(), 3, "1 RunLatest + 2 bounded CatchUp = 3 total jobs");
+}
+
+#[tokio::test]
+async fn dst_spring_forward_gap_and_fall_back_fold_in_america_new_york() {
+    let mut db = fresh_memory_db().await;
+    let ny = TimeZone::get("America/New_York").unwrap();
+
+    // --- 1. Spring-forward DST gap: 2026-03-08 02:30 in America/New_York ---
+    // Clocks jump from 01:59:59 EST (-05:00) directly to 03:00:00 EDT (-04:00 = 07:00:00Z).
+    // K25 rule: fires ONCE at the first valid instant after the gap (2026-03-08T07:00:00Z).
+    let gap_instant = resolve_civil_in_tz(date(2026, 3, 8).at(2, 30, 0, 0), &ny).unwrap();
+    assert_eq!(
+        gap_instant,
+        "2026-03-08T07:00:00Z".parse::<Timestamp>().unwrap(),
+        "DST gap 02:30 NY must resolve to first valid instant after gap (03:00 EDT = 07:00Z)"
+    );
+
+    let gap_expr = ScheduleExpr::daily_at(2, 30, 0, "America/New_York").unwrap();
+    let gap_start: Timestamp = "2026-03-08T05:00:00Z".parse().unwrap(); // 00:00 EST
+    let gap_end: Timestamp = "2026-03-08T12:00:00Z".parse().unwrap(); // 08:00 EDT
+    let gap_due = gap_expr.due_instants_between(gap_start, gap_end).unwrap();
+    assert_eq!(
+        gap_due,
+        vec!["2026-03-08T07:00:00Z".parse::<Timestamp>().unwrap()]
+    );
+
+    // --- 2. Fall-back DST fold: 2026-11-01 01:30 in America/New_York ---
+    // 01:30 occurs twice: first at 05:30Z (EDT -04:00), second at 06:30Z (EST -05:00).
+    // K25 rule: fires ONCE at the FIRST occurrence (05:30Z), never doubled at 06:30Z!
+    let fold_instant = resolve_civil_in_tz(date(2026, 11, 1).at(1, 30, 0, 0), &ny).unwrap();
+    assert_eq!(
+        fold_instant,
+        "2026-11-01T05:30:00Z".parse::<Timestamp>().unwrap(),
+        "DST fold 01:30 NY must resolve to first occurrence (01:30 EDT = 05:30Z)"
+    );
+
+    let fold_clock = TestClock::new("2026-11-01T04:00:00Z".parse().unwrap()); // 00:00 EDT
+    let fold_sched = CronSchedule::new(
+        "ny.fold.0130",
+        ScheduleExpr::cron("30 1 * * *", "America/New_York").unwrap(),
+        |ts| ScheduledPing {
+            scheduled_for: ts.to_string(),
+        },
+    )
+    .missed_policy(MissedTickPolicy::CatchUp {
+        max: NonZeroU32::new(5).unwrap(),
+    });
+    let scheduler = CronScheduler::new(
+        db.clone(),
+        fold_clock.clone(),
+        registry(),
+        vec![fold_sched],
+        CronConfig::default(),
+    )
+    .unwrap();
+    scheduler
+        .seed_cursor("ny.fold.0130", fold_clock.now_utc())
+        .await
+        .unwrap();
+
+    // Advance to first 01:30 (05:30Z EDT) -> fires once!
+    fold_clock.set("2026-11-01T05:30:00Z".parse().unwrap());
+    let r1 = scheduler.tick_once().await.unwrap();
+    assert_eq!(r1.committed.len(), 1);
+    assert_eq!(r1.committed[0].1, "2026-11-01T05:30:00Z".parse::<Timestamp>().unwrap());
+
+    // Advance to second 01:30 (06:30Z EST) and 08:00Z -> must NOT fire a second time!
+    fold_clock.set("2026-11-01T06:30:00Z".parse().unwrap());
+    let r2 = scheduler.tick_once().await.unwrap();
+    assert!(r2.committed.is_empty(), "DST fold must NOT double-fire at 01:30 EST");
+
+    fold_clock.set("2026-11-01T08:00:00Z".parse().unwrap());
+    let r3 = scheduler.tick_once().await.unwrap();
+    assert!(r3.committed.is_empty());
+
+    let ticks = CronTick::all().exec(&mut db).await.unwrap();
+    assert_eq!(ticks.len(), 1);
+}
+
+#[tokio::test]
+async fn racing_schedulers_and_commit_cancellation_before_and_after_commit_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("cron_cancel.db");
+    let url = format!("sqlite://{}", db_path.display());
+
+    let models_a = with_framework_models(toasty::models!()).unwrap();
+    let mut db_a = toasty::Db::builder()
+        .models(models_a)
+        .connect(&url)
+        .await
+        .unwrap();
+    db_a.push_schema().await.unwrap();
+
+    let models_b = with_framework_models(toasty::models!()).unwrap();
+    let db_b = toasty::Db::builder()
+        .models(models_b)
+        .connect(&url)
+        .await
+        .unwrap();
+
+    let t0: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let t1: Timestamp = "2026-06-01T12:01:00Z".parse().unwrap();
+    let clock = TestClock::new(t1);
+    let reg = registry();
+
+    let schedule = CronSchedule::new(
+        "s.atomic",
+        ScheduleExpr::every(SignedDuration::from_mins(1)).unwrap(),
+        |ts| ScheduledPing {
+            scheduled_for: ts.to_string(),
+        },
+    )
+    .missed_policy(MissedTickPolicy::RunLatest);
+
+    let sched_a = CronScheduler::new(
+        db_a.clone(),
+        clock.clone(),
+        reg.clone(),
+        vec![schedule.clone()],
+        CronConfig {
+            owner_id: "node-a".into(),
+            ..CronConfig::default()
+        },
+    )
+    .unwrap();
+    let sched_b = CronScheduler::new(
+        db_b.clone(),
+        clock.clone(),
+        reg.clone(),
+        vec![schedule.clone()],
+        CronConfig {
+            owner_id: "node-b".into(),
+            ..CronConfig::default()
+        },
+    )
+    .unwrap();
+    sched_a.seed_cursor("s.atomic", t0).await.unwrap();
+
+    // --- 1. Cancel BEFORE COMMIT dispatch ---
+    // Drop the tick future inside `before_commit` hook (all 3 writes executed inside IMMEDIATE tx,
+    // `tx.commit()` NOT yet called).
+    {
+        let cancel_fut = sched_a.commit_single_tick_with_hook(&schedule, t1, t1, |_| async {
+            // Returning Err simulates task abort/cancellation prior to `tx.commit()`.
+            Err(topcoat::Error::msg("cancelled before COMMIT dispatch"))
+        });
+        let err = cancel_fut.await.expect_err("expected pre-commit cancellation");
+        assert!(err.to_string().contains("cancelled before COMMIT"));
+    }
+    // Wait briefly for Toasty's fire-and-forget drop rollback on the connection task.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Verify full atomic rollback: 0 ticks, 0 outbox jobs, cursor STILL at t0!
+    assert_eq!(CronTick::all().exec(&mut db_a).await.unwrap().len(), 0);
+    assert_eq!(OutboxEntry::all().exec(&mut db_a).await.unwrap().len(), 0);
+    assert_eq!(
+        sched_a
+            .load_cursor("s.atomic")
+            .await
+            .unwrap()
+            .unwrap()
+            .last_scheduled_for_utc,
+        Some(t0)
+    );
+
+    // --- 2. Cancel AFTER COMMIT dispatch, BEFORE its reply (Toasty connection-task seam!) ---
+    // Poll `tx.commit()` ONCE so Toasty synchronously queues `Transaction::Commit` onto the
+    // background ConnectionTask `in_tx` channel (`toasty-0.11.0/src/db/connection.rs:68`), then
+    // IMMEDIATELY drop the commit future before awaiting the oneshot reply!
+    {
+        let mut tx = Tx::begin_immediate_detached(&mut db_a, clock.clone())
+            .await
+            .unwrap();
+        let outbox_id = reg
+            .enqueue_in(
+                &mut tx,
+                ScheduledPing {
+                    scheduled_for: t1.to_string(),
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        CronTick::create()
+            .tick_key(cron_tick_key("s.atomic", t1))
+            .schedule_id("s.atomic".to_owned())
+            .scheduled_for_utc(t1)
+            .outbox_id(outbox_id)
+            .created_at(t1)
+            .exec(&mut tx)
+            .await
+            .unwrap();
+        // Advance cursor inside the same atomic 3-part transaction.
+        toasty::sql::statement(
+            "UPDATE cadre_cron_cursors SET last_scheduled_for_utc = ?1, updated_at = ?1 \
+             WHERE schedule_id = ?2",
+        )
+        .bind(format!("{t1:.9}"))
+        .bind("s.atomic")
+        .exec(&mut tx)
+        .await
+        .unwrap();
+
+        // Poll `tx.commit()` exactly once and drop it immediately (cancelling before reply!).
+        let commit_fut = tx.commit();
+        poll_once_and_drop(commit_fut).await;
+    }
+
+    // Give Toasty's ConnectionTask time to process the queued Commit (and trailing no-op Rollback).
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // The atomic 3-part transaction committed whole (no half-tick possible!).
+    assert_eq!(CronTick::all().exec(&mut db_a).await.unwrap().len(), 1);
+    assert_eq!(OutboxEntry::all().exec(&mut db_a).await.unwrap().len(), 1);
+    assert_eq!(
+        sched_a
+            .load_cursor("s.atomic")
+            .await
+            .unwrap()
+            .unwrap()
+            .last_scheduled_for_utc,
+        Some(t1)
+    );
+
+    // Recovery scheduler B (on independent connection) reads durable cursor + unique tick row:
+    // - `tick_once()` sees cursor already at t1 -> 0 new ticks!
+    // - Even forcing `commit_single_tick` for t1 hits UNIQUE -> `AlreadyCommitted`, 0 duplicate jobs!
+    let rec_report = sched_b.tick_once().await.unwrap();
+    assert!(rec_report.committed.is_empty());
+    let race_outcome = sched_b.commit_single_tick(&schedule, t1, t1).await.unwrap();
+    assert_eq!(race_outcome, SingleTickOutcome::AlreadyCommitted);
+    assert_eq!(CronTick::all().exec(&mut db_a).await.unwrap().len(), 1);
+    assert_eq!(OutboxEntry::all().exec(&mut db_a).await.unwrap().len(), 1);
+}
+
+/// Polls `fut` once (enough for `toasty::Transaction::commit` to enqueue `Transaction::Commit`
+/// synchronously onto `ConnectionHandle.in_tx`) and drops it immediately without awaiting reply.
+async fn poll_once_and_drop<F: Future>(fut: F) {
+    struct PollOnce<F>(Option<F>);
+    impl<F: Future> Future for PollOnce<F> {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            // SAFETY: We only project to `Option<F>`, poll once, then immediately drop it.
+            let this = unsafe { self.get_unchecked_mut() };
+            if let Some(f) = this.0.as_mut() {
+                let pinned = unsafe { Pin::new_unchecked(f) };
+                let _ = pinned.poll(cx);
+            }
+            this.0 = None;
+            Poll::Ready(())
+        }
+    }
+    PollOnce(Some(fut)).await;
+}

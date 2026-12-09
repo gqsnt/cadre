@@ -19,13 +19,13 @@ use std::fmt;
 
 use cadre_auth::LoginOptions;
 use cadre_data::{
-    OutboxJob, Paged, PerPage, ToastyErrorExt, begin_immediate, db, enqueue, next_cursor,
-    open_cursor, sql,
+    Paged, PerPage, ToastyErrorExt, begin_immediate, db, next_cursor, open_cursor, sql,
 };
 use cadre_forms::{
     Flash, FlashOldInput, FlashPayload, Flashable, Validated, ValidatedForm, ValidatedJson,
     flash_field_errors, flash_message, flash_old,
 };
+use cadre_jobs::{JobEnqueueOptions, enqueue_in};
 use garde::Validate;
 use http::header;
 use jiff::SignedDuration;
@@ -44,9 +44,10 @@ use topcoat::{
 
 use crate::{
     auth::{AppAuth, RefundOrder, SessionMeta, format_sqlite_timestamp},
+    jobs::{NotifyRefund, SendWelcomeEmail},
     models::{
         AuditEvent, Membership, Order, OrderId, OrderStatus, Org, OrgId, Refund, RefundId, Role,
-        User, UserId,
+        User,
     },
     routes::{AppRoutes, OrdersRoutes},
 };
@@ -72,33 +73,6 @@ impl fmt::Display for BackroomError {
 }
 
 impl std::error::Error for BackroomError {}
-
-/// Typed transactional outbox job enqueued atomically with every committed refund.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NotifyRefund {
-    pub refund_id: RefundId,
-}
-
-impl OutboxJob for NotifyRefund {
-    const NAME: &'static str = "backroom.notify_refund";
-    const VERSION: u32 = 1;
-    const MAX_ATTEMPTS: u32 = 5;
-    const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
-}
-
-/// Typed transactional outbox job enqueued atomically on signup.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SendWelcomeEmail {
-    pub user_id: UserId,
-    pub org_id: OrgId,
-}
-
-impl OutboxJob for SendWelcomeEmail {
-    const NAME: &'static str = "backroom.send_welcome_email";
-    const VERSION: u32 = 1;
-    const MAX_ATTEMPTS: u32 = 5;
-    const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(48));
-}
 
 #[derive(Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
@@ -261,12 +235,14 @@ pub async fn signup(
         .exec(&mut tx)
         .await?;
 
-    enqueue(
+    enqueue_in(
+        cx,
         &mut tx,
-        &SendWelcomeEmail {
+        SendWelcomeEmail {
             user_id: user.id,
             org_id: org.id,
         },
+        JobEnqueueOptions::default(),
     )
     .await?;
 
@@ -533,11 +509,13 @@ async fn refund_order(
         .exec(&mut tx)
         .await?;
 
-    enqueue(
+    enqueue_in(
+        cx,
         &mut tx,
-        &NotifyRefund {
+        NotifyRefund {
             refund_id: refund.id,
         },
+        JobEnqueueOptions::default(),
     )
     .await?;
 

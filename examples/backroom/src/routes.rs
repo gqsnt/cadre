@@ -61,6 +61,8 @@ pub struct AppRoutes {
     root: Scope,
     api_tenant: TenantScope,
     pub home: Endpoint<Get>,
+    pub livez: Endpoint<Get>,
+    pub readyz: Endpoint<Get>,
     pub signup: Endpoint<Post>,
     pub login: Endpoint<Post>,
     pub logout: Endpoint<Post>,
@@ -90,6 +92,8 @@ impl AppRoutes {
 
         Self {
             home: root.get(),
+            livez: root.lit("livez").get(),
+            readyz: root.lit("readyz").get(),
             signup: root.lit("signup").post(),
             login: root.lit("login").post(),
             logout: root.lit("logout").post(),
@@ -133,6 +137,18 @@ impl Mountable for &AppRoutes {
                     .page(handlers::home)
                     .protected(Guard::Session, Access::Public)
                     .format(Format::Html),
+            )
+            .mount(
+                self.livez
+                    .route(cadre_jobs::livez)
+                    .protected(Guard::None, Access::Public)
+                    .format(Format::Json),
+            )
+            .mount(
+                self.readyz
+                    .route(cadre_jobs::readyz)
+                    .protected(Guard::None, Access::Public)
+                    .format(Format::Json),
             )
             .mount(
                 self.signup

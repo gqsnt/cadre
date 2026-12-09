@@ -12,6 +12,7 @@
 
 pub mod auth;
 pub mod handlers;
+pub mod jobs;
 pub mod models;
 pub mod routes;
 
@@ -20,11 +21,13 @@ use std::path::Path;
 use cadre_auth::{Clock, Profile, SystemClock};
 use cadre_data::{CadreApp, with_framework_models};
 use cadre_forms::{ErrorMapper, Problem};
+use cadre_jobs::{CadreAppJobsExt, JobRegistry, SupervisorHandle};
 use topcoat::{Error, context::Cx, router::Router};
 
 use crate::{
     auth::{BackroomAuth, SESSION_COOKIE_BASE},
     handlers::BackroomError,
+    jobs::{MailProvider, build_job_registry},
     routes::AppRoutes,
 };
 
@@ -88,14 +91,32 @@ pub fn build_app_with<C: Clock + Clone>(
     profile: Profile,
     clock: C,
 ) -> (Router, AppRoutes) {
+    let (router, routes, _supervisor, _jobs) =
+        build_app_with_runtime(db, profile, clock, MailProvider::new());
+    (router, routes)
+}
+
+/// Builds Backroom returning the full runtime bundle (`Router`, `AppRoutes`, `SupervisorHandle`,
+/// and registered `JobRegistry`) wired with `MailProvider` and explicit `/livez` + `/readyz`.
+pub fn build_app_with_runtime<C: Clock + Clone>(
+    db: toasty::Db,
+    profile: Profile,
+    clock: C,
+    mail: MailProvider,
+) -> (Router, AppRoutes, SupervisorHandle, JobRegistry) {
     let routes = AppRoutes::new();
+    let supervisor = SupervisorHandle::new();
+    let jobs = build_job_registry(db.clone(), mail)
+        .expect("Backroom JobRegistry must configure cleanly");
     let router = CadreApp::new(db, profile)
         .with_clock(clock)
         .with_auth(BackroomAuth::new, SESSION_COOKIE_BASE)
         .with_error_mapper(BackroomErrorMapper)
+        .with_jobs(jobs.clone())
+        .with_supervisor(supervisor.clone())
         .routes(routes.clone())
         .build_or_panic();
-    (router, routes)
+    (router, routes, supervisor, jobs)
 }
 
 /// Builds Backroom for `Profile::Production` with explicit persistent 32-byte cursor and flash keys.
@@ -105,11 +126,16 @@ pub fn build_production_app(
     flash_key: [u8; 32],
 ) -> (Router, AppRoutes) {
     let routes = AppRoutes::new();
+    let supervisor = SupervisorHandle::new();
+    let jobs = build_job_registry(db.clone(), MailProvider::new())
+        .expect("Backroom JobRegistry must configure cleanly");
     let router = CadreApp::new(db, Profile::Production)
         .with_cursor_key(cursor_key)
         .with_flash_key(flash_key)
         .with_auth(BackroomAuth::new, SESSION_COOKIE_BASE)
         .with_error_mapper(BackroomErrorMapper)
+        .with_jobs(jobs)
+        .with_supervisor(supervisor)
         .routes(routes.clone())
         .build_or_panic();
     (router, routes)

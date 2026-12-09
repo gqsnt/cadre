@@ -170,6 +170,7 @@ dependencies = [
  "cadre-auth",
  "cadre-data",
  "cadre-forms",
+ "cadre-jobs",
  "cadre-route",
  "garde",
  "hex",
@@ -483,6 +484,32 @@ dependencies = [
  "subtle",
  "tokio",
  "topcoat",
+]
+
+[[package]]
+name = "cadre-jobs"
+version = "0.1.0"
+dependencies = [
+ "cadre-auth",
+ "cadre-core",
+ "cadre-data",
+ "cadre-route",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toasty",
+ "toasty-core",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "topcoat",
+ "tracing",
 ]
 
 [[package]]
@@ -3052,6 +3079,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "signature"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3578,6 +3615,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
@@ -3738,7 +3776,10 @@ version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16bfbdbedee481dc7a9e89ed7c5be0a8fda008d6170fe9012c220590297eb4b9"
 dependencies = [
+ "futures-util",
  "serde",
+ "tokio",
+ "tokio-tungstenite",
  "topcoat-asset",
  "topcoat-cookie",
  "topcoat-core",
@@ -3766,6 +3807,7 @@ dependencies = [
  "serde",
  "sha2 0.11.3",
  "thiserror",
+ "tokio",
  "toml",
  "topcoat-core",
  "topcoat-router",

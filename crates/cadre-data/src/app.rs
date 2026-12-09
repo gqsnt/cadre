@@ -12,7 +12,13 @@
 //! Individual crates remain usable standalone, and [`CadreApp::mount_raw`] preserves a direct
 //! escape hatch to raw Topcoat `RouterBuilder` layers, layouts, and routes.
 
-use std::{fmt, sync::Arc};
+use std::{
+    any::{TypeId, type_name},
+    collections::HashSet,
+    fmt,
+    sync::Arc,
+    time::Duration,
+};
 
 use cadre_auth::{Auth, AuthBackend};
 use cadre_core::{Clock, Profile, SystemClock};
@@ -24,8 +30,9 @@ use cadre_route::{
 };
 use jiff::{SignedDuration, Timestamp};
 use topcoat::{
+    context::{ContextMap, Cx},
     cookie::CookieLayer,
-    router::{Router, RouterBuilder},
+    router::{Body, Layer, Next, Path, RouteFuture, Router, RouterBuilder},
 };
 
 use crate::{Data, DataErrorMapper, ToastyFlashStore};
@@ -36,6 +43,34 @@ struct SharedClock(Arc<dyn Clock>);
 impl Clock for SharedClock {
     fn now_utc(&self) -> Timestamp {
         self.0.now_utc()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.0.monotonic()
+    }
+}
+
+type ServiceInserter = Box<dyn Fn(&mut ContextMap) + Send + Sync>;
+
+struct AppServicesLayer {
+    inserters: Vec<ServiceInserter>,
+}
+
+impl Layer for AppServicesLayer {
+    fn path(&self) -> Option<&Path> {
+        None
+    }
+
+    fn context(&self) -> ContextMap {
+        let mut map = ContextMap::new();
+        for insert in &self.inserters {
+            insert(&mut map);
+        }
+        map
+    }
+
+    fn handle<'cx>(&'cx self, cx: &'cx Cx, body: Body, next: Next<'cx>) -> RouteFuture<'cx> {
+        next.run(cx, body)
     }
 }
 
@@ -92,6 +127,9 @@ pub struct CadreApp<C: Clock + Clone = SystemClock> {
     error_layer: ErrorLayer,
     default_data_error_mapper: bool,
     auth: Option<AuthFactory>,
+    service_types: HashSet<TypeId>,
+    duplicate_services: Vec<&'static str>,
+    service_inserters: Vec<ServiceInserter>,
     mount_steps: Vec<MountStep>,
     verify_steps: Vec<VerifyStep>,
 }
@@ -115,6 +153,9 @@ impl CadreApp<SystemClock> {
             error_layer: ErrorLayer::new(profile),
             default_data_error_mapper: true,
             auth: None,
+            service_types: HashSet::new(),
+            duplicate_services: Vec::new(),
+            service_inserters: Vec::new(),
             mount_steps: Vec::new(),
             verify_steps: Vec::new(),
         }
@@ -122,6 +163,52 @@ impl CadreApp<SystemClock> {
 }
 
 impl<C: Clock + Clone> CadreApp<C> {
+    /// Returns a clone of the shared `toasty::Db` handle configured on this app.
+    #[must_use]
+    pub fn db(&self) -> toasty::Db {
+        self.db.clone()
+    }
+
+    /// Returns the explicit [`Profile`] configured on this app.
+    #[must_use]
+    pub fn profile(&self) -> Profile {
+        self.profile
+    }
+
+    /// Returns a clone of the shared [`Clock`] configured on this app.
+    #[must_use]
+    pub fn clock(&self) -> C {
+        self.clock.clone()
+    }
+
+    /// Registers a typed application service value into Topcoat's router context, readable in
+    /// handlers and layers via `topcoat::context::context::<T>(cx)` / `try_context::<T>(cx)`.
+    ///
+    /// Registering the same concrete type `T` twice is reported as a startup error in
+    /// [`build`](Self::build) instead of silently overwriting the first value.
+    #[must_use]
+    pub fn with<T: Clone + Send + Sync + 'static>(mut self, service: T) -> Self {
+        let tid = TypeId::of::<T>();
+        if !self.service_types.insert(tid) {
+            self.duplicate_services.push(type_name::<T>());
+        } else {
+            self.service_inserters.push(Box::new(move |map| {
+                map.insert(service.clone());
+            }));
+        }
+        self
+    }
+
+    /// Registers an additional startup verification step executed during [`build`](Self::build).
+    #[must_use]
+    pub fn with_startup_check(
+        mut self,
+        check: impl FnOnce(&Router, &mut Vec<String>) + 'static,
+    ) -> Self {
+        self.verify_steps.push(Box::new(check));
+        self
+    }
+
     /// Replaces the shared [`Clock`] used consistently across `Data`, `Flash`, and `Auth`
     /// (may be called in any order relative to [`with_auth`](Self::with_auth)).
     #[must_use]
@@ -139,6 +226,9 @@ impl<C: Clock + Clone> CadreApp<C> {
             error_layer: self.error_layer,
             default_data_error_mapper: self.default_data_error_mapper,
             auth: self.auth,
+            service_types: self.service_types,
+            duplicate_services: self.duplicate_services,
+            service_inserters: self.service_inserters,
             mount_steps: self.mount_steps,
             verify_steps: self.verify_steps,
         }
@@ -329,6 +419,11 @@ impl<C: Clock + Clone> CadreApp<C> {
     /// route policies, route formats, and flash configuration), returning aggregated errors.
     pub fn build(mut self) -> std::result::Result<Router, StartupErrors> {
         let mut errors = Vec::new();
+        for dup in self.duplicate_services {
+            errors.push(format!(
+                "duplicate application service registered via `CadreApp::with`: `{dup}`"
+            ));
+        }
 
         let shared_clock = SharedClock(Arc::new(self.clock));
 
@@ -370,9 +465,14 @@ impl<C: Clock + Clone> CadreApp<C> {
         };
 
         // 4. Mount layers in guaranteed canonical Topcoat LIFO order:
-        //    - Pathless (last registered = outermost): Data -> ErrorLayer
+        //    - Pathless (last registered = outermost): AppServices -> Data -> ErrorLayer
         //    - Some("/") (last registered = outermost): Flash -> Auth -> CookieLayer
         let mut builder = Router::builder();
+        if !self.service_inserters.is_empty() {
+            builder = builder.layer(AppServicesLayer {
+                inserters: self.service_inserters,
+            });
+        }
         builder = builder.mount(&data);
         builder = builder.mount(&error_layer);
 

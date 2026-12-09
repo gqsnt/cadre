@@ -638,7 +638,7 @@ async fn real_sqlite_unique_violation_two_conn_busy_and_outbox_fenced_claim_spik
         .expect("committed outbox entry");
     assert_eq!(row.state, OutboxState::Ready);
     assert_eq!(row.generation, 0);
-    assert_eq!(row.attempt, 0);
+    assert_eq!(row.attempt, 1);
     assert_eq!(row.max_attempts, 3);
     assert_eq!(row.created_at, clock.now_utc());
     assert_eq!(

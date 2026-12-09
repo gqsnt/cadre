@@ -2,17 +2,34 @@
 //!
 //! Expiry everywhere in Cadre uses `clock.now_utc() >= expires_at`.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 use jiff::{SignedDuration, Timestamp};
 
-/// UTC wall clock injected into framework components so expiry checks never depend on global time.
-pub trait Clock: Send + Sync + 'static {
-    /// Returns the current UTC timestamp.
-    fn now_utc(&self) -> Timestamp;
+static PROCESS_MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn process_monotonic() -> Duration {
+    PROCESS_MONOTONIC_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
 }
 
-/// Production clock backed by `jiff::Timestamp::now()`.
+/// UTC wall clock and monotonic clock injected into framework components so expiry checks,
+/// lease clocks, and schedulers never depend on ambient global time.
+pub trait Clock: Send + Sync + 'static {
+    /// Returns the current UTC wall timestamp (for stored deadlines and scheduled instants).
+    fn now_utc(&self) -> Timestamp;
+
+    /// Returns a monotonically non-decreasing process-local duration (for elapsed lease intervals).
+    fn monotonic(&self) -> Duration {
+        process_monotonic()
+    }
+}
+
+/// Production clock backed by `jiff::Timestamp::now()` and a monotonic `std::time::Instant` epoch.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemClock;
 
@@ -20,37 +37,67 @@ impl Clock for SystemClock {
     fn now_utc(&self) -> Timestamp {
         Timestamp::now()
     }
+
+    fn monotonic(&self) -> Duration {
+        process_monotonic()
+    }
 }
 
-/// Deterministic controllable clock for tests (cheaply cloneable handle to shared time).
+#[derive(Debug, Clone, Copy)]
+struct TestClockState {
+    now: Timestamp,
+    monotonic: Duration,
+}
+
+/// Deterministic controllable clock for tests (cheaply cloneable handle to shared wall + monotonic time).
 #[derive(Debug, Clone)]
 pub struct TestClock {
-    now: Arc<Mutex<Timestamp>>,
+    state: Arc<Mutex<TestClockState>>,
 }
 
 impl TestClock {
-    /// Creates a test clock frozen at `initial`.
+    /// Creates a test clock frozen at `initial` with `monotonic = Duration::ZERO`.
     #[must_use]
     pub fn new(initial: Timestamp) -> Self {
         Self {
-            now: Arc::new(Mutex::new(initial)),
+            state: Arc::new(Mutex::new(TestClockState {
+                now: initial,
+                monotonic: Duration::ZERO,
+            })),
         }
     }
 
-    /// Sets the clock to an exact UTC timestamp.
+    /// Sets the UTC wall clock to an exact timestamp (monotonic time is untouched).
     pub fn set(&self, ts: Timestamp) {
-        *self.now.lock().expect("test clock mutex poisoned") = ts;
+        self.state.lock().expect("test clock mutex poisoned").now = ts;
     }
 
-    /// Advances (or rewinds) the clock by `delta`.
+    /// Advances (or rewinds) UTC wall time by `delta`. Positive deltas also advance
+    /// [`Clock::monotonic`] by the same amount so lease clocks advance deterministically.
     pub fn advance(&self, delta: SignedDuration) {
-        let mut guard = self.now.lock().expect("test clock mutex poisoned");
-        *guard += delta;
+        let mut guard = self.state.lock().expect("test clock mutex poisoned");
+        guard.now += delta;
+        if let Ok(pos) = Duration::try_from(delta) {
+            guard.monotonic = guard.monotonic.saturating_add(pos);
+        }
+    }
+
+    /// Advances only [`Clock::monotonic`] without changing UTC wall time (for testing clock skew).
+    pub fn advance_monotonic(&self, delta: Duration) {
+        let mut guard = self.state.lock().expect("test clock mutex poisoned");
+        guard.monotonic = guard.monotonic.saturating_add(delta);
     }
 }
 
 impl Clock for TestClock {
     fn now_utc(&self) -> Timestamp {
-        *self.now.lock().expect("test clock mutex poisoned")
+        self.state.lock().expect("test clock mutex poisoned").now
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.state
+            .lock()
+            .expect("test clock mutex poisoned")
+            .monotonic
     }
 }

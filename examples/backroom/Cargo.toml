@@ -9,6 +9,7 @@ publish = false
 cadre-auth = { path = "../../crates/cadre-auth" }
 cadre-data = { path = "../../crates/cadre-data" }
 cadre-forms = { path = "../../crates/cadre-forms" }
+cadre-jobs = { path = "../../crates/cadre-jobs" }
 cadre-route = { path = "../../crates/cadre-route" }
 garde = { version = "0.22", features = ["derive", "email"] }
 hex = "0.4"

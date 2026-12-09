@@ -1,0 +1,986 @@
+//! Durable cron leases, persisted scheduling cursors, explicit IANA timezone & DST handling,
+//! bounded missed-tick recovery, and single-transaction atomic tick commits (`K25`,
+//! `docs/5-system.md` §5.4).
+
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    num::NonZeroU32,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
+
+use cadre_core::Clock;
+use cadre_data::{
+    CRON_CURSORS_TABLE_NAME, CronCursor, CronTick, Tx, find_toasty_error, is_busy_or_locked,
+    is_unique_violation, timestamp_bind_value,
+};
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::{Date, DateTime},
+    tz::{AmbiguousOffset, TimeZone},
+};
+use toasty::Executor;
+use toasty_core::driver::operation::TransactionMode;
+use tokio_util::sync::CancellationToken;
+use topcoat::{Error, Result};
+use tracing::{debug, info, warn};
+
+use crate::{
+    engine::{SqlDialect, render_sql},
+    job::{ArcClock, Job, JobEnqueueOptions, JobId, JobRegistry, redacted_error_string},
+};
+
+/// Explicit missed-tick recovery policy when a scheduler starts or resumes after missing
+/// scheduled instants (`docs/5-system.md` §5.4, K25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MissedTickPolicy {
+    /// Advance the persisted cursor to the current skipped horizon and enqueue nothing.
+    Skip,
+    /// **Default:** enqueue one tick for the most recent due instant and advance past the rest.
+    #[default]
+    RunLatest,
+    /// Enqueue at most `max` missed instants oldest-first (skipping any older instants beyond
+    /// `max` and logging the skipped count), persisting progress one tick at a time.
+    CatchUp { max: NonZeroU32 },
+}
+
+/// Parsed 5-field cron pattern (`minute hour dom month dow`) evaluated in an explicit IANA zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronPattern {
+    minutes: Vec<u8>,
+    hours: Vec<u8>,
+    doms: Vec<u8>,
+    months: Vec<u8>,
+    /// 0 = Sunday .. 6 = Saturday (7 also accepted as Sunday during parsing).
+    dows: Vec<u8>,
+    dom_wildcard: bool,
+    dow_wildcard: bool,
+}
+
+impl CronPattern {
+    /// Parses a standard 5-field cron expression: `minute hour day-of-month month day-of-week`.
+    ///
+    /// Supports `*`, `*/step`, single values, `a-b` ranges, `a-b/step`, and comma-separated lists.
+    pub fn parse(expr: &str) -> Result<Self> {
+        let fields: Vec<&str> = expr.split_whitespace().collect();
+        if fields.len() != 5 {
+            return Err(Error::msg(format!(
+                "cron expression `{expr}` must have exactly 5 whitespace-separated fields (min hour dom month dow)"
+            )));
+        }
+        let minutes = parse_cron_field(fields[0], 0, 59, false)?;
+        let hours = parse_cron_field(fields[1], 0, 23, false)?;
+        let dom_wildcard = fields[2] == "*";
+        let doms = parse_cron_field(fields[2], 1, 31, false)?;
+        let months = parse_cron_field(fields[3], 1, 12, false)?;
+        let dow_wildcard = fields[4] == "*";
+        let dows = parse_cron_field(fields[4], 0, 7, true)?;
+        Ok(Self {
+            minutes,
+            hours,
+            doms,
+            months,
+            dows,
+            dom_wildcard,
+            dow_wildcard,
+        })
+    }
+
+    fn matches_date(&self, date: Date) -> bool {
+        let month = u8::try_from(date.month()).unwrap_or(0);
+        if self.months.binary_search(&month).is_err() {
+            return false;
+        }
+        let day = u8::try_from(date.day()).unwrap_or(0);
+        let dom_ok = self.doms.binary_search(&day).is_ok();
+        let dow = date.weekday().to_sunday_zero_offset() as u8;
+        let dow_ok = self.dows.binary_search(&dow).is_ok();
+        match (self.dom_wildcard, self.dow_wildcard) {
+            (true, true) => true,
+            (false, true) => dom_ok,
+            (true, false) => dow_ok,
+            // Standard Vixie cron union semantics when both DOM and DOW are restricted.
+            (false, false) => dom_ok || dow_ok,
+        }
+    }
+}
+
+fn parse_cron_field(field: &str, min: u8, max: u8, is_dow: bool) -> Result<Vec<u8>> {
+    if field.is_empty() {
+        return Err(Error::msg("empty cron field"));
+    }
+    let mut values = BTreeSet::new();
+    for part in field.split(',') {
+        let (range_part, step) = match part.split_once('/') {
+            Some((lhs, rhs)) => {
+                let s: u8 = rhs.parse().map_err(|_| {
+                    Error::msg(format!("invalid cron step `{rhs}` in `{field}`"))
+                })?;
+                if s == 0 {
+                    return Err(Error::msg(format!("cron step must be >= 1 in `{field}`")));
+                }
+                (lhs, s)
+            }
+            None => (part, 1),
+        };
+
+        let (start, end) = if range_part == "*" {
+            (min, if is_dow { 6 } else { max })
+        } else if let Some((a, b)) = range_part.split_once('-') {
+            let start: u8 = a
+                .parse()
+                .map_err(|_| Error::msg(format!("invalid cron bound `{a}` in `{field}`")))?;
+            let end: u8 = b
+                .parse()
+                .map_err(|_| Error::msg(format!("invalid cron bound `{b}` in `{field}`")))?;
+            if start < min || end > max || start > end {
+                return Err(Error::msg(format!(
+                    "cron range `{start}-{end}` out of bounds ({min}..={max})"
+                )));
+            }
+            (start, end)
+        } else {
+            let val: u8 = range_part
+                .parse()
+                .map_err(|_| Error::msg(format!("invalid cron value `{range_part}` in `{field}`")))?;
+            if val < min || val > max {
+                return Err(Error::msg(format!(
+                    "cron value `{val}` out of bounds ({min}..={max})"
+                )));
+            }
+            (val, val)
+        };
+
+        let mut cur = start;
+        while cur <= end {
+            values.insert(if is_dow && cur == 7 { 0 } else { cur });
+            match cur.checked_add(step) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+    }
+    if values.is_empty() {
+        return Err(Error::msg(format!("cron field `{field}` matched no values")));
+    }
+    Ok(values.into_iter().collect())
+}
+
+/// Explicit UTC or IANA-timezone schedule expression (zero implicit server-local time, K25).
+#[derive(Debug, Clone)]
+pub enum ScheduleExpr {
+    /// Fixed UTC interval aligned to `anchor_utc` (default `Timestamp::UNIX_EPOCH`).
+    Every {
+        interval: SignedDuration,
+        anchor_utc: Timestamp,
+    },
+    /// Daily wall-clock time in an **explicit IANA timezone** (`jiff::tz::TimeZone`).
+    ///
+    /// - **DST gap (spring forward):** fires once at the first valid instant after the gap.
+    /// - **DST fold (fall back):** fires once at the first occurrence.
+    DailyAt {
+        hour: u8,
+        minute: u8,
+        second: u8,
+        tz: TimeZone,
+    },
+    /// Standard 5-field cron expression in an **explicit IANA timezone** (`jiff::tz::TimeZone`).
+    ///
+    /// Follows the same DST gap (first valid instant after gap) and fold (first occurrence) rules.
+    Cron {
+        pattern: CronPattern,
+        tz: TimeZone,
+    },
+}
+
+impl ScheduleExpr {
+    /// Fixed UTC interval anchored at the Unix epoch (`1970-01-01T00:00:00Z`).
+    pub fn every(interval: SignedDuration) -> Result<Self> {
+        Self::every_from(interval, Timestamp::UNIX_EPOCH)
+    }
+
+    /// Fixed UTC interval anchored at `anchor_utc`.
+    pub fn every_from(interval: SignedDuration, anchor_utc: Timestamp) -> Result<Self> {
+        if interval <= SignedDuration::ZERO {
+            return Err(Error::msg("ScheduleExpr::every interval must be strictly positive"));
+        }
+        Ok(Self::Every {
+            interval,
+            anchor_utc,
+        })
+    }
+
+    /// Daily wall-clock schedule in an explicit IANA timezone (e.g. `"America/New_York"`, `"UTC"`).
+    pub fn daily_at(hour: u8, minute: u8, second: u8, iana_tz: &str) -> Result<Self> {
+        if hour > 23 || minute > 59 || second > 59 {
+            return Err(Error::msg(format!(
+                "invalid daily time {hour:02}:{minute:02}:{second:02}"
+            )));
+        }
+        let tz = TimeZone::get(iana_tz)
+            .map_err(|e| Error::msg(format!("unknown IANA timezone `{iana_tz}`: {e}")))?;
+        Ok(Self::DailyAt {
+            hour,
+            minute,
+            second,
+            tz,
+        })
+    }
+
+    /// 5-field cron expression evaluated in an explicit IANA timezone (e.g. `"Europe/Paris"`, `"UTC"`).
+    pub fn cron(expr: &str, iana_tz: &str) -> Result<Self> {
+        let pattern = CronPattern::parse(expr)?;
+        let tz = TimeZone::get(iana_tz)
+            .map_err(|e| Error::msg(format!("unknown IANA timezone `{iana_tz}`: {e}")))?;
+        Ok(Self::Cron { pattern, tz })
+    }
+
+    /// Resolves all scheduled UTC instants strictly after `after_utc` and up to `up_to_utc`
+    /// (`after_utc < t <= up_to_utc`), sorted ascending and deduplicated.
+    pub fn due_instants_between(
+        &self,
+        after_utc: Timestamp,
+        up_to_utc: Timestamp,
+    ) -> Result<Vec<Timestamp>> {
+        if up_to_utc <= after_utc {
+            return Ok(Vec::new());
+        }
+        match self {
+            Self::Every {
+                interval,
+                anchor_utc,
+            } => {
+                let interval_ns = interval.as_nanos();
+                let diff_ns = after_utc.as_nanosecond() - anchor_utc.as_nanosecond();
+                // Smallest integer k such that anchor + k * interval > after_utc.
+                let k = if diff_ns >= 0 {
+                    (diff_ns / interval_ns) + 1
+                } else {
+                    // Floor division toward -inf, then + 1.
+                    let q = -((-diff_ns + interval_ns - 1) / interval_ns);
+                    q + 1
+                };
+                let mut cur_ns = anchor_utc.as_nanosecond() + k * interval_ns;
+                let end_ns = up_to_utc.as_nanosecond();
+                let mut out = Vec::new();
+                // Guard against absurd multi-year misconfigurations in memory.
+                const MAX_SCAN: usize = 100_000;
+                while cur_ns <= end_ns {
+                    let ts = Timestamp::from_nanosecond(cur_ns)
+                        .map_err(|e| Error::msg(format!("schedule timestamp overflow: {e}")))?;
+                    out.push(ts);
+                    if out.len() >= MAX_SCAN {
+                        break;
+                    }
+                    cur_ns = cur_ns
+                        .checked_add(interval_ns)
+                        .ok_or_else(|| Error::msg("schedule timestamp arithmetic overflow"))?;
+                }
+                Ok(out)
+            }
+            Self::DailyAt {
+                hour,
+                minute,
+                second,
+                tz,
+            } => {
+                let start_date = after_utc
+                    .to_zoned(tz.clone())
+                    .date()
+                    .yesterday()
+                    .unwrap_or_else(|_| after_utc.to_zoned(tz.clone()).date());
+                let end_date = up_to_utc
+                    .to_zoned(tz.clone())
+                    .date()
+                    .tomorrow()
+                    .unwrap_or_else(|_| up_to_utc.to_zoned(tz.clone()).date());
+
+                let mut instants = BTreeSet::new();
+                let mut date = start_date;
+                while date <= end_date {
+                    let dt = date.at(*hour as i8, *minute as i8, *second as i8, 0);
+                    let ts = resolve_civil_in_tz(dt, tz)?;
+                    if ts > after_utc && ts <= up_to_utc {
+                        instants.insert(ts);
+                    }
+                    match date.tomorrow() {
+                        Ok(next) => date = next,
+                        Err(_) => break,
+                    }
+                }
+                Ok(instants.into_iter().collect())
+            }
+            Self::Cron { pattern, tz } => {
+                let start_date = after_utc
+                    .to_zoned(tz.clone())
+                    .date()
+                    .yesterday()
+                    .unwrap_or_else(|_| after_utc.to_zoned(tz.clone()).date());
+                let end_date = up_to_utc
+                    .to_zoned(tz.clone())
+                    .date()
+                    .tomorrow()
+                    .unwrap_or_else(|_| up_to_utc.to_zoned(tz.clone()).date());
+
+                let mut instants = BTreeSet::new();
+                let mut date = start_date;
+                while date <= end_date {
+                    if pattern.matches_date(date) {
+                        for &hour in &pattern.hours {
+                            for &minute in &pattern.minutes {
+                                let dt = date.at(hour as i8, minute as i8, 0, 0);
+                                let ts = resolve_civil_in_tz(dt, tz)?;
+                                if ts > after_utc && ts <= up_to_utc {
+                                    instants.insert(ts);
+                                }
+                            }
+                        }
+                    }
+                    match date.tomorrow() {
+                        Ok(next) => date = next,
+                        Err(_) => break,
+                    }
+                }
+                Ok(instants.into_iter().collect())
+            }
+        }
+    }
+
+    /// Returns `true` if `now` is itself an exact scheduled instant (used when seeding a brand-new
+    /// schedule with no persisted cursor row yet).
+    pub fn matches_exact(&self, now: Timestamp) -> Result<bool> {
+        let just_before = now
+            .checked_sub(SignedDuration::from_nanos(1))
+            .unwrap_or(Timestamp::MIN);
+        let due = self.due_instants_between(just_before, now)?;
+        Ok(due.contains(&now))
+    }
+}
+
+/// Resolves a local civil `DateTime` in an explicit IANA `TimeZone` according to K25:
+/// - **Unambiguous:** exact offset.
+/// - **DST fold (fall back):** fires **once** at the **first** occurrence (`before` offset).
+/// - **DST gap (spring forward):** fires **once** at the **first valid instant after the gap**
+///   (exact timezone transition timestamp).
+pub fn resolve_civil_in_tz(dt: DateTime, tz: &TimeZone) -> Result<Timestamp> {
+    let amb = tz.to_ambiguous_timestamp(dt);
+    match amb.offset() {
+        AmbiguousOffset::Unambiguous { offset } => offset
+            .to_timestamp(dt)
+            .map_err(|e| Error::msg(format!("failed to resolve unambiguous civil time {dt}: {e}"))),
+        AmbiguousOffset::Fold { before, .. } => before
+            .to_timestamp(dt)
+            .map_err(|e| Error::msg(format!("failed to resolve DST fold civil time {dt}: {e}"))),
+        AmbiguousOffset::Gap { after, .. } => {
+            // For any gap of duration delta = after - before > 0 and any civil time `dt` inside
+            // `[gap_start, gap_start + delta)`, `after.to_timestamp(dt)` is strictly before the
+            // transition instant (`gap_start - before`), so `tz.following(...)` lands on the exact
+            // first valid instant after the gap!
+            let pre_transition = after.to_timestamp(dt).map_err(|e| {
+                Error::msg(format!("failed to compute DST gap anchor for {dt}: {e}"))
+            })?;
+            if let Some(transition) = tz.following(pre_transition).next() {
+                Ok(transition.timestamp())
+            } else {
+                // Fallback if tzdb has no following transition (should not happen for a real gap).
+                amb.compatible()
+                    .map_err(|e| Error::msg(format!("failed to resolve DST gap {dt}: {e}")))
+            }
+        }
+    }
+}
+
+/// Canonical length-framed unique key for `(schedule_id, scheduled_for_utc)` in `cadre_cron_ticks`.
+#[must_use]
+pub fn cron_tick_key(schedule_id: &str, scheduled_for_utc: Timestamp) -> String {
+    format!(
+        "{}:{schedule_id}:{scheduled_for_utc:.9}",
+        schedule_id.len()
+    )
+}
+
+type EnqueueScheduledJobFn = Arc<
+    dyn for<'a> Fn(
+            &'a JobRegistry,
+            &'a mut Tx<'_>,
+            Timestamp,
+        ) -> Pin<Box<dyn Future<Output = Result<JobId>> + Send + 'a>>
+        + Send
+        + Sync,
+>;
+
+/// A registered durable cron schedule binding a unique `schedule_id`, explicit [`ScheduleExpr`],
+/// [`MissedTickPolicy`], and typed job factory.
+#[derive(Clone)]
+pub struct CronSchedule {
+    id: String,
+    expr: ScheduleExpr,
+    missed_policy: MissedTickPolicy,
+    misfire_grace: SignedDuration,
+    enqueue_job: EnqueueScheduledJobFn,
+}
+
+impl std::fmt::Debug for CronSchedule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CronSchedule")
+            .field("id", &self.id)
+            .field("expr", &self.expr)
+            .field("missed_policy", &self.missed_policy)
+            .field("misfire_grace", &self.misfire_grace)
+            .finish()
+    }
+}
+
+impl CronSchedule {
+    /// Creates a new durable cron schedule that enqueues `make_job(scheduled_for_utc)` on each
+    /// committed tick (default policy: [`MissedTickPolicy::RunLatest`], misfire grace: `1s`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is empty or whitespace-only.
+    #[must_use]
+    pub fn new<J, F>(id: impl Into<String>, expr: ScheduleExpr, make_job: F) -> Self
+    where
+        J: Job,
+        F: Fn(Timestamp) -> J + Send + Sync + 'static,
+    {
+        Self::new_with_options(id, expr, move |ts| {
+            (make_job(ts), JobEnqueueOptions::default())
+        })
+    }
+
+    /// Creates a new durable cron schedule with per-tick [`JobEnqueueOptions`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is empty or whitespace-only.
+    #[must_use]
+    pub fn new_with_options<J, F>(id: impl Into<String>, expr: ScheduleExpr, make_job: F) -> Self
+    where
+        J: Job,
+        F: Fn(Timestamp) -> (J, JobEnqueueOptions) + Send + Sync + 'static,
+    {
+        let id = id.into();
+        assert!(!id.trim().is_empty(), "CronSchedule id must not be empty");
+        let factory = Arc::new(make_job);
+        let enqueue_job: EnqueueScheduledJobFn = Arc::new(move |registry, tx, scheduled_for_utc| {
+            let factory = Arc::clone(&factory);
+            Box::pin(async move {
+                let (job, opts) = factory(scheduled_for_utc);
+                registry.enqueue_in(tx, job, opts).await
+            })
+        });
+        Self {
+            id,
+            expr,
+            missed_policy: MissedTickPolicy::default(),
+            misfire_grace: SignedDuration::from_secs(1),
+            enqueue_job,
+        }
+    }
+
+    /// Sets the explicit [`MissedTickPolicy`] (`Skip`, `RunLatest`, or `CatchUp { max }`).
+    #[must_use]
+    pub fn missed_policy(mut self, policy: MissedTickPolicy) -> Self {
+        self.missed_policy = policy;
+        self
+    }
+
+    /// Sets the grace window during which a single due tick is considered on-time (default `1s`).
+    #[must_use]
+    pub fn misfire_grace(mut self, grace: SignedDuration) -> Self {
+        self.misfire_grace = grace.max(SignedDuration::ZERO);
+        self
+    }
+
+    /// Returns the schedule's unique identifier.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the schedule's expression.
+    #[must_use]
+    pub fn expr(&self) -> &ScheduleExpr {
+        &self.expr
+    }
+
+    /// Returns the schedule's missed-tick policy.
+    #[must_use]
+    pub const fn policy(&self) -> MissedTickPolicy {
+        self.missed_policy
+    }
+}
+
+/// Summary of one [`CronScheduler::tick_once`] pass across all registered schedules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CronTickReport {
+    /// Ticks committed atomically in this pass `(schedule_id, scheduled_for_utc, outbox_id)`.
+    pub committed: Vec<(String, Timestamp, JobId)>,
+    /// Number of due instants skipped (under `Skip`, `RunLatest`, or bounded `CatchUp`).
+    pub skipped_count: usize,
+    /// Number of ticks already committed by a racing scheduler (unique constraint winner).
+    pub already_committed_count: usize,
+}
+
+/// Outcome of committing a single `(schedule_id, scheduled_for_utc)` tick transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleTickOutcome {
+    /// Atomically inserted `CronTick`, enqueued `OutboxEntry`, and advanced `CronCursor`.
+    Committed(JobId),
+    /// A racing scheduler (or prior post-commit cancellation) already committed this exact
+    /// `(schedule_id, scheduled_for_utc)` tick; zero duplicate job was enqueued.
+    AlreadyCommitted,
+}
+
+/// Optional deterministic hook for testing cancellation before vs. after Toasty `COMMIT` dispatch
+/// (`K25`, `docs/5-system.md` §5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitPhase {
+    /// Fired after all 3 writes (outbox + tick + cursor) succeeded inside `IMMEDIATE` tx,
+    /// immediately **before** `tx.commit()` is invoked.
+    BeforeCommitDispatch,
+}
+
+/// Configuration for [`CronScheduler`].
+#[derive(Debug, Clone)]
+pub struct CronConfig {
+    /// Unique identifier for this scheduler process instance (stored in `lease_owner`).
+    pub owner_id: String,
+    /// How long a scheduler lease lasts before another node may take over attempting ticks.
+    pub lease_duration: SignedDuration,
+    /// Poll interval for the scheduler background loop.
+    pub poll_interval: Duration,
+}
+
+impl Default for CronConfig {
+    fn default() -> Self {
+        Self {
+            owner_id: format!("scheduler-{}", std::process::id()),
+            lease_duration: SignedDuration::from_secs(15),
+            poll_interval: Duration::from_millis(250),
+        }
+    }
+}
+
+/// Durable cron scheduler persisting unique `(schedule_id, scheduled_for_utc)` ticks, outbox job
+/// enqueues, and cursor advances atomically in one `IMMEDIATE` transaction (`K25`).
+#[derive(Clone)]
+pub struct CronScheduler {
+    db: toasty::Db,
+    clock: Arc<dyn Clock>,
+    registry: JobRegistry,
+    schedules: Arc<Vec<CronSchedule>>,
+    config: CronConfig,
+}
+
+impl std::fmt::Debug for CronScheduler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CronScheduler")
+            .field("owner_id", &self.config.owner_id)
+            .field("schedules", &self.schedules.len())
+            .finish()
+    }
+}
+
+impl CronScheduler {
+    /// Builds a [`CronScheduler`] validating unique schedule IDs and positive lease duration.
+    pub fn new<C: Clock>(
+        db: toasty::Db,
+        clock: C,
+        registry: JobRegistry,
+        schedules: Vec<CronSchedule>,
+        config: CronConfig,
+    ) -> Result<Self> {
+        Self::from_shared_clock(db, Arc::new(clock), registry, schedules, config)
+    }
+
+    /// Builds a [`CronScheduler`] sharing an existing `Arc<dyn Clock>`.
+    pub fn from_shared_clock(
+        db: toasty::Db,
+        clock: Arc<dyn Clock>,
+        registry: JobRegistry,
+        schedules: Vec<CronSchedule>,
+        config: CronConfig,
+    ) -> Result<Self> {
+        if config.lease_duration <= SignedDuration::ZERO {
+            return Err(Error::msg("CronConfig::lease_duration must be positive"));
+        }
+        let mut seen = BTreeSet::new();
+        for s in &schedules {
+            if !seen.insert(s.id.as_str()) {
+                return Err(Error::msg(format!(
+                    "duplicate CronSchedule id `{}`",
+                    s.id
+                )));
+            }
+        }
+        Ok(Self {
+            db,
+            clock,
+            registry,
+            schedules: Arc::new(schedules),
+            config,
+        })
+    }
+
+    /// Explicitly seeds (or resets) a schedule's persisted cursor row for deterministic fixtures.
+    pub async fn seed_cursor(
+        &self,
+        schedule_id: &str,
+        last_scheduled_for_utc: Timestamp,
+    ) -> Result<()> {
+        let mut db = self.db.clone();
+        let mut tx = db
+            .transaction_builder()
+            .mode(TransactionMode::Immediate)
+            .begin()
+            .await?;
+        let now = self.clock.now_utc();
+        upsert_cursor(
+            &mut tx,
+            schedule_id,
+            last_scheduled_for_utc,
+            &self.config.owner_id,
+            now,
+            self.config.lease_duration,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Reads the durable persisted cursor for `schedule_id`, if any.
+    pub async fn load_cursor(&self, schedule_id: &str) -> Result<Option<CronCursor>> {
+        let mut db = self.db.clone();
+        let rows = CronCursor::filter(CronCursor::fields().schedule_id().eq(schedule_id.to_owned()))
+            .exec(&mut db)
+            .await?;
+        Ok(rows.into_iter().next())
+    }
+
+    /// Runs one deterministic evaluation pass across every registered schedule at `clock.now_utc()`.
+    pub async fn tick_once(&self) -> Result<CronTickReport> {
+        let mut report = CronTickReport::default();
+        let now = self.clock.now_utc();
+        for schedule in self.schedules.iter() {
+            self.process_schedule(schedule, now, &mut report).await?;
+        }
+        Ok(report)
+    }
+
+    /// Runs the background cron loop until `stop_starting` fires (stops starting new ticks while
+    /// awaiting any in-flight tick commit until `force_cancel` fires at drain cutoff).
+    pub async fn run(
+        &self,
+        stop_starting: CancellationToken,
+        force_cancel: CancellationToken,
+    ) -> Result<()> {
+        loop {
+            if stop_starting.is_cancelled() || force_cancel.is_cancelled() {
+                debug!("cron scheduler stopping new ticks for shutdown drain");
+                break;
+            }
+
+            let now = self.clock.now_utc();
+            for schedule in self.schedules.iter() {
+                if stop_starting.is_cancelled() || force_cancel.is_cancelled() {
+                    break;
+                }
+                let mut report = CronTickReport::default();
+                let res = tokio::select! {
+                    biased;
+                    () = force_cancel.cancelled() => {
+                        warn!(schedule = %schedule.id, "cron tick cancelled at shutdown cutoff");
+                        return Ok(());
+                    }
+                    r = self.process_schedule(schedule, now, &mut report) => r,
+                };
+                if let Err(err) = res {
+                    if find_toasty_error(&err).is_some_and(is_busy_or_locked) {
+                        debug!(schedule = %schedule.id, "sqlite busy during cron tick; will retry");
+                    } else {
+                        warn!(
+                            schedule = %schedule.id,
+                            "cron schedule error: {}",
+                            redacted_error_string(&err)
+                        );
+                    }
+                }
+            }
+
+            tokio::select! {
+                () = tokio::time::sleep(self.config.poll_interval) => {}
+                () = stop_starting.cancelled() => break,
+                () = force_cancel.cancelled() => break,
+            }
+        }
+        Ok(())
+    }
+
+    async fn process_schedule(
+        &self,
+        schedule: &CronSchedule,
+        now: Timestamp,
+        report: &mut CronTickReport,
+    ) -> Result<()> {
+        // Attempt to acquire/renew the advisory schedule lease. Even if two schedulers race
+        // across lease expiry, the unique `(schedule_id, scheduled_for_utc)` constraint guarantees
+        // at most one committed tick.
+        let cursor = self.load_cursor(&schedule.id).await?;
+        if let Some(ref c) = cursor
+            && let Some(ref owner) = c.lease_owner
+            && owner != &self.config.owner_id
+            && c.lease_until.is_some_and(|until| until > now)
+        {
+            return Ok(());
+        }
+
+        let Some(last_scheduled) = cursor.and_then(|c| c.last_scheduled_for_utc) else {
+            // Brand-new schedule with no persisted cursor yet:
+            // If `now` is itself an exact scheduled instant, commit it now; otherwise persist
+            // cursor = `now` so the next tick fires at the first future instant `> now`.
+            if schedule.expr.matches_exact(now)? {
+                match self.commit_single_tick(schedule, now, now).await? {
+                    SingleTickOutcome::Committed(id) => {
+                        report.committed.push((schedule.id.clone(), now, id));
+                    }
+                    SingleTickOutcome::AlreadyCommitted => {
+                        report.already_committed_count += 1;
+                    }
+                }
+            } else {
+                self.advance_cursor_skip(&schedule.id, now, now).await?;
+            }
+            return Ok(());
+        };
+
+        let due = schedule.expr.due_instants_between(last_scheduled, now)?;
+        if due.is_empty() {
+            return Ok(());
+        }
+
+        let is_missed = due.len() > 1
+            || now.duration_since(due[0]) > schedule.misfire_grace;
+
+        if !is_missed {
+            // Single on-time tick: commit atomically regardless of missed-tick policy.
+            let target = due[0];
+            match self.commit_single_tick(schedule, target, now).await? {
+                SingleTickOutcome::Committed(id) => {
+                    report.committed.push((schedule.id.clone(), target, id));
+                }
+                SingleTickOutcome::AlreadyCommitted => {
+                    report.already_committed_count += 1;
+                }
+            }
+            return Ok(());
+        }
+
+        match schedule.missed_policy {
+            MissedTickPolicy::Skip => {
+                let skipped = due.len();
+                info!(
+                    schedule = %schedule.id,
+                    skipped,
+                    horizon = %now,
+                    "skipping missed cron ticks per Skip policy"
+                );
+                self.advance_cursor_skip(&schedule.id, now, now).await?;
+                report.skipped_count += skipped;
+            }
+            MissedTickPolicy::RunLatest => {
+                let skipped = due.len().saturating_sub(1);
+                let latest = *due.last().expect("due is non-empty");
+                if skipped > 0 {
+                    info!(
+                        schedule = %schedule.id,
+                        skipped,
+                        running = %latest,
+                        "running latest missed cron tick per RunLatest policy"
+                    );
+                }
+                match self.commit_single_tick(schedule, latest, now).await? {
+                    SingleTickOutcome::Committed(id) => {
+                        report.committed.push((schedule.id.clone(), latest, id));
+                    }
+                    SingleTickOutcome::AlreadyCommitted => {
+                        report.already_committed_count += 1;
+                    }
+                }
+                report.skipped_count += skipped;
+            }
+            MissedTickPolicy::CatchUp { max } => {
+                let max_usize = usize::try_from(max.get()).unwrap_or(usize::MAX);
+                let skipped = due.len().saturating_sub(max_usize);
+                if skipped > 0 {
+                    warn!(
+                        schedule = %schedule.id,
+                        skipped,
+                        max = max.get(),
+                        "bounded CatchUp skipped oldest missed cron ticks"
+                    );
+                    report.skipped_count += skipped;
+                }
+                let to_run = &due[skipped..];
+                for &instant in to_run {
+                    match self.commit_single_tick(schedule, instant, now).await? {
+                        SingleTickOutcome::Committed(id) => {
+                            report.committed.push((schedule.id.clone(), instant, id));
+                        }
+                        SingleTickOutcome::AlreadyCommitted => {
+                            report.already_committed_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn advance_cursor_skip(
+        &self,
+        schedule_id: &str,
+        horizon_utc: Timestamp,
+        now: Timestamp,
+    ) -> Result<()> {
+        let mut db = self.db.clone();
+        let mut tx = db
+            .transaction_builder()
+            .mode(TransactionMode::Immediate)
+            .begin()
+            .await?;
+        upsert_cursor(
+            &mut tx,
+            schedule_id,
+            horizon_utc,
+            &self.config.owner_id,
+            now,
+            self.config.lease_duration,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Commits a single atomic 3-part tick transaction `(CronTick + OutboxEntry + CronCursor)`.
+    ///
+    /// Exposed publicly for deterministic concurrency and shutdown-during-commit tests.
+    pub async fn commit_single_tick(
+        &self,
+        schedule: &CronSchedule,
+        scheduled_for_utc: Timestamp,
+        now: Timestamp,
+    ) -> Result<SingleTickOutcome> {
+        self.commit_single_tick_with_hook(schedule, scheduled_for_utc, now, |_| async { Ok(()) })
+            .await
+    }
+
+    /// Like [`commit_single_tick`](Self::commit_single_tick), invoking `before_commit` after all
+    /// 3 writes succeed inside the open `IMMEDIATE` transaction and immediately before `tx.commit()`.
+    ///
+    /// Allows tests to deterministically cancel/abort before `COMMIT` dispatch vs. after `COMMIT`
+    /// dispatch onto Toasty's connection task (K25).
+    pub async fn commit_single_tick_with_hook<F, Fut>(
+        &self,
+        schedule: &CronSchedule,
+        scheduled_for_utc: Timestamp,
+        now: Timestamp,
+        before_commit: F,
+    ) -> Result<SingleTickOutcome>
+    where
+        F: FnOnce(CommitPhase) -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
+        let mut db = self.db.clone();
+        let clock = ArcClock(Arc::clone(&self.clock));
+        let mut tx = Tx::begin_immediate_detached(&mut db, clock).await?;
+
+        // 1. Enqueue the scheduled job inside the same IMMEDIATE transaction.
+        let outbox_id = (schedule.enqueue_job)(&self.registry, &mut tx, scheduled_for_utc).await?;
+
+        // 2. Insert the unique `(schedule_id, scheduled_for_utc)` tick row.
+        //    If another scheduler already committed this instant, UNIQUE violation rolls back
+        //    the entire transaction (including the outbox row above!).
+        let key = cron_tick_key(&schedule.id, scheduled_for_utc);
+        let tick_res = CronTick::create()
+            .tick_key(key)
+            .schedule_id(schedule.id.clone())
+            .scheduled_for_utc(scheduled_for_utc)
+            .outbox_id(outbox_id)
+            .created_at(now)
+            .exec(&mut tx)
+            .await;
+
+        if let Err(err) = tick_res {
+            if is_unique_violation(&err) {
+                tx.rollback().await?;
+                return Ok(SingleTickOutcome::AlreadyCommitted);
+            }
+            return Err(err.into());
+        }
+
+        // 3. Advance the durable persisted cursor monotonically in the same transaction.
+        upsert_cursor(
+            &mut *tx,
+            &schedule.id,
+            scheduled_for_utc,
+            &self.config.owner_id,
+            now,
+            self.config.lease_duration,
+        )
+        .await?;
+
+        // Hook for deterministic pre-commit cancellation / barrier tests.
+        before_commit(CommitPhase::BeforeCommitDispatch).await?;
+
+        // 4. Atomic commit of (OutboxEntry + CronTick + CronCursor).
+        tx.commit().await?;
+        Ok(SingleTickOutcome::Committed(outbox_id))
+    }
+}
+
+async fn upsert_cursor(
+    tx: &mut toasty::Transaction<'_>,
+    schedule_id: &str,
+    last_scheduled_for_utc: Timestamp,
+    owner_id: &str,
+    now: Timestamp,
+    lease_duration: SignedDuration,
+) -> Result<()> {
+    let cap = SqlDialect::from_capability(tx.capability());
+    let lease_until = now
+        .checked_add(lease_duration)
+        .map_err(|e| Error::msg(format!("cron lease_until overflow: {e}")))?;
+
+    let sql = render_sql(
+        &cap,
+        &format!(
+            "INSERT INTO {CRON_CURSORS_TABLE_NAME} \
+             (schedule_id, last_scheduled_for_utc, lease_owner, lease_until, updated_at) \
+             VALUES ({{1}}, {{2}}, {{3}}, {{4}}, {{5}}) \
+             ON CONFLICT(schedule_id) DO UPDATE SET \
+               last_scheduled_for_utc = CASE \
+                 WHEN {CRON_CURSORS_TABLE_NAME}.last_scheduled_for_utc IS NULL \
+                   OR excluded.last_scheduled_for_utc > {CRON_CURSORS_TABLE_NAME}.last_scheduled_for_utc \
+                 THEN excluded.last_scheduled_for_utc \
+                 ELSE {CRON_CURSORS_TABLE_NAME}.last_scheduled_for_utc \
+               END, \
+               lease_owner = excluded.lease_owner, \
+               lease_until = excluded.lease_until, \
+               updated_at = excluded.updated_at"
+        ),
+    )?;
+    let _ = toasty::sql::statement(sql)
+        .bind(schedule_id.to_owned())
+        .bind(timestamp_bind_value(cap.native_timestamp, last_scheduled_for_utc))
+        .bind(owner_id.to_owned())
+        .bind(timestamp_bind_value(cap.native_timestamp, lease_until))
+        .bind(timestamp_bind_value(cap.native_timestamp, now))
+        .exec(tx)
+        .await?;
+    Ok(())
+}

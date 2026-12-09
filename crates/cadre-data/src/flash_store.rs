@@ -100,7 +100,8 @@ impl ToastyFlashStore {
 /// - Native timestamp drivers (e.g. PostgreSQL `TIMESTAMPTZ`) bind `Value::Timestamp(ts)`.
 /// - Text-timestamp drivers (SQLite, matching `toasty_core::stmt::ty_jiff`) bind fixed 9-digit
 ///   nanosecond UTC RFC 3339 text (`format!("{ts:.9}")`) so lexicographical comparison is exact.
-fn timestamp_bind_value(native_timestamp: bool, ts: Timestamp) -> Value {
+#[must_use]
+pub fn timestamp_bind_value(native_timestamp: bool, ts: Timestamp) -> Value {
     if native_timestamp {
         Value::Timestamp(ts)
     } else {

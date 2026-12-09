@@ -1,16 +1,73 @@
-//! Framework Toasty models (`OutboxEntry`) and collision-checked `with_framework_models`.
+//! Framework Toasty models (`OutboxEntry`, `FlashEntry`, `CronCursor`, `CronTick`) and
+//! collision-checked `with_framework_models`.
 
 use std::fmt;
 
-use toasty_core::schema::app::{Model, ModelId, ModelSet};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use toasty::{Embed, Model};
+use toasty_core::schema::app::{Model as SchemaModel, ModelId, ModelSet};
 
-use crate::{flash_store::FlashEntry, outbox::OutboxEntry};
+use crate::{
+    flash_store::FlashEntry,
+    outbox::{OutboxEntry, OutboxId},
+};
 
 /// Physical table name owned by `cadre-data`'s transactional outbox model.
 pub const OUTBOX_TABLE_NAME: &str = "cadre_outbox";
 
 /// Physical table name owned by `cadre-data`'s server-side PRG flash model.
 pub const FLASH_TABLE_NAME: &str = "cadre_flash";
+
+/// Physical table name owned by Cadre's durable cron scheduling cursors (`K25`).
+pub const CRON_CURSORS_TABLE_NAME: &str = "cadre_cron_cursors";
+
+/// Physical table name owned by Cadre's durable unique cron tick log (`K25`).
+pub const CRON_TICKS_TABLE_NAME: &str = "cadre_cron_ticks";
+
+/// Typed identifier for rows in the `cadre_cron_ticks` table.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Embed,
+)]
+pub struct CronTickId(pub u64);
+
+impl fmt::Display for CronTickId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Framework Toasty model storing the durable scheduling cursor and lease per cron schedule (`K25`).
+#[derive(Debug, Clone, Model)]
+#[table = "cadre_cron_cursors"]
+pub struct CronCursor {
+    #[key]
+    pub schedule_id: String,
+    pub last_scheduled_for_utc: Option<Timestamp>,
+    pub lease_owner: Option<String>,
+    pub lease_until: Option<Timestamp>,
+    pub updated_at: Timestamp,
+}
+
+/// Framework Toasty model enforcing uniqueness of `(schedule_id, scheduled_for_utc)` ticks (`K25`).
+///
+/// `tick_key` is the canonical length-framed key `format!("{}:{schedule_id}:{scheduled_for_utc:.9}", schedule_id.len())`
+/// with a database-level `UNIQUE` index so racing schedulers or post-commit cancellations can never
+/// commit a duplicate tick for the same schedule and UTC instant.
+#[derive(Debug, Clone, Model)]
+#[table = "cadre_cron_ticks"]
+pub struct CronTick {
+    #[key]
+    #[auto]
+    pub id: CronTickId,
+    #[unique]
+    pub tick_key: String,
+    #[index]
+    pub schedule_id: String,
+    pub scheduled_for_utc: Timestamp,
+    pub outbox_id: OutboxId,
+    pub created_at: Timestamp,
+}
 
 /// Error returned by [`with_framework_models`] when an application model set
 /// collides with a `cadre-data` framework model or physical table name.
@@ -83,7 +140,7 @@ impl std::error::Error for MissingFrameworkModelsError {}
 /// Returns the Toasty [`ModelSet`] containing all framework models owned by `cadre-data`.
 #[must_use]
 pub fn framework_models() -> ModelSet {
-    toasty::models!(OutboxEntry, FlashEntry)
+    toasty::models!(OutboxEntry, FlashEntry, CronCursor, CronTick)
 }
 
 /// Merges `cadre-data`'s framework models into an application's [`ModelSet`], failing loudly
@@ -97,7 +154,7 @@ pub fn with_framework_models(mut app_models: ModelSet) -> Result<ModelSet, Model
     let app_tables: Vec<(String, String)> = (&app_models)
         .into_iter()
         .filter_map(|m| match m {
-            Model::Root(root) => Some((root.table_name.clone(), root.name.upper_camel_case())),
+            SchemaModel::Root(root) => Some((root.table_name.clone(), root.name.upper_camel_case())),
             _ => None,
         })
         .collect();
@@ -109,7 +166,7 @@ pub fn with_framework_models(mut app_models: ModelSet) -> Result<ModelSet, Model
                 model_name: fw.name().upper_camel_case(),
             });
         }
-        if let Model::Root(fw_root) = &fw
+        if let SchemaModel::Root(fw_root) = &fw
             && let Some((_, app_model)) = app_tables
                 .iter()
                 .find(|(table, _)| table == &fw_root.table_name)
@@ -127,7 +184,12 @@ pub fn with_framework_models(mut app_models: ModelSet) -> Result<ModelSet, Model
 }
 
 pub(crate) fn verify_db_models(db: &toasty::Db) -> Result<(), MissingFrameworkModelsError> {
-    let required = [OUTBOX_TABLE_NAME, FLASH_TABLE_NAME];
+    let required = [
+        OUTBOX_TABLE_NAME,
+        FLASH_TABLE_NAME,
+        CRON_CURSORS_TABLE_NAME,
+        CRON_TICKS_TABLE_NAME,
+    ];
     let schema = db.schema();
     let missing_tables: Vec<&'static str> = required
         .into_iter()

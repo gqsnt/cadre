@@ -55,6 +55,15 @@ impl OutboxState {
     }
 }
 
+/// Default queue name used when no explicit queue is specified on [`EnqueueOptions`].
+pub const DEFAULT_QUEUE: &str = "default";
+
+/// Persisted `auth_kind` value for system/service-authorized jobs (`JobAuthKind::Service`).
+pub const AUTH_KIND_SERVICE: &str = "service";
+
+/// Persisted `auth_kind` value for actor-delegated jobs (`JobAuthKind::Delegated`).
+pub const AUTH_KIND_DELEGATED: &str = "delegated";
+
 /// Framework Toasty model storing durable transactional outbox entries (`cadre_outbox`).
 #[derive(Debug, Clone, Model)]
 #[table = "cadre_outbox"]
@@ -63,10 +72,14 @@ pub struct OutboxEntry {
     #[auto]
     pub id: OutboxId,
     #[index]
+    pub queue: String,
+    #[index]
     pub state: OutboxState,
     pub job_name: String,
     pub job_version: i64,
     pub payload_json: String,
+    pub auth_kind: String,
+    pub delegated_actor_json: Option<String>,
     pub generation: i64,
     pub attempt: i64,
     pub max_attempts: i64,
@@ -74,6 +87,7 @@ pub struct OutboxEntry {
     pub run_at: Timestamp,
     pub lease_until: Option<Timestamp>,
     pub deadline_utc: Option<Timestamp>,
+    pub last_error: Option<String>,
     pub created_at: Timestamp,
 }
 
@@ -207,16 +221,20 @@ pub async fn enqueue_with<J: OutboxJob>(
     }
 
     let entry = OutboxEntry::create()
+        .queue(DEFAULT_QUEUE.to_owned())
         .state(OutboxState::Ready)
         .job_name(J::NAME.to_owned())
         .job_version(i64::from(J::VERSION))
         .payload_json(payload_json)
+        .auth_kind(AUTH_KIND_SERVICE.to_owned())
+        .delegated_actor_json(None)
         .generation(0)
-        .attempt(0)
+        .attempt(1)
         .max_attempts(i64::from(max_attempts))
         .run_at(run_at)
         .lease_until(None)
         .deadline_utc(deadline_utc)
+        .last_error(None)
         .created_at(now)
         .exec(tx)
         .await?;
