@@ -54,8 +54,9 @@ impl<T> fmt::Display for Secret<T> {
 /// and truncates to `max_bytes` on a UTF-8 char boundary.
 #[must_use]
 pub fn redact_diagnostic(input: &str, max_bytes: usize) -> String {
+    let pairs_redacted = redact_sensitive_pairs(input);
     let mut tokens: Vec<String> = Vec::new();
-    let mut iter = input.split_whitespace().peekable();
+    let mut iter = pairs_redacted.split_whitespace().peekable();
 
     while let Some(raw_tok) = iter.next() {
         let lower = raw_tok.to_ascii_lowercase();
@@ -90,17 +91,15 @@ pub fn redact_diagnostic(input: &str, max_bytes: usize) -> String {
             continue;
         }
 
-        // Key=value or key:value pairs where key looks sensitive.
-        if let Some((sep_idx, sep)) = find_kv_separator(raw_tok) {
-            let key = raw_tok[..sep_idx]
-                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-                .to_ascii_lowercase();
-            if is_sensitive_key(&key) {
-                let prefix = &raw_tok[..=sep_idx];
-                let _ = sep;
-                tokens.push(format!("{prefix}[REDACTED]"));
-                continue;
-            }
+        // Also catch inline pairs embedded in quoted diagnostic prose.
+        if let Some((key, value)) = lower.split_once(['=', ':'])
+            && !key.ends_with(['"', '\''])
+            && !value.is_empty()
+            && value != "[redacted]"
+            && is_sensitive_key(key)
+        {
+            tokens.push(format!("{}[REDACTED]", &raw_tok[..=key.len()]));
+            continue;
         }
 
         // Known high-entropy provider key prefixes (`sk_live_...`, `rk_...`, `ghp_...`, `eyJ...` JWT).
@@ -125,10 +124,81 @@ pub fn redact_diagnostic(input: &str, max_bytes: usize) -> String {
     }
 }
 
-fn find_kv_separator(tok: &str) -> Option<(usize, char)> {
-    for (idx, ch) in tok.char_indices() {
-        if matches!(ch, '=' | ':') && idx > 0 {
-            return Some((idx, ch));
+fn redact_sensitive_pairs(mut rest: &str) -> String {
+    let mut out = String::with_capacity(rest.len());
+    while let Some(first) = rest.chars().next() {
+        let quoted_key = matches!(first, '"' | '\'');
+        let key_end = if quoted_key {
+            quoted_end(rest, first).unwrap_or(first.len_utf8())
+        } else {
+            rest.find(|c: char| c.is_whitespace() || "\":=,{}[]".contains(c))
+                .unwrap_or(rest.len())
+        };
+        if key_end == 0 {
+            out.push(first);
+            rest = &rest[first.len_utf8()..];
+            continue;
+        }
+
+        let key = rest[..key_end]
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .to_ascii_lowercase();
+        let separator = rest[key_end..].trim_start();
+        if separator.starts_with("://") {
+            // Preserve URL tokens for query and userinfo redaction.
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else if is_sensitive_key(&key)
+            && let Some(value) = separator.strip_prefix([':', '='])
+        {
+            let value = value.trim_start();
+            out.push_str(&rest[..rest.len() - value.len()]);
+            let value = if key.contains("auth") {
+                let scheme = value.split_whitespace().next().unwrap_or("");
+                let name = scheme.trim_matches([':', ',']);
+                if name.eq_ignore_ascii_case("bearer") || name.eq_ignore_ascii_case("basic") {
+                    value[scheme.len()..].trim_start()
+                } else {
+                    value
+                }
+            } else {
+                value
+            };
+            if let Some(quote @ ('"' | '\'')) = value.chars().next() {
+                out.push(quote);
+                out.push_str("[REDACTED]");
+                rest = if let Some(end) = quoted_end(value, quote) {
+                    out.push(quote);
+                    &value[end..]
+                } else {
+                    ""
+                };
+            } else {
+                out.push_str("[REDACTED]");
+                let unredacted_suffix = value.strip_prefix("[REDACTED]").unwrap_or(value);
+                let end = unredacted_suffix
+                    .find(|c: char| c.is_whitespace() || (quoted_key && ",}]".contains(c)))
+                    .unwrap_or(unredacted_suffix.len());
+                rest = &unredacted_suffix[end..];
+            }
+        } else {
+            out.push_str(&rest[..key_end]);
+            rest = &rest[key_end..];
+        }
+    }
+    out
+}
+
+fn quoted_end(text: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (index, ch) in text.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            return Some(index + ch.len_utf8());
         }
     }
     None
@@ -230,5 +300,34 @@ mod tests {
 
         let short = redact_diagnostic("abcdefghijklmnopqrstuvwxyz", 10);
         assert_eq!(short, "abcdefg...");
+    }
+
+    #[test]
+    fn diagnostic_redacts_spaced_and_json_pairs_and_compact_authorization() {
+        for (raw, expected) in [
+            ("password: hunter2", "password: [REDACTED]"),
+            ("token = abc", "token = [REDACTED]"),
+            (
+                r#"{"user":"bob","password":"secret123"}"#,
+                r#"{"user":"bob","password":"[REDACTED]"}"#,
+            ),
+            (r#""token": "abc""#, r#""token": "[REDACTED]""#),
+            (
+                r#"{"token":"abc \" def","user":"bob"}"#,
+                r#"{"token":"[REDACTED]","user":"bob"}"#,
+            ),
+            ("Authorization:Bearer tok123", "Authorization:[REDACTED]"),
+            (
+                r#""request failed password=hunter2""#,
+                r#""request failed password=[REDACTED]"#,
+            ),
+            (
+                "Authorization: Basic, base64value status=403",
+                "Authorization: [REDACTED] status=403",
+            ),
+        ] {
+            assert_eq!(redact_diagnostic(raw, 512), expected);
+            assert_eq!(redact_diagnostic(expected, 512), expected);
+        }
     }
 }

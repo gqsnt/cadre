@@ -80,6 +80,8 @@ pub struct ClaimedJob {
     pub lease_until: Timestamp,
     /// Authoritative UTC timestamp sampled at claim time (used to initialize [`LeaseClock`]).
     pub claimed_at: Timestamp,
+    /// Monotonic timestamp sampled alongside `claimed_at`.
+    pub claimed_monotonic: Duration,
 }
 
 impl ClaimedJob {
@@ -249,6 +251,7 @@ impl OutboxEngine {
 
         let cap = SqlDialect::from_capability(tx.capability());
         let now = self.clock.now_utc();
+        let claimed_monotonic = self.clock.monotonic();
         let now_val = timestamp_bind_value(cap.native_timestamp, now);
 
         // Select the oldest candidate row in `queue` that is either:
@@ -344,6 +347,7 @@ impl OutboxEngine {
                             deadline_utc: row.deadline_utc,
                             lease_until,
                             claimed_at: now,
+                            claimed_monotonic,
                         }))
                     } else {
                         tx.rollback().await?;
@@ -408,6 +412,7 @@ impl OutboxEngine {
                             deadline_utc: row.deadline_utc,
                             lease_until,
                             claimed_at: now,
+                            claimed_monotonic,
                         }))
                     } else {
                         tx.rollback().await?;
@@ -427,14 +432,14 @@ impl OutboxEngine {
     /// **Transition 5 (`renew`):** extends `lease_until = now + lease_duration` iff
     /// `id = j AND generation = g AND state = 'running' AND lease_until > now AND (deadline_utc IS NULL OR now < deadline_utc)`.
     ///
-    /// Returns `Applied(now)` on `affected_rows == 1` so the caller can advance [`LeaseClock`],
-    /// or `FenceLost` on `affected_rows == 0`.
+    /// Returns the paired UTC and monotonic samples in `Applied` on `affected_rows == 1`
+    /// so the caller can advance [`LeaseClock`], or `FenceLost` on `affected_rows == 0`.
     pub async fn renew(
         &self,
         id: JobId,
         generation: i64,
         lease_duration: SignedDuration,
-    ) -> Result<FencedOutcome<Timestamp>> {
+    ) -> Result<FencedOutcome<(Timestamp, Duration)>> {
         if lease_duration <= SignedDuration::ZERO {
             return Err(Error::msg("lease_duration must be strictly positive"));
         }
@@ -446,6 +451,7 @@ impl OutboxEngine {
             .await?;
         let cap = SqlDialect::from_capability(tx.capability());
         let now = self.clock.now_utc();
+        let sampled_monotonic = self.clock.monotonic();
         let next_lease = now
             .checked_add(lease_duration)
             .map_err(|e| Error::msg(format!("lease_until overflow: {e}")))?;
@@ -473,7 +479,7 @@ impl OutboxEngine {
 
         if affected == 1 {
             tx.commit().await?;
-            Ok(FencedOutcome::Applied(now))
+            Ok(FencedOutcome::Applied((now, sampled_monotonic)))
         } else {
             tx.rollback().await?;
             Ok(FencedOutcome::FenceLost)
@@ -1120,11 +1126,12 @@ impl WorkerPool {
                 break;
             }
 
-            let claimed = match self
-                .engine
-                .claim_next(&self.config.queue, self.config.lease_duration)
-                .await
-            {
+            let claim = tokio::select! {
+                biased;
+                () = force_cancel.cancelled() => break,
+                result = self.engine.claim_next(&self.config.queue, self.config.lease_duration) => result,
+            };
+            let claimed = match claim {
                 Ok(c) => c,
                 Err(err) => {
                     if find_toasty_error(&err).is_some_and(is_busy_or_locked) {
@@ -1139,6 +1146,7 @@ impl WorkerPool {
                     tokio::select! {
                         () = tokio::time::sleep(self.config.poll_interval) => continue,
                         () = stop_claiming.cancelled() => break,
+                        () = force_cancel.cancelled() => break,
                     }
                 }
             };
@@ -1148,6 +1156,7 @@ impl WorkerPool {
                     tokio::select! {
                         () = tokio::time::sleep(self.config.poll_interval) => {}
                         () = stop_claiming.cancelled() => break,
+                        () = force_cancel.cancelled() => break,
                     }
                 }
                 ClaimOutcome::DeadLetteredAtClaim { id, reason, .. } => {
@@ -1221,7 +1230,7 @@ impl WorkerPool {
 
         let lease_clock = Arc::new(LeaseClock::new(
             claimed.claimed_at,
-            self.engine.clock.monotonic(),
+            claimed.claimed_monotonic,
         ));
         let job_cx = JobCx::new(
             self.engine.db.clone(),
@@ -1236,7 +1245,7 @@ impl WorkerPool {
         // Background lease renewer keeps renewing throughout execution AND shutdown drain
         // until the job completes or `force_cancel` fires at cutoff.
         let job_done = CancellationToken::new();
-        let renew_handle = {
+        let mut renew_handle = {
             let engine = self.engine.clone();
             let renew_interval = self.config.renew_interval;
             let lease_duration = self.config.lease_duration;
@@ -1251,10 +1260,11 @@ impl WorkerPool {
                         () = cutoff.cancelled() => break,
                     }
                     match engine.renew(job_id, generation, lease_duration).await {
-                        Ok(FencedOutcome::Applied(renewed_utc)) => {
-                            lease_clock.update(renewed_utc, engine.clock.monotonic());
+                        Ok(FencedOutcome::Applied((renewed_utc, renewed_monotonic))) => {
+                            lease_clock.update(renewed_utc, renewed_monotonic);
                         }
                         Ok(FencedOutcome::FenceLost) => {
+                            lease_clock.mark_fence_lost();
                             debug!(%job_id, generation, "lease renew lost fence; stopping renewer");
                             break;
                         }
@@ -1272,20 +1282,21 @@ impl WorkerPool {
         };
 
         let run_future = (spec.dispatch)(claimed.payload_json, job_cx, delivery);
-        let outcome = tokio::select! {
+        let run_result = tokio::select! {
             biased;
-            () = force_cancel.cancelled() => None,
-            res = run_future => Some(res),
-        };
-
-        // Stop and join the renewer before final transition or exit.
-        job_done.cancel();
-        let _ = renew_handle.await;
-
-        let Some(run_result) = outcome else {
-            // Cancelled at shutdown cutoff: deliberately DO NOT ack/retry/dead-letter.
-            // The persisted lease fence will expire and reclaim with generation + 1.
-            return Ok(ProcessOutcome::CancelledAtCutoff { id: job_id });
+            () = force_cancel.cancelled() => {
+                renew_handle.abort();
+                let _ = renew_handle.await;
+                // Leave the persisted lease to expire so another worker can reclaim it.
+                return Ok(ProcessOutcome::CancelledAtCutoff { id: job_id });
+            }
+            result = async {
+                let result = run_future.await;
+                // Keep the final transition ordered after any in-flight renewal.
+                job_done.cancel();
+                let _ = (&mut renew_handle).await;
+                result
+            } => result,
         };
 
         match run_result {

@@ -23,6 +23,7 @@ use cadre_jobs::{
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use topcoat::{Error, Result, session::TokenHash};
 
@@ -85,9 +86,41 @@ impl Job for ReceiptJob {
                 }
                 Ok(())
             }
+            "wait_for_fence_loss_before_send" => {
+                let clock = cx.service::<TestClock>()?;
+                delivery.ensure_before_deadline(cx)?;
+                // Expire the lease while leaving the one-hour delivery deadline open.
+                clock.advance(SignedDuration::from_secs(30));
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while delivery.ensure_before_deadline(cx).is_ok() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("pre-send guard did not observe fence loss from renewal");
+
+                let err = provider.send(cx, &delivery, self.order_id).unwrap_err();
+                let fence_error = err.downcast_ref::<JobError>().unwrap();
+                assert_eq!(fence_error.reason(), "lease_fence_lost");
+                assert!(!fence_error.is_terminal());
+
+                clock.advance(SignedDuration::from_hours(1));
+                let expired = delivery.ensure_before_deadline(cx).unwrap_err();
+                let deadline_error = expired.downcast_ref::<JobError>().unwrap();
+                assert_eq!(deadline_error.reason(), "idempotency_window_expired");
+                assert!(deadline_error.is_terminal());
+                Err(err)
+            }
+            "wait_for_cutoff" => {
+                cx.service::<Arc<Notify>>()?.notify_one();
+                std::future::pending().await
+            }
             "fail_with_secret" => Err(Error::msg(
-                "upstream 500 Authorization: Bearer top_secret_bearer_xyz api_key=key_999 \
-                 https://svc:superpass99@mail.example.test/send?sig=deadbeef",
+                r#"upstream 500 Authorization: Bearer top_secret_bearer_xyz api_key=key_999
+                   https://svc:superpass99@mail.example.test/send?sig=deadbeef
+                   password: spaced_password token = equals_token
+                   {"user":"bob","password":"compact_password"} "token": "json_token"
+                   Authorization:Bearer compact_bearer"#,
             )),
             "terminal_error" => Err(JobError::dead_letter("permanent_invalid_recipient").into()),
             _ => provider.send(cx, &delivery, self.order_id),
@@ -226,6 +259,7 @@ async fn lease_expiry_without_reclaim_rejects_all_five_worker_transitions() {
         ids.push(id);
     }
 
+    clock.advance_monotonic(Duration::from_secs(3));
     let mut claimed = Vec::new();
     for _ in 0..5 {
         let ClaimOutcome::Claimed(job) = engine.claim_next("default", lease).await.unwrap() else {
@@ -233,8 +267,18 @@ async fn lease_expiry_without_reclaim_rejects_all_five_worker_transitions() {
         };
         assert_eq!(job.generation, 1);
         assert_eq!(job.attempt, 1);
+        assert_eq!(
+            (job.claimed_at, job.claimed_monotonic),
+            (clock.now_utc(), clock.monotonic())
+        );
         claimed.push(*job);
     }
+
+    clock.advance_monotonic(Duration::from_secs(2));
+    assert_eq!(
+        engine.renew(claimed[0].id, 1, lease).await.unwrap(),
+        FencedOutcome::Applied((clock.now_utc(), clock.monotonic()))
+    );
 
     // Expire leases WITHOUT any peer reclaiming them (`now == lease_until`).
     clock.advance(lease);
@@ -712,7 +756,137 @@ async fn crash_after_send_replays_idempotently_and_redacts_secrets_in_diagnostic
     assert!(!diag.contains("key_999"), "{diag}");
     assert!(!diag.contains("superpass99"), "{diag}");
     assert!(!diag.contains("deadbeef"), "{diag}");
-    assert!(diag.contains("[REDACTED]"), "{diag}");
+    for (secret, redacted) in [
+        ("spaced_password", "password: [REDACTED]"),
+        ("equals_token", "token = [REDACTED]"),
+        (
+            "compact_password",
+            r#"{"user":"bob","password":"[REDACTED]"}"#,
+        ),
+        ("json_token", r#""token": "[REDACTED]""#),
+        ("compact_bearer", "Authorization:[REDACTED]"),
+    ] {
+        assert!(!diag.contains(secret), "{diag}");
+        assert!(diag.contains(redacted), "{diag}");
+    }
+}
+
+#[tokio::test]
+async fn renewal_fence_loss_aborts_provider_send() {
+    let mut db = fresh_db().await;
+    let clock = TestClock::new(t0());
+    let provider = FakeProvider::default();
+    let registry = JobRegistry::builder()
+        .register::<ReceiptJob>()
+        .with_service(provider.clone())
+        .with_service(clock.clone())
+        .build()
+        .unwrap();
+    let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+        .await
+        .unwrap();
+    let id = registry
+        .enqueue_in(
+            &mut tx,
+            ReceiptJob {
+                order_id: 1,
+                fail_mode: "wait_for_fence_loss_before_send".into(),
+            },
+            JobEnqueueOptions::default(),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let pool = WorkerPool::new(
+        db,
+        clock,
+        registry,
+        WorkerConfig {
+            lease_duration: SignedDuration::from_secs(30),
+            renew_interval: Duration::from_millis(5),
+            ..WorkerConfig::default()
+        },
+    )
+    .unwrap();
+    let outcome = pool.process_one(CancellationToken::new()).await.unwrap();
+    assert_eq!(outcome, ProcessOutcome::FenceLost { id });
+    assert_eq!(provider.calls(), 0);
+}
+
+#[tokio::test]
+async fn cutoff_interrupts_claim_and_renew_waiting_for_db() {
+    let mut db = fresh_db().await;
+    let clock = TestClock::new(t0());
+    let started = Arc::new(Notify::new());
+    let registry = JobRegistry::builder()
+        .register::<ReceiptJob>()
+        .with_service(FakeProvider::default())
+        .with_service(Arc::clone(&started))
+        .build()
+        .unwrap();
+    let pool = WorkerPool::new(
+        db.clone(),
+        clock.clone(),
+        registry.clone(),
+        WorkerConfig {
+            concurrency: 1,
+            renew_interval: Duration::from_millis(10),
+            ..WorkerConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Holding the only in-memory SQLite connection stalls a claim before SQL can run.
+    let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+        .await
+        .unwrap();
+    let cutoff = CancellationToken::new();
+    let run = pool.run(CancellationToken::new(), cutoff.clone());
+    tokio::pin!(run);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut run)
+            .await
+            .is_err()
+    );
+    cutoff.cancel();
+    tokio::time::timeout(Duration::from_secs(2), &mut run)
+        .await
+        .expect("cutoff must interrupt the blocked claim")
+        .unwrap();
+
+    let id = registry
+        .enqueue_in(
+            &mut tx,
+            ReceiptJob {
+                order_id: 1,
+                fail_mode: "wait_for_cutoff".into(),
+            },
+            JobEnqueueOptions::default(),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let cutoff = CancellationToken::new();
+    let run_job = pool.process_one(cutoff.clone());
+    tokio::pin!(run_job);
+    tokio::select! {
+        () = tokio::time::sleep(Duration::from_secs(2)) => panic!("worker did not start"),
+        result = &mut run_job => panic!("worker exited before cutoff: {result:?}"),
+        () = started.notified() => {}
+    }
+
+    // Block the renewer's next transaction while the handler is still running.
+    let tx = Tx::begin_immediate_detached(&mut db, clock).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    cutoff.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), &mut run_job)
+        .await
+        .expect("cutoff must interrupt the blocked renewal")
+        .unwrap();
+    assert_eq!(outcome, ProcessOutcome::CancelledAtCutoff { id });
+    tx.rollback().await.unwrap();
 }
 
 // --- Sealed JobAuth (Service vs Delegated) tests ---

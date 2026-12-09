@@ -9,7 +9,10 @@ use std::{
     future::Future,
     marker::PhantomData,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -357,12 +360,14 @@ impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>>
 #[derive(Debug)]
 pub(crate) struct LeaseClock {
     state: Mutex<(Timestamp, Duration)>,
+    fence_lost: AtomicBool,
 }
 
 impl LeaseClock {
     pub(crate) fn new(sampled_utc: Timestamp, sampled_monotonic: Duration) -> Self {
         Self {
             state: Mutex::new((sampled_utc, sampled_monotonic)),
+            fence_lost: AtomicBool::new(false),
         }
     }
 
@@ -370,6 +375,10 @@ impl LeaseClock {
     pub(crate) fn update(&self, renewed_utc: Timestamp, renewed_monotonic: Duration) {
         let mut guard = self.state.lock().expect("lease clock mutex poisoned");
         *guard = (renewed_utc, renewed_monotonic);
+    }
+
+    pub(crate) fn mark_fence_lost(&self) {
+        self.fence_lost.store(true, Ordering::Release);
     }
 
     /// Computes the current lease-clock UTC timestamp by advancing the last claim/renew anchor
@@ -475,12 +484,16 @@ impl Delivery {
     /// `Err(JobError::dead_letter("idempotency_window_expired"))` when `now >= deadline_utc`,
     /// causing the worker engine to persist `state = dead` via the fenced terminal transition
     /// with zero external calls and no `next_run_at`.
+    /// Returns a retryable `lease_fence_lost` error if the renewer has lost the delivery's fence.
     pub fn ensure_before_deadline(&self, cx: &JobCx) -> Result<()> {
         if let Some(deadline) = self.deadline_utc {
             let now = cx.lease_now_utc();
             if now >= deadline {
                 return Err(JobError::dead_letter("idempotency_window_expired").into());
             }
+        }
+        if cx.lease_clock.fence_lost.load(Ordering::Acquire) {
+            return Err(JobError::retryable("lease_fence_lost").into());
         }
         Ok(())
     }
