@@ -466,3 +466,133 @@ async fn poll_once_and_drop<F: Future>(fut: F) {
     }
     PollOnce(Some(fut)).await;
 }
+
+fn every_sec(id: &str, policy: MissedTickPolicy) -> CronSchedule {
+    CronSchedule::new(
+        id.to_owned(),
+        ScheduleExpr::every(SignedDuration::from_secs(1)).unwrap(),
+        |ts| ScheduledPing {
+            scheduled_for: ts.to_string(),
+        },
+    )
+    .missed_policy(policy)
+}
+
+#[tokio::test]
+async fn outage_exceeding_100k_intervals_runlatest_and_catchup_are_exact() {
+    let db = fresh_memory_db().await;
+    let start: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
+    let clock = TestClock::new(start);
+    let at = |k: i64| start.checked_add(SignedDuration::from_secs(k)).unwrap();
+
+    let latest = CronScheduler::new(
+        db.clone(),
+        clock.clone(),
+        registry(),
+        vec![every_sec("big.latest", MissedTickPolicy::RunLatest)],
+        CronConfig::default(),
+    )
+    .unwrap();
+    let catchup = CronScheduler::new(
+        db.clone(),
+        clock.clone(),
+        registry(),
+        vec![every_sec(
+            "big.catchup",
+            MissedTickPolicy::CatchUp {
+                max: NonZeroU32::new(2).unwrap(),
+            },
+        )],
+        CronConfig::default(),
+    )
+    .unwrap();
+    latest.seed_cursor("big.latest", start).await.unwrap();
+    catchup.seed_cursor("big.catchup", start).await.unwrap();
+
+    clock.advance(SignedDuration::from_secs(100_005));
+
+    let r = latest.tick_once().await.unwrap();
+    assert_eq!(r.committed.len(), 1);
+    assert_eq!(r.committed[0].1, at(100_005));
+    assert_eq!(r.skipped_count, 100_004);
+
+    let r = catchup.tick_once().await.unwrap();
+    let got: Vec<_> = r.committed.iter().map(|c| c.1).collect();
+    assert_eq!(got, vec![at(100_004), at(100_005)]);
+    assert_eq!(r.skipped_count, 100_003);
+}
+
+#[tokio::test]
+async fn stale_scheduler_below_advanced_cursor_is_already_committed_and_seed_resets_backward() {
+    let mut db = fresh_memory_db().await;
+    let t0: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let clock = TestClock::new(t0);
+    let schedule = CronSchedule::new(
+        "s.stale",
+        ScheduleExpr::every(SignedDuration::from_mins(1)).unwrap(),
+        |ts| ScheduledPing {
+            scheduled_for: ts.to_string(),
+        },
+    );
+    let mk = |owner: &str| {
+        CronScheduler::new(
+            db.clone(),
+            clock.clone(),
+            registry(),
+            vec![schedule.clone()],
+            CronConfig {
+                owner_id: owner.into(),
+                ..CronConfig::default()
+            },
+        )
+        .unwrap()
+    };
+    let stale = mk("node-stale");
+    let peer = mk("node-peer");
+
+    let t2 = t0.checked_add(SignedDuration::from_mins(2)).unwrap();
+    peer.seed_cursor("s.stale", t2).await.unwrap();
+    let before = peer.load_cursor("s.stale").await.unwrap().unwrap();
+
+    for target in [t0.checked_add(SignedDuration::from_mins(1)).unwrap(), t2] {
+        let out = stale
+            .commit_single_tick(&schedule, target, clock.now_utc())
+            .await
+            .unwrap();
+        assert_eq!(out, SingleTickOutcome::AlreadyCommitted);
+    }
+    let after = peer.load_cursor("s.stale").await.unwrap().unwrap();
+    assert_eq!(after.last_scheduled_for_utc, Some(t2));
+    assert_eq!(after.lease_owner.as_deref(), Some("node-peer"));
+    assert_eq!(after.lease_until, before.lease_until);
+    assert!(CronTick::all().exec(&mut db).await.unwrap().is_empty());
+    assert!(OutboxEntry::all().exec(&mut db).await.unwrap().is_empty());
+
+    // seed_cursor overwrites directly, even backward.
+    peer.seed_cursor("s.stale", t0).await.unwrap();
+    assert_eq!(
+        peer.load_cursor("s.stale")
+            .await
+            .unwrap()
+            .unwrap()
+            .last_scheduled_for_utc,
+        Some(t0)
+    );
+}
+
+#[test]
+fn zero_interval_every_errors_without_panic_and_default_owner_ids_differ() {
+    let bad = ScheduleExpr::Every {
+        interval: SignedDuration::ZERO,
+        anchor_utc: Timestamp::UNIX_EPOCH,
+    };
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    assert!(
+        bad.due_instants_between(Timestamp::UNIX_EPOCH, now)
+            .is_err()
+    );
+    assert_ne!(
+        CronConfig::default().owner_id,
+        CronConfig::default().owner_id
+    );
+}

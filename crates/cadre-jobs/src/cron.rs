@@ -248,31 +248,21 @@ impl ScheduleExpr {
                 interval,
                 anchor_utc,
             } => {
-                let interval_ns = interval.as_nanos();
-                let diff_ns = after_utc.as_nanosecond() - anchor_utc.as_nanosecond();
-                // Smallest integer k such that anchor + k * interval > after_utc.
-                let k = if diff_ns >= 0 {
-                    (diff_ns / interval_ns) + 1
-                } else {
-                    // Floor division toward -inf, then + 1.
-                    let q = -((-diff_ns + interval_ns - 1) / interval_ns);
-                    q + 1
+                let Some((first_k, last_k)) =
+                    every_k_range(*interval, *anchor_utc, after_utc, up_to_utc)?
+                else {
+                    return Ok(Vec::new());
                 };
-                let mut cur_ns = anchor_utc.as_nanosecond() + k * interval_ns;
-                let end_ns = up_to_utc.as_nanosecond();
+                let interval_ns = interval.as_nanos();
+                let anchor_ns = anchor_utc.as_nanosecond();
+                // Guard against absurd multi-year misconfigurations in memory. The scheduler uses
+                // the O(1) `every_due_summary` path, so this cap never truncates its accounting.
+                const MAX_SCAN: i128 = 100_000;
                 let mut out = Vec::new();
-                // Guard against absurd multi-year misconfigurations in memory.
-                const MAX_SCAN: usize = 100_000;
-                while cur_ns <= end_ns {
-                    let ts = Timestamp::from_nanosecond(cur_ns)
-                        .map_err(|e| Error::msg(format!("schedule timestamp overflow: {e}")))?;
-                    out.push(ts);
-                    if out.len() >= MAX_SCAN {
-                        break;
-                    }
-                    cur_ns = cur_ns
-                        .checked_add(interval_ns)
-                        .ok_or_else(|| Error::msg("schedule timestamp arithmetic overflow"))?;
+                let mut k = first_k;
+                while k <= last_k && k - first_k < MAX_SCAN {
+                    out.push(every_instant(anchor_ns, k, interval_ns)?);
+                    k += 1;
                 }
                 Ok(out)
             }
@@ -344,6 +334,41 @@ impl ScheduleExpr {
         }
     }
 
+    /// O(1) summary of a [`Self::Every`] schedule's due instants in `(after_utc, up_to_utc]`:
+    /// the exact total count plus up to `keep` trailing (most recent) instants, ascending.
+    /// Returns `None` for non-`Every` schedules.
+    pub fn every_due_summary(
+        &self,
+        after_utc: Timestamp,
+        up_to_utc: Timestamp,
+        keep: usize,
+    ) -> Result<Option<(usize, Vec<Timestamp>)>> {
+        let Self::Every {
+            interval,
+            anchor_utc,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let Some((first_k, last_k)) = every_k_range(*interval, *anchor_utc, after_utc, up_to_utc)?
+        else {
+            return Ok(Some((0, Vec::new())));
+        };
+        let total_k = last_k - first_k + 1;
+        let total = usize::try_from(total_k).unwrap_or(usize::MAX);
+        let kept = keep.min(total);
+        let kept_k = i128::try_from(kept).unwrap_or(total_k);
+        let interval_ns = interval.as_nanos();
+        let anchor_ns = anchor_utc.as_nanosecond();
+        let mut tail = Vec::with_capacity(kept);
+        let mut k = last_k - kept_k + 1;
+        while k <= last_k {
+            tail.push(every_instant(anchor_ns, k, interval_ns)?);
+            k += 1;
+        }
+        Ok(Some((total, tail)))
+    }
+
     /// Returns `true` if `now` is itself an exact scheduled instant (used when seeding a brand-new
     /// schedule with no persisted cursor row yet).
     pub fn matches_exact(&self, now: Timestamp) -> Result<bool> {
@@ -353,6 +378,38 @@ impl ScheduleExpr {
         let due = self.due_instants_between(just_before, now)?;
         Ok(due.contains(&now))
     }
+}
+
+/// Inclusive multiplier range `[first_k, last_k]` such that `anchor + k * interval` lies in
+/// `(after_utc, up_to_utc]`, or `None` when empty. Rejects non-positive intervals without panicking.
+fn every_k_range(
+    interval: SignedDuration,
+    anchor_utc: Timestamp,
+    after_utc: Timestamp,
+    up_to_utc: Timestamp,
+) -> Result<Option<(i128, i128)>> {
+    let interval_ns = interval.as_nanos();
+    if interval_ns <= 0 {
+        return Err(Error::msg(
+            "ScheduleExpr::every interval must be strictly positive",
+        ));
+    }
+    if up_to_utc <= after_utc {
+        return Ok(None);
+    }
+    let anchor_ns = anchor_utc.as_nanosecond();
+    let first_k = (after_utc.as_nanosecond() - anchor_ns).div_euclid(interval_ns) + 1;
+    let last_k = (up_to_utc.as_nanosecond() - anchor_ns).div_euclid(interval_ns);
+    Ok((first_k <= last_k).then_some((first_k, last_k)))
+}
+
+fn every_instant(anchor_ns: i128, k: i128, interval_ns: i128) -> Result<Timestamp> {
+    let ns = k
+        .checked_mul(interval_ns)
+        .and_then(|off| anchor_ns.checked_add(off))
+        .ok_or_else(|| Error::msg("schedule timestamp arithmetic overflow"))?;
+    Timestamp::from_nanosecond(ns)
+        .map_err(|e| Error::msg(format!("schedule timestamp overflow: {e}")))
 }
 
 /// Resolves a local civil `DateTime` in an explicit IANA `TimeZone` according to K25:
@@ -554,11 +611,24 @@ pub struct CronConfig {
 impl Default for CronConfig {
     fn default() -> Self {
         Self {
-            owner_id: format!("scheduler-{}", std::process::id()),
+            owner_id: default_owner_id(),
             lease_duration: SignedDuration::from_secs(15),
             poll_interval: Duration::from_millis(250),
         }
     }
+}
+
+/// `scheduler-<pid>-<random>-<counter>`: the per-process random component (std `RandomState`
+/// seed) keeps two containers that both run as PID 1 from colliding; the counter keeps
+/// multiple configs within one process distinct.
+fn default_owner_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(n);
+    format!("scheduler-{}-{:016x}-{n}", std::process::id(), h.finish())
 }
 
 /// Durable cron scheduler persisting unique `(schedule_id, scheduled_for_utc)` ticks, outbox job
@@ -639,6 +709,7 @@ impl CronScheduler {
             &self.config.owner_id,
             now,
             self.config.lease_duration,
+            false,
         )
         .await?;
         tx.commit().await?;
@@ -663,7 +734,8 @@ impl CronScheduler {
         let mut report = CronTickReport::default();
         let now = self.clock.now_utc();
         for schedule in self.schedules.iter() {
-            self.process_schedule(schedule, now, &mut report).await?;
+            self.process_schedule(schedule, now, &mut report, &CancellationToken::new())
+                .await?;
         }
         Ok(report)
     }
@@ -693,7 +765,7 @@ impl CronScheduler {
                         warn!(schedule = %schedule.id, "cron tick cancelled at shutdown cutoff");
                         return Ok(());
                     }
-                    r = self.process_schedule(schedule, now, &mut report) => r,
+                    r = self.process_schedule(schedule, now, &mut report, &stop_starting) => r,
                 };
                 if let Err(err) = res {
                     if find_toasty_error(&err).is_some_and(is_busy_or_locked) {
@@ -722,6 +794,7 @@ impl CronScheduler {
         schedule: &CronSchedule,
         now: Timestamp,
         report: &mut CronTickReport,
+        stop_starting: &CancellationToken,
     ) -> Result<()> {
         // Attempt to acquire/renew the advisory schedule lease. Even if two schedulers race
         // across lease expiry, the unique `(schedule_id, scheduled_for_utc)` constraint guarantees
@@ -754,12 +827,25 @@ impl CronScheduler {
             return Ok(());
         };
 
-        let due = schedule.expr.due_instants_between(last_scheduled, now)?;
-        if due.is_empty() {
+        // `total` is the exact number of due instants; `due` holds (at least) the trailing
+        // instants each policy may run. `Every` uses O(1) arithmetic so long outages are never
+        // truncated by the enumeration cap.
+        let keep = match schedule.missed_policy {
+            MissedTickPolicy::CatchUp { max } => usize::try_from(max.get()).unwrap_or(usize::MAX),
+            MissedTickPolicy::Skip | MissedTickPolicy::RunLatest => 1,
+        };
+        let (total, due) = match schedule.expr.every_due_summary(last_scheduled, now, keep)? {
+            Some(summary) => summary,
+            None => {
+                let all = schedule.expr.due_instants_between(last_scheduled, now)?;
+                (all.len(), all)
+            }
+        };
+        if total == 0 || due.is_empty() {
             return Ok(());
         }
 
-        let is_missed = due.len() > 1 || now.duration_since(due[0]) > schedule.misfire_grace;
+        let is_missed = total > 1 || now.duration_since(due[0]) > schedule.misfire_grace;
 
         if !is_missed {
             // Single on-time tick: commit atomically regardless of missed-tick policy.
@@ -777,7 +863,7 @@ impl CronScheduler {
 
         match schedule.missed_policy {
             MissedTickPolicy::Skip => {
-                let skipped = due.len();
+                let skipped = total;
                 info!(
                     schedule = %schedule.id,
                     skipped,
@@ -788,7 +874,7 @@ impl CronScheduler {
                 report.skipped_count += skipped;
             }
             MissedTickPolicy::RunLatest => {
-                let skipped = due.len().saturating_sub(1);
+                let skipped = total.saturating_sub(1);
                 let latest = *due.last().expect("due is non-empty");
                 if skipped > 0 {
                     info!(
@@ -810,7 +896,7 @@ impl CronScheduler {
             }
             MissedTickPolicy::CatchUp { max } => {
                 let max_usize = usize::try_from(max.get()).unwrap_or(usize::MAX);
-                let skipped = due.len().saturating_sub(max_usize);
+                let skipped = total.saturating_sub(max_usize);
                 if skipped > 0 {
                     warn!(
                         schedule = %schedule.id,
@@ -820,8 +906,13 @@ impl CronScheduler {
                     );
                     report.skipped_count += skipped;
                 }
-                let to_run = &due[skipped..];
+                let to_run = &due[due.len().saturating_sub(max_usize)..];
                 for &instant in to_run {
+                    // Stop starting new ticks once shutdown drain begins (K25).
+                    if stop_starting.is_cancelled() {
+                        debug!(schedule = %schedule.id, "stop_starting fired; halting CatchUp");
+                        break;
+                    }
                     match self.commit_single_tick(schedule, instant, now).await? {
                         SingleTickOutcome::Committed(id) => {
                             report.committed.push((schedule.id.clone(), instant, id));
@@ -856,6 +947,7 @@ impl CronScheduler {
             &self.config.owner_id,
             now,
             self.config.lease_duration,
+            true,
         )
         .await?;
         tx.commit().await?;
@@ -895,6 +987,20 @@ impl CronScheduler {
         let clock = ArcClock(Arc::clone(&self.clock));
         let mut tx = Tx::begin_immediate_detached(&mut db, clock).await?;
 
+        // 0. Under the IMMEDIATE write lock, re-read the cursor: a stale/delayed scheduler must
+        //    not insert a tick at or below an already-advanced cursor, nor clobber the newer
+        //    peer's lease.
+        let current =
+            CronCursor::filter(CronCursor::fields().schedule_id().eq(schedule.id.clone()))
+                .exec(&mut tx)
+                .await?
+                .into_iter()
+                .next();
+        if current.is_some_and(|c| c.last_scheduled_for_utc >= Some(scheduled_for_utc)) {
+            tx.rollback().await?;
+            return Ok(SingleTickOutcome::AlreadyCommitted);
+        }
+
         // 1. Enqueue the scheduled job inside the same IMMEDIATE transaction.
         let outbox_id = (schedule.enqueue_job)(&self.registry, &mut tx, scheduled_for_utc).await?;
 
@@ -927,6 +1033,7 @@ impl CronScheduler {
             &self.config.owner_id,
             now,
             self.config.lease_duration,
+            true,
         )
         .await?;
 
@@ -946,12 +1053,27 @@ async fn upsert_cursor(
     owner_id: &str,
     now: Timestamp,
     lease_duration: SignedDuration,
+    monotonic: bool,
 ) -> Result<()> {
     let cap = SqlDialect::from_capability(tx.capability());
     let lease_until = now
         .checked_add(lease_duration)
         .map_err(|e| Error::msg(format!("cron lease_until overflow: {e}")))?;
 
+    // `monotonic = false` (used only by `seed_cursor`) overwrites the cursor directly so
+    // fixtures can reset it backward.
+    let cursor_update = if monotonic {
+        format!(
+            "CASE \
+               WHEN {CRON_CURSORS_TABLE_NAME}.last_scheduled_for_utc IS NULL \
+                 OR excluded.last_scheduled_for_utc > {CRON_CURSORS_TABLE_NAME}.last_scheduled_for_utc \
+               THEN excluded.last_scheduled_for_utc \
+               ELSE {CRON_CURSORS_TABLE_NAME}.last_scheduled_for_utc \
+             END"
+        )
+    } else {
+        "excluded.last_scheduled_for_utc".to_owned()
+    };
     let sql = render_sql(
         &cap,
         &format!(
@@ -959,12 +1081,7 @@ async fn upsert_cursor(
              (schedule_id, last_scheduled_for_utc, lease_owner, lease_until, updated_at) \
              VALUES ({{1}}, {{2}}, {{3}}, {{4}}, {{5}}) \
              ON CONFLICT(schedule_id) DO UPDATE SET \
-               last_scheduled_for_utc = CASE \
-                 WHEN {CRON_CURSORS_TABLE_NAME}.last_scheduled_for_utc IS NULL \
-                   OR excluded.last_scheduled_for_utc > {CRON_CURSORS_TABLE_NAME}.last_scheduled_for_utc \
-                 THEN excluded.last_scheduled_for_utc \
-                 ELSE {CRON_CURSORS_TABLE_NAME}.last_scheduled_for_utc \
-               END, \
+               last_scheduled_for_utc = {cursor_update}, \
                lease_owner = excluded.lease_owner, \
                lease_until = excluded.lease_until, \
                updated_at = excluded.updated_at"
