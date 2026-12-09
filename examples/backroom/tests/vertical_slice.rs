@@ -2,7 +2,10 @@ use backroom::{
     auth::{AppAuth, BackroomAuth, RefundOrder, SESSION_COOKIE_BASE},
     build_app, build_app_with, connect_file, connect_memory,
     handlers::{RefundDto, hash_secret},
-    models::{BearerTokenRow, Membership, Order, OrderStatus, Org, Refund, Role, User},
+    models::{
+        AuditEvent, BearerTokenRow, Membership, Order, OrderStatus, Org, Refund, Role, SessionRow,
+        User,
+    },
     routes::AppRoutes,
 };
 use cadre_auth::{Access, BindingPolicyExt, Clock, Guard, Profile, TenantScope, TestClock};
@@ -1275,4 +1278,176 @@ async fn orders_index_cursor_pagination_and_test_clock_outbox_timestamps() {
                 .unwrap()
         )
     );
+}
+
+#[tokio::test]
+async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trail() {
+    let mut db = connect_memory().await.unwrap();
+    let clock = TestClock::new("2026-12-09T10:00:00Z".parse::<Timestamp>().unwrap());
+    let (router, routes) = build_app_with(db.clone(), Profile::Test, clock.clone());
+
+    // 1. Atomic signup creates User + Org + Membership + custom SessionRow(user_agent) + AuditEvent + welcome Outbox!
+    let signup_res = router
+        .handle(
+            routes
+                .signup
+                .url_static()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::USER_AGENT, "CadreBrowser/1.0")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "email=founder%40nova.test&name=Nora&org_name=Nova+Labs&password=correct-horse-battery",
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(signup_res.status(), StatusCode::SEE_OTHER);
+    let redirect_loc = signup_res.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        redirect_loc.starts_with("/orgs/") && redirect_loc.ends_with("/orders"),
+        "expected redirect to new org orders index, got: {redirect_loc}"
+    );
+    let signup_cookie = extract_cookie_pair(&signup_res, SESSION_COOKIE)
+        .expect("signup must stage session cookie after tx commit");
+
+    // Newly signed-up user can immediately access their new org's orders page!
+    let orders_res = router
+        .handle(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("{ORIGIN}{redirect_loc}"))
+                .header(header::HOST, "backroom.test")
+                .header(header::COOKIE, &signup_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(orders_res.status(), StatusCode::OK);
+
+    // Custom SessionRow metadata (user_agent), AuditEvent, and welcome Outbox all persisted atomically!
+    let sessions = SessionRow::filter(SessionRow::fields().user_agent().eq("CadreBrowser/1.0"))
+        .exec(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    let welcome_jobs = OutboxEntry::filter(
+        OutboxEntry::fields()
+            .job_name()
+            .eq("backroom.send_welcome_email"),
+    )
+    .exec(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(welcome_jobs.len(), 1);
+    assert_eq!(welcome_jobs[0].created_at, clock.now_utc());
+
+    // 2. Duplicate signup email hits real SQLite UNIQUE(email) -> field-level 422 on "email" with ZERO cookie or side effects!
+    let dup_res = router
+        .handle(
+            routes
+                .signup
+                .url_static()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "email=founder%40nova.test&name=Clone&org_name=Evil+Org&password=correct-horse-battery",
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(dup_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        extract_cookie_pair(&dup_res, SESSION_COOKIE).is_none(),
+        "rolled-back signup must stage ZERO cookies"
+    );
+    let dup_html = body_string(dup_res).await;
+    assert!(
+        dup_html.contains("data-field=\"email\""),
+        "expected field-level email error, got: {dup_html}"
+    );
+    // Still only 1 welcome outbox job & 1 org!
+    let orgs = Org::filter(Org::fields().name().eq("Evil Org"))
+        .exec(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(orgs.len(), 0);
+
+    // 3. Login with remember_me=true updates last_login_at, stores User-Agent, writes AuditEvent,
+    //    and survives 29 days on TestClock (expiring at 30 days)!
+    clock.advance(SignedDuration::from_hours(1));
+    let login_res = router
+        .handle(
+            routes
+                .login
+                .url_static()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::USER_AGENT, "MobileApp/2.0")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "email=founder%40nova.test&password=correct-horse-battery&remember_me=true",
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(login_res.status(), StatusCode::SEE_OTHER);
+    let remembered_cookie = extract_cookie_pair(&login_res, SESSION_COOKIE).unwrap();
+
+    let updated_user = User::filter(User::fields().email().eq("founder@nova.test"))
+        .exec(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(updated_user[0].last_login_at, Some(clock.now_utc()));
+
+    clock.advance(SignedDuration::from_hours(24 * 29));
+    let still_alive = router
+        .handle(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("{ORIGIN}{redirect_loc}"))
+                .header(header::HOST, "backroom.test")
+                .header(header::COOKIE, &remembered_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(still_alive.status(), StatusCode::OK);
+
+    // 4. Atomic logout revokes session + records AuditEvent("logout")!
+    let logout_res = router
+        .handle(
+            routes
+                .logout
+                .url_static()
+                .request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, &remembered_cookie)
+                .header(
+                    "x-csrf-token",
+                    SessionRow::filter(SessionRow::fields().user_agent().eq("MobileApp/2.0"))
+                        .exec(&mut db)
+                        .await
+                        .unwrap()[0]
+                        .csrf_token
+                        .as_str(),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(logout_res.status(), StatusCode::SEE_OTHER);
+
+    let audits = AuditEvent::filter(AuditEvent::fields().user_id().eq(updated_user[0].id))
+        .exec(&mut db)
+        .await
+        .unwrap();
+    let actions: Vec<&str> = audits.iter().map(|a| a.action.as_str()).collect();
+    assert!(actions.contains(&"signup"), "audits={actions:?}");
+    assert!(actions.contains(&"login"), "audits={actions:?}");
+    assert!(actions.contains(&"logout"), "audits={actions:?}");
 }

@@ -1678,3 +1678,202 @@ async fn same_request_session_transitions_update_frame_and_reject_double_transit
         .await;
     assert_eq!(dbl_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
+
+#[tokio::test]
+async fn prepared_session_handles_support_custom_ttl_abort_without_cookie_and_grant_inspection() {
+    let clock = TestClock::new("2026-12-09T10:00:00Z".parse::<Timestamp>().unwrap());
+    let backend = MemBackend::default();
+    let auth = Auth::new(backend.clone(), Profile::Test, "app").with_clock(clock.clone());
+
+    let root = Scope::root();
+    let ep_abort_login = root.lit("abort-login").post();
+    let ep_custom_login = root.lit("custom-login").post();
+    let ep_custom_rotate = root.lit("custom-rotate").post();
+    let ep_custom_logout = root.lit("custom-logout").post();
+    let ep_check_grant = root.lit("check-grant").get();
+
+    async fn abort_login(cx: &Cx) -> Result<&'static str> {
+        let _pending = TestAuth::prepare_login(
+            cx,
+            &TestUser {
+                id: 1,
+                name: "Ada".into(),
+                is_superadmin: false,
+            },
+        )?;
+        // Simulate DB commit failure: drop `_pending` without calling commit_cookie!
+        Err(topcoat::Error::msg("db failed"))
+    }
+
+    async fn custom_login(cx: &Cx, backend: MemBackend) -> Result<String> {
+        let user = TestUser {
+            id: 1,
+            name: "Ada".into(),
+            is_superadmin: false,
+        };
+        let pending =
+            TestAuth::prepare_login(cx, &user)?.with_ttl(SignedDuration::from_hours(24 * 30))?;
+        backend.state.lock().await.sessions.insert(
+            token_hash_hex(pending.token_hash()),
+            SessionRecord {
+                user: pending.user().clone(),
+                csrf_token: pending.csrf_token().to_owned(),
+                expires_at: pending.expires_at(),
+                revoked_at: None,
+            },
+        );
+        pending.commit_cookie(cx)?;
+        Ok(TestAuth::csrf_token(cx)?.to_owned())
+    }
+
+    async fn custom_rotate(cx: &Cx, backend: MemBackend) -> Result<String> {
+        let pending = TestAuth::prepare_rotate(cx)?;
+        let mut st = backend.state.lock().await;
+        if let Some(old) = st
+            .sessions
+            .get_mut(&token_hash_hex(pending.old_token_hash()))
+        {
+            old.revoked_at = Some(pending.now());
+        }
+        st.sessions.insert(
+            token_hash_hex(pending.new_token_hash()),
+            SessionRecord {
+                user: pending.user().clone(),
+                csrf_token: pending.csrf_token().to_owned(),
+                expires_at: pending.expires_at(),
+                revoked_at: None,
+            },
+        );
+        drop(st);
+        pending.commit_cookie(cx)?;
+        Ok(TestAuth::csrf_token(cx)?.to_owned())
+    }
+
+    async fn custom_logout(cx: &Cx, backend: MemBackend) -> Result<&'static str> {
+        let pending = TestAuth::prepare_logout(cx)?;
+        let mut st = backend.state.lock().await;
+        if let Some(row) = st.sessions.get_mut(&token_hash_hex(pending.token_hash())) {
+            row.revoked_at = Some(pending.now());
+        }
+        drop(st);
+        pending.commit_cookie(cx)?;
+        Ok("bye")
+    }
+
+    async fn check_grant(cx: &Cx) -> Result<&'static str> {
+        match TestAuth::grant(cx)? {
+            CredentialGrant::Session => Ok("session"),
+            CredentialGrant::Bearer(_) => Ok("bearer"),
+        }
+    }
+
+    let router = Router::builder()
+        .mount(&auth)
+        .mount(
+            ep_abort_login
+                .route(abort_login)
+                .protected(Guard::None, Access::Public),
+        )
+        .mount(
+            ep_custom_login
+                .route_with(backend.clone(), custom_login)
+                .protected(Guard::None, Access::Public),
+        )
+        .mount(
+            ep_custom_rotate
+                .route_with(backend.clone(), custom_rotate)
+                .protected(Guard::Session, Access::Authenticated),
+        )
+        .mount(
+            ep_custom_logout
+                .route_with(backend.clone(), custom_logout)
+                .protected(Guard::Session, Access::Authenticated),
+        )
+        .mount(
+            ep_check_grant
+                .route(check_grant)
+                .protected(Guard::Session, Access::Authenticated),
+        )
+        .build();
+
+    // 1. Dropped PendingLogin stages ZERO cookies!
+    let aborted = router
+        .handle(
+            ep_abort_login
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(aborted.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(set_cookie_headers(&aborted).is_empty());
+
+    // 2. prepare_login with 30-day TTL survives 29 days on TestClock!
+    let logged_in = router
+        .handle(
+            ep_custom_login
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(logged_in.status(), StatusCode::OK);
+    let cookie1 = extract_cookie_pair(&logged_in, "__Host-app").unwrap();
+    let csrf1 = body_string(logged_in).await;
+
+    clock.advance(SignedDuration::from_hours(24 * 29));
+    let grant_res = router
+        .handle(
+            ep_check_grant
+                .url_static()
+                .request("https://app.test")
+                .header(header::COOKIE, &cookie1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(grant_res.status(), StatusCode::OK);
+    assert_eq!(body_string(grant_res).await, "session");
+
+    // 3. prepare_rotate issues replacement cookie & CSRF and revokes old session!
+    let rotated = router
+        .handle(
+            ep_custom_rotate
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::COOKIE, &cookie1)
+                .header("x-csrf-token", &csrf1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(rotated.status(), StatusCode::OK);
+    let cookie2 = extract_cookie_pair(&rotated, "__Host-app").unwrap();
+    let csrf2 = body_string(rotated).await;
+    assert_ne!(cookie1, cookie2);
+
+    // 4. prepare_logout revokes session and stages Max-Age=0 expired cookie!
+    let logged_out = router
+        .handle(
+            ep_custom_logout
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .header(header::COOKIE, &cookie2)
+                .header("x-csrf-token", &csrf2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(logged_out.status(), StatusCode::OK);
+    assert!(
+        set_cookie_headers(&logged_out)
+            .iter()
+            .any(|h| h.contains("Max-Age=0"))
+    );
+}

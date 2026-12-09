@@ -34,6 +34,10 @@ struct BackroomErrorMapper;
 impl ErrorMapper for BackroomErrorMapper {
     fn map(&self, _cx: &Cx, error: &Error) -> Option<Problem> {
         match error.downcast_ref::<BackroomError>()? {
+            BackroomError::EmailTaken => Some(
+                Problem::unprocessable("email_taken", "Validation failed")
+                    .with_field_error("email", "This email is already registered"),
+            ),
             BackroomError::InvalidCredentials => Some(Problem::unprocessable(
                 "invalid_credentials",
                 "Email or password is wrong",

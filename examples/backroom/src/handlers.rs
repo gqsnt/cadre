@@ -17,11 +17,14 @@
 
 use std::fmt;
 
+use cadre_auth::token_hash_hex;
 use cadre_data::{
-    OutboxJob, Paged, PerPage, begin_immediate, db, enqueue, next_cursor, open_cursor, sql,
+    OutboxJob, Paged, PerPage, ToastyErrorExt, begin_immediate, db, enqueue, next_cursor,
+    open_cursor, sql,
 };
 use cadre_forms::{Validated, ValidatedForm, ValidatedJson};
 use garde::Validate;
+use http::header;
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -30,20 +33,25 @@ use topcoat::{
     context::Cx,
     router::{
         content::Json,
-        error::{SeeOther, bad_request, not_found},
+        error::{SeeOther, bad_request, not_found, unauthorized},
+        request::headers,
     },
     view::{BoxView, ViewExt, view},
 };
 
 use crate::{
-    auth::{AppAuth, RefundOrder},
-    models::{Order, OrderId, OrderStatus, OrgId, Refund, RefundId, User},
+    auth::{AppAuth, RefundOrder, format_sqlite_timestamp},
+    models::{
+        AuditEvent, Membership, Order, OrderId, OrderStatus, Org, OrgId, Refund, RefundId, Role,
+        SessionRow, User, UserId,
+    },
     routes::{AppRoutes, OrdersRoutes},
 };
 
 /// Pure, HTTP-free domain errors mapped to HTTP Problem Details by `BackroomErrorMapper`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackroomError {
+    EmailTaken,
     InvalidCredentials,
     RefundExceedsTotal,
     OrderConflict,
@@ -52,6 +60,7 @@ pub enum BackroomError {
 impl fmt::Display for BackroomError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EmailTaken => f.write_str("email is already registered"),
             Self::InvalidCredentials => f.write_str("invalid credentials"),
             Self::RefundExceedsTotal => f.write_str("refund exceeds order total"),
             Self::OrderConflict => f.write_str("concurrent order update detected"),
@@ -74,12 +83,42 @@ impl OutboxJob for NotifyRefund {
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
 }
 
+/// Typed transactional outbox job enqueued atomically on signup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SendWelcomeEmail {
+    pub user_id: UserId,
+    pub org_id: OrgId,
+}
+
+impl OutboxJob for SendWelcomeEmail {
+    const NAME: &'static str = "backroom.send_welcome_email";
+    const VERSION: u32 = 1;
+    const MAX_ATTEMPTS: u32 = 5;
+    const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(48));
+}
+
+#[derive(Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct SignupForm {
+    #[garde(email)]
+    pub email: String,
+    #[garde(length(min = 1, max = 120))]
+    pub name: String,
+    #[garde(length(min = 1, max = 120))]
+    pub org_name: String,
+    #[garde(length(min = 8, max = 200))]
+    pub password: String,
+}
+
 #[derive(Deserialize, Validate)]
 pub struct LoginForm {
     #[garde(email)]
     pub email: String,
     #[garde(length(min = 1, max = 200))]
     pub password: String,
+    #[serde(default)]
+    #[garde(skip)]
+    pub remember_me: bool,
 }
 
 #[derive(Deserialize, Validate)]
@@ -138,14 +177,100 @@ pub fn home(cx: &Cx) -> BoxView<'_> {
     .boxed()
 }
 
+fn request_user_agent(cx: &Cx) -> String {
+    headers(cx)
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .chars()
+        .take(200)
+        .collect()
+}
+
+/// Realistic atomic signup: creates User (enforcing DB UNIQUE email -> field-level 422),
+/// default Org, Admin Membership, custom-metadata SessionRow, AuditEvent, and welcome Outbox
+/// entry in ONE `IMMEDIATE` transaction, staging the session cookie ONLY after `tx.commit()`.
+pub async fn signup(
+    cx: &Cx,
+    routes: AppRoutes,
+    ValidatedForm(input): ValidatedForm<SignupForm>,
+) -> Result<SeeOther> {
+    let input = input.into_inner();
+    let user_agent = request_user_agent(cx);
+
+    let mut handle = db(cx)?;
+    let mut tx = begin_immediate(cx, &mut handle).await?;
+    let now = tx.now_utc();
+
+    let user = match User::create()
+        .email(input.email)
+        .name(input.name)
+        .password_hash(hash_secret(&input.password))
+        .last_login_at(Some(now))
+        .exec(&mut tx)
+        .await
+    {
+        Ok(u) => u,
+        Err(err) if err.is_unique_violation() => return Err(BackroomError::EmailTaken.into()),
+        Err(err) => return Err(err.into()),
+    };
+
+    let org = Org::create().name(input.org_name).exec(&mut tx).await?;
+    Membership::create()
+        .org_id(org.id)
+        .user_id(user.id)
+        .role(Role::Admin)
+        .exec(&mut tx)
+        .await?;
+
+    let pending = AppAuth::prepare_login(cx, &user)?;
+    SessionRow::create()
+        .token_hash(token_hash_hex(pending.token_hash()))
+        .user_id(user.id)
+        .csrf_token(pending.csrf_token().to_owned())
+        .user_agent(user_agent.clone())
+        .expires_at(pending.expires_at())
+        .exec(&mut tx)
+        .await?;
+
+    AuditEvent::create()
+        .user_id(user.id)
+        .org_id(Some(org.id))
+        .action("signup".to_owned())
+        .detail(format!("ua={user_agent}"))
+        .created_at(now)
+        .exec(&mut tx)
+        .await?;
+
+    enqueue(
+        &mut tx,
+        &SendWelcomeEmail {
+            user_id: user.id,
+            org_id: org.id,
+        },
+    )
+    .await?;
+
+    tx.commit().await?;
+    pending.commit_cookie(cx)?;
+
+    Ok(routes.orders.index.url(org.id)?.see_other())
+}
+
+/// Realistic atomic login: updates `last_login_at`, persists custom session metadata (`user_agent`)
+/// and optional `remember_me` TTL (30 days vs default 24h), and writes an `AuditEvent` inside ONE
+/// transaction before staging the session cookie.
 pub async fn login(
     cx: &Cx,
     routes: AppRoutes,
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
+    let user_agent = request_user_agent(cx);
+
     let mut handle = db(cx)?;
+    let mut tx = begin_immediate(cx, &mut handle).await?;
     let users = User::filter(User::fields().email().eq(input.email.clone()))
-        .exec(&mut handle)
+        .exec(&mut tx)
         .await?;
     let Some(user) = users.into_iter().next() else {
         return Err(BackroomError::InvalidCredentials.into());
@@ -154,12 +279,73 @@ pub async fn login(
         return Err(BackroomError::InvalidCredentials.into());
     }
 
-    AppAuth::login(cx, &user).await?;
+    let now = tx.now_utc();
+    let mut pending = AppAuth::prepare_login(cx, &user)?;
+    if input.remember_me {
+        pending = pending.with_ttl(SignedDuration::from_hours(24 * 30))?;
+    }
+
+    let _ = toasty::sql::statement("UPDATE users SET last_login_at = ?1 WHERE id = ?2")
+        .bind(format_sqlite_timestamp(now))
+        .bind(user.id.as_i64()?)
+        .exec(&mut tx)
+        .await?;
+
+    SessionRow::create()
+        .token_hash(token_hash_hex(pending.token_hash()))
+        .user_id(user.id)
+        .csrf_token(pending.csrf_token().to_owned())
+        .user_agent(user_agent.clone())
+        .expires_at(pending.expires_at())
+        .exec(&mut tx)
+        .await?;
+
+    AuditEvent::create()
+        .user_id(user.id)
+        .org_id(None)
+        .action("login".to_owned())
+        .detail(format!("remember_me={} ua={user_agent}", input.remember_me))
+        .created_at(now)
+        .exec(&mut tx)
+        .await?;
+
+    tx.commit().await?;
+    pending.commit_cookie(cx)?;
+
     Ok(routes.home.url_static().see_other())
 }
 
+/// Realistic atomic logout: revokes the active session and records an `AuditEvent` inside ONE
+/// transaction via `prepare_logout`, staging the expired cookie ONLY after commit confirms
+/// revocation (dropping `pending` on 401/rollback stages zero cookies).
 pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
-    AppAuth::logout(cx).await?;
+    let pending = AppAuth::prepare_logout(cx)?;
+    let mut handle = db(cx)?;
+    let mut tx = begin_immediate(cx, &mut handle).await?;
+
+    let changed = toasty::sql::statement(
+        "UPDATE sessions SET revoked_at = ?1 WHERE token_hash = ?2 AND revoked_at IS NULL",
+    )
+    .bind(format_sqlite_timestamp(pending.now()))
+    .bind(token_hash_hex(pending.token_hash()))
+    .exec(&mut tx)
+    .await?;
+    if changed != 1 {
+        return Err(unauthorized().into());
+    }
+
+    AuditEvent::create()
+        .user_id(pending.user().id)
+        .org_id(None)
+        .action("logout".to_owned())
+        .detail("session_revoked".to_owned())
+        .created_at(pending.now())
+        .exec(&mut tx)
+        .await?;
+
+    tx.commit().await?;
+    pending.commit_cookie(cx)?;
+
     Ok(routes.home.url_static().see_other())
 }
 

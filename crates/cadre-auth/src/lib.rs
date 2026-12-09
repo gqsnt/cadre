@@ -147,7 +147,7 @@ pub use backend::{
     AuthBackend, AuthRecheck, BearerRecord, NewSession, Resource, RotateOutcome, SessionRecord,
 };
 pub use cadre_core::{Clock, Format, Profile, SystemClock, TestClock};
-pub use layer::{Auth, AuthLayer};
+pub use layer::{Auth, AuthLayer, PendingLogin, PendingLogout, PendingRotation};
 pub use policy::{
     Access, BindingPolicyExt, Guard, PolicyError, PolicyErrors, PolicyGroup, RoutePolicy,
     TenantScope,

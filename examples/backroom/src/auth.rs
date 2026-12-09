@@ -86,7 +86,7 @@ impl BackroomAuth {
 /// Formats a `jiff::Timestamp` in the fixed 9-fractional-digit RFC 3339 format
 /// that Toasty `0.11.0` uses in SQLite so raw SQL comparisons (`expires_at > ?1`)
 /// sort accurately even inside the final second.
-fn format_sqlite_timestamp(ts: Timestamp) -> String {
+pub fn format_sqlite_timestamp(ts: Timestamp) -> String {
     format!("{ts:.9}")
 }
 
@@ -184,6 +184,7 @@ impl AuthBackend for BackroomAuth {
             .token_hash(token_hash_hex(new_session.token_hash))
             .user_id(new_session.user.id)
             .csrf_token(new_session.csrf_token.to_owned())
+            .user_agent(String::new())
             .expires_at(new_session.expires_at)
             .exec(&mut db)
             .await?;
@@ -222,6 +223,7 @@ impl AuthBackend for BackroomAuth {
             .token_hash(token_hash_hex(replacement.token_hash))
             .user_id(replacement.user.id)
             .csrf_token(replacement.csrf_token.to_owned())
+            .user_agent(String::new())
             .expires_at(replacement.expires_at)
             .exec(&mut tx)
             .await?;

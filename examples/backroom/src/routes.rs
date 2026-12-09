@@ -59,6 +59,7 @@ pub struct AppRoutes {
     root: Scope,
     api_tenant: TenantScope,
     pub home: Endpoint<Get>,
+    pub signup: Endpoint<Post>,
     pub login: Endpoint<Post>,
     pub logout: Endpoint<Post>,
     pub orders: OrdersRoutes,
@@ -87,6 +88,7 @@ impl AppRoutes {
 
         Self {
             home: root.get(),
+            signup: root.lit("signup").post(),
             login: root.lit("login").post(),
             logout: root.lit("logout").post(),
             orders: OrdersRoutes::under(&orgs),
@@ -116,6 +118,12 @@ impl Mountable for &AppRoutes {
                 self.home
                     .page(handlers::home)
                     .protected(Guard::Session, Access::Public)
+                    .format(Format::Html),
+            )
+            .mount(
+                self.signup
+                    .route_with(self.clone(), handlers::signup)
+                    .protected(Guard::None, Access::Public)
                     .format(Format::Html),
             )
             .mount(

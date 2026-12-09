@@ -72,6 +72,7 @@ id_type!(SessionId);
 id_type!(BearerTokenId);
 id_type!(OrderId);
 id_type!(RefundId);
+id_type!(AuditEventId);
 
 impl TenantKey for OrgId {
     fn to_sql_value(&self) -> topcoat::Result<Value> {
@@ -122,6 +123,7 @@ pub struct User {
     pub email: String,
     pub name: String,
     pub password_hash: String,
+    pub last_login_at: Option<Timestamp>,
 }
 
 impl fmt::Debug for User {
@@ -130,6 +132,7 @@ impl fmt::Debug for User {
             .field("id", &self.id)
             .field("email", &self.email)
             .field("name", &self.name)
+            .field("last_login_at", &self.last_login_at)
             .field("password_hash", &"[REDACTED]")
             .finish()
     }
@@ -159,6 +162,7 @@ pub struct SessionRow {
     #[index]
     pub user_id: UserId,
     pub csrf_token: String,
+    pub user_agent: String,
     pub expires_at: Timestamp,
     pub revoked_at: Option<Timestamp>,
 }
@@ -170,6 +174,7 @@ impl fmt::Debug for SessionRow {
             .field("user_id", &self.user_id)
             .field("token_hash", &"[REDACTED]")
             .field("csrf_token", &"[REDACTED]")
+            .field("user_agent", &self.user_agent)
             .field("expires_at", &self.expires_at)
             .field("revoked_at", &self.revoked_at)
             .finish()
@@ -230,5 +235,19 @@ pub struct Refund {
     pub actor_id: UserId,
     pub amount_cents: i64,
     pub reason: String,
+    pub created_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Model)]
+#[table = "audit_events"]
+pub struct AuditEvent {
+    #[key]
+    #[auto]
+    pub id: AuditEventId,
+    #[index]
+    pub user_id: UserId,
+    pub org_id: Option<OrgId>,
+    pub action: String,
+    pub detail: String,
     pub created_at: Timestamp,
 }

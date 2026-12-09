@@ -2,12 +2,15 @@
 //! constant-time CSRF enforcement with bounded URL-encoded `_csrf` stripping, commit-first
 //! session lifecycle (`login`, `rotate`, `logout`), and fail-closed handler accessors.
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 use cadre_core::{Clock, Profile, SystemClock};
 use cadre_route::Mountable;
 use http::header;
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use topcoat::{
     Error, Result,
     context::{Cx, try_context},
@@ -264,6 +267,16 @@ impl<B: AuthBackend> Auth<B> {
         try_context::<AuthFrame<B>>(cx)
             .and_then(AuthFrame::current_resolved)
             .map(ResolvedAuth::user)
+    }
+
+    /// Returns the authenticated user's active credential grant (`Session` vs `Bearer(&grant)`),
+    /// failing closed with `401` if guest or `500` if `AuthLayer` is absent.
+    pub fn grant(cx: &Cx) -> Result<CredentialGrant<'_, B::BearerGrant>> {
+        let frame = Self::frame(cx)?;
+        frame
+            .current_resolved()
+            .map(ResolvedAuth::grant)
+            .ok_or_else(|| unauthorized().into())
     }
 
     /// Returns the authenticated user's membership on a tenant-bound route (`404`/`500` if absent).
@@ -527,13 +540,18 @@ impl<B: AuthBackend> Auth<B> {
         ))
     }
 
-    // --- Commit-first-then-stage session lifecycle ---
+    // --- Commit-first-then-stage session lifecycle (1-line defaults + custom transactional escape hatches) ---
 
-    /// Issues a fresh session: generates fallible CSPRNG tokens, persists the hashed
-    /// session via `AuthBackend::create_session` **first**, updates the request's auth
-    /// frame so subsequent same-request reads (e.g. `csrf_field`) see the new session,
-    /// and only after success stages the profile-appropriate `Set-Cookie`.
-    pub async fn login(cx: &Cx, user: &B::User) -> Result<()> {
+    /// Prepares a new session for custom transactional persistence (e.g., atomic `signup` creating
+    /// `User + Org + Membership + SessionRow + AuditEvent + Outbox` in one DB transaction, or custom
+    /// session metadata like `user_agent` / `ip_hash` / `remember_me` TTL).
+    ///
+    /// Cadre generates the CSPRNG cookie secret (kept private inside [`PendingLogin`]), hashes it
+    /// to [`TokenHash`], generates the CSRF token, and stamps `created_at` / `expires_at` from the
+    /// injected `Clock`. Persist `pending.token_hash()` inside your own transaction, call
+    /// `tx.commit().await?`, and **only after commit succeeds** call `pending.commit_cookie(cx)?`.
+    /// Dropping `PendingLogin` without calling `commit_cookie(cx)` stages **no** cookie.
+    pub fn prepare_login(cx: &Cx, user: &B::User) -> Result<PendingLogin<B>> {
         let frame = Self::frame(cx)?;
         if frame.transition.get().is_some() {
             return Err(Error::msg(
@@ -543,44 +561,26 @@ impl<B: AuthBackend> Auth<B> {
         let token = generate_token()?;
         let token_hash = token.hash();
         let csrf_token = generate_csrf_token()?;
-        let now = frame.inner.clock.now_utc();
-        let expires_at = now + frame.inner.session_ttl;
-
-        frame
-            .inner
-            .backend
-            .create_session(NewSession {
-                user,
-                token_hash: &token_hash,
-                csrf_token: &csrf_token,
-                expires_at,
-                created_at: now,
-            })
-            .await?;
-
-        frame
-            .transition
-            .set(SessionTransition::Active(ResolvedAuth {
-                user: user.clone(),
-                credential: ResolvedCredential::Session {
-                    token_hash,
-                    csrf_token,
-                },
-            }))
-            .map_err(|_| {
-                Error::msg("session lifecycle (login/rotate/logout) may only run once per request")
-            })?;
-
-        let cookie = frame.inner.build_session_cookie(token.encode());
-        cookies(cx).add(cookie);
-        Ok(())
+        let created_at = frame.inner.clock.now_utc();
+        let expires_at = created_at + frame.inner.session_ttl;
+        Ok(PendingLogin {
+            frame_id: std::ptr::from_ref(frame) as usize,
+            user: user.clone(),
+            token,
+            token_hash,
+            csrf_token,
+            created_at,
+            expires_at,
+        })
     }
 
-    /// Rotates the active session: atomically revokes the old session and persists the
-    /// replacement **first**, updates the request's auth frame so subsequent same-request
-    /// `csrf_field` / `Proof::recheck` calls use the newly rotated session, and fails closed
-    /// with `401` (staging NO cookie) if the old session was already revoked or lost a race.
-    pub async fn rotate(cx: &Cx) -> Result<()> {
+    /// Prepares an atomic session rotation inside your own database transaction.
+    ///
+    /// Inspect [`PendingRotation::old_token_hash`] and [`PendingRotation::new_token_hash`] to
+    /// atomically revoke the old row and insert the replacement (with any custom columns/audit rows)
+    /// inside your transaction. Call `pending.commit_cookie(cx)?` **only after** `tx.commit().await?`
+    /// succeeds and confirms the old row was live and revoked.
+    pub fn prepare_rotate(cx: &Cx) -> Result<PendingRotation<B>> {
         let frame = Self::frame(cx)?;
         if frame.transition.get().is_some() {
             return Err(Error::msg(
@@ -588,66 +588,38 @@ impl<B: AuthBackend> Auth<B> {
             ));
         }
         let resolved = frame.current_resolved().ok_or_else(unauthorized)?;
-        let old_hash = match &resolved.credential {
-            ResolvedCredential::Session { token_hash, .. } => token_hash,
+        let old_token_hash = match &resolved.credential {
+            ResolvedCredential::Session { token_hash, .. } => token_hash.clone(),
             ResolvedCredential::Bearer { .. } => {
                 return Err(Error::msg(
                     "Auth::rotate is only valid on Guard::Session requests",
                 ));
             }
         };
-
         let token = generate_token()?;
-        let new_hash = token.hash();
+        let new_token_hash = token.hash();
         let csrf_token = generate_csrf_token()?;
         let now = frame.inner.clock.now_utc();
         let expires_at = now + frame.inner.session_ttl;
-
-        let outcome = frame
-            .inner
-            .backend
-            .rotate_session(
-                old_hash,
-                NewSession {
-                    user: resolved.user(),
-                    token_hash: &new_hash,
-                    csrf_token: &csrf_token,
-                    expires_at,
-                    created_at: now,
-                },
-                now,
-            )
-            .await?;
-
-        match outcome {
-            RotateOutcome::Rotated => {
-                frame
-                    .transition
-                    .set(SessionTransition::Active(ResolvedAuth {
-                        user: resolved.user().clone(),
-                        credential: ResolvedCredential::Session {
-                            token_hash: new_hash,
-                            csrf_token,
-                        },
-                    }))
-                    .map_err(|_| {
-                        Error::msg(
-                            "session lifecycle (login/rotate/logout) may only run once per request",
-                        )
-                    })?;
-                let cookie = frame.inner.build_session_cookie(token.encode());
-                cookies(cx).add(cookie);
-                Ok(())
-            }
-            RotateOutcome::StaleOrRevoked => Err(unauthorized().into()),
-        }
+        Ok(PendingRotation {
+            frame_id: std::ptr::from_ref(frame) as usize,
+            user: resolved.user().clone(),
+            old_token_hash,
+            token,
+            new_token_hash,
+            csrf_token,
+            now,
+            expires_at,
+        })
     }
 
-    /// Revokes the active session **first**, clears the request's auth frame so subsequent
-    /// same-request auth reads fail closed with `401`, fails closed with `401` (staging NO
-    /// cookie) if the session was already revoked, and stages an explicit `Max-Age=0` expiry
-    /// cookie only after the backend confirms revocation.
-    pub async fn logout(cx: &Cx) -> Result<()> {
+    /// Prepares an atomic session logout inside your own database transaction (e.g., revoking the
+    /// session row + writing an audit event or revoking device tokens atomically in one `Tx`).
+    ///
+    /// Call `pending.commit_cookie(cx)?` **only after** `tx.commit().await?` succeeds and confirms
+    /// the session row was revoked; otherwise fail closed with `401` and drop `PendingLogout`
+    /// without staging any cookie.
+    pub fn prepare_logout(cx: &Cx) -> Result<PendingLogout<B>> {
         let frame = Self::frame(cx)?;
         if frame.transition.get().is_some() {
             return Err(Error::msg(
@@ -656,27 +628,377 @@ impl<B: AuthBackend> Auth<B> {
         }
         let resolved = frame.current_resolved().ok_or_else(unauthorized)?;
         let token_hash = match &resolved.credential {
-            ResolvedCredential::Session { token_hash, .. } => token_hash,
+            ResolvedCredential::Session { token_hash, .. } => token_hash.clone(),
             ResolvedCredential::Bearer { .. } => {
                 return Err(Error::msg(
                     "Auth::logout is only valid on Guard::Session requests",
                 ));
             }
         };
-
         let now = frame.inner.clock.now_utc();
-        let revoked = frame.inner.backend.revoke_session(token_hash, now).await?;
+        Ok(PendingLogout {
+            frame_id: std::ptr::from_ref(frame) as usize,
+            user: resolved.user().clone(),
+            token_hash,
+            now,
+        })
+    }
+
+    /// Issues a fresh session (default 1-line path): generates fallible CSPRNG tokens, persists the
+    /// hashed session via `AuthBackend::create_session` **first**, updates the request's auth frame
+    /// so subsequent same-request reads (e.g. `csrf_field`) see the new session, and only after
+    /// success stages the profile-appropriate `Set-Cookie`.
+    ///
+    /// Need custom session columns, per-login TTL (`remember_me`), audit logs, or atomic multi-table
+    /// `signup` in one `Tx`? Use [`Auth::prepare_login`] instead.
+    pub async fn login(cx: &Cx, user: &B::User) -> Result<()> {
+        let frame = Self::frame(cx)?;
+        let pending = Self::prepare_login(cx, user)?;
+
+        frame
+            .inner
+            .backend
+            .create_session(NewSession {
+                user: pending.user(),
+                token_hash: pending.token_hash(),
+                csrf_token: pending.csrf_token(),
+                expires_at: pending.expires_at(),
+                created_at: pending.created_at(),
+            })
+            .await?;
+
+        pending.commit_cookie(cx)
+    }
+
+    /// Rotates the active session (default 1-line path): atomically revokes the old session and
+    /// persists the replacement **first**, updates the request's auth frame, and fails closed with
+    /// `401` (staging NO cookie) if the old session was already revoked or lost a race.
+    ///
+    /// Need custom columns or audit writes in your own transaction? Use [`Auth::prepare_rotate`].
+    pub async fn rotate(cx: &Cx) -> Result<()> {
+        let frame = Self::frame(cx)?;
+        let pending = Self::prepare_rotate(cx)?;
+
+        let outcome = frame
+            .inner
+            .backend
+            .rotate_session(
+                pending.old_token_hash(),
+                NewSession {
+                    user: pending.user(),
+                    token_hash: pending.new_token_hash(),
+                    csrf_token: pending.csrf_token(),
+                    expires_at: pending.expires_at(),
+                    created_at: pending.now(),
+                },
+                pending.now(),
+            )
+            .await?;
+
+        match outcome {
+            RotateOutcome::Rotated => pending.commit_cookie(cx),
+            RotateOutcome::StaleOrRevoked => Err(unauthorized().into()),
+        }
+    }
+
+    /// Revokes the active session **first** (default 1-line path), clears the request's auth frame,
+    /// fails closed with `401` (staging NO cookie) if the session was already revoked, and stages
+    /// an explicit `Max-Age=0` expiry cookie only after the backend confirms revocation.
+    ///
+    /// Need to write audit rows or revoke devices atomically in your own transaction? Use
+    /// [`Auth::prepare_logout`].
+    pub async fn logout(cx: &Cx) -> Result<()> {
+        let frame = Self::frame(cx)?;
+        let pending = Self::prepare_logout(cx)?;
+
+        let revoked = frame
+            .inner
+            .backend
+            .revoke_session(pending.token_hash(), pending.now())
+            .await?;
         if !revoked {
             return Err(unauthorized().into());
         }
 
+        pending.commit_cookie(cx)
+    }
+}
+
+/// Prepared login handle returned by [`Auth::prepare_login`] for custom transactional session
+/// persistence (e.g. atomic `signup`, custom `SessionRow` columns, or per-login TTL).
+///
+/// The raw cookie secret stays private inside `PendingLogin`; application code only ever sees
+/// [`token_hash`](Self::token_hash). Dropping `PendingLogin` without calling
+/// [`commit_cookie`](Self::commit_cookie) stages zero cookies.
+#[must_use = "call commit_cookie(cx) only after your DB transaction commits"]
+pub struct PendingLogin<B: AuthBackend> {
+    frame_id: usize,
+    user: B::User,
+    token: Token,
+    token_hash: TokenHash,
+    csrf_token: String,
+    created_at: Timestamp,
+    expires_at: Timestamp,
+}
+
+impl<B: AuthBackend> fmt::Debug for PendingLogin<B>
+where
+    B::User: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingLogin")
+            .field("user", &self.user)
+            .field("token", &"[REDACTED]")
+            .field("token_hash", &"[REDACTED]")
+            .field("csrf_token", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl<B: AuthBackend> PendingLogin<B> {
+    /// Overrides the session lifetime for this login (e.g. 30-day "Remember me" or short elevated session).
+    pub fn with_ttl(mut self, ttl: SignedDuration) -> Result<Self> {
+        if ttl <= SignedDuration::ZERO {
+            return Err(Error::msg(format!(
+                "session TTL must be positive (got {ttl})"
+            )));
+        }
+        self.expires_at = self
+            .created_at
+            .checked_add(ttl)
+            .map_err(|e| Error::msg(format!("session expires_at overflow: {e}")))?;
+        Ok(self)
+    }
+
+    /// The SHA-256 [`TokenHash`] to persist in your sessions table (never the raw cookie secret).
+    #[must_use]
+    pub fn token_hash(&self) -> &TokenHash {
+        &self.token_hash
+    }
+
+    /// The session-bound CSRF token to persist alongside the session row.
+    #[must_use]
+    pub fn csrf_token(&self) -> &str {
+        &self.csrf_token
+    }
+
+    /// The user being signed in.
+    #[must_use]
+    pub fn user(&self) -> &B::User {
+        &self.user
+    }
+
+    /// UTC creation timestamp sampled from the injected `Clock`.
+    #[must_use]
+    pub const fn created_at(&self) -> Timestamp {
+        self.created_at
+    }
+
+    /// UTC expiry timestamp (`created_at + ttl`).
+    #[must_use]
+    pub const fn expires_at(&self) -> Timestamp {
+        self.expires_at
+    }
+
+    /// Stages the session `Set-Cookie` and updates the request's auth frame.
+    ///
+    /// **Call ONLY after your database transaction has committed!**
+    pub fn commit_cookie(self, cx: &Cx) -> Result<()> {
+        let frame = Auth::<B>::frame(cx)?;
+        if std::ptr::from_ref(frame) as usize != self.frame_id {
+            return Err(Error::msg(
+                "PendingLogin::commit_cookie called with a different request Cx",
+            ));
+        }
+        frame
+            .transition
+            .set(SessionTransition::Active(ResolvedAuth {
+                user: self.user,
+                credential: ResolvedCredential::Session {
+                    token_hash: self.token_hash,
+                    csrf_token: self.csrf_token,
+                },
+            }))
+            .map_err(|_| {
+                Error::msg("session lifecycle (login/rotate/logout) may only run once per request")
+            })?;
+        let cookie = frame.inner.build_session_cookie(self.token.encode());
+        cookies(cx).add(cookie);
+        Ok(())
+    }
+}
+
+/// Prepared rotation handle returned by [`Auth::prepare_rotate`] for custom transactional session
+/// rotation. Dropping without calling [`commit_cookie`](Self::commit_cookie) stages zero cookies.
+#[must_use = "call commit_cookie(cx) only after your DB transaction commits"]
+pub struct PendingRotation<B: AuthBackend> {
+    frame_id: usize,
+    user: B::User,
+    old_token_hash: TokenHash,
+    token: Token,
+    new_token_hash: TokenHash,
+    csrf_token: String,
+    now: Timestamp,
+    expires_at: Timestamp,
+}
+
+impl<B: AuthBackend> fmt::Debug for PendingRotation<B>
+where
+    B::User: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingRotation")
+            .field("user", &self.user)
+            .field("old_token_hash", &"[REDACTED]")
+            .field("token", &"[REDACTED]")
+            .field("new_token_hash", &"[REDACTED]")
+            .field("csrf_token", &"[REDACTED]")
+            .field("now", &self.now)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl<B: AuthBackend> PendingRotation<B> {
+    /// Overrides the replacement session lifetime.
+    pub fn with_ttl(mut self, ttl: SignedDuration) -> Result<Self> {
+        if ttl <= SignedDuration::ZERO {
+            return Err(Error::msg(format!(
+                "session TTL must be positive (got {ttl})"
+            )));
+        }
+        self.expires_at = self
+            .now
+            .checked_add(ttl)
+            .map_err(|e| Error::msg(format!("session expires_at overflow: {e}")))?;
+        Ok(self)
+    }
+
+    /// SHA-256 hash of the active session row that must be atomically revoked (`revoked_at IS NULL AND expires_at > now`).
+    #[must_use]
+    pub fn old_token_hash(&self) -> &TokenHash {
+        &self.old_token_hash
+    }
+
+    /// SHA-256 hash of the replacement session row to persist.
+    #[must_use]
+    pub fn new_token_hash(&self) -> &TokenHash {
+        &self.new_token_hash
+    }
+
+    /// Fresh CSRF token for the replacement session row.
+    #[must_use]
+    pub fn csrf_token(&self) -> &str {
+        &self.csrf_token
+    }
+
+    /// The authenticated user whose session is being rotated.
+    #[must_use]
+    pub fn user(&self) -> &B::User {
+        &self.user
+    }
+
+    /// Current UTC timestamp sampled from the injected `Clock`.
+    #[must_use]
+    pub const fn now(&self) -> Timestamp {
+        self.now
+    }
+
+    /// UTC expiry timestamp for the replacement session (`now + ttl`).
+    #[must_use]
+    pub const fn expires_at(&self) -> Timestamp {
+        self.expires_at
+    }
+
+    /// Stages the replacement session `Set-Cookie` and updates the request's auth frame.
+    ///
+    /// **Call ONLY after your database transaction has atomically revoked the old row, inserted the
+    /// replacement, and committed!**
+    pub fn commit_cookie(self, cx: &Cx) -> Result<()> {
+        let frame = Auth::<B>::frame(cx)?;
+        if std::ptr::from_ref(frame) as usize != self.frame_id {
+            return Err(Error::msg(
+                "PendingRotation::commit_cookie called with a different request Cx",
+            ));
+        }
+        frame
+            .transition
+            .set(SessionTransition::Active(ResolvedAuth {
+                user: self.user,
+                credential: ResolvedCredential::Session {
+                    token_hash: self.new_token_hash,
+                    csrf_token: self.csrf_token,
+                },
+            }))
+            .map_err(|_| {
+                Error::msg("session lifecycle (login/rotate/logout) may only run once per request")
+            })?;
+        let cookie = frame.inner.build_session_cookie(self.token.encode());
+        cookies(cx).add(cookie);
+        Ok(())
+    }
+}
+
+/// Prepared logout handle returned by [`Auth::prepare_logout`] for custom transactional session
+/// revocation (e.g. writing an audit row or revoking push tokens atomically in the same `Tx`).
+#[must_use = "call commit_cookie(cx) only after your DB transaction commits"]
+pub struct PendingLogout<B: AuthBackend> {
+    frame_id: usize,
+    user: B::User,
+    token_hash: TokenHash,
+    now: Timestamp,
+}
+
+impl<B: AuthBackend> fmt::Debug for PendingLogout<B>
+where
+    B::User: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingLogout")
+            .field("user", &self.user)
+            .field("token_hash", &"[REDACTED]")
+            .field("now", &self.now)
+            .finish()
+    }
+}
+
+impl<B: AuthBackend> PendingLogout<B> {
+    /// SHA-256 hash of the active session row to revoke.
+    #[must_use]
+    pub fn token_hash(&self) -> &TokenHash {
+        &self.token_hash
+    }
+
+    /// The authenticated user signing out.
+    #[must_use]
+    pub fn user(&self) -> &B::User {
+        &self.user
+    }
+
+    /// Current UTC timestamp sampled from the injected `Clock`.
+    #[must_use]
+    pub const fn now(&self) -> Timestamp {
+        self.now
+    }
+
+    /// Clears the request's auth frame and stages the explicit `Max-Age=0` expiry `Set-Cookie`.
+    ///
+    /// **Call ONLY after your database transaction has confirmed revocation and committed!**
+    pub fn commit_cookie(self, cx: &Cx) -> Result<()> {
+        let frame = Auth::<B>::frame(cx)?;
+        if std::ptr::from_ref(frame) as usize != self.frame_id {
+            return Err(Error::msg(
+                "PendingLogout::commit_cookie called with a different request Cx",
+            ));
+        }
         frame
             .transition
             .set(SessionTransition::LoggedOut)
             .map_err(|_| {
                 Error::msg("session lifecycle (login/rotate/logout) may only run once per request")
             })?;
-
         cookies(cx).add(frame.inner.build_expired_cookie());
         Ok(())
     }
