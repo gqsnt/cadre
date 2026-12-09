@@ -604,7 +604,7 @@ impl Supervisor {
         loop {
             if !signal_fired {
                 tokio::select! {
-                    accepted = listener.accept() => {
+                    accepted = accept_with_retry(&mut listener) => {
                         match accepted {
                             Ok((stream, remote_addr)) => {
                                 spawn_http_connection(
@@ -641,7 +641,7 @@ impl Supervisor {
                     () = sleep.as_mut() => {
                         break;
                     }
-                    accepted = listener.accept() => {
+                    accepted = accept_with_retry(&mut listener) => {
                         match accepted {
                             Ok((stream, remote_addr)) => {
                                 spawn_http_connection(
@@ -770,6 +770,54 @@ impl Supervisor {
     }
 }
 
+async fn accept_with_retry<L: Listener>(
+    listener: &mut L,
+) -> io::Result<(L::Io, Option<SocketAddr>)> {
+    loop {
+        match listener.accept().await {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                tokio::task::yield_now().await;
+            }
+            Err(err) if accept_resources_exhausted(&err) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn accept_resources_exhausted(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::OutOfMemory {
+        return true;
+    }
+    match err.raw_os_error() {
+        #[cfg(unix)]
+        Some(23 | 24) => true, // ENFILE, EMFILE
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Some(105) => true, // ENOBUFS
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        Some(55) => true, // ENOBUFS
+        #[cfg(windows)]
+        Some(10024 | 10055) => true, // WSAEMFILE, WSAENOBUFS
+        _ => false,
+    }
+}
+
 async fn join_task(task: &mut Option<tokio::task::JoinHandle<()>>) {
     if let Some(handle) = task.as_mut() {
         let _ = handle.await;
@@ -835,5 +883,48 @@ pub async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accept_retries_transient_errors_and_backs_off_on_resource_exhaustion() {
+        struct TestListener(std::vec::IntoIter<io::ErrorKind>);
+
+        impl Listener for TestListener {
+            type Io = tokio::io::DuplexStream;
+
+            async fn accept(&mut self) -> io::Result<(Self::Io, Option<SocketAddr>)> {
+                match self.0.next() {
+                    Some(kind) => Err(kind.into()),
+                    None => Ok((tokio::io::duplex(64).0, None)),
+                }
+            }
+        }
+
+        use io::ErrorKind::*;
+        let mut listener = TestListener(
+            vec![
+                ConnectionAborted,
+                ConnectionReset,
+                Interrupted,
+                WouldBlock,
+                TimedOut,
+                OutOfMemory,
+            ]
+            .into_iter(),
+        );
+        let started = tokio::time::Instant::now();
+        accept_with_retry(&mut listener).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(10));
+
+        let mut listener = TestListener(vec![BrokenPipe].into_iter());
+        assert_eq!(
+            accept_with_retry(&mut listener).await.unwrap_err().kind(),
+            BrokenPipe
+        );
     }
 }

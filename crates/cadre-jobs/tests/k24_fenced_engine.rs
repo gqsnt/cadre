@@ -772,6 +772,107 @@ async fn crash_after_send_replays_idempotently_and_redacts_secrets_in_diagnostic
 }
 
 #[tokio::test]
+async fn handler_panic_stops_renewal_and_preserves_the_worker() {
+    #[derive(Serialize, Deserialize)]
+    struct PanicJob;
+
+    impl Job for PanicJob {
+        const NAME: &'static str = "test.panic";
+        const MAX_AGE: Option<SignedDuration> = None;
+
+        async fn run(self, _cx: &JobCx, _delivery: Delivery) -> Result<()> {
+            panic!("provider crashed with token=panic_secret");
+        }
+    }
+
+    let mut db = fresh_db().await;
+    let clock = TestClock::new(t0());
+    let worker_clock: Arc<dyn Clock> = Arc::new(clock.clone());
+    let provider = FakeProvider::default();
+    let registry = JobRegistry::builder()
+        .register::<PanicJob>()
+        .register::<ReceiptJob>()
+        .with_service(provider.clone())
+        .build()
+        .unwrap();
+    let mut tx = Tx::begin_immediate_detached(&mut db, clock).await.unwrap();
+    let panic_id = registry
+        .enqueue_in(
+            &mut tx,
+            PanicJob,
+            JobEnqueueOptions::default().max_attempts(1),
+        )
+        .await
+        .unwrap();
+    let follow_up = registry
+        .enqueue_in(
+            &mut tx,
+            ReceiptJob {
+                order_id: 1,
+                fail_mode: String::new(),
+            },
+            JobEnqueueOptions::default(),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let stop = CancellationToken::new();
+    let worker_stop = stop.clone();
+    let pool = WorkerPool::from_shared_clock(
+        db.clone(),
+        Arc::clone(&worker_clock),
+        registry,
+        WorkerConfig {
+            concurrency: 1,
+            renew_interval: Duration::from_secs(10),
+            ..WorkerConfig::default()
+        },
+    )
+    .unwrap();
+    let mut worker =
+        tokio::spawn(async move { pool.run(worker_stop, CancellationToken::new()).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            result = &mut worker => panic!("worker exited before the follow-up completed: {result:?}"),
+            () = async {
+                loop {
+                    let row = OutboxEntry::filter(OutboxEntry::fields().id().eq(follow_up))
+                        .get(&mut db)
+                        .await
+                        .unwrap();
+                    if row.state == OutboxState::Done {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+        stop.cancel();
+        worker.await.unwrap().unwrap();
+    })
+    .await
+    .expect("the sole worker must finish the follow-up and stop");
+
+    // A detached renewer would still hold the clock until its first renewal tick.
+    assert_eq!(Arc::strong_count(&worker_clock), 1);
+    assert_eq!(provider.calls(), 1);
+    let row = OutboxEntry::filter(OutboxEntry::fields().id().eq(panic_id))
+        .get(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(row.state, OutboxState::Dead);
+    assert!(row.lease_until.is_none());
+    let diagnostic = row.last_error.expect("panic diagnostic persisted");
+    assert!(
+        diagnostic.contains("panicked: provider crashed"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("token=[REDACTED]"), "{diagnostic}");
+    assert!(!diagnostic.contains("panic_secret"), "{diagnostic}");
+}
+
+#[tokio::test]
 async fn renewal_fence_loss_aborts_provider_send() {
     let mut db = fresh_db().await;
     let clock = TestClock::new(t0());

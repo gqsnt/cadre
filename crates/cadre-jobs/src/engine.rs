@@ -15,7 +15,7 @@ use toasty_core::{
     driver::{Capability, SqlPlaceholder, operation::TransactionMode},
     stmt::Value,
 };
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use topcoat::{Error, Result};
 use tracing::{debug, warn};
@@ -1013,6 +1013,26 @@ impl WorkerConfig {
     }
 }
 
+struct ClaimedJobTasks {
+    job_done: CancellationToken,
+    renew_handle: JoinHandle<()>,
+    run_handle: JoinHandle<Result<()>>,
+}
+
+impl ClaimedJobTasks {
+    fn abort(&self) {
+        self.job_done.cancel();
+        self.renew_handle.abort();
+        self.run_handle.abort();
+    }
+}
+
+impl Drop for ClaimedJobTasks {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 /// Coordinated worker pool polling `cadre_outbox`, maintaining active lease renewals throughout
 /// the shutdown drain window, and cancelling un-acked work cleanly at drain cutoff.
 #[derive(Clone)]
@@ -1245,7 +1265,7 @@ impl WorkerPool {
         // Background lease renewer keeps renewing throughout execution AND shutdown drain
         // until the job completes or `force_cancel` fires at cutoff.
         let job_done = CancellationToken::new();
-        let mut renew_handle = {
+        let renew_handle = {
             let engine = self.engine.clone();
             let renew_interval = self.config.renew_interval;
             let lease_duration = self.config.lease_duration;
@@ -1281,22 +1301,48 @@ impl WorkerPool {
             })
         };
 
-        let run_future = (spec.dispatch)(claimed.payload_json, job_cx, delivery);
+        let run_handle = tokio::spawn(async move {
+            if job_cx.shutdown().is_cancelled() {
+                return Ok(());
+            }
+            (spec.dispatch)(claimed.payload_json, job_cx, delivery).await
+        });
+        let mut tasks = ClaimedJobTasks {
+            job_done,
+            renew_handle,
+            run_handle,
+        };
         let run_result = tokio::select! {
             biased;
             () = force_cancel.cancelled() => {
-                renew_handle.abort();
-                let _ = renew_handle.await;
+                tasks.abort();
+                let _ = (&mut tasks.renew_handle).await;
                 // Leave the persisted lease to expire so another worker can reclaim it.
                 return Ok(ProcessOutcome::CancelledAtCutoff { id: job_id });
             }
             result = async {
-                let result = run_future.await;
-                // Keep the final transition ordered after any in-flight renewal.
-                job_done.cancel();
-                let _ = (&mut renew_handle).await;
+                let result = (&mut tasks.run_handle).await;
+                tasks.job_done.cancel();
+                if result.is_err() {
+                    tasks.renew_handle.abort();
+                }
+                // Keep the final transition ordered after the renewer has stopped.
+                let _ = (&mut tasks.renew_handle).await;
                 result
             } => result,
+        };
+        let run_result = match run_result {
+            Ok(result) => result,
+            Err(err) if err.is_panic() => {
+                let payload = err.into_panic();
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic payload");
+                Err(Error::msg(format!("job handler panicked: {message}")))
+            }
+            Err(err) => Err(Error::msg(format!("job handler task failed: {err}"))),
         };
 
         match run_result {
