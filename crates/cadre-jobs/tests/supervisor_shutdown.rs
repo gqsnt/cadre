@@ -3,6 +3,8 @@
 
 use std::{
     collections::HashSet,
+    io,
+    net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -21,16 +23,16 @@ use futures_util::StreamExt;
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::{Notify, oneshot},
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
+    sync::{Notify, mpsc, oneshot},
 };
 use topcoat::{
     Result,
-    context::Cx,
+    context::{Cx, context},
     router::{
-        RouterBuilder,
+        Body, Listener, Method, RouteFn, RouteFuture, RouterBuilder,
         content::websocket::WebSocketUpgrade,
+        request::FromRequest,
         response::{IntoResponse, Response},
     },
 };
@@ -41,7 +43,6 @@ struct AppTestRoutes {
     livez: cadre_route::Endpoint<cadre_route::Get>,
     readyz: cadre_route::Endpoint<cadre_route::Get>,
     slow: cadre_route::Endpoint<cadre_route::Get>,
-    ws: cadre_route::Endpoint<cadre_route::Get>,
     slow_entered: Arc<Notify>,
     slow_release: Arc<Notify>,
     ws_connected: Arc<Notify>,
@@ -58,7 +59,6 @@ impl AppTestRoutes {
             livez: root.lit("livez").get(),
             readyz: root.lit("readyz").get(),
             slow: root.lit("slow").get(),
-            ws: root.lit("ws").get(),
             root,
             slow_entered,
             slow_release,
@@ -73,28 +73,22 @@ impl RouteTree for AppTestRoutes {
     }
 }
 
-async fn slow_handler(
-    cx: &Cx,
-    state: (Arc<Notify>, Arc<Notify>),
-    _body: topcoat::router::Body,
-) -> Result<Response> {
+async fn slow_handler(cx: &Cx, state: (Arc<Notify>, Arc<Notify>)) -> Result<Response> {
     let (entered, release) = state;
     entered.notify_one();
     release.notified().await;
     "slow-finished".into_response(cx)
 }
 
-async fn ws_handler(
-    cx: &Cx,
-    connected: Arc<Notify>,
-    body: topcoat::router::Body,
-) -> Result<Response> {
-    use topcoat::router::request::FromRequest;
-    let upgrade = WebSocketUpgrade::from_request(cx, body).await?;
-    tracked_upgrade(cx, upgrade, move |mut socket| async move {
-        connected.notify_one();
-        // Idle socket waiting purely on `recv()` — TrackedWebSocket must close cleanly on drain!
-        while let Some(Ok(_msg)) = socket.recv().await {}
+fn ws_handler(cx: &Cx, body: Body) -> RouteFuture<'_> {
+    Box::pin(async move {
+        let connected = Arc::clone(context::<Arc<Notify>>(cx));
+        let upgrade = WebSocketUpgrade::from_request(cx, body).await?;
+        tracked_upgrade(cx, upgrade, move |mut socket| async move {
+            connected.notify_one();
+            // Idle socket waiting purely on `recv()` — TrackedWebSocket must close cleanly on drain!
+            while let Some(Ok(_msg)) = socket.recv().await {}
+        })
     })
 }
 
@@ -109,10 +103,10 @@ impl Mountable for AppTestRoutes {
                     .route_with((self.slow_entered, self.slow_release), slow_handler)
                     .format(cadre_core::Format::Html),
             )
-            .mount(
-                self.ws
-                    .route_with(self.ws_connected, ws_handler)
-                    .format(cadre_core::Format::Html),
+            .route(
+                RouteFn::new(Method::GET, "/ws", ws_handler)
+                    .with(self.ws_connected)
+                    .with(cadre_core::Format::Html),
             )
     }
 }
@@ -170,8 +164,29 @@ impl Job for DrainTestJob {
     }
 }
 
-async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
+struct DuplexListener(mpsc::Receiver<DuplexStream>);
+
+impl Listener for DuplexListener {
+    type Io = DuplexStream;
+
+    async fn accept(&mut self) -> io::Result<(Self::Io, Option<SocketAddr>)> {
+        let stream = self
+            .0
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        Ok((stream, None))
+    }
+}
+
+async fn connect(connections: &mpsc::Sender<DuplexStream>) -> DuplexStream {
+    let (client, server) = duplex(4096);
+    connections.send(server).await.unwrap();
+    client
+}
+
+async fn http_get(connections: mpsc::Sender<DuplexStream>, path: &str) -> String {
+    let mut stream = connect(&connections).await;
     stream
         .write_all(
             format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
@@ -191,6 +206,8 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
     let models = with_framework_models(toasty::models!()).unwrap();
     let mut db = toasty::Db::builder()
         .models(models)
+        // Serialize SQLite transactions on the current-thread test runtime.
+        .max_pool_size(1)
         .connect(&format!("sqlite://{}", db_path.display()))
         .await
         .unwrap();
@@ -263,8 +280,7 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
     )
     .unwrap();
 
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (connections, incoming) = mpsc::channel(1);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     let supervisor_task = tokio::spawn(
@@ -272,35 +288,28 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
             .workers(worker_pool)
             .readiness_grace(Duration::from_millis(120))
             .drain(Duration::from_millis(450))
-            .serve_until(listener, async move {
+            .serve_until(DuplexListener(incoming), async move {
                 let _ = shutdown_rx.await;
             }),
     );
 
     // 1. Before shutdown: `/livez` -> 200, `/readyz` -> 200, nosniff header attached.
-    let live = http_get(addr, "/livez").await;
+    let live = http_get(connections.clone(), "/livez").await;
     assert!(live.contains("200 OK"), "{live}");
     assert!(
         live.to_ascii_lowercase()
             .contains("x-content-type-options: nosniff")
     );
-    let ready = http_get(addr, "/readyz").await;
+    let ready = http_get(connections.clone(), "/readyz").await;
     assert!(ready.contains("200 OK"), "{ready}");
 
     // 2. Wait for Job A & Job B to be claimed and running.
     sig.finish_job_started.notified().await;
     sig.hang_job_started.notified().await;
 
-    // Record Job A's initial lease_until so we can prove lease renewal happens DURING drain!
-    let initial_a_lease = OutboxEntry::filter(OutboxEntry::fields().id().eq(job_a_id))
-        .exec(&mut db)
-        .await
-        .unwrap()[0]
-        .lease_until
-        .unwrap();
-
-    // 3. Connect an IDLE upgraded WebSocket over loopback TCP.
-    let (mut ws_client, ws_resp) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+    // 3. Connect an idle WebSocket over the in-memory HTTP transport.
+    let stream = connect(&connections).await;
+    let (mut ws_client, ws_resp) = tokio_tungstenite::client_async("ws://localhost/ws", stream)
         .await
         .expect("websocket handshake");
     assert_eq!(ws_resp.status(), http::StatusCode::SWITCHING_PROTOCOLS);
@@ -308,7 +317,7 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
     assert_eq!(handle.active_sockets(), 1);
 
     // 4. Start an in-flight slow HTTP request.
-    let slow_http_task = tokio::spawn(http_get(addr, "/slow"));
+    let slow_http_task = tokio::spawn(http_get(connections.clone(), "/slow"));
     slow_entered.notified().await;
 
     // 5. Fire SIGTERM/shutdown signal!
@@ -316,19 +325,28 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
     tokio::time::sleep(Duration::from_millis(25)).await;
 
     // During readiness_grace: `/readyz` is 503 while `/livez` stays 200!
-    let ready_draining = http_get(addr, "/readyz").await;
+    let ready_draining = http_get(connections.clone(), "/readyz").await;
     assert!(
         ready_draining.contains("503 Service Unavailable"),
         "expected 503 during drain, got: {ready_draining}"
     );
-    let live_draining = http_get(addr, "/livez").await;
+    let live_draining = http_get(connections, "/livez").await;
     assert!(
         live_draining.contains("200 OK"),
         "expected /livez 200 during drain, got: {live_draining}"
     );
 
     // Enqueue Job C after readiness_grace ends (drain_token cancelled) — workers MUST NOT claim it!
-    tokio::time::sleep(Duration::from_millis(130)).await;
+    tokio::time::timeout(Duration::from_secs(2), handle.drain_token().cancelled())
+        .await
+        .expect("drain should start after readiness grace");
+    assert!(!handle.cutoff_token().is_cancelled());
+    let initial_a_lease = OutboxEntry::filter(OutboxEntry::fields().id().eq(job_a_id))
+        .exec(&mut db)
+        .await
+        .unwrap()[0]
+        .lease_until
+        .unwrap();
     let job_c_id = {
         let mut tx = Tx::begin_immediate_detached(&mut db, SystemClock)
             .await
@@ -364,14 +382,14 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
     slow_release.notify_one();
     sig.finish_job_release.notify_one();
 
-    // Idle WebSocket should receive a clean Close frame (or stream end) during drain!
+    // Idle WebSocket should receive a Close frame during drain.
     let ws_frame = tokio::time::timeout(Duration::from_secs(2), ws_client.next())
         .await
         .expect("idle websocket should close on drain");
     assert!(
         matches!(
             ws_frame,
-            None | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
         ),
         "expected clean close frame on idle ws, got {ws_frame:?}"
     );
@@ -388,6 +406,7 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
         .unwrap()
         .unwrap();
     assert!(report.hit_cutoff, "Job B should trigger cutoff");
+    assert!(handle.cutoff_token().is_cancelled());
     assert_eq!(handle.active_sockets(), 0, "all tracked sockets joined");
 
     // Verify Job A acked `done`, Job B was NOT acked (still `running`), Job C was NOT claimed (`ready`).

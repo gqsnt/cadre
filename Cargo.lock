@@ -493,6 +493,7 @@ dependencies = [
  "cadre-auth",
  "cadre-core",
  "cadre-data",
+ "cadre-forms",
  "cadre-route",
  "futures-util",
  "http",

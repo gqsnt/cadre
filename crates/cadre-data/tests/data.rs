@@ -331,7 +331,15 @@ async fn framework_model_merge_catches_duplicate_id_table_collision_and_unregist
     let err = data
         .verify_models()
         .expect_err("unregistered framework model must be caught at startup");
-    assert_eq!(err.missing_tables(), &["cadre_outbox", "cadre_flash"]);
+    assert_eq!(
+        err.missing_tables(),
+        &[
+            "cadre_outbox",
+            "cadre_flash",
+            "cadre_cron_cursors",
+            "cadre_cron_ticks",
+        ]
+    );
 }
 
 #[tokio::test]

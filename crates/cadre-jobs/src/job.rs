@@ -4,7 +4,7 @@
 
 use std::{
     any::{Any, TypeId, type_name},
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     fmt,
     future::Future,
     marker::PhantomData,
@@ -260,18 +260,17 @@ pub trait DelegatedAuthBackend<B: AuthBackend>: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<B::Membership>>> + Send;
 }
 
+type DelegatedLookup<'a, T> = Pin<Box<dyn Future<Output = Result<Option<T>>> + Send + 'a>>;
+
 /// Type-erased wrapper stored in the job service map for `DelegatedAuthBackend<B>`.
 trait ErasedDelegatedBackend<B: AuthBackend>: Send + Sync + 'static {
-    fn load_actor<'a>(
-        &'a self,
-        actor_id: &'a ActorId,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<DelegatedGrant<B>>>> + Send + 'a>>;
+    fn load_actor<'a>(&'a self, actor_id: &'a ActorId) -> DelegatedLookup<'a, DelegatedGrant<B>>;
 
     fn load_membership<'a>(
         &'a self,
         tenant_id: &'a B::TenantId,
         user: &'a B::User,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<B::Membership>>> + Send + 'a>>;
+    ) -> DelegatedLookup<'a, B::Membership>;
 }
 
 struct DelegatedBackendAdapter<B, D> {
@@ -284,10 +283,7 @@ where
     B: AuthBackend,
     D: DelegatedAuthBackend<B>,
 {
-    fn load_actor<'a>(
-        &'a self,
-        actor_id: &'a ActorId,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<DelegatedGrant<B>>>> + Send + 'a>> {
+    fn load_actor<'a>(&'a self, actor_id: &'a ActorId) -> DelegatedLookup<'a, DelegatedGrant<B>> {
         Box::pin(self.inner.load_delegated_actor(actor_id))
     }
 
@@ -295,7 +291,7 @@ where
         &'a self,
         tenant_id: &'a B::TenantId,
         user: &'a B::User,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<B::Membership>>> + Send + 'a>> {
+    ) -> DelegatedLookup<'a, B::Membership> {
         Box::pin(self.inner.load_delegated_membership(tenant_id, user))
     }
 }
@@ -1031,13 +1027,13 @@ impl JobRegistryBuilder {
     #[must_use]
     pub fn with_service<T: Send + Sync + 'static>(mut self, service: T) -> Self {
         let tid = TypeId::of::<T>();
-        if self.services.contains_key(&tid) {
+        if let Entry::Vacant(entry) = self.services.entry(tid) {
+            entry.insert(Arc::new(service));
+        } else {
             self.errors.push(format!(
                 "duplicate worker service registered on JobRegistry: `{}`",
                 type_name::<T>()
             ));
-        } else {
-            self.services.insert(tid, Arc::new(service));
         }
         self
     }

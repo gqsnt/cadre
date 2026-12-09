@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use cadre_core::TestClock;
+use cadre_core::{Clock, TestClock};
 use cadre_data::{CronTick, OutboxEntry, Tx, with_framework_models};
 use cadre_jobs::{
     CronConfig, CronSchedule, CronScheduler, Delivery, Job, JobCx, JobRegistry, MissedTickPolicy,

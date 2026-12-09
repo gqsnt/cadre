@@ -153,12 +153,10 @@ impl SupervisorHandle {
     /// Creates a fresh [`SupervisorHandle`] with default readiness probe timeout (`2s`).
     #[must_use]
     pub fn new() -> Self {
-        let drain_token = CancellationToken::new();
-        let cutoff_token = drain_token.child_token();
         Self {
             draining: Arc::new(AtomicBool::new(false)),
-            drain_token,
-            cutoff_token,
+            drain_token: CancellationToken::new(),
+            cutoff_token: CancellationToken::new(),
             sockets: SocketTracker::new(),
             readiness_probe_timeout: DEFAULT_READINESS_PROBE_TIMEOUT,
         }

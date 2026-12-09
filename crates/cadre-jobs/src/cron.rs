@@ -921,7 +921,7 @@ impl CronScheduler {
 
         // 3. Advance the durable persisted cursor monotonically in the same transaction.
         upsert_cursor(
-            &mut *tx,
+            &mut tx,
             &schedule.id,
             scheduled_for_utc,
             &self.config.owner_id,

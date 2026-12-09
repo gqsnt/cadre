@@ -25,6 +25,7 @@ topcoat = { version = "=0.12.1", default-features = false, features = ["router",
 tracing = "0.1"
 
 [dev-dependencies]
+cadre-forms = { path = "../cadre-forms" }
 futures-util = "0.3"
 tempfile = "3"
 toasty = { version = "=0.11.0", features = ["sqlite", "jiff"] }

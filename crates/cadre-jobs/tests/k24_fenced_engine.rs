@@ -14,7 +14,7 @@ use cadre_auth::{
     Action, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Resource,
     RotateOutcome, SessionRecord, Write,
 };
-use cadre_core::TestClock;
+use cadre_core::{Clock, TestClock};
 use cadre_data::{OutboxEntry, OutboxState, Tx, with_framework_models};
 use cadre_jobs::{
     ActorId, BackoffPolicy, ClaimOutcome, DelegatedAuthBackend, DelegatedGrant, Delivery,
@@ -72,7 +72,7 @@ impl Job for ReceiptJob {
             "advance_past_deadline_before_send" => {
                 // Simulate slow DB loads/token refresh pushing clock past deadline_utc BEFORE send.
                 if let Some(clock) = cx.try_service::<TestClock>() {
-                    clock.advance(SignedDuration::from_hours(2));
+                    clock.advance(SignedDuration::from_mins(70));
                 }
                 provider.send(cx, &delivery, self.order_id)
             }
