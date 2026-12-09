@@ -5,11 +5,11 @@ use std::{
     future::Future,
     ops::{Deref, DerefMut},
     panic::Location,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use async_trait::async_trait;
-use cadre_core::{Clock, SystemClock};
+use cadre_core::{Clock, SystemClock, TxTracker, TxTrackerGuard};
 use cadre_route::Mountable;
 use jiff::Timestamp;
 use toasty::{Executor, Transaction};
@@ -55,7 +55,7 @@ pub(crate) struct DataFrame {
     db: toasty::Db,
     clock: Arc<dyn DynClock>,
     cursor_key: [u8; 32],
-    active_tx: Arc<Mutex<Option<&'static Location<'static>>>>,
+    tx_tracker: TxTracker,
 }
 
 impl DataFrame {
@@ -165,14 +165,15 @@ impl Layer for DataLayer {
     }
 
     fn handle<'cx>(&'cx self, cx: &'cx Cx, body: Body, next: Next<'cx>) -> RouteFuture<'cx> {
+        let tx_tracker = TxTracker::new();
         let frame = DataFrame {
             db: self.config.db.clone(),
             clock: Arc::clone(&self.config.clock),
             cursor_key: self.config.cursor_key,
-            active_tx: Arc::new(Mutex::new(None)),
+            tx_tracker: tx_tracker.clone(),
         };
         Box::pin(async move {
-            let scoped = cx.with(frame);
+            let scoped = cx.with(frame).with(tx_tracker);
             next.run(&scoped, body).await
         })
     }
@@ -194,41 +195,17 @@ impl Mountable for &Data {
     }
 }
 
-struct ActiveTxGuard {
-    slot: Arc<Mutex<Option<&'static Location<'static>>>>,
-}
-
-impl Drop for ActiveTxGuard {
-    fn drop(&mut self) {
-        let mut guard = self
-            .slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = None;
-    }
-}
-
 fn acquire_tx_guard(
     cx: &Cx,
     caller: &'static Location<'static>,
-) -> Result<(ActiveTxGuard, Arc<dyn DynClock>)> {
+) -> Result<(TxTrackerGuard, Arc<dyn DynClock>)> {
     let frame = data_frame(cx)?;
-    let mut slot = frame
-        .active_tx
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(started_at) = *slot {
-        return Err(Error::msg(format!(
+    let guard = frame.tx_tracker.enter(caller).map_err(|started_at| {
+        Error::msg(format!(
             "nested `cadre_data::begin*` at {caller} while transaction started at {started_at} is still active; use `tx.savepoint()` or pass `&mut tx` instead"
-        )));
-    }
-    *slot = Some(caller);
-    Ok((
-        ActiveTxGuard {
-            slot: Arc::clone(&frame.active_tx),
-        },
-        Arc::clone(&frame.clock),
-    ))
+        ))
+    })?;
+    Ok((guard, Arc::clone(&frame.clock)))
 }
 
 /// Returns an owned [`toasty::Db`] handle for the current request.
@@ -240,11 +217,7 @@ fn acquire_tx_guard(
 pub fn db(cx: &Cx) -> Result<toasty::Db> {
     let caller = Location::caller();
     let frame = data_frame(cx)?;
-    let slot = frame
-        .active_tx
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(started_at) = *slot {
+    if let Some(started_at) = frame.tx_tracker.active_location() {
         return Err(Error::msg(format!(
             "cannot call `cadre_data::db(cx)` at {caller} while transaction started at {started_at} is active; pass `&mut tx` instead"
         )));
@@ -273,7 +246,7 @@ pub fn now_utc(cx: &Cx) -> Result<Timestamp> {
 pub struct Tx<'a> {
     inner: Transaction<'a>,
     clock: Arc<dyn DynClock>,
-    _guard: Option<ActiveTxGuard>,
+    _guard: Option<TxTrackerGuard>,
 }
 
 impl std::fmt::Debug for Tx<'_> {

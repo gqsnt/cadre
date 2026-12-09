@@ -1,8 +1,9 @@
 use std::fmt;
 
 use cadre_auth::{
-    Access, Action, Auth, AuthBackend, AuthRecheck, BearerHash, BearerRecord, BindingPolicyExt,
-    CredentialGrant, Decision, Guard, NewSession, Profile, Resource, RotateOutcome, SessionRecord,
+    Access, Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BearerHash, BearerRecord,
+    BindingPolicyExt, CredentialGrant, Decision, Guard, NewSession, Profile, Resource,
+    RotateOutcome, SessionRecord,
 };
 use cadre_core::{Clock, Format, TestClock};
 use cadre_data::{
@@ -128,6 +129,7 @@ impl AuthBackend for FakeAuthBackend {
     type TenantId = TenantId;
     type Membership = ();
     type BearerGrant = ();
+    type SessionMeta = ();
 
     async fn load_session(&self, _token_hash: &TokenHash) -> Result<Option<SessionRecord<u64>>> {
         Ok(None)
@@ -193,6 +195,35 @@ impl AuthRecheck<Tx<'_>> for FakeAuthBackend {
         _user: &u64,
     ) -> Result<Option<()>> {
         Ok(Some(()))
+    }
+}
+
+impl AuthSessionTx<Tx<'_>> for FakeAuthBackend {
+    async fn create_session_in_tx(
+        &self,
+        _tx: &mut Tx<'_>,
+        _new_session: NewSession<'_, u64, ()>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn rotate_session_in_tx(
+        &self,
+        _tx: &mut Tx<'_>,
+        _old_hash: &TokenHash,
+        _replacement: NewSession<'_, u64, ()>,
+        _now: Timestamp,
+    ) -> Result<RotateOutcome> {
+        Ok(RotateOutcome::Rotated)
+    }
+
+    async fn revoke_session_in_tx(
+        &self,
+        _tx: &mut Tx<'_>,
+        _token_hash: &TokenHash,
+        _now: Timestamp,
+    ) -> Result<bool> {
+        Ok(true)
     }
 }
 
@@ -665,6 +696,85 @@ async fn real_sqlite_unique_violation_two_conn_busy_and_outbox_fenced_claim_spik
     assert_eq!(stale_ack, 0);
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn tx_tracker_blocks_non_tx_login_inside_tx_and_blocks_stage_before_commit() {
+    let conn = connect_memory().await;
+    let clock = TestClock::new(Timestamp::new(1_750_000_000, 0).unwrap());
+    let data = Data::new(conn).with_clock(clock.clone());
+    let errors = ErrorLayer::new(Profile::Development);
+    let auth = Auth::new(FakeAuthBackend, Profile::Test, "test_session").with_clock(clock);
+
+    let root = Scope::root();
+    let ep_non_tx_login = root.lit("non-tx-login-inside-tx").post();
+    let ep_stage_early = root.lit("stage-before-commit").post();
+
+    async fn handle_non_tx_login(cx: &Cx) -> Result<&'static str> {
+        let mut handle = db(cx)?;
+        let _tx = begin_immediate(cx, &mut handle).await?;
+        // Calling 1-line `Auth::login` inside an open `Tx` MUST fail fast 500!
+        Auth::<FakeAuthBackend>::login(cx, &1).await?;
+        Ok("unreachable")
+    }
+
+    async fn handle_stage_early(cx: &Cx) -> Result<&'static str> {
+        let mut handle = db(cx)?;
+        let mut tx = begin_immediate(cx, &mut handle).await?;
+        let cookie = Auth::<FakeAuthBackend>::login_in_tx(cx, &mut tx, &1).await?;
+        // Calling `cookie.stage()` BEFORE `tx.commit()` MUST fail fast 500 and stage ZERO cookies!
+        cookie.stage()?;
+        tx.commit().await?;
+        Ok("unreachable")
+    }
+
+    let router = Router::builder()
+        .mount(&data)
+        .mount(&errors)
+        .mount(&auth)
+        .mount(
+            ep_non_tx_login
+                .route(handle_non_tx_login)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .mount(
+            ep_stage_early
+                .route(handle_stage_early)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .build();
+
+    let res1 = router
+        .handle(
+            ep_non_tx_login
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res1.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(res1.headers().get_all(header::SET_COOKIE).iter().count() == 0);
+    let body1 = body_string(res1).await;
+    assert!(body1.contains("Auth::login_in_tx"), "got: {body1}");
+
+    let res2 = router
+        .handle(
+            ep_stage_early
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res2.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(res2.headers().get_all(header::SET_COOKIE).iter().count() == 0);
+    let body2 = body_string(res2).await;
+    assert!(body2.contains("tx.commit().await?"), "got: {body2}");
 }
 
 #[tokio::test]

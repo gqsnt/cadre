@@ -2,8 +2,8 @@
 //! wired onto `cadre-auth` (Module #2).
 
 use cadre_auth::{
-    Action, Auth, AuthBackend, AuthRecheck, BearerHash, BearerRecord, CredentialGrant, Decision,
-    NewSession, Resource, RotateOutcome, SessionRecord, token_hash_hex,
+    Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BearerHash, BearerRecord,
+    CredentialGrant, Decision, NewSession, Resource, RotateOutcome, SessionRecord, token_hash_hex,
 };
 use jiff::Timestamp;
 use toasty::Executor;
@@ -24,6 +24,12 @@ pub type AppAuth = Auth<BackroomAuth>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BearerScopes {
     pub can_refund: bool,
+}
+
+/// Custom app-defined metadata persisted on every Backroom `SessionRow`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionMeta {
+    pub user_agent: String,
 }
 
 impl Resource for Order {
@@ -88,6 +94,60 @@ impl BackroomAuth {
 /// sort accurately even inside the final second.
 pub fn format_sqlite_timestamp(ts: Timestamp) -> String {
     format!("{ts:.9}")
+}
+
+async fn create_session_exec(
+    exec: &mut dyn Executor,
+    new_session: NewSession<'_, User, SessionMeta>,
+) -> Result<()> {
+    SessionRow::create()
+        .token_hash(token_hash_hex(new_session.token_hash))
+        .user_id(new_session.user.id)
+        .csrf_token(new_session.csrf_token.to_owned())
+        .user_agent(new_session.meta.user_agent.clone())
+        .expires_at(new_session.expires_at)
+        .exec(exec)
+        .await?;
+    Ok(())
+}
+
+async fn rotate_session_exec(
+    exec: &mut dyn Executor,
+    old_hash: &TokenHash,
+    replacement: NewSession<'_, User, SessionMeta>,
+    now: Timestamp,
+) -> Result<RotateOutcome> {
+    let old_hex = token_hash_hex(old_hash);
+    let changed = toasty::sql::statement(
+        "UPDATE sessions SET revoked_at = ?1 \
+         WHERE token_hash = ?2 AND revoked_at IS NULL AND expires_at > ?1",
+    )
+    .bind(format_sqlite_timestamp(now))
+    .bind(old_hex)
+    .exec(exec)
+    .await?;
+
+    if changed != 1 {
+        return Ok(RotateOutcome::StaleOrRevoked);
+    }
+
+    create_session_exec(exec, replacement).await?;
+    Ok(RotateOutcome::Rotated)
+}
+
+async fn revoke_session_exec(
+    exec: &mut dyn Executor,
+    token_hash: &TokenHash,
+    now: Timestamp,
+) -> Result<bool> {
+    let changed = toasty::sql::statement(
+        "UPDATE sessions SET revoked_at = ?1 WHERE token_hash = ?2 AND revoked_at IS NULL",
+    )
+    .bind(format_sqlite_timestamp(now))
+    .bind(token_hash_hex(token_hash))
+    .exec(exec)
+    .await?;
+    Ok(changed == 1)
 }
 
 async fn load_session_exec(
@@ -159,6 +219,7 @@ impl AuthBackend for BackroomAuth {
     type TenantId = OrgId;
     type Membership = Membership;
     type BearerGrant = BearerScopes;
+    type SessionMeta = SessionMeta;
 
     async fn load_session(&self, token_hash: &TokenHash) -> Result<Option<SessionRecord<User>>> {
         let mut db = self.db.clone();
@@ -178,23 +239,15 @@ impl AuthBackend for BackroomAuth {
         load_membership_exec(&mut db, *tenant_id, user).await
     }
 
-    async fn create_session(&self, new_session: NewSession<'_, User>) -> Result<()> {
+    async fn create_session(&self, new_session: NewSession<'_, User, SessionMeta>) -> Result<()> {
         let mut db = self.db.clone();
-        SessionRow::create()
-            .token_hash(token_hash_hex(new_session.token_hash))
-            .user_id(new_session.user.id)
-            .csrf_token(new_session.csrf_token.to_owned())
-            .user_agent(String::new())
-            .expires_at(new_session.expires_at)
-            .exec(&mut db)
-            .await?;
-        Ok(())
+        create_session_exec(&mut db, new_session).await
     }
 
     async fn rotate_session(
         &self,
         old_hash: &TokenHash,
-        replacement: NewSession<'_, User>,
+        replacement: NewSession<'_, User, SessionMeta>,
         now: Timestamp,
     ) -> Result<RotateOutcome> {
         let mut db = self.db.clone();
@@ -203,33 +256,13 @@ impl AuthBackend for BackroomAuth {
             .mode(TransactionMode::Immediate)
             .begin()
             .await?;
-
-        let old_hex = token_hash_hex(old_hash);
-        let changed = toasty::sql::statement(
-            "UPDATE sessions SET revoked_at = ?1 \
-             WHERE token_hash = ?2 AND revoked_at IS NULL AND expires_at > ?1",
-        )
-        .bind(format_sqlite_timestamp(now))
-        .bind(old_hex)
-        .exec(&mut tx)
-        .await?;
-
-        if changed != 1 {
+        let outcome = rotate_session_exec(&mut tx, old_hash, replacement, now).await?;
+        if outcome == RotateOutcome::Rotated {
+            tx.commit().await?;
+        } else {
             tx.rollback().await?;
-            return Ok(RotateOutcome::StaleOrRevoked);
         }
-
-        SessionRow::create()
-            .token_hash(token_hash_hex(replacement.token_hash))
-            .user_id(replacement.user.id)
-            .csrf_token(replacement.csrf_token.to_owned())
-            .user_agent(String::new())
-            .expires_at(replacement.expires_at)
-            .exec(&mut tx)
-            .await?;
-
-        tx.commit().await?;
-        Ok(RotateOutcome::Rotated)
+        Ok(outcome)
     }
 
     async fn revoke_session(&self, token_hash: &TokenHash, now: Timestamp) -> Result<bool> {
@@ -239,19 +272,42 @@ impl AuthBackend for BackroomAuth {
             .mode(TransactionMode::Immediate)
             .begin()
             .await?;
-        let changed = toasty::sql::statement(
-            "UPDATE sessions SET revoked_at = ?1 WHERE token_hash = ?2 AND revoked_at IS NULL",
-        )
-        .bind(format_sqlite_timestamp(now))
-        .bind(token_hash_hex(token_hash))
-        .exec(&mut tx)
-        .await?;
-        if changed != 1 {
+        let revoked = revoke_session_exec(&mut tx, token_hash, now).await?;
+        if revoked {
+            tx.commit().await?;
+        } else {
             tx.rollback().await?;
-            return Ok(false);
         }
-        tx.commit().await?;
-        Ok(true)
+        Ok(revoked)
+    }
+}
+
+impl AuthSessionTx<cadre_data::Tx<'_>> for BackroomAuth {
+    async fn create_session_in_tx(
+        &self,
+        tx: &mut cadre_data::Tx<'_>,
+        new_session: NewSession<'_, User, SessionMeta>,
+    ) -> Result<()> {
+        create_session_exec(tx, new_session).await
+    }
+
+    async fn rotate_session_in_tx(
+        &self,
+        tx: &mut cadre_data::Tx<'_>,
+        old_hash: &TokenHash,
+        replacement: NewSession<'_, User, SessionMeta>,
+        now: Timestamp,
+    ) -> Result<RotateOutcome> {
+        rotate_session_exec(tx, old_hash, replacement, now).await
+    }
+
+    async fn revoke_session_in_tx(
+        &self,
+        tx: &mut cadre_data::Tx<'_>,
+        token_hash: &TokenHash,
+        now: Timestamp,
+    ) -> Result<bool> {
+        revoke_session_exec(tx, token_hash, now).await
     }
 }
 

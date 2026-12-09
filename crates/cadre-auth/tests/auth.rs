@@ -2,9 +2,10 @@ use std::{collections::HashMap, fmt, str::FromStr, sync::Arc};
 use tokio::sync::Mutex;
 
 use cadre_auth::{
-    Access, Action, Auth, AuthBackend, AuthRecheck, BearerHash, BearerRecord, BindingPolicyExt,
-    CredentialGrant, Decision, Guard, NewSession, PolicyError, PolicyGroup, Profile, Resource,
-    RotateOutcome, SessionRecord, TenantAction, TenantScope, TestClock, token_hash_hex,
+    Access, Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BearerHash, BearerRecord,
+    BindingPolicyExt, CredentialGrant, Decision, Guard, LoginOptions, NewSession, PolicyError,
+    PolicyGroup, Profile, Resource, RotateOutcome, SessionRecord, TenantAction, TenantScope,
+    TestClock, token_hash_hex,
 };
 use cadre_route::{RouterBuilderExt, Scope};
 use http::{Method, Request, StatusCode, header};
@@ -125,6 +126,7 @@ impl AuthBackend for MemBackend {
     type TenantId = OrgId;
     type Membership = Role;
     type BearerGrant = BearerScopes;
+    type SessionMeta = ();
 
     async fn load_session(
         &self,
@@ -1679,8 +1681,70 @@ async fn same_request_session_transitions_update_frame_and_reject_double_transit
     assert_eq!(dbl_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+impl AuthSessionTx<FakeTx<'_>> for MemBackend {
+    async fn create_session_in_tx(
+        &self,
+        tx: &mut FakeTx<'_>,
+        new_session: NewSession<'_, TestUser, ()>,
+    ) -> Result<()> {
+        tx.0.sessions.insert(
+            token_hash_hex(new_session.token_hash),
+            SessionRecord {
+                user: new_session.user.clone(),
+                csrf_token: new_session.csrf_token.to_owned(),
+                expires_at: new_session.expires_at,
+                revoked_at: None,
+            },
+        );
+        Ok(())
+    }
+
+    async fn rotate_session_in_tx(
+        &self,
+        tx: &mut FakeTx<'_>,
+        old_hash: &TokenHash,
+        replacement: NewSession<'_, TestUser, ()>,
+        now: Timestamp,
+    ) -> Result<RotateOutcome> {
+        let Some(old) = tx.0.sessions.get_mut(&token_hash_hex(old_hash)) else {
+            return Ok(RotateOutcome::StaleOrRevoked);
+        };
+        if old.revoked_at.is_some() || now >= old.expires_at {
+            return Ok(RotateOutcome::StaleOrRevoked);
+        }
+        old.revoked_at = Some(now);
+        tx.0.sessions.insert(
+            token_hash_hex(replacement.token_hash),
+            SessionRecord {
+                user: replacement.user.clone(),
+                csrf_token: replacement.csrf_token.to_owned(),
+                expires_at: replacement.expires_at,
+                revoked_at: None,
+            },
+        );
+        Ok(RotateOutcome::Rotated)
+    }
+
+    async fn revoke_session_in_tx(
+        &self,
+        tx: &mut FakeTx<'_>,
+        token_hash: &TokenHash,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let Some(row) = tx.0.sessions.get_mut(&token_hash_hex(token_hash)) else {
+            return Ok(false);
+        };
+        if row.revoked_at.is_some() {
+            return Ok(false);
+        }
+        row.revoked_at = Some(now);
+        Ok(true)
+    }
+}
+
 #[tokio::test]
-async fn prepared_session_handles_support_custom_ttl_abort_without_cookie_and_grant_inspection() {
+async fn transactional_session_helpers_support_custom_ttl_abort_without_cookie_and_grant_inspection()
+ {
     let clock = TestClock::new("2026-12-09T10:00:00Z".parse::<Timestamp>().unwrap());
     let backend = MemBackend::default();
     let auth = Auth::new(backend.clone(), Profile::Test, "app").with_clock(clock.clone());
@@ -1692,16 +1756,16 @@ async fn prepared_session_handles_support_custom_ttl_abort_without_cookie_and_gr
     let ep_custom_logout = root.lit("custom-logout").post();
     let ep_check_grant = root.lit("check-grant").get();
 
-    async fn abort_login(cx: &Cx) -> Result<&'static str> {
-        let _pending = TestAuth::prepare_login(
-            cx,
-            &TestUser {
-                id: 1,
-                name: "Ada".into(),
-                is_superadmin: false,
-            },
-        )?;
-        // Simulate DB commit failure: drop `_pending` without calling commit_cookie!
+    async fn abort_login(cx: &Cx, backend: MemBackend) -> Result<&'static str> {
+        let user = TestUser {
+            id: 1,
+            name: "Ada".into(),
+            is_superadmin: false,
+        };
+        let mut st = backend.state.lock().await;
+        let mut tx = FakeTx(&mut st);
+        let _cookie = TestAuth::login_in_tx(cx, &mut tx, &user).await?;
+        // Simulate tx rollback: drop `_cookie` without calling `.stage()` -> ZERO cookie staged!
         Err(topcoat::Error::msg("db failed"))
     }
 
@@ -1711,52 +1775,38 @@ async fn prepared_session_handles_support_custom_ttl_abort_without_cookie_and_gr
             name: "Ada".into(),
             is_superadmin: false,
         };
-        let pending =
-            TestAuth::prepare_login(cx, &user)?.with_ttl(SignedDuration::from_hours(24 * 30))?;
-        backend.state.lock().await.sessions.insert(
-            token_hash_hex(pending.token_hash()),
-            SessionRecord {
-                user: pending.user().clone(),
-                csrf_token: pending.csrf_token().to_owned(),
-                expires_at: pending.expires_at(),
-                revoked_at: None,
-            },
-        );
-        pending.commit_cookie()?;
+        let cookie = {
+            let mut st = backend.state.lock().await;
+            let mut tx = FakeTx(&mut st);
+            TestAuth::login_in_tx_with(
+                cx,
+                &mut tx,
+                &user,
+                LoginOptions::new().with_ttl(SignedDuration::from_hours(24 * 30)),
+            )
+            .await?
+        };
+        cookie.stage()?;
         Ok(TestAuth::csrf_token(cx)?.to_owned())
     }
 
     async fn custom_rotate(cx: &Cx, backend: MemBackend) -> Result<String> {
-        let pending = TestAuth::prepare_rotate(cx)?;
-        let mut st = backend.state.lock().await;
-        if let Some(old) = st
-            .sessions
-            .get_mut(&token_hash_hex(pending.old_token_hash()))
-        {
-            old.revoked_at = Some(pending.now());
-        }
-        st.sessions.insert(
-            token_hash_hex(pending.new_token_hash()),
-            SessionRecord {
-                user: pending.user().clone(),
-                csrf_token: pending.csrf_token().to_owned(),
-                expires_at: pending.expires_at(),
-                revoked_at: None,
-            },
-        );
-        drop(st);
-        pending.commit_cookie()?;
+        let cookie = {
+            let mut st = backend.state.lock().await;
+            let mut tx = FakeTx(&mut st);
+            TestAuth::rotate_in_tx(cx, &mut tx).await?
+        };
+        cookie.stage()?;
         Ok(TestAuth::csrf_token(cx)?.to_owned())
     }
 
     async fn custom_logout(cx: &Cx, backend: MemBackend) -> Result<&'static str> {
-        let pending = TestAuth::prepare_logout(cx)?;
-        let mut st = backend.state.lock().await;
-        if let Some(row) = st.sessions.get_mut(&token_hash_hex(pending.token_hash())) {
-            row.revoked_at = Some(pending.now());
-        }
-        drop(st);
-        pending.commit_cookie()?;
+        let cookie = {
+            let mut st = backend.state.lock().await;
+            let mut tx = FakeTx(&mut st);
+            TestAuth::logout_in_tx(cx, &mut tx).await?
+        };
+        cookie.stage()?;
         Ok("bye")
     }
 
@@ -1771,7 +1821,7 @@ async fn prepared_session_handles_support_custom_ttl_abort_without_cookie_and_gr
         .mount(&auth)
         .mount(
             ep_abort_login
-                .route(abort_login)
+                .route_with(backend.clone(), abort_login)
                 .protected(Guard::None, Access::Public),
         )
         .mount(
@@ -1796,7 +1846,7 @@ async fn prepared_session_handles_support_custom_ttl_abort_without_cookie_and_gr
         )
         .build();
 
-    // 1. Dropped PendingLogin stages ZERO cookies!
+    // 1. Dropped SessionCookie stages ZERO cookies!
     let aborted = router
         .handle(
             ep_abort_login
@@ -1810,7 +1860,7 @@ async fn prepared_session_handles_support_custom_ttl_abort_without_cookie_and_gr
     assert_eq!(aborted.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(set_cookie_headers(&aborted).is_empty());
 
-    // 2. prepare_login with 30-day TTL survives 29 days on TestClock!
+    // 2. login_in_tx_with 30-day TTL survives 29 days on TestClock!
     let logged_in = router
         .handle(
             ep_custom_login
@@ -1839,7 +1889,7 @@ async fn prepared_session_handles_support_custom_ttl_abort_without_cookie_and_gr
     assert_eq!(grant_res.status(), StatusCode::OK);
     assert_eq!(body_string(grant_res).await, "session");
 
-    // 3. prepare_rotate issues replacement cookie & CSRF and revokes old session!
+    // 3. rotate_in_tx issues replacement cookie & CSRF and revokes old session!
     let rotated = router
         .handle(
             ep_custom_rotate
@@ -1857,7 +1907,7 @@ async fn prepared_session_handles_support_custom_ttl_abort_without_cookie_and_gr
     let csrf2 = body_string(rotated).await;
     assert_ne!(cookie1, cookie2);
 
-    // 4. prepare_logout revokes session and stages Max-Age=0 expired cookie!
+    // 4. logout_in_tx revokes session and stages Max-Age=0 expired cookie!
     let logged_out = router
         .handle(
             ep_custom_logout

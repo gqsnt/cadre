@@ -136,6 +136,7 @@ impl AuthBackend for NoopAuthBackend {
     type TenantId = u64;
     type Membership = ();
     type BearerGrant = ();
+    type SessionMeta = ();
 
     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> {
         Ok(None)

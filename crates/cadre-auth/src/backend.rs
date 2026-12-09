@@ -43,18 +43,20 @@ pub struct BearerRecord<U, G> {
     pub revoked_at: Option<Timestamp>,
 }
 
-/// Parameters passed to [`AuthBackend::create_session`] and [`AuthBackend::rotate_session`].
+/// Parameters passed to [`AuthBackend::create_session`], [`AuthBackend::rotate_session`],
+/// and [`AuthSessionTx`].
 ///
 /// Only the SHA-256 [`TokenHash`] is passed — never the raw session cookie secret.
-pub struct NewSession<'a, U> {
+pub struct NewSession<'a, U, M = ()> {
     pub user: &'a U,
     pub token_hash: &'a TokenHash,
     pub csrf_token: &'a str,
     pub expires_at: Timestamp,
     pub created_at: Timestamp,
+    pub meta: &'a M,
 }
 
-impl<U: fmt::Debug> fmt::Debug for NewSession<'_, U> {
+impl<U: fmt::Debug, M: fmt::Debug> fmt::Debug for NewSession<'_, U, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NewSession")
             .field("user", &self.user)
@@ -62,6 +64,7 @@ impl<U: fmt::Debug> fmt::Debug for NewSession<'_, U> {
             .field("csrf_token", &"[REDACTED]")
             .field("expires_at", &self.expires_at)
             .field("created_at", &self.created_at)
+            .field("meta", &self.meta)
             .finish()
     }
 }
@@ -97,6 +100,11 @@ pub trait AuthBackend: Send + Sync + 'static {
     type TenantId: Clone + Eq + Hash + Send + Sync + 'static;
     type Membership: Send + Sync + 'static;
     type BearerGrant: Send + Sync + 'static;
+    /// Optional app-specific metadata persisted alongside each session row (e.g. `user_agent`,
+    /// `ip_hash`, `device_name`). Set to `()` if you need no extra session columns; omit `Default`
+    /// on a custom struct if you want the compiler to require every login/signup/rotate call site
+    /// to supply it explicitly.
+    type SessionMeta: Send + Sync + 'static;
 
     /// Loads a session record by its SHA-256 [`TokenHash`] during request admission.
     fn load_session(
@@ -120,7 +128,7 @@ pub trait AuthBackend: Send + Sync + 'static {
     /// Persists a newly created session **before** `Auth::login` stages its cookie.
     fn create_session(
         &self,
-        new_session: NewSession<'_, Self::User>,
+        new_session: NewSession<'_, Self::User, Self::SessionMeta>,
     ) -> impl Future<Output = Result<()>> + Send;
 
     /// Atomically revokes `old_hash` (if still live and unrevoked at `now`) and persists
@@ -128,7 +136,7 @@ pub trait AuthBackend: Send + Sync + 'static {
     fn rotate_session(
         &self,
         old_hash: &TokenHash,
-        replacement: NewSession<'_, Self::User>,
+        replacement: NewSession<'_, Self::User, Self::SessionMeta>,
         now: Timestamp,
     ) -> impl Future<Output = Result<RotateOutcome>> + Send;
 
@@ -136,6 +144,43 @@ pub trait AuthBackend: Send + Sync + 'static {
     /// stages the expired cookie. Returns `true` iff a live row was revoked.
     fn revoke_session(
         &self,
+        token_hash: &TokenHash,
+        now: Timestamp,
+    ) -> impl Future<Output = Result<bool>> + Send;
+}
+
+/// Transaction-scoped session persistence capability for [`AuthBackend`], enabling atomic
+/// [`Auth::login_in_tx`](crate::Auth::login_in_tx), [`Auth::rotate_in_tx`](crate::Auth::rotate_in_tx),
+/// and [`Auth::logout_in_tx`](crate::Auth::logout_in_tx) inside the caller's open transaction.
+///
+/// Implement this **only** for your database transaction type (e.g.
+/// `impl AuthSessionTx<cadre_data::Tx<'_>> for BackroomAuth`), so passing a raw connection pool
+/// into `login_in_tx` / `rotate_in_tx` / `logout_in_tx` fails at compile time.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not support transactional session lifecycle writes on `{Tx}`",
+    label = "pass `&mut tx` (an open database transaction implementing `AuthSessionTx<Tx>` for `{Self}`), not a raw pool or non-transaction handle"
+)]
+pub trait AuthSessionTx<Tx: ?Sized>: AuthBackend {
+    /// Persists a new session row inside the caller's open write transaction `tx`.
+    fn create_session_in_tx(
+        &self,
+        tx: &mut Tx,
+        new_session: NewSession<'_, Self::User, Self::SessionMeta>,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Atomically revokes `old_hash` (if live at `now`) and persists `replacement` inside `tx`.
+    fn rotate_session_in_tx(
+        &self,
+        tx: &mut Tx,
+        old_hash: &TokenHash,
+        replacement: NewSession<'_, Self::User, Self::SessionMeta>,
+        now: Timestamp,
+    ) -> impl Future<Output = Result<RotateOutcome>> + Send;
+
+    /// Revokes `token_hash` (if unrevoked) inside `tx`. Returns `true` iff a live row was revoked.
+    fn revoke_session_in_tx(
+        &self,
+        tx: &mut Tx,
         token_hash: &TokenHash,
         now: Timestamp,
     ) -> impl Future<Output = Result<bool>> + Send;

@@ -17,7 +17,7 @@
 
 use std::fmt;
 
-use cadre_auth::token_hash_hex;
+use cadre_auth::LoginOptions;
 use cadre_data::{
     OutboxJob, Paged, PerPage, ToastyErrorExt, begin_immediate, db, enqueue, next_cursor,
     open_cursor, sql,
@@ -33,17 +33,17 @@ use topcoat::{
     context::Cx,
     router::{
         content::Json,
-        error::{SeeOther, bad_request, not_found, unauthorized},
+        error::{SeeOther, bad_request, not_found},
         request::headers,
     },
     view::{BoxView, ViewExt, view},
 };
 
 use crate::{
-    auth::{AppAuth, RefundOrder, format_sqlite_timestamp},
+    auth::{AppAuth, RefundOrder, SessionMeta, format_sqlite_timestamp},
     models::{
         AuditEvent, Membership, Order, OrderId, OrderStatus, Org, OrgId, Refund, RefundId, Role,
-        SessionRow, User, UserId,
+        User, UserId,
     },
     routes::{AppRoutes, OrdersRoutes},
 };
@@ -188,8 +188,9 @@ fn request_user_agent(cx: &Cx) -> String {
 }
 
 /// Realistic atomic signup: creates User (enforcing DB UNIQUE email -> field-level 422),
-/// default Org, Admin Membership, custom-metadata SessionRow, AuditEvent, and welcome Outbox
-/// entry in ONE `IMMEDIATE` transaction, staging the session cookie ONLY after `tx.commit()`.
+/// default Org, Admin Membership, session with custom `SessionMeta { user_agent }` via
+/// `AppAuth::login_in_tx_with`, AuditEvent, and welcome Outbox entry in ONE `IMMEDIATE`
+/// transaction — staging the session cookie ONLY after `tx.commit()`.
 pub async fn signup(
     cx: &Cx,
     routes: AppRoutes,
@@ -223,15 +224,15 @@ pub async fn signup(
         .exec(&mut tx)
         .await?;
 
-    let pending = AppAuth::prepare_login(cx, &user)?;
-    SessionRow::create()
-        .token_hash(token_hash_hex(pending.token_hash()))
-        .user_id(user.id)
-        .csrf_token(pending.csrf_token().to_owned())
-        .user_agent(user_agent.clone())
-        .expires_at(pending.expires_at())
-        .exec(&mut tx)
-        .await?;
+    let cookie = AppAuth::login_in_tx_with(
+        cx,
+        &mut tx,
+        &user,
+        LoginOptions::with_meta(SessionMeta {
+            user_agent: user_agent.clone(),
+        }),
+    )
+    .await?;
 
     AuditEvent::create()
         .user_id(user.id)
@@ -252,14 +253,14 @@ pub async fn signup(
     .await?;
 
     tx.commit().await?;
-    pending.commit_cookie()?;
+    cookie.stage()?;
 
     Ok(routes.orders.index.url(org.id)?.see_other())
 }
 
-/// Realistic atomic login: updates `last_login_at`, persists custom session metadata (`user_agent`)
-/// and optional `remember_me` TTL (30 days vs default 24h), and writes an `AuditEvent` inside ONE
-/// transaction before staging the session cookie.
+/// Realistic atomic login: updates `last_login_at`, persists session with custom `SessionMeta`
+/// and optional `remember_me` TTL (30 days vs default 24h) via `AppAuth::login_in_tx_with`,
+/// and writes an `AuditEvent` inside ONE transaction before staging the session cookie.
 pub async fn login(
     cx: &Cx,
     routes: AppRoutes,
@@ -280,25 +281,19 @@ pub async fn login(
     }
 
     let now = tx.now_utc();
-    let mut pending = AppAuth::prepare_login(cx, &user)?;
-    if input.remember_me {
-        pending = pending.with_ttl(SignedDuration::from_hours(24 * 30))?;
-    }
-
     let _ = toasty::sql::statement("UPDATE users SET last_login_at = ?1 WHERE id = ?2")
         .bind(format_sqlite_timestamp(now))
         .bind(user.id.as_i64()?)
         .exec(&mut tx)
         .await?;
 
-    SessionRow::create()
-        .token_hash(token_hash_hex(pending.token_hash()))
-        .user_id(user.id)
-        .csrf_token(pending.csrf_token().to_owned())
-        .user_agent(user_agent.clone())
-        .expires_at(pending.expires_at())
-        .exec(&mut tx)
-        .await?;
+    let mut options = LoginOptions::with_meta(SessionMeta {
+        user_agent: user_agent.clone(),
+    });
+    if input.remember_me {
+        options = options.with_ttl(SignedDuration::from_hours(24 * 30));
+    }
+    let cookie = AppAuth::login_in_tx_with(cx, &mut tx, &user, options).await?;
 
     AuditEvent::create()
         .user_id(user.id)
@@ -310,41 +305,33 @@ pub async fn login(
         .await?;
 
     tx.commit().await?;
-    pending.commit_cookie()?;
+    cookie.stage()?;
 
     Ok(routes.home.url_static().see_other())
 }
 
-/// Realistic atomic logout: revokes the active session and records an `AuditEvent` inside ONE
-/// transaction via `prepare_logout`, staging the expired cookie ONLY after commit confirms
-/// revocation (dropping `pending` on 401/rollback stages zero cookies).
+/// Realistic atomic logout: revokes the active session via `AppAuth::logout_in_tx` and records
+/// an `AuditEvent` inside ONE transaction, staging the expired cookie ONLY after commit confirms
+/// revocation (ZERO `SessionRow` SQL in handlers!).
 pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
-    let pending = AppAuth::prepare_logout(cx)?;
+    let user_id = AppAuth::user(cx)?.id;
     let mut handle = db(cx)?;
     let mut tx = begin_immediate(cx, &mut handle).await?;
+    let now = tx.now_utc();
 
-    let changed = toasty::sql::statement(
-        "UPDATE sessions SET revoked_at = ?1 WHERE token_hash = ?2 AND revoked_at IS NULL",
-    )
-    .bind(format_sqlite_timestamp(pending.now()))
-    .bind(token_hash_hex(pending.token_hash()))
-    .exec(&mut tx)
-    .await?;
-    if changed != 1 {
-        return Err(unauthorized().into());
-    }
+    let cookie = AppAuth::logout_in_tx(cx, &mut tx).await?;
 
     AuditEvent::create()
-        .user_id(pending.user().id)
+        .user_id(user_id)
         .org_id(None)
         .action("logout".to_owned())
         .detail("session_revoked".to_owned())
-        .created_at(pending.now())
+        .created_at(now)
         .exec(&mut tx)
         .await?;
 
     tx.commit().await?;
-    pending.commit_cookie()?;
+    cookie.stage()?;
 
     Ok(routes.home.url_static().see_other())
 }

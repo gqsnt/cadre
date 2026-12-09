@@ -1,7 +1,8 @@
 //! Plain-Rust authentication, multi-tenancy, constant-time CSRF, deny-by-default
-//! route policies (`PolicyGroup` & `.protected`), and unforgeable single-step
-//! transactional authorization proofs over `cadre-route` + Topcoat `0.12.1` —
-//! with zero proc macros and zero ORM dependency.
+//! route policies (`PolicyGroup` & `.protected`), unforgeable single-step
+//! transactional authorization proofs, and transactional commit-first session
+//! lifecycle (`login_in_tx`, `rotate_in_tx`, `logout_in_tx`, `SessionCookie`)
+//! over `cadre-route` + Topcoat `0.12.1` — with zero proc macros and zero ORM dependency.
 //!
 //! # Compile-time guarantees
 //!
@@ -25,11 +26,12 @@
 //!     type TenantId = u64;
 //!     type Membership = ();
 //!     type BearerGrant = ();
+//!     type SessionMeta = ();
 //!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
 //!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
 //!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
-//!     async fn create_session(&self, _: NewSession<'_, u64>) -> Result<()> { Ok(()) }
-//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
+//!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
+//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
 //!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
 //! }
 //!
@@ -65,11 +67,12 @@
 //!     type TenantId = u64;
 //!     type Membership = ();
 //!     type BearerGrant = ();
+//!     type SessionMeta = ();
 //!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
 //!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
 //!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
-//!     async fn create_session(&self, _: NewSession<'_, u64>) -> Result<()> { Ok(()) }
-//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
+//!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
+//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
 //!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
 //! }
 //! impl AuthRecheck<RealTx<'_>> for Backend {
@@ -110,11 +113,12 @@
 //!     type TenantId = u64;
 //!     type Membership = ();
 //!     type BearerGrant = ();
+//!     type SessionMeta = ();
 //!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
 //!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
 //!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
-//!     async fn create_session(&self, _: NewSession<'_, u64>) -> Result<()> { Ok(()) }
-//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
+//!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
+//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
 //!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
 //! }
 //! struct Item(u64);
@@ -134,10 +138,10 @@
 //! }
 //! ```
 //!
-//! 5. `PendingLogin<'cx, B>` is lifetime-bound to `cx` — it cannot escape its request (`'static` fails to compile):
+//! 5. `SessionCookie<'cx, B>` is lifetime-bound to `cx` (cannot escape its request):
 //!
 //! ```compile_fail
-//! use cadre_auth::{Auth, AuthBackend, BearerHash, BearerRecord, NewSession, PendingLogin, RotateOutcome, SessionRecord};
+//! use cadre_auth::{Auth, AuthBackend, AuthSessionTx, BearerHash, BearerRecord, NewSession, RotateOutcome, SessionCookie, SessionRecord};
 //! use jiff::Timestamp;
 //! use topcoat::{Result, context::Cx, session::TokenHash};
 //!
@@ -147,15 +151,76 @@
 //!     type TenantId = u64;
 //!     type Membership = ();
 //!     type BearerGrant = ();
+//!     type SessionMeta = ();
 //!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
 //!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
 //!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
-//!     async fn create_session(&self, _: NewSession<'_, u64>) -> Result<()> { Ok(()) }
-//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
+//!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
+//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
 //!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
 //! }
-//! fn escape(cx: &Cx) -> Result<PendingLogin<'static, Backend>> {
-//!     Auth::<Backend>::prepare_login(cx, &1)
+//! struct FakeTx;
+//! impl AuthSessionTx<FakeTx> for Backend {
+//!     async fn create_session_in_tx(&self, _: &mut FakeTx, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
+//!     async fn rotate_session_in_tx(&self, _: &mut FakeTx, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
+//!     async fn revoke_session_in_tx(&self, _: &mut FakeTx, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
+//! }
+//! async fn escape(cx: &Cx, tx: &mut FakeTx) -> Result<SessionCookie<'static, Backend>> {
+//!     Auth::<Backend>::login_in_tx(cx, tx, &1).await
+//! }
+//! ```
+//!
+//! 6. Passing a raw pool instead of a transaction to `login_in_tx` fails at compile time:
+//!
+//! ```compile_fail
+//! use cadre_auth::{Auth, AuthBackend, BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord};
+//! use jiff::Timestamp;
+//! use topcoat::{Result, context::Cx, session::TokenHash};
+//!
+//! struct Backend;
+//! impl AuthBackend for Backend {
+//!     type User = u64;
+//!     type TenantId = u64;
+//!     type Membership = ();
+//!     type BearerGrant = ();
+//!     type SessionMeta = ();
+//!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
+//!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
+//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
+//!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
+//! }
+//! struct RawPool;
+//! async fn bad(cx: &Cx, pool: &mut RawPool) {
+//!     let _ = Auth::<Backend>::login_in_tx(cx, pool, &1).await;
+//! }
+//! ```
+//!
+//! 7. When `SessionMeta` does not implement `Default`, calling `Auth::login` without metadata fails at compile time:
+//!
+//! ```compile_fail
+//! use cadre_auth::{Auth, AuthBackend, BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord};
+//! use jiff::Timestamp;
+//! use topcoat::{Result, context::Cx, session::TokenHash};
+//!
+//! struct RequiredMeta { user_agent: String }
+//! struct Backend;
+//! impl AuthBackend for Backend {
+//!     type User = u64;
+//!     type TenantId = u64;
+//!     type Membership = ();
+//!     type BearerGrant = ();
+//!     type SessionMeta = RequiredMeta;
+//!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
+//!     async fn create_session(&self, _: NewSession<'_, u64, RequiredMeta>) -> Result<()> { Ok(()) }
+//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, RequiredMeta>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
+//!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
+//! }
+//! async fn forgot_meta(cx: &Cx) {
+//!     let _ = Auth::<Backend>::login(cx, &1).await;
 //! }
 //! ```
 
@@ -169,10 +234,11 @@ pub use action::{
     Action, CredentialGrant, Decision, Proof, ReadProof, TenantAction, TenantProof, TenantReadProof,
 };
 pub use backend::{
-    AuthBackend, AuthRecheck, BearerRecord, NewSession, Resource, RotateOutcome, SessionRecord,
+    AuthBackend, AuthRecheck, AuthSessionTx, BearerRecord, NewSession, Resource, RotateOutcome,
+    SessionRecord,
 };
 pub use cadre_core::{Clock, Format, Profile, SystemClock, TestClock};
-pub use layer::{Auth, AuthLayer, PendingLogin, PendingLogout, PendingRotation};
+pub use layer::{Auth, AuthLayer, LoginOptions, SessionCookie};
 pub use policy::{
     Access, BindingPolicyExt, Guard, PolicyError, PolicyErrors, PolicyGroup, RoutePolicy,
     TenantScope,
