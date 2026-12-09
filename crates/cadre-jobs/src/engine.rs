@@ -325,15 +325,9 @@ impl OutboxEngine {
                     }
                 } else {
                     // Transition 1: claim (ready, before deadline) -> running, gen + 1, lease_until.
-                    let affected = exec_claim_ready(
-                        &mut tx,
-                        &cap,
-                        id_i64,
-                        observed_gen,
-                        now_val,
-                        lease_val,
-                    )
-                    .await?;
+                    let affected =
+                        exec_claim_ready(&mut tx, &cap, id_i64, observed_gen, now_val, lease_val)
+                            .await?;
                     if affected == 1 {
                         tx.commit().await?;
                         ClaimOutcome::Claimed(Box::new(ClaimedJob {
@@ -945,9 +939,11 @@ fn extract_single_outbox_id(rows: Vec<Value>) -> Result<Option<OutboxId>> {
         other => Some(other),
     };
     match val {
-        Some(Value::I64(id)) => Ok(Some(OutboxId(u64::try_from(id).map_err(|_| {
-            Error::msg(format!("negative cadre_outbox.id: {id}"))
-        })?))),
+        Some(Value::I64(id)) => {
+            Ok(Some(OutboxId(u64::try_from(id).map_err(|_| {
+                Error::msg(format!("negative cadre_outbox.id: {id}"))
+            })?)))
+        }
         Some(Value::U64(id)) => Ok(Some(OutboxId(id))),
         other => Err(Error::msg(format!(
             "unexpected cadre_outbox.id query value: {other:?}"
@@ -1080,9 +1076,7 @@ impl WorkerPool {
             ClaimOutcome::DeadLetteredAtClaim { id, .. } => {
                 Ok(ProcessOutcome::DeadLetteredAtClaim { id })
             }
-            ClaimOutcome::Claimed(claimed) => {
-                self.execute_claimed(*claimed, force_cancel).await
-            }
+            ClaimOutcome::Claimed(claimed) => self.execute_claimed(*claimed, force_cancel).await,
         }
     }
 
@@ -1136,7 +1130,11 @@ impl WorkerPool {
                     if find_toasty_error(&err).is_some_and(is_busy_or_locked) {
                         debug!(worker_idx, "sqlite busy during claim; backing off briefly");
                     } else {
-                        warn!(worker_idx, "claim_next error: {}", redacted_error_string(&err));
+                        warn!(
+                            worker_idx,
+                            "claim_next error: {}",
+                            redacted_error_string(&err)
+                        );
                     }
                     tokio::select! {
                         () = tokio::time::sleep(self.config.poll_interval) => continue,

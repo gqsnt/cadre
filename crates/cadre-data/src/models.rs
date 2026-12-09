@@ -154,7 +154,9 @@ pub fn with_framework_models(mut app_models: ModelSet) -> Result<ModelSet, Model
     let app_tables: Vec<(String, String)> = (&app_models)
         .into_iter()
         .filter_map(|m| match m {
-            SchemaModel::Root(root) => Some((root.table_name.clone(), root.name.upper_camel_case())),
+            SchemaModel::Root(root) => {
+                Some((root.table_name.clone(), root.name.upper_camel_case()))
+            }
             _ => None,
         })
         .collect();

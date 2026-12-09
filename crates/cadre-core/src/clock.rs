@@ -12,9 +12,7 @@ use jiff::{SignedDuration, Timestamp};
 static PROCESS_MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 fn process_monotonic() -> Duration {
-    PROCESS_MONOTONIC_EPOCH
-        .get_or_init(Instant::now)
-        .elapsed()
+    PROCESS_MONOTONIC_EPOCH.get_or_init(Instant::now).elapsed()
 }
 
 /// UTC wall clock and monotonic clock injected into framework components so expiry checks,

@@ -106,8 +106,8 @@ pub fn build_app_with_runtime<C: Clock + Clone>(
 ) -> (Router, AppRoutes, SupervisorHandle, JobRegistry) {
     let routes = AppRoutes::new();
     let supervisor = SupervisorHandle::new();
-    let jobs = build_job_registry(db.clone(), mail)
-        .expect("Backroom JobRegistry must configure cleanly");
+    let jobs =
+        build_job_registry(db.clone(), mail).expect("Backroom JobRegistry must configure cleanly");
     let router = CadreApp::new(db, profile)
         .with_clock(clock)
         .with_auth(BackroomAuth::new, SESSION_COOKIE_BASE)

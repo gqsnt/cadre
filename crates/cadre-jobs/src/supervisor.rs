@@ -254,9 +254,10 @@ pub async fn readyz(cx: &Cx) -> Result<Response> {
         return json_health_response(StatusCode::SERVICE_UNAVAILABLE, r#"{"status":"draining"}"#);
     }
 
-    let timeout = handle
-        .as_ref()
-        .map_or(DEFAULT_READINESS_PROBE_TIMEOUT, SupervisorHandle::readiness_probe_timeout);
+    let timeout = handle.as_ref().map_or(
+        DEFAULT_READINESS_PROBE_TIMEOUT,
+        SupervisorHandle::readiness_probe_timeout,
+    );
 
     let Ok(mut db) = cadre_data::db(cx) else {
         return json_health_response(
@@ -350,11 +351,7 @@ impl TrackedWebSocket {
 /// Upgrades a WebSocket connection through [`SupervisorHandle`]'s [`SocketTracker`], registering
 /// the upgraded task BEFORE returning `101 Switching Protocols` so shutdown actively closes and
 /// joins both active and idle upgraded sockets (`docs/5-system.md` §5.5).
-pub fn tracked_upgrade<C, F>(
-    cx: &Cx,
-    upgrade: WebSocketUpgrade,
-    callback: C,
-) -> Result<Response>
+pub fn tracked_upgrade<C, F>(cx: &Cx, upgrade: WebSocketUpgrade, callback: C) -> Result<Response>
 where
     C: FnOnce(TrackedWebSocket) -> F + Send + 'static,
     F: Future<Output = ()> + Send + 'static,
@@ -365,10 +362,7 @@ where
         )
     })?;
     if handle.is_draining() {
-        return json_health_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            r#"{"status":"draining"}"#,
-        );
+        return json_health_response(StatusCode::SERVICE_UNAVAILABLE, r#"{"status":"draining"}"#);
     }
 
     let permit = handle.sockets.acquire();
@@ -423,7 +417,8 @@ impl SupervisedService {
 impl Service<Request<Incoming>> for SupervisedService {
     type Response = Response;
     type Error = Infallible;
-    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+    type Future =
+        Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
 
     fn call(&self, mut request: Request<Incoming>) -> Self::Future {
         let router = Arc::clone(&self.router);
@@ -732,10 +727,7 @@ impl Supervisor {
 
     /// Runs background workers and/or cron without an HTTP listener until `signal` resolves,
     /// executing the same readiness/drain/cutoff coordination.
-    pub async fn run_background_until(
-        self,
-        signal: impl Future<Output = ()>,
-    ) -> ShutdownReport {
+    pub async fn run_background_until(self, signal: impl Future<Output = ()>) -> ShutdownReport {
         let mut worker_task = self.workers.map(|pool| {
             let stop = self.handle.drain_token();
             let cutoff = self.handle.cutoff_token();

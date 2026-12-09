@@ -100,8 +100,8 @@ pub use engine::{
     ProcessOutcome, WorkerConfig, WorkerPool,
 };
 pub use job::{
-    ActorId, DelegatedAuthBackend, DelegatedGrant, DelegatedProof, Delivery, EnqueueAuthority,
-    Job, JobAuth, JobAuthKind, JobCx, JobEnqueueOptions, JobError, JobId, JobRegistry,
+    ActorId, DelegatedAuthBackend, DelegatedGrant, DelegatedProof, Delivery, EnqueueAuthority, Job,
+    JobAuth, JobAuthKind, JobCx, JobEnqueueOptions, JobError, JobId, JobRegistry,
     JobRegistryBuilder, enqueue_in,
 };
 pub use supervisor::{

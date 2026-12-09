@@ -3,12 +3,7 @@
 //! `docs/5-system.md` §5.4).
 
 use std::{
-    collections::BTreeSet,
-    future::Future,
-    num::NonZeroU32,
-    pin::Pin,
-    sync::Arc,
-    time::Duration,
+    collections::BTreeSet, future::Future, num::NonZeroU32, pin::Pin, sync::Arc, time::Duration,
 };
 
 use cadre_core::Clock;
@@ -115,9 +110,9 @@ fn parse_cron_field(field: &str, min: u8, max: u8, is_dow: bool) -> Result<Vec<u
     for part in field.split(',') {
         let (range_part, step) = match part.split_once('/') {
             Some((lhs, rhs)) => {
-                let s: u8 = rhs.parse().map_err(|_| {
-                    Error::msg(format!("invalid cron step `{rhs}` in `{field}`"))
-                })?;
+                let s: u8 = rhs
+                    .parse()
+                    .map_err(|_| Error::msg(format!("invalid cron step `{rhs}` in `{field}`")))?;
                 if s == 0 {
                     return Err(Error::msg(format!("cron step must be >= 1 in `{field}`")));
                 }
@@ -142,9 +137,9 @@ fn parse_cron_field(field: &str, min: u8, max: u8, is_dow: bool) -> Result<Vec<u
             }
             (start, end)
         } else {
-            let val: u8 = range_part
-                .parse()
-                .map_err(|_| Error::msg(format!("invalid cron value `{range_part}` in `{field}`")))?;
+            let val: u8 = range_part.parse().map_err(|_| {
+                Error::msg(format!("invalid cron value `{range_part}` in `{field}`"))
+            })?;
             if val < min || val > max {
                 return Err(Error::msg(format!(
                     "cron value `{val}` out of bounds ({min}..={max})"
@@ -163,7 +158,9 @@ fn parse_cron_field(field: &str, min: u8, max: u8, is_dow: bool) -> Result<Vec<u
         }
     }
     if values.is_empty() {
-        return Err(Error::msg(format!("cron field `{field}` matched no values")));
+        return Err(Error::msg(format!(
+            "cron field `{field}` matched no values"
+        )));
     }
     Ok(values.into_iter().collect())
 }
@@ -189,10 +186,7 @@ pub enum ScheduleExpr {
     /// Standard 5-field cron expression in an **explicit IANA timezone** (`jiff::tz::TimeZone`).
     ///
     /// Follows the same DST gap (first valid instant after gap) and fold (first occurrence) rules.
-    Cron {
-        pattern: CronPattern,
-        tz: TimeZone,
-    },
+    Cron { pattern: CronPattern, tz: TimeZone },
 }
 
 impl ScheduleExpr {
@@ -204,7 +198,9 @@ impl ScheduleExpr {
     /// Fixed UTC interval anchored at `anchor_utc`.
     pub fn every_from(interval: SignedDuration, anchor_utc: Timestamp) -> Result<Self> {
         if interval <= SignedDuration::ZERO {
-            return Err(Error::msg("ScheduleExpr::every interval must be strictly positive"));
+            return Err(Error::msg(
+                "ScheduleExpr::every interval must be strictly positive",
+            ));
         }
         Ok(Self::Every {
             interval,
@@ -367,9 +363,11 @@ impl ScheduleExpr {
 pub fn resolve_civil_in_tz(dt: DateTime, tz: &TimeZone) -> Result<Timestamp> {
     let amb = tz.to_ambiguous_timestamp(dt);
     match amb.offset() {
-        AmbiguousOffset::Unambiguous { offset } => offset
-            .to_timestamp(dt)
-            .map_err(|e| Error::msg(format!("failed to resolve unambiguous civil time {dt}: {e}"))),
+        AmbiguousOffset::Unambiguous { offset } => offset.to_timestamp(dt).map_err(|e| {
+            Error::msg(format!(
+                "failed to resolve unambiguous civil time {dt}: {e}"
+            ))
+        }),
         AmbiguousOffset::Fold { before, .. } => before
             .to_timestamp(dt)
             .map_err(|e| Error::msg(format!("failed to resolve DST fold civil time {dt}: {e}"))),
@@ -395,10 +393,7 @@ pub fn resolve_civil_in_tz(dt: DateTime, tz: &TimeZone) -> Result<Timestamp> {
 /// Canonical length-framed unique key for `(schedule_id, scheduled_for_utc)` in `cadre_cron_ticks`.
 #[must_use]
 pub fn cron_tick_key(schedule_id: &str, scheduled_for_utc: Timestamp) -> String {
-    format!(
-        "{}:{schedule_id}:{scheduled_for_utc:.9}",
-        schedule_id.len()
-    )
+    format!("{}:{schedule_id}:{scheduled_for_utc:.9}", schedule_id.len())
 }
 
 type EnqueueScheduledJobFn = Arc<
@@ -465,13 +460,14 @@ impl CronSchedule {
         let id = id.into();
         assert!(!id.trim().is_empty(), "CronSchedule id must not be empty");
         let factory = Arc::new(make_job);
-        let enqueue_job: EnqueueScheduledJobFn = Arc::new(move |registry, tx, scheduled_for_utc| {
-            let factory = Arc::clone(&factory);
-            Box::pin(async move {
-                let (job, opts) = factory(scheduled_for_utc);
-                registry.enqueue_in(tx, job, opts).await
-            })
-        });
+        let enqueue_job: EnqueueScheduledJobFn =
+            Arc::new(move |registry, tx, scheduled_for_utc| {
+                let factory = Arc::clone(&factory);
+                Box::pin(async move {
+                    let (job, opts) = factory(scheduled_for_utc);
+                    registry.enqueue_in(tx, job, opts).await
+                })
+            });
         Self {
             id,
             expr,
@@ -611,10 +607,7 @@ impl CronScheduler {
         let mut seen = BTreeSet::new();
         for s in &schedules {
             if !seen.insert(s.id.as_str()) {
-                return Err(Error::msg(format!(
-                    "duplicate CronSchedule id `{}`",
-                    s.id
-                )));
+                return Err(Error::msg(format!("duplicate CronSchedule id `{}`", s.id)));
             }
         }
         Ok(Self {
@@ -655,9 +648,13 @@ impl CronScheduler {
     /// Reads the durable persisted cursor for `schedule_id`, if any.
     pub async fn load_cursor(&self, schedule_id: &str) -> Result<Option<CronCursor>> {
         let mut db = self.db.clone();
-        let rows = CronCursor::filter(CronCursor::fields().schedule_id().eq(schedule_id.to_owned()))
-            .exec(&mut db)
-            .await?;
+        let rows = CronCursor::filter(
+            CronCursor::fields()
+                .schedule_id()
+                .eq(schedule_id.to_owned()),
+        )
+        .exec(&mut db)
+        .await?;
         Ok(rows.into_iter().next())
     }
 
@@ -762,8 +759,7 @@ impl CronScheduler {
             return Ok(());
         }
 
-        let is_missed = due.len() > 1
-            || now.duration_since(due[0]) > schedule.misfire_grace;
+        let is_missed = due.len() > 1 || now.duration_since(due[0]) > schedule.misfire_grace;
 
         if !is_missed {
             // Single on-time tick: commit atomically regardless of missed-tick policy.
@@ -976,7 +972,10 @@ async fn upsert_cursor(
     )?;
     let _ = toasty::sql::statement(sql)
         .bind(schedule_id.to_owned())
-        .bind(timestamp_bind_value(cap.native_timestamp, last_scheduled_for_utc))
+        .bind(timestamp_bind_value(
+            cap.native_timestamp,
+            last_scheduled_for_utc,
+        ))
         .bind(owner_id.to_owned())
         .bind(timestamp_bind_value(cap.native_timestamp, lease_until))
         .bind(timestamp_bind_value(cap.native_timestamp, now))

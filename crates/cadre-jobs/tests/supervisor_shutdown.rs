@@ -143,7 +143,10 @@ impl Job for DrainTestJob {
                 sig.finish_job_started.notify_one();
                 // Wait until test confirms shutdown started AND lease renewed at least once!
                 sig.finish_job_release.notified().await;
-                sig.effects.lock().unwrap().insert(delivery.idempotency_key());
+                sig.effects
+                    .lock()
+                    .unwrap()
+                    .insert(delivery.idempotency_key());
                 Ok(())
             }
             "hang_past_cutoff" => {
@@ -152,7 +155,10 @@ impl Job for DrainTestJob {
                     // Hang past drain cutoff so Supervisor cancels us WITHOUT ack!
                     std::future::pending::<()>().await;
                 }
-                sig.effects.lock().unwrap().insert(delivery.idempotency_key());
+                sig.effects
+                    .lock()
+                    .unwrap()
+                    .insert(delivery.idempotency_key());
                 Ok(())
             }
             "should_not_claim" => {
@@ -274,7 +280,10 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
     // 1. Before shutdown: `/livez` -> 200, `/readyz` -> 200, nosniff header attached.
     let live = http_get(addr, "/livez").await;
     assert!(live.contains("200 OK"), "{live}");
-    assert!(live.to_ascii_lowercase().contains("x-content-type-options: nosniff"));
+    assert!(
+        live.to_ascii_lowercase()
+            .contains("x-content-type-options: nosniff")
+    );
     let ready = http_get(addr, "/readyz").await;
     assert!(ready.contains("200 OK"), "{ready}");
 
@@ -402,9 +411,17 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
         .unwrap();
 
     assert_eq!(row_a.state, OutboxState::Done);
-    assert_eq!(row_b.state, OutboxState::Running, "cancelled job must never ack");
+    assert_eq!(
+        row_b.state,
+        OutboxState::Running,
+        "cancelled job must never ack"
+    );
     assert_eq!(row_b.generation, 1);
-    assert_eq!(row_c.state, OutboxState::Ready, "no new claims after drain starts");
+    assert_eq!(
+        row_c.state,
+        OutboxState::Ready,
+        "no new claims after drain starts"
+    );
     assert_eq!(sig.should_not_claim_runs.load(Ordering::SeqCst), 0);
 
     // --- Recovery after restart: wait for Job B's lease to expire, then fresh WorkerPool reclaims
@@ -445,5 +462,9 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
     assert_eq!(recovered_b.state, OutboxState::Done);
     assert_eq!(recovered_b.generation, 2);
     assert_eq!(recovered_b.attempt, 2);
-    assert_eq!(sig.effects.lock().unwrap().len(), 2, "Job A + Job B deduplicated effects");
+    assert_eq!(
+        sig.effects.lock().unwrap().len(),
+        2,
+        "Job A + Job B deduplicated effects"
+    );
 }

@@ -171,7 +171,10 @@ async fn restart_missed_ticks_under_all_three_policies_and_catchup_exceeding_max
         .filter(|(id, _, _)| id == "s.latest")
         .collect();
     assert_eq!(latest_ticks.len(), 1);
-    assert_eq!(latest_ticks[0].1, "2026-06-01T12:05:00Z".parse::<Timestamp>().unwrap());
+    assert_eq!(
+        latest_ticks[0].1,
+        "2026-06-01T12:05:00Z".parse::<Timestamp>().unwrap()
+    );
 
     // CatchUp { max: 2 }: skipped oldest 3 (12:01..=12:03), enqueued 12:04 then 12:05 oldest-first!
     let catchup_ticks: Vec<_> = report
@@ -180,8 +183,14 @@ async fn restart_missed_ticks_under_all_three_policies_and_catchup_exceeding_max
         .filter(|(id, _, _)| id == "s.catchup")
         .collect();
     assert_eq!(catchup_ticks.len(), 2);
-    assert_eq!(catchup_ticks[0].1, "2026-06-01T12:04:00Z".parse::<Timestamp>().unwrap());
-    assert_eq!(catchup_ticks[1].1, "2026-06-01T12:05:00Z".parse::<Timestamp>().unwrap());
+    assert_eq!(
+        catchup_ticks[0].1,
+        "2026-06-01T12:04:00Z".parse::<Timestamp>().unwrap()
+    );
+    assert_eq!(
+        catchup_ticks[1].1,
+        "2026-06-01T12:05:00Z".parse::<Timestamp>().unwrap()
+    );
     assert_eq!(report.skipped_count, 5 + 4 + 3);
 
     // A second tick_once at the same timestamp commits ZERO additional ticks (no backfill loop!).
@@ -190,7 +199,11 @@ async fn restart_missed_ticks_under_all_three_policies_and_catchup_exceeding_max
     assert_eq!(report2.skipped_count, 0);
 
     let all_jobs = OutboxEntry::all().exec(&mut db).await.unwrap();
-    assert_eq!(all_jobs.len(), 3, "1 RunLatest + 2 bounded CatchUp = 3 total jobs");
+    assert_eq!(
+        all_jobs.len(),
+        3,
+        "1 RunLatest + 2 bounded CatchUp = 3 total jobs"
+    );
 }
 
 #[tokio::test]
@@ -255,12 +268,18 @@ async fn dst_spring_forward_gap_and_fall_back_fold_in_america_new_york() {
     fold_clock.set("2026-11-01T05:30:00Z".parse().unwrap());
     let r1 = scheduler.tick_once().await.unwrap();
     assert_eq!(r1.committed.len(), 1);
-    assert_eq!(r1.committed[0].1, "2026-11-01T05:30:00Z".parse::<Timestamp>().unwrap());
+    assert_eq!(
+        r1.committed[0].1,
+        "2026-11-01T05:30:00Z".parse::<Timestamp>().unwrap()
+    );
 
     // Advance to second 01:30 (06:30Z EST) and 08:00Z -> must NOT fire a second time!
     fold_clock.set("2026-11-01T06:30:00Z".parse().unwrap());
     let r2 = scheduler.tick_once().await.unwrap();
-    assert!(r2.committed.is_empty(), "DST fold must NOT double-fire at 01:30 EST");
+    assert!(
+        r2.committed.is_empty(),
+        "DST fold must NOT double-fire at 01:30 EST"
+    );
 
     fold_clock.set("2026-11-01T08:00:00Z".parse().unwrap());
     let r3 = scheduler.tick_once().await.unwrap();
@@ -337,7 +356,9 @@ async fn racing_schedulers_and_commit_cancellation_before_and_after_commit_dispa
             // Returning Err simulates task abort/cancellation prior to `tx.commit()`.
             Err(topcoat::Error::msg("cancelled before COMMIT dispatch"))
         });
-        let err = cancel_fut.await.expect_err("expected pre-commit cancellation");
+        let err = cancel_fut
+            .await
+            .expect_err("expected pre-commit cancellation");
         assert!(err.to_string().contains("cancelled before COMMIT"));
     }
     // Wait briefly for Toasty's fire-and-forget drop rollback on the connection task.

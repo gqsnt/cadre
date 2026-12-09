@@ -312,12 +312,8 @@ impl<B: AuthBackend> Clone for DelegatedAuthSlot<B> {
 /// 1. The job ran under sealed [`JobAuthKind::Delegated`].
 /// 2. The actor's live record and membership in `resource.tenant_id()` were freshly reloaded.
 /// 3. `A::decide` returned [`Decision::Allow`].
-pub struct DelegatedProof<
-    'r,
-    B: AuthBackend,
-    R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R>,
-> {
+pub struct DelegatedProof<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>>
+{
     actor_id: ActorId,
     user: B::User,
     membership: Option<B::Membership>,
@@ -881,9 +877,7 @@ impl JobRegistry {
             return Err(Error::msg("job max_attempts must be at least 1"));
         }
 
-        let queue = options
-            .queue
-            .unwrap_or_else(|| DEFAULT_QUEUE.to_owned());
+        let queue = options.queue.unwrap_or_else(|| DEFAULT_QUEUE.to_owned());
         if queue.trim().is_empty() {
             return Err(Error::msg("job queue name must not be empty"));
         }

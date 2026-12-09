@@ -11,8 +11,8 @@ use std::{
 };
 
 use cadre_auth::{
-    Action, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession,
-    Resource, RotateOutcome, SessionRecord, Write,
+    Action, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Resource,
+    RotateOutcome, SessionRecord, Write,
 };
 use cadre_core::TestClock;
 use cadre_data::{OutboxEntry, OutboxState, Tx, with_framework_models};
@@ -185,7 +185,10 @@ async fn unregistered_job_fails_in_tx_and_options_enforce_max_age_and_rollback()
         tx.rollback().await.unwrap();
     }
     let rows = OutboxEntry::all().exec(&mut db).await.unwrap();
-    assert!(rows.is_empty(), "rolled-back tx must leave zero outbox rows");
+    assert!(
+        rows.is_empty(),
+        "rolled-back tx must leave zero outbox rows"
+    );
 }
 
 #[tokio::test]
@@ -435,7 +438,11 @@ async fn all_three_deadline_utc_boundary_paths_and_retry_two_sided_check() {
     };
     let out_b = pool.process_one(CancellationToken::new()).await.unwrap();
     assert_eq!(out_b, ProcessOutcome::DeadLettered { id: id_b });
-    assert_eq!(provider.calls(), 0, "pre-send deadline guard must emit zero sends");
+    assert_eq!(
+        provider.calls(),
+        0,
+        "pre-send deadline guard must emit zero sends"
+    );
     let row_b = OutboxEntry::filter(OutboxEntry::fields().id().eq(id_b))
         .exec(&mut db)
         .await
@@ -517,7 +524,12 @@ async fn all_three_deadline_utc_boundary_paths_and_retry_two_sided_check() {
     // Backoff of 10 mins lands past the 5-min deadline_utc -> Transition 8 dead-letters!
     assert_eq!(
         engine
-            .fail_retryable(c_r1.id, c_r1.generation, SignedDuration::from_mins(10), "transient")
+            .fail_retryable(
+                c_r1.id,
+                c_r1.generation,
+                SignedDuration::from_mins(10),
+                "transient"
+            )
             .await
             .unwrap(),
         FailOutcome::DeadLettered
@@ -651,14 +663,21 @@ async fn crash_after_send_replays_idempotently_and_redacts_secrets_in_diagnostic
     .unwrap();
     let res = pool.process_one(CancellationToken::new()).await.unwrap();
     assert_eq!(res, ProcessOutcome::Acked { id: job_id });
-    assert_eq!(provider.calls(), 2, "two attempts reached provider boundary");
+    assert_eq!(
+        provider.calls(),
+        2,
+        "two attempts reached provider boundary"
+    );
     assert_eq!(
         provider.unique_effects(),
         1,
         "stable Delivery::idempotency_key deduplicated to exactly 1 effect"
     );
     // Late ack from Worker 1 (gen 1) is rejected by the fence.
-    assert_eq!(engine.ack(job_id, 1).await.unwrap(), FencedOutcome::FenceLost);
+    assert_eq!(
+        engine.ack(job_id, 1).await.unwrap(),
+        FencedOutcome::FenceLost
+    );
 
     // 2. Failure diagnostic containing secrets is redacted before storing in `cadre_outbox.last_error`.
     let secret_id = {
