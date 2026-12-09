@@ -15,8 +15,9 @@ use std::{
 use cadre_core::{Profile, SystemClock};
 use cadre_data::{CadreApp, OutboxEntry, OutboxState, Tx, with_framework_models};
 use cadre_jobs::{
-    CadreAppJobsExt, Delivery, Job, JobCx, JobEnqueueOptions, JobRegistry, Supervisor,
-    SupervisorHandle, WorkerConfig, WorkerPool, livez, readyz, tracked_upgrade,
+    CadreAppJobsExt, CronConfig, CronScheduler, Delivery, Job, JobCx, JobEnqueueOptions,
+    JobRegistry, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool, livez, readyz,
+    tracked_upgrade,
 };
 use cadre_route::{Mountable, RouteTree, RouterBuilderExt, Scope};
 use futures_util::StreamExt;
@@ -197,6 +198,93 @@ async fn http_get(connections: mpsc::Sender<DuplexStream>, path: &str) -> String
     let mut response = String::new();
     stream.read_to_string(&mut response).await.unwrap();
     response
+}
+
+#[tokio::test]
+async fn serving_supervisor_overrides_app_handle_and_joins_cron_before_worker_cutoff() {
+    let mut db = toasty::Db::builder()
+        .models(with_framework_models(toasty::models!()).unwrap())
+        .max_pool_size(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db.push_schema().await.unwrap();
+
+    let signals = JobSignals::default();
+    let registry = JobRegistry::builder()
+        .register::<DrainTestJob>()
+        .with_service(signals.clone())
+        .build()
+        .unwrap();
+    let mut tx = Tx::begin_immediate_detached(&mut db, SystemClock)
+        .await
+        .unwrap();
+    registry
+        .enqueue_in(
+            &mut tx,
+            DrainTestJob {
+                kind: "hang_past_cutoff".into(),
+            },
+            JobEnqueueOptions::default(),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let app_handle = SupervisorHandle::new();
+    app_handle.mark_draining();
+    let router = CadreApp::new(db.clone(), Profile::Test)
+        .without_flash()
+        .with_supervisor(app_handle)
+        .routes(AppTestRoutes::new(
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        ))
+        .build_or_panic();
+    let cron = CronScheduler::new(
+        db.clone(),
+        SystemClock,
+        registry.clone(),
+        vec![],
+        CronConfig::default(),
+    )
+    .unwrap();
+    let workers = WorkerPool::new(
+        db,
+        SystemClock,
+        registry,
+        WorkerConfig {
+            concurrency: 1,
+            ..WorkerConfig::default()
+        },
+    )
+    .unwrap();
+    let supervisor = Supervisor::new(router)
+        .workers(workers)
+        .cron(cron)
+        .drain(Duration::from_millis(100));
+    let (connections, incoming) = mpsc::channel(1);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let serving = tokio::spawn(supervisor.serve_until(DuplexListener(incoming), async {
+        shutdown_rx.await.unwrap()
+    }));
+
+    let timeout = Duration::from_secs(5);
+    let ready = tokio::time::timeout(timeout, http_get(connections.clone(), "/readyz"))
+        .await
+        .unwrap();
+    assert!(ready.contains("200 OK"), "{ready}");
+    tokio::time::timeout(timeout, signals.hang_job_started.notified())
+        .await
+        .expect("worker should start the job before shutdown");
+    shutdown_tx.send(()).unwrap();
+    let report = tokio::time::timeout(timeout, serving)
+        .await
+        .unwrap()
+        .expect("cutoff must not poll the completed cron handle again")
+        .unwrap();
+    assert!(report.hit_cutoff);
 }
 
 #[tokio::test]

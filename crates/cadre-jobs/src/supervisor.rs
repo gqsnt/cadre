@@ -29,7 +29,7 @@ use topcoat::{
     router::{
         Body, Listener, RemoteAddr, Router,
         content::websocket::{Message, WebSocket, WebSocketUpgrade},
-        request::{Request, extensions},
+        request::{Request, try_extensions},
         response::Response,
     },
 };
@@ -219,10 +219,10 @@ impl SupervisorHandle {
 /// or stamped per-request by [`Supervisor`]'s managed HTTP adapter).
 #[must_use]
 pub fn try_supervisor_handle(cx: &Cx) -> Option<SupervisorHandle> {
-    if let Some(h) = try_context::<SupervisorHandle>(cx) {
-        return Some(h.clone());
-    }
-    extensions(cx).get::<SupervisorHandle>().cloned()
+    try_extensions(cx)
+        .and_then(|extensions| extensions.get::<SupervisorHandle>())
+        .or_else(|| try_context::<SupervisorHandle>(cx))
+        .cloned()
 }
 
 /// Returns the shared drain [`CancellationToken`] for `live!` regions and long-lived handlers.
@@ -245,7 +245,7 @@ pub async fn livez(_cx: &Cx) -> Result<Response> {
 /// 1. Returns `503 Service Unavailable` immediately if [`SupervisorHandle::is_draining`] is `true`.
 /// 2. Otherwise runs a bounded `SELECT 1` SQL probe through the application's `toasty::Db`
 ///    (from `cadre_data::db(cx)`), returning `200 OK` on success and `503 Service Unavailable`
-///    on error or probe timeout.
+///    on error, probe timeout, or if draining began during the probe.
 pub async fn readyz(cx: &Cx) -> Result<Response> {
     let handle = try_supervisor_handle(cx);
     if handle.as_ref().is_some_and(SupervisorHandle::is_draining) {
@@ -265,7 +265,12 @@ pub async fn readyz(cx: &Cx) -> Result<Response> {
     };
 
     let probe = toasty::sql::query("SELECT 1").exec(&mut db);
-    match tokio::time::timeout(timeout, probe).await {
+    let result = tokio::time::timeout(timeout, probe).await;
+    if handle.as_ref().is_some_and(SupervisorHandle::is_draining) {
+        return json_health_response(StatusCode::SERVICE_UNAVAILABLE, r#"{"status":"draining"}"#);
+    }
+
+    match result {
         Ok(Ok(_)) => json_health_response(StatusCode::OK, r#"{"status":"ready"}"#),
         Ok(Err(_)) | Err(_) => json_health_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -632,6 +637,10 @@ impl Supervisor {
                 // while in-flight requests continue seamlessly.
                 let sleep = grace_sleep.as_mut().expect("grace sleep set");
                 tokio::select! {
+                    biased;
+                    () = sleep.as_mut() => {
+                        break;
+                    }
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, remote_addr)) => {
@@ -648,9 +657,6 @@ impl Supervisor {
                                 break;
                             }
                         }
-                    }
-                    () = sleep.as_mut() => {
-                        break;
                     }
                 }
             }
@@ -671,19 +677,16 @@ impl Supervisor {
         let mut cron_task = cron_task;
 
         let drain_all = async {
-            let http_fut = http_done_tx.closed();
-            let sock_fut = self.handle.sockets.wait_until_zero();
-            let worker_fut = async {
-                if let Some(handle) = worker_task.as_mut() {
-                    let _ = handle.await;
-                }
+            let http_and_sockets = async {
+                // In-flight HTTP upgrades can still register tracked sockets.
+                http_done_tx.closed().await;
+                self.handle.sockets.wait_until_zero().await;
             };
-            let cron_fut = async {
-                if let Some(handle) = cron_task.as_mut() {
-                    let _ = handle.await;
-                }
-            };
-            tokio::join!(http_fut, sock_fut, worker_fut, cron_fut);
+            tokio::join!(
+                http_and_sockets,
+                join_task(&mut worker_task),
+                join_task(&mut cron_task),
+            );
         };
 
         let drained_cleanly = tokio::select! {
@@ -702,12 +705,8 @@ impl Supervisor {
             drop(http_cutoff_tx);
             http_done_tx.closed().await;
             self.handle.sockets.wait_until_zero().await;
-            if let Some(handle) = worker_task {
-                let _ = handle.await;
-            }
-            if let Some(handle) = cron_task {
-                let _ = handle.await;
-            }
+            join_task(&mut worker_task).await;
+            join_task(&mut cron_task).await;
         } else {
             drop(http_cutoff_rx);
             drop(http_cutoff_tx);
@@ -750,17 +749,7 @@ impl Supervisor {
         self.handle.cancel_drain();
 
         let drain_all = async {
-            let w = async {
-                if let Some(h) = worker_task.as_mut() {
-                    let _ = h.await;
-                }
-            };
-            let c = async {
-                if let Some(h) = cron_task.as_mut() {
-                    let _ = h.await;
-                }
-            };
-            tokio::join!(w, c);
+            tokio::join!(join_task(&mut worker_task), join_task(&mut cron_task));
         };
 
         let drained_cleanly = tokio::select! {
@@ -770,18 +759,22 @@ impl Supervisor {
 
         if !drained_cleanly {
             self.handle.cancel_cutoff();
-            if let Some(h) = worker_task {
-                let _ = h.await;
-            }
-            if let Some(h) = cron_task {
-                let _ = h.await;
-            }
+            join_task(&mut worker_task).await;
+            join_task(&mut cron_task).await;
         }
 
         ShutdownReport {
             drained_cleanly,
             hit_cutoff: !drained_cleanly,
         }
+    }
+}
+
+async fn join_task(task: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(handle) = task.as_mut() {
+        let _ = handle.await;
+        // Keep pending handles available at cutoff and clear each completed handle.
+        *task = None;
     }
 }
 
@@ -803,14 +796,16 @@ fn spawn_http_connection<Io>(
         let mut connection = pin!(builder.serve_connection_with_upgrades(io, service));
 
         let result = tokio::select! {
-            result = connection.as_mut() => result,
+            biased;
             _ = drain_rx.changed() => {
                 connection.as_mut().graceful_shutdown();
                 tokio::select! {
-                    result = connection.as_mut() => result,
+                    biased;
                     _ = cutoff_rx.changed() => return,
+                    result = connection.as_mut() => result,
                 }
             }
+            result = connection.as_mut() => result,
         };
 
         if let Err(err) = result {
