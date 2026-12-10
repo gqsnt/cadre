@@ -1754,6 +1754,7 @@ async fn deep_audit_commit_coupled_session_tx_bound_proof_flash_purge_sql_guard_
     let prod_root = Scope::root();
     let prod_ep = prod_root.lit("ping").get();
     let prod_err = match CadreApp::new(conn.clone(), Profile::Production)
+        .with_public_origin(cadre_core::PublicOrigin::parse("https://app.test").unwrap())
         .with_auth(|_| FakeAuthBackend, "test_session")
         .mount(
             prod_ep
@@ -2088,6 +2089,22 @@ fn boundary_signing_config() -> cadre_data::SignedUrlConfig {
 }
 
 #[tokio::test]
+async fn production_requires_public_origin_without_signed_urls() {
+    use cadre_data::{CadreApp, StartupErrors};
+
+    let conn = connect_memory().await;
+    let errors: StartupErrors = CadreApp::new(conn, Profile::Production)
+        .without_flash()
+        .with_cursor_key([1; 32])
+        .build()
+        .err()
+        .expect("production requires an origin even without signed URLs");
+    assert!(
+        matches!(errors.errors(), [error] if error.contains("HTTPS public origin") && error.contains("CadreApp::with_public_origin"))
+    );
+}
+
+#[tokio::test]
 async fn app_validates_public_origin_and_signed_url_dependencies() {
     use cadre_data::{CadreApp, HstsPolicy, PublicOrigin};
 
@@ -2100,7 +2117,8 @@ async fn app_validates_public_origin_and_signed_url_dependencies() {
     let auth = || app().with_auth(|_| FakeAuthBackend, "boundary_session");
     let signing = boundary_signing_config();
 
-    assert!(auth().build().is_ok());
+    let origin = PublicOrigin::parse("https://app.test").unwrap();
+    assert!(auth().with_public_origin(origin.clone()).build().is_ok());
     let errors = auth()
         .with_public_origin(PublicOrigin::parse("http://app.test").unwrap())
         .with_signed_urls(signing.clone())
@@ -2119,7 +2137,6 @@ async fn app_validates_public_origin_and_signed_url_dependencies() {
             .to_string()
             .contains("HTTPS public origin")
     );
-    let origin = PublicOrigin::parse("https://app.test").unwrap();
     assert!(
         app()
             .with_signed_urls(signing.clone())

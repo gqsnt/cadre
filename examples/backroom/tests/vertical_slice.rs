@@ -18,7 +18,7 @@ use backroom::{
 };
 use cadre_auth::{
     Access, BindingPolicyExt, Clock, Guard, PasswordHasher, PasswordHasherConfig, Profile,
-    TenantScope, TestClock,
+    TenantScope, TestClock, VerifyOutcome,
 };
 use cadre_core::PublicOrigin;
 use cadre_data::{
@@ -1316,6 +1316,7 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
                 .signup
                 .url_static()
                 .request(ORIGIN)
+                .extension(RemoteAddr(PEER))
                 .header(header::ORIGIN, ORIGIN)
                 .header(header::USER_AGENT, "CadreBrowser/1.0")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -1402,6 +1403,7 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
                 .signup
                 .url_static()
                 .request(ORIGIN)
+                .extension(RemoteAddr(PEER))
                 .header(header::ORIGIN, ORIGIN)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(Body::from(
@@ -1930,6 +1932,81 @@ async fn dispatch_at_boundary(router: &Router, req: Request<Body>) -> Response {
     let mut res = router.handle(req).await;
     finalize_response(&mut res, Profile::Test);
     res
+}
+
+#[tokio::test]
+async fn sixth_signup_attempt_is_rate_limited() {
+    let db = connect_memory().await.unwrap();
+    let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
+    let (router, routes) = build_app_with(db, Profile::Test, clock);
+
+    for attempt in 1..=6 {
+        let form = format!(
+            "email=new{attempt}%40example.test&name=New+User&org_name=New+Org&password=correct-horse"
+        );
+        let req = routes
+            .signup
+            .url_static()
+            .request(ORIGIN)
+            .extension(RemoteAddr(PEER))
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .unwrap();
+        let res = dispatch_at_boundary(&router, req).await;
+        if attempt <= 5 {
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        } else {
+            assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(res.headers()[header::RETRY_AFTER], "12");
+            assert!(!res.headers().contains_key(header::SET_COOKIE));
+        }
+    }
+}
+
+#[tokio::test]
+async fn login_upgrades_a_valid_lower_cost_password_hash() {
+    let mut db = connect_memory().await.unwrap();
+    let config = PasswordHasherConfig::fast_for_test();
+    let legacy_hasher = PasswordHasher::new(config.clone().with_params(16, 1, 1)).unwrap();
+    let current_hasher = PasswordHasher::new(config).unwrap();
+    let password = "correct-horse";
+    let old_hash = legacy_hasher.hash_password(password).await.unwrap();
+    assert_eq!(
+        current_hasher
+            .verify_password(password, Some(&old_hash))
+            .await
+            .unwrap(),
+        VerifyOutcome::Valid { needs_rehash: true }
+    );
+    let user = User::create()
+        .email("legacy@example.test")
+        .name("Legacy User")
+        .password_hash(old_hash.clone())
+        .exec(&mut db)
+        .await
+        .unwrap();
+    let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
+    let (router, routes) = build_app_with(db.clone(), Profile::Test, clock);
+
+    login_cookie(&router, &routes, &user.email, password).await;
+
+    let stored = User::filter(User::fields().id().eq(user.id))
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_ne!(stored.password_hash, old_hash);
+    assert!(stored.password_hash.starts_with("$argon2id$"));
+    assert_eq!(
+        current_hasher
+            .verify_password(password, Some(&stored.password_hash))
+            .await
+            .unwrap(),
+        VerifyOutcome::Valid {
+            needs_rehash: false
+        }
+    );
 }
 
 #[tokio::test]

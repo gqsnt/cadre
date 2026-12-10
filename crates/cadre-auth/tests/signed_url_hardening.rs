@@ -126,6 +126,17 @@ fn canonical_mac_vector_and_application_dto() {
 }
 
 #[test]
+fn signs_and_verifies_paths_with_percent_encoded_spaces() {
+    let clock = TestClock::new(start());
+    let config = config();
+    let path = "/docs/quarterly%20report";
+    let href = sign_url(&config, &clock, Method::GET, LEAF, path, TTL).unwrap();
+    assert_eq!(href.as_ref().split_once('?').unwrap().0, path);
+    let query = verify_signed_request(&config, &clock, Method::GET, LEAF, href.as_ref()).unwrap();
+    assert!(query.pairs().is_empty());
+}
+
+#[test]
 fn rejects_unsupported_methods_and_noncanonical_targets() {
     let clock = TestClock::new(start());
     let config = config();
@@ -164,9 +175,11 @@ fn rejects_unsupported_methods_and_noncanonical_targets() {
         "/bad\\path",
         "/bad%5Cpath",
         "/bad path",
-        "/bad%20path",
         "/bad\npath",
         "/bad%00path",
+        "/bad%09path",
+        "/bad%7Fpath",
+        "/bad%C2%85path",
         "/bad%FFpath",
         "/download#fragment",
     ] {

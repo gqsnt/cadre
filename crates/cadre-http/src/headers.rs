@@ -19,6 +19,9 @@ pub enum HstsPolicy {
 #[derive(Clone)]
 struct SignedLeafHeaders;
 
+#[derive(Clone)]
+struct AuthenticatedLeafHeaders;
+
 /// Applies response headers to matched leaves and responses rendered by the error layer.
 /// Register it after the error layer so it runs outside that layer.
 #[derive(Clone, Copy, Debug, Default)]
@@ -57,9 +60,8 @@ impl Layer for HeadersLayer {
 
             match try_context::<LeafSecurityClass>(cx) {
                 Some(LeafSecurityClass::Authenticated) => {
-                    headers
-                        .entry(header::CACHE_CONTROL)
-                        .or_insert(HeaderValue::from_static("private, no-store"));
+                    enforce_no_store(headers);
+                    response.extensions_mut().insert(AuthenticatedLeafHeaders);
                 }
                 Some(LeafSecurityClass::Signed) => {
                     enforce_signed(headers);
@@ -83,11 +85,17 @@ pub fn finalize_response_with_hsts(response: &mut Response, profile: Profile, hs
         .extensions_mut()
         .remove::<SignedLeafHeaders>()
         .is_some();
+    let authenticated = response
+        .extensions_mut()
+        .remove::<AuthenticatedLeafHeaders>()
+        .is_some();
     let headers = response.headers_mut();
     ensure_baseline(headers);
 
     if signed {
         enforce_signed(headers);
+    } else if authenticated {
+        enforce_no_store(headers);
     }
 
     if profile == Profile::Production
@@ -123,6 +131,10 @@ fn enforce_signed(headers: &mut HeaderMap) {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    enforce_no_store(headers);
+}
+
+fn enforce_no_store(headers: &mut HeaderMap) {
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),

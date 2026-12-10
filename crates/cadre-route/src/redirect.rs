@@ -112,19 +112,20 @@ fn valid_path_escapes(path: &str) -> bool {
         let [b'%', hi, lo, rest @ ..] = &path.as_bytes()[index..] else {
             return false;
         };
-        if !hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit() {
+        let (Some(hi), Some(lo)) = (char::from(*hi).to_digit(16), char::from(*lo).to_digit(16))
+        else {
+            return false;
+        };
+        let byte = ((hi << 4) | lo) as u8;
+        if byte.is_ascii_control() || matches!(byte, b'/' | b'\\') {
             return false;
         }
-        match (*hi, lo.to_ascii_lowercase()) {
-            (b'2', b'f') | (b'5', b'c') | (b'0', b'0') => return false,
-            (b'2', b'5')
-                if rest
-                    .get(..2)
-                    .is_some_and(|pair| pair.eq_ignore_ascii_case(b"2f")) =>
-            {
-                return false;
-            }
-            _ => {}
+        if byte == b'%'
+            && rest.get(..2).is_some_and(|pair| {
+                pair.eq_ignore_ascii_case(b"2f") || pair.eq_ignore_ascii_case(b"5c")
+            })
+        {
+            return false;
         }
     }
     true
@@ -164,6 +165,8 @@ mod tests {
             "/%00",
             "/%252f",
             "/%252F",
+            "/%255c",
+            "/%255C",
             "/a/%",
             "/a/%1",
             "/a/%1z",
@@ -201,6 +204,8 @@ mod tests {
         }
         for control in (0..=0x1f).chain([0x7f]) {
             assert!(SafeRedirect::parse(&format!("/a{}b", char::from(control)), None).is_none());
+            let encoded = format!("/a%{control:02x}b");
+            assert!(SafeRedirect::parse(&encoded, None).is_none(), "{encoded}");
         }
     }
 

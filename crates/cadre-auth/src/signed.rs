@@ -266,7 +266,7 @@ fn validate_path_segment(segment: &str) -> Result<(), SignedUrlError> {
     let decoded = std::str::from_utf8(&decoded).map_err(|_| SignedUrlError::InvalidPath)?;
     if decoded
         .chars()
-        .any(|c| c == '\\' || c.is_control() || c.is_whitespace())
+        .any(|c| c == '\\' || c.is_control() || (c != ' ' && c.is_whitespace()))
     {
         return Err(SignedUrlError::InvalidPath);
     }

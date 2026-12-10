@@ -81,7 +81,11 @@ async fn signed(cx: &Cx) -> Result<Response> {
         .unwrap())
 }
 
-async fn custom(_: &Cx) -> Result<Response> {
+async fn custom(cx: &Cx) -> Result<Response> {
+    response_headers(cx).append(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "text/html")
         .header(header::CONTENT_SECURITY_POLICY, "default-src 'self'")
@@ -161,7 +165,8 @@ async fn headers_cover_public_html_authenticated_and_signed_leaves() {
             "/custom" => {
                 assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "custom");
                 assert_eq!(headers[header::REFERRER_POLICY], "same-origin");
-                assert_eq!(headers[header::CACHE_CONTROL], "max-age=120");
+                let cache_control: Vec<_> = headers.get_all(header::CACHE_CONTROL).iter().collect();
+                assert_eq!(cache_control, [NO_STORE]);
                 assert_eq!(
                     headers[header::CONTENT_SECURITY_POLICY],
                     "default-src 'self'"
@@ -517,13 +522,12 @@ fn bucket(key: &str, per_min: u32) -> BucketCheck {
 }
 
 #[tokio::test]
-async fn bounded_table_evicts_expired_then_earliest_tat() {
+async fn bounded_table_expires_idle_buckets_and_preserves_live_buckets() {
     let clock = Arc::new(TestClock::new(jiff::Timestamp::UNIX_EPOCH));
     let limiter = LocalRateLimiter::with_max_buckets(clock.clone(), 2);
     let expired = bucket("expired", 60);
     let earliest = bucket("earliest", 5);
     let latest = bucket("latest", 1);
-    let newcomer = bucket("new", 1);
     let allowed = LimitDecision::Allowed;
 
     assert_eq!(
@@ -559,9 +563,55 @@ async fn bounded_table_evicts_expired_then_earliest_tat() {
         denied(59)
     );
 
-    assert_eq!(limiter.check_many(&[newcomer]).await.unwrap(), allowed);
+    clock.advance_monotonic(Duration::from_millis(250));
+    for key in ["new", "another-new", "expired"] {
+        assert_eq!(
+            limiter.check_many(&[bucket(key, 1)]).await.unwrap(),
+            denied(12)
+        );
+    }
     assert_eq!(limiter.check_many(&[latest]).await.unwrap(), denied(59));
-    assert_eq!(limiter.check_many(&[earliest]).await.unwrap(), allowed);
+    assert_eq!(limiter.check_many(&[earliest]).await.unwrap(), denied(12));
+    clock.advance_monotonic(Duration::from_millis(11_750));
+    assert_eq!(
+        limiter.check_many(&[bucket("new", 1)]).await.unwrap(),
+        allowed
+    );
+}
+
+#[tokio::test]
+async fn capacity_check_counts_distinct_new_keys_before_any_debit() {
+    let clock = Arc::new(TestClock::new(jiff::Timestamp::UNIX_EPOCH));
+    let limiter = LocalRateLimiter::with_max_buckets(clock.clone(), 2);
+    let mut existing = bucket("existing", 1);
+    existing.burst = NonZeroU32::new(2).unwrap();
+    let mut new = bucket("new", 1);
+    new.burst = existing.burst;
+
+    assert_eq!(
+        limiter
+            .check_many(&[existing.clone(), bucket("expired", 60)])
+            .await
+            .unwrap(),
+        LimitDecision::Allowed
+    );
+    clock.advance_monotonic(Duration::from_secs(1));
+    assert_eq!(
+        limiter
+            .check_many(&[existing.clone(), new.clone(), bucket("overflow", 1)])
+            .await
+            .unwrap(),
+        LimitDecision::Denied {
+            retry_after_secs: NonZeroU64::new(59).unwrap()
+        }
+    );
+    assert_eq!(
+        limiter
+            .check_many(&[existing, new.clone(), new])
+            .await
+            .unwrap(),
+        LimitDecision::Allowed
+    );
 }
 
 #[tokio::test]
@@ -655,6 +705,45 @@ async fn route_limit_reads_authenticated_subject_and_fails_closed_without_a_key(
         StatusCode::INTERNAL_SERVER_ERROR
     );
     assert_eq!(calls.handler.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
+async fn ip_quotas_share_ipv6_prefixes_and_keep_loopback_exact() {
+    let (_, limiter) = test_limiter();
+    let routes = Scope::root();
+    let router = Router::builder()
+        .layer(LimitLayer::new(limiter))
+        .mount(
+            routes
+                .lit("ip")
+                .get()
+                .route(ok)
+                .rate_limited("ip", quota(1)),
+        )
+        .mount(
+            routes
+                .lit("fallback")
+                .get()
+                .route(ok)
+                .rate_limited("fallback", quota(1).by(LimitKey::UserOrIp)),
+        )
+        .build();
+
+    for path in ["/ip", "/fallback"] {
+        for peer in [
+            "[2001:db8:abcd:1234::1]:1000",
+            "[2001:db8:abcd:1235::2]:1000",
+            "[::2]:1000",
+            "[::1]:1000",
+        ] {
+            assert_eq!(get(&router, path, peer).await.status(), StatusCode::OK);
+        }
+        assert_limited(
+            &get(&router, path, "[2001:db8:abcd:1234::2]:2000").await,
+            "60",
+        );
+        assert_limited(&get(&router, path, "[::1]:2000").await, "60");
+    }
 }
 
 #[tokio::test]

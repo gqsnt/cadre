@@ -299,7 +299,7 @@ impl<C: Clock + Clone> CadreApp<C> {
         }
     }
 
-    /// Configures the application's public origin and the runtime upgrade origin check.
+    /// Configures the public origin used for runtime upgrade checks. Production requires HTTPS.
     #[must_use]
     pub fn with_public_origin(mut self, origin: PublicOrigin) -> Self {
         self.public_origin = Some(origin);
@@ -534,13 +534,14 @@ impl<C: Clock + Clone> CadreApp<C> {
         {
             errors.push(format!("invalid public origin: {err}"));
         }
-        if self.signed_urls.is_some() {
-            if self.auth.is_none() {
-                errors.push("CadreApp::with_signed_urls requires CadreApp::with_auth".into());
-            }
-            if self.profile == Profile::Production && self.public_origin.is_none() {
-                errors.push("signed URLs in Production require an HTTPS public origin".into());
-            }
+        if self.profile == Profile::Production && self.public_origin.is_none() {
+            errors.push(
+                "Production requires an HTTPS public origin via CadreApp::with_public_origin"
+                    .into(),
+            );
+        }
+        if self.signed_urls.is_some() && self.auth.is_none() {
+            errors.push("CadreApp::with_signed_urls requires CadreApp::with_auth".into());
         }
 
         let limiter = self.rate_limiter.take();

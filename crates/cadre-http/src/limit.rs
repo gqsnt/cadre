@@ -2,6 +2,7 @@ use std::{
     borrow::Borrow,
     collections::{BTreeSet, HashMap},
     fmt,
+    net::{IpAddr, Ipv6Addr},
     num::{NonZeroU32, NonZeroU64},
     sync::{Arc, Mutex},
 };
@@ -121,34 +122,35 @@ pub struct LocalRateLimiter {
 #[derive(Default)]
 struct BucketTable {
     tat_by_key: HashMap<Arc<str>, u128>,
-    // Sort by theoretical arrival time (TAT) for expiration and capacity eviction.
+    // Sort by theoretical arrival time (TAT) for expiration and saturation retries.
     by_tat: BTreeSet<(u128, Arc<str>)>,
 }
 
 impl BucketTable {
-    fn set(&mut self, key: &str, tat: u128, now: u128, max_buckets: usize) {
+    fn set(&mut self, key: &str, tat: u128) {
         let key = if let Some((key, previous)) = self.tat_by_key.remove_entry(key) {
             self.by_tat.remove(&(previous, Arc::clone(&key)));
             key
         } else {
-            if self.tat_by_key.len() == max_buckets {
-                while self.by_tat.first().is_some_and(|(tat, _)| *tat <= now) {
-                    self.evict_earliest();
-                }
-                if self.tat_by_key.len() == max_buckets {
-                    self.evict_earliest();
-                }
-            }
             Arc::from(key)
         };
         self.by_tat.insert((tat, Arc::clone(&key)));
         self.tat_by_key.insert(key, tat);
     }
 
-    fn evict_earliest(&mut self) {
-        if let Some((_, key)) = self.by_tat.pop_first() {
-            self.tat_by_key.remove(&key);
+    fn sweep_expired(&mut self, now: u128) {
+        while let Some((_, key)) = self.by_tat.first().filter(|(tat, _)| *tat <= now) {
+            self.tat_by_key.remove(key);
+            self.by_tat.pop_first();
         }
+    }
+}
+
+fn deny_for(wait_nanos: u128) -> LimitDecision {
+    let seconds = u64::try_from(wait_nanos.div_ceil(NANOS_PER_SEC))
+        .expect("GCRA wait is bounded by the maximum burst times one minute");
+    LimitDecision::Denied {
+        retry_after_secs: NonZeroU64::new(seconds).expect("positive wait rounds up"),
     }
 }
 
@@ -199,18 +201,28 @@ impl RateLimiter for LocalRateLimiter {
         }
 
         if max_wait > 0 {
-            let seconds = u64::try_from(max_wait.div_ceil(NANOS_PER_SEC))
-                .expect("GCRA wait is bounded by the maximum burst times one minute");
-            return Ok(LimitDecision::Denied {
-                retry_after_secs: NonZeroU64::new(seconds).expect("positive wait rounds up"),
-            });
+            return Ok(deny_for(max_wait));
         }
 
-        // Commit in declaration order so capacity eviction is deterministic.
-        for check in checks {
-            if let Some(tat) = pending.remove(check.bucket_key.as_str()) {
-                table.set(&check.bucket_key, tat, now, self.max_buckets);
+        let exceeds_capacity = |table: &BucketTable| {
+            let available = self.max_buckets - table.tat_by_key.len();
+            pending
+                .keys()
+                .filter(|&&key| !table.tat_by_key.contains_key(key))
+                .count()
+                > available
+        };
+        if exceeds_capacity(&table) {
+            table.sweep_expired(now);
+            if exceeds_capacity(&table) {
+                // An oversized batch can exceed capacity even with an empty table.
+                let wait = table.by_tat.first().map_or(1, |(tat, _)| tat - now);
+                return Ok(deny_for(wait));
             }
+        }
+
+        for (key, tat) in pending {
+            table.set(key, tat);
         }
         Ok(LimitDecision::Allowed)
     }
@@ -335,7 +347,19 @@ async fn enforce(
 ) -> Result<()> {
     let subject = try_context::<RateLimitSubject>(cx);
     let ip = client_ip(cx);
-    let ip_key = || ip.map(|ip| ("ip", ip.to_string()));
+    let ip_key = || {
+        ip.map(|ip| {
+            let identity = match ip {
+                IpAddr::V6(ip) if !ip.is_loopback() => {
+                    let [a, b, c, d, ..] = ip.segments();
+                    let prefix = Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0);
+                    format!("{prefix}/64")
+                }
+                _ => ip.to_string(),
+            };
+            ("ip", identity)
+        })
+    };
     let mut checks = Vec::with_capacity(policy.0.len());
     for (index, quota) in policy.0.iter().enumerate() {
         let key = if pre_auth { LimitKey::Ip } else { quota.key };

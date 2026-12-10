@@ -281,35 +281,53 @@ pub async fn login(
         .await?
         .into_iter()
         .next();
-    let outcome = password_hasher(cx)
-        .ok_or_else(|| topcoat::Error::msg("Backroom password hasher is missing"))?
+    let hasher = password_hasher(cx)
+        .ok_or_else(|| topcoat::Error::msg("Backroom password hasher is missing"))?;
+    let outcome = hasher
         .verify_password(
             &input.password,
             user.as_ref().map(|user| user.password_hash.as_str()),
         )
         .await
         .map_err(PasswordHashError::into_topcoat_error)?;
-    if outcome == VerifyOutcome::Invalid {
+    let VerifyOutcome::Valid { needs_rehash } = outcome else {
         return Err(BackroomError::InvalidCredentials.into());
-    }
+    };
     let verified_user = user.ok_or(BackroomError::InvalidCredentials)?;
+    let upgraded_hash = if needs_rehash {
+        Some(
+            hasher
+                .hash_password(&input.password)
+                .await
+                .map_err(PasswordHashError::into_topcoat_error)?,
+        )
+    } else {
+        None
+    };
 
     // Recheck the verified hash under the writer lock in case the password was reset.
     let mut tx = begin_immediate(cx, &mut handle).await?;
+    let now = tx.now_utc();
+    let updated = toasty::sql::statement(
+        "UPDATE users SET last_login_at = ?1, password_hash = COALESCE(?2, password_hash)
+         WHERE id = ?3 AND password_hash = ?4",
+    )
+    .bind(format_sqlite_timestamp(now))
+    .bind_typed(upgraded_hash, toasty_core::schema::db::Type::Text)
+    .bind(verified_user.id.as_i64()?)
+    .bind(verified_user.password_hash)
+    .exec(&mut tx)
+    .await?;
+    if updated != 1 {
+        return Err(BackroomError::InvalidCredentials.into());
+    }
+
     let user = User::filter(User::fields().id().eq(verified_user.id))
         .exec(&mut tx)
         .await?
         .into_iter()
         .next()
-        .filter(|user| user.password_hash == verified_user.password_hash)
         .ok_or(BackroomError::InvalidCredentials)?;
-
-    let now = tx.now_utc();
-    let _ = toasty::sql::statement("UPDATE users SET last_login_at = ?1 WHERE id = ?2")
-        .bind(format_sqlite_timestamp(now))
-        .bind(user.id.as_i64()?)
-        .exec(&mut tx)
-        .await?;
 
     let mut options = LoginOptions::with_meta(SessionMeta {
         user_agent: user_agent.clone(),

@@ -183,7 +183,13 @@ impl Mountable for &AppRoutes {
                 self.signup
                     .route_with(self.clone(), handlers::signup)
                     .protected(Guard::None, Access::Public)
-                    .format(Format::Html),
+                    .format(Format::Html)
+                    .pre_auth_rate_limited(
+                        "backroom.signup",
+                        RateLimit::per_min(NonZeroU32::new(5).unwrap())
+                            .burst(NonZeroU32::new(5).unwrap())
+                            .by(LimitKey::Ip),
+                    ),
             )
             .mount(
                 self.login

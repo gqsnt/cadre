@@ -193,7 +193,7 @@ impl ErrorLayer {
             None => {
                 eprintln!(
                     "cadre-forms server_error correlation_id={correlation_id} error={}",
-                    format_error_chain(error)
+                    format_server_diagnostic(error)
                 );
             }
         }
@@ -482,4 +482,24 @@ fn format_error_chain(error: &Error) -> String {
         out.push_str(&cause.to_string());
     }
     out
+}
+
+fn format_server_diagnostic(error: &Error) -> String {
+    cadre_core::redact_diagnostic(&format_error_chain(error), 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_diagnostic_redacts_the_error_and_its_causes() {
+        let error = Error::msg("provider rejected token=inner-value")
+            .context("delivery failed password=outer-value");
+
+        assert_eq!(
+            format_server_diagnostic(&error),
+            "delivery failed password=[REDACTED] caused by: provider rejected token=[REDACTED]"
+        );
+    }
 }
