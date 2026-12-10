@@ -83,6 +83,7 @@
 //! ```
 
 mod app;
+mod auth_store;
 mod cursor;
 mod database;
 mod error;
@@ -93,6 +94,10 @@ mod sql;
 mod tx;
 
 pub use app::{CadreApp, StartupErrors, password_hasher, public_origin, rate_limiter};
+pub use auth_store::{
+    AuthUser, BearerEntryId, CadreBearerToken, CadreSession, ClearStaleDecision, IdentityLoader,
+    ManagedAuth, SessionEntryId,
+};
 pub use cadre_auth::{PasswordHasher, SignedUrlConfig};
 pub use cadre_core::{
     AfterCommit, AfterCommitError, Clock, CommitWitness, PublicOrigin, SystemClock, TestClock,

@@ -17,6 +17,16 @@ CREATE TABLE IF NOT EXISTS "bearer_tokens" (
     "revoked_at" TEXT
 );
 -- #[toasty::breakpoint]
+CREATE TABLE IF NOT EXISTS "cadre_bearer_tokens" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "token_hash" TEXT NOT NULL,
+    "user_id" TEXT NOT NULL,
+    "grant_json" TEXT NOT NULL,
+    "expires_at" TEXT,
+    "revoked_at" TEXT,
+    "created_at" TEXT NOT NULL
+);
+-- #[toasty::breakpoint]
 CREATE TABLE IF NOT EXISTS "cadre_cron_cursors" (
     "schedule_id" TEXT NOT NULL,
     "last_scheduled_for_utc" TEXT,
@@ -61,6 +71,20 @@ CREATE TABLE IF NOT EXISTS "cadre_outbox" (
     "lease_until" TEXT,
     "deadline_utc" TEXT,
     "last_error" TEXT,
+    "created_at" TEXT NOT NULL
+);
+-- #[toasty::breakpoint]
+CREATE TABLE IF NOT EXISTS "cadre_sessions" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "token_hash" TEXT NOT NULL,
+    "user_id" TEXT NOT NULL,
+    "csrf_token" TEXT NOT NULL,
+    "auth_hash" TEXT NOT NULL,
+    "replaced_by" TEXT,
+    "reauth_at" TEXT,
+    "meta_json" TEXT NOT NULL,
+    "expires_at" TEXT NOT NULL,
+    "revoked_at" TEXT,
     "created_at" TEXT NOT NULL
 );
 -- #[toasty::breakpoint]
@@ -120,6 +144,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS "index_bearer_tokens_by_token_hash" ON "bearer
 -- #[toasty::breakpoint]
 CREATE INDEX IF NOT EXISTS "index_bearer_tokens_by_user_id" ON "bearer_tokens" ("user_id");
 -- #[toasty::breakpoint]
+CREATE UNIQUE INDEX IF NOT EXISTS "index_cadre_bearer_tokens_by_token_hash" ON "cadre_bearer_tokens" ("token_hash");
+-- #[toasty::breakpoint]
+CREATE INDEX IF NOT EXISTS "index_cadre_bearer_tokens_by_user_id" ON "cadre_bearer_tokens" ("user_id");
+-- #[toasty::breakpoint]
 CREATE INDEX IF NOT EXISTS "index_cadre_cron_ticks_by_schedule_id" ON "cadre_cron_ticks" ("schedule_id");
 -- #[toasty::breakpoint]
 CREATE UNIQUE INDEX IF NOT EXISTS "index_cadre_cron_ticks_by_tick_key" ON "cadre_cron_ticks" ("tick_key");
@@ -133,6 +161,12 @@ CREATE INDEX IF NOT EXISTS "index_cadre_outbox_by_queue" ON "cadre_outbox" ("que
 CREATE INDEX IF NOT EXISTS "index_cadre_outbox_by_run_at" ON "cadre_outbox" ("run_at");
 -- #[toasty::breakpoint]
 CREATE INDEX IF NOT EXISTS "index_cadre_outbox_by_state" ON "cadre_outbox" ("state");
+-- #[toasty::breakpoint]
+CREATE INDEX IF NOT EXISTS "index_cadre_sessions_by_expires_at" ON "cadre_sessions" ("expires_at");
+-- #[toasty::breakpoint]
+CREATE UNIQUE INDEX IF NOT EXISTS "index_cadre_sessions_by_token_hash" ON "cadre_sessions" ("token_hash");
+-- #[toasty::breakpoint]
+CREATE INDEX IF NOT EXISTS "index_cadre_sessions_by_user_id" ON "cadre_sessions" ("user_id");
 -- #[toasty::breakpoint]
 CREATE INDEX IF NOT EXISTS "index_memberships_by_org_id" ON "memberships" ("org_id");
 -- #[toasty::breakpoint]

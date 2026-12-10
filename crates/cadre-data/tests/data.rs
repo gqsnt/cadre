@@ -496,6 +496,8 @@ async fn framework_model_merge_catches_duplicate_id_table_collision_and_unregist
             "cadre_flash",
             "cadre_cron_cursors",
             "cadre_cron_ticks",
+            "cadre_sessions",
+            "cadre_bearer_tokens",
         ]
     );
 }

@@ -1,0 +1,448 @@
+//! Framework-owned session and bearer persistence over Toasty.
+
+use std::{fmt::Display, future::Future, hash::Hash, str::FromStr};
+
+use cadre_auth::{
+    AuthBackend, AuthRecheck, AuthSessionTx, BearerHash, BearerRecord, NewSession, RotateOutcome,
+    SessionRecord, constant_time_eq, generate_token, token_hash_hex,
+};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use toasty::{Embed, Executor, Model};
+use toasty_core::driver::SqlPlaceholder;
+use topcoat::{Error, Result, session::TokenHash};
+
+use crate::{PrimaryDb, Tx, begin_write_raw, timestamp_bind_value};
+
+pub(crate) const SESSIONS_TABLE_NAME: &str = "cadre_sessions";
+pub(crate) const BEARER_TOKENS_TABLE_NAME: &str = "cadre_bearer_tokens";
+const MAX_LINEAGE_HOPS: usize = 32;
+
+/// Typed identifier for a persisted session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Embed)]
+pub struct SessionEntryId(pub u64);
+
+/// Typed identifier for a persisted bearer token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Embed)]
+pub struct BearerEntryId(pub u64);
+
+/// Framework session row keyed by the SHA-256 digest of the cookie token.
+#[derive(Clone, Model)]
+#[table = "cadre_sessions"]
+pub struct CadreSession {
+    #[key]
+    #[auto]
+    pub id: SessionEntryId,
+    #[unique]
+    pub token_hash: String,
+    #[index]
+    pub user_id: String,
+    pub csrf_token: String,
+    pub auth_hash: String,
+    pub replaced_by: Option<String>,
+    pub reauth_at: Option<Timestamp>,
+    pub meta_json: String,
+    #[index]
+    pub expires_at: Timestamp,
+    pub revoked_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+}
+
+/// Framework bearer row keyed by the SHA-256 digest of the presented token.
+#[derive(Clone, Model)]
+#[table = "cadre_bearer_tokens"]
+pub struct CadreBearerToken {
+    #[key]
+    #[auto]
+    pub id: BearerEntryId,
+    #[unique]
+    pub token_hash: String,
+    #[index]
+    pub user_id: String,
+    pub grant_json: String,
+    pub expires_at: Option<Timestamp>,
+    pub revoked_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+}
+
+/// Application identity with a stable ID that round-trips through its text representation.
+pub trait AuthUser: Clone + Send + Sync + 'static {
+    type Id: Display + FromStr + Clone + Eq + Send + Sync + 'static;
+
+    fn id(&self) -> Self::Id;
+
+    /// Credential state whose change invalidates existing sessions (e.g. a password hash).
+    fn session_auth_hash(&self) -> &[u8] {
+        &[]
+    }
+}
+
+/// Application-owned identity and membership lookups using the supplied executor.
+pub trait IdentityLoader: Send + Sync + 'static + Default {
+    type User: AuthUser;
+    type TenantId: Clone + Eq + Hash + Send + Sync + 'static;
+    type Membership: Send + Sync + 'static;
+    type BearerGrant: Serialize + DeserializeOwned + Send + Sync + 'static;
+    type SessionMeta: Serialize + DeserializeOwned + Default + Send + Sync + 'static;
+
+    fn load_user(
+        &self,
+        exec: &mut dyn Executor,
+        id: <Self::User as AuthUser>::Id,
+    ) -> impl Future<Output = Result<Option<Self::User>>> + Send;
+
+    fn load_membership(
+        &self,
+        exec: &mut dyn Executor,
+        tenant_id: &Self::TenantId,
+        user: &Self::User,
+    ) -> impl Future<Output = Result<Option<Self::Membership>>> + Send;
+}
+
+/// Whether an explicit stale-cookie reset may clear the presented session cookie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearStaleDecision {
+    /// This token or a rotation successor still has an active session.
+    ActiveOrSuperseded,
+    /// No active session was found within the bounded lineage lookup.
+    Clearable,
+}
+
+/// Toasty-backed auth adapter with application-owned identity and membership loading.
+#[derive(Clone)]
+pub struct ManagedAuth<L: IdentityLoader> {
+    db: toasty::Db,
+    loader: L,
+}
+
+impl<L: IdentityLoader> ManagedAuth<L> {
+    /// Uses a database registered with [the framework models](crate::framework_models).
+    #[must_use]
+    pub fn new(db: toasty::Db, loader: L) -> Self {
+        Self { db, loader }
+    }
+
+    #[must_use]
+    pub fn loader(&self) -> &L {
+        &self.loader
+    }
+
+    #[must_use]
+    pub fn db(&self) -> toasty::Db {
+        self.db.clone()
+    }
+
+    /// Creates a bearer token on the supplied executor and returns its raw value for delivery.
+    pub async fn create_bearer_token(
+        &self,
+        exec: &mut dyn Executor,
+        user: &L::User,
+        grant: &L::BearerGrant,
+        expires_at: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<String> {
+        let raw_token = generate_token()?.encode();
+        CadreBearerToken::create()
+            .token_hash(BearerHash::from_raw(&raw_token).to_hex())
+            .user_id(user.id().to_string())
+            .grant_json(serde_json::to_string(grant)?)
+            .expires_at(expires_at)
+            .created_at(now)
+            .exec(exec)
+            .await?;
+        Ok(raw_token)
+    }
+
+    /// Checks the presented session and follows up to 32 rotation links.
+    pub async fn check_clear_stale_lineage(
+        &self,
+        token_hash: &TokenHash,
+        now: Timestamp,
+    ) -> Result<ClearStaleDecision> {
+        let mut db = self.db();
+        let mut hash = token_hash_hex(token_hash);
+        for _ in 0..=MAX_LINEAGE_HOPS {
+            let Some(session) = find_session(&mut db, hash).await? else {
+                break;
+            };
+            if session.revoked_at.is_none() && session.expires_at > now {
+                return Ok(ClearStaleDecision::ActiveOrSuperseded);
+            }
+            let Some(successor) = session.replaced_by else {
+                break;
+            };
+            hash = successor;
+        }
+        Ok(ClearStaleDecision::Clearable)
+    }
+
+    /// Returns the recorded reauthentication time for the given session token.
+    pub async fn load_reauth_at(&self, token_hash: &TokenHash) -> Result<Option<Timestamp>> {
+        Ok(find_session(&mut self.db(), token_hash_hex(token_hash))
+            .await?
+            .and_then(|session| session.reauth_at))
+    }
+
+    async fn load_stored_user(&self, exec: &mut dyn Executor, id: &str) -> Result<Option<L::User>> {
+        let id = id
+            .parse()
+            .map_err(|_| Error::msg("invalid user ID in managed auth store"))?;
+        self.loader.load_user(exec, id).await
+    }
+
+    async fn load_session_exec(
+        &self,
+        exec: &mut dyn Executor,
+        token_hash: &TokenHash,
+    ) -> Result<Option<SessionRecord<L::User>>> {
+        let Some(session) = find_session(exec, token_hash_hex(token_hash)).await? else {
+            return Ok(None);
+        };
+        let Some(user) = self.load_stored_user(exec, &session.user_id).await? else {
+            return Ok(None);
+        };
+        if !constant_time_eq(&session.auth_hash, &session_auth_digest(&user)) {
+            return Ok(None);
+        }
+        Ok(Some(SessionRecord {
+            user,
+            csrf_token: session.csrf_token,
+            expires_at: session.expires_at,
+            revoked_at: session.revoked_at,
+        }))
+    }
+
+    async fn load_bearer_exec(
+        &self,
+        exec: &mut dyn Executor,
+        token_hash: &BearerHash,
+    ) -> Result<Option<BearerRecord<L::User, L::BearerGrant>>> {
+        let Some(bearer) = CadreBearerToken::filter(
+            CadreBearerToken::fields()
+                .token_hash()
+                .eq(token_hash.to_hex()),
+        )
+        .first()
+        .exec(exec)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let Some(user) = self.load_stored_user(exec, &bearer.user_id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(BearerRecord {
+            user,
+            grant: serde_json::from_str(&bearer.grant_json)?,
+            expires_at: bearer.expires_at,
+            revoked_at: bearer.revoked_at,
+        }))
+    }
+}
+
+async fn find_session(exec: &mut dyn Executor, hash: String) -> Result<Option<CadreSession>> {
+    Ok(
+        CadreSession::filter(CadreSession::fields().token_hash().eq(hash))
+            .first()
+            .exec(exec)
+            .await?,
+    )
+}
+
+fn session_auth_digest(user: &impl AuthUser) -> String {
+    format!("{:x}", Sha256::digest(user.session_auth_hash()))
+}
+
+async fn insert_session<U: AuthUser, M: Serialize>(
+    exec: &mut dyn Executor,
+    session: NewSession<'_, U, M>,
+    reauth_at: Option<Timestamp>,
+) -> Result<()> {
+    CadreSession::create()
+        .token_hash(token_hash_hex(session.token_hash))
+        .user_id(session.user.id().to_string())
+        .csrf_token(session.csrf_token.to_owned())
+        .auth_hash(session_auth_digest(session.user))
+        .reauth_at(reauth_at)
+        .meta_json(serde_json::to_string(session.meta)?)
+        .expires_at(session.expires_at)
+        .created_at(session.created_at)
+        .exec(exec)
+        .await?;
+    Ok(())
+}
+
+fn placeholder_prefix(placeholder: Option<SqlPlaceholder>) -> Result<char> {
+    match placeholder {
+        Some(SqlPlaceholder::NumberedQuestionMark) => Ok('?'),
+        Some(SqlPlaceholder::DollarNumber) => Ok('$'),
+        _ => Err(Error::msg(
+            "managed auth requires a SQLite or PostgreSQL driver",
+        )),
+    }
+}
+
+async fn rotate_session_exec<U: AuthUser, M: Serialize>(
+    exec: &mut dyn Executor,
+    old_hash: &TokenHash,
+    replacement: NewSession<'_, U, M>,
+    now: Timestamp,
+) -> Result<RotateOutcome> {
+    let cap = exec.capability();
+    let p = placeholder_prefix(cap.sql_placeholder)?;
+    let changed = toasty::sql::statement(format!(
+        "UPDATE {SESSIONS_TABLE_NAME} SET revoked_at = {p}1, replaced_by = {p}3 \
+         WHERE token_hash = {p}2 AND revoked_at IS NULL AND expires_at > {p}1"
+    ))
+    .bind(timestamp_bind_value(cap.native_timestamp, now))
+    .bind(token_hash_hex(old_hash))
+    .bind(token_hash_hex(replacement.token_hash))
+    .exec(exec)
+    .await?;
+
+    if changed != 1 {
+        return Ok(RotateOutcome::StaleOrRevoked);
+    }
+
+    insert_session(exec, replacement, Some(now)).await?;
+    Ok(RotateOutcome::Rotated)
+}
+
+async fn revoke_session_exec(
+    exec: &mut dyn Executor,
+    token_hash: &TokenHash,
+    now: Timestamp,
+) -> Result<bool> {
+    let cap = exec.capability();
+    let p = placeholder_prefix(cap.sql_placeholder)?;
+    let changed = toasty::sql::statement(format!(
+        "UPDATE {SESSIONS_TABLE_NAME} SET revoked_at = {p}1 \
+         WHERE token_hash = {p}2 AND revoked_at IS NULL AND expires_at > {p}1"
+    ))
+    .bind(timestamp_bind_value(cap.native_timestamp, now))
+    .bind(token_hash_hex(token_hash))
+    .exec(exec)
+    .await?;
+    Ok(changed == 1)
+}
+
+impl<L: IdentityLoader> AuthBackend for ManagedAuth<L> {
+    type User = L::User;
+    type TenantId = L::TenantId;
+    type Membership = L::Membership;
+    type BearerGrant = L::BearerGrant;
+    type SessionMeta = L::SessionMeta;
+
+    fn rate_limit_user_key(&self, user: &L::User) -> Option<String> {
+        Some(user.id().to_string())
+    }
+
+    async fn load_session(&self, token_hash: &TokenHash) -> Result<Option<SessionRecord<L::User>>> {
+        self.load_session_exec(&mut self.db(), token_hash).await
+    }
+
+    async fn load_bearer(
+        &self,
+        token_hash: &BearerHash,
+    ) -> Result<Option<BearerRecord<L::User, L::BearerGrant>>> {
+        self.load_bearer_exec(&mut self.db(), token_hash).await
+    }
+
+    async fn load_membership(
+        &self,
+        tenant_id: &L::TenantId,
+        user: &L::User,
+    ) -> Result<Option<L::Membership>> {
+        self.loader
+            .load_membership(&mut self.db(), tenant_id, user)
+            .await
+    }
+
+    async fn create_session(&self, session: NewSession<'_, L::User, L::SessionMeta>) -> Result<()> {
+        insert_session(&mut self.db(), session, None).await
+    }
+
+    async fn rotate_session(
+        &self,
+        old_hash: &TokenHash,
+        replacement: NewSession<'_, L::User, L::SessionMeta>,
+        now: Timestamp,
+    ) -> Result<RotateOutcome> {
+        let mut db = self.db();
+        let mut tx = begin_write_raw(&mut db).await?;
+        let outcome = rotate_session_exec(&mut tx, old_hash, replacement, now).await?;
+        match outcome {
+            RotateOutcome::Rotated => tx.commit().await?,
+            RotateOutcome::StaleOrRevoked => tx.rollback().await?,
+        }
+        Ok(outcome)
+    }
+
+    async fn revoke_session(&self, token_hash: &TokenHash, now: Timestamp) -> Result<bool> {
+        revoke_session_exec(&mut self.db(), token_hash, now).await
+    }
+}
+
+impl<L: IdentityLoader> AuthRecheck<Tx<'_, PrimaryDb>> for ManagedAuth<L> {
+    async fn recheck_session_in_tx(
+        &self,
+        tx: &mut Tx<'_, PrimaryDb>,
+        token_hash: &TokenHash,
+    ) -> Result<Option<SessionRecord<L::User>>> {
+        self.load_session_exec(tx, token_hash).await
+    }
+
+    async fn recheck_bearer_in_tx(
+        &self,
+        tx: &mut Tx<'_, PrimaryDb>,
+        token_hash: &BearerHash,
+    ) -> Result<Option<BearerRecord<L::User, L::BearerGrant>>> {
+        self.load_bearer_exec(tx, token_hash).await
+    }
+
+    async fn load_membership_in_tx(
+        &self,
+        tx: &mut Tx<'_, PrimaryDb>,
+        tenant_id: &L::TenantId,
+        user: &L::User,
+    ) -> Result<Option<L::Membership>> {
+        self.loader.load_membership(tx, tenant_id, user).await
+    }
+}
+
+impl<L: IdentityLoader> AuthSessionTx<Tx<'_, PrimaryDb>> for ManagedAuth<L> {
+    async fn create_session_in_tx(
+        &self,
+        tx: &mut Tx<'_, PrimaryDb>,
+        session: NewSession<'_, L::User, L::SessionMeta>,
+    ) -> Result<()> {
+        insert_session(tx, session, None).await
+    }
+
+    async fn rotate_session_in_tx(
+        &self,
+        tx: &mut Tx<'_, PrimaryDb>,
+        old_hash: &TokenHash,
+        replacement: NewSession<'_, L::User, L::SessionMeta>,
+        now: Timestamp,
+    ) -> Result<RotateOutcome> {
+        // Keep the caller's transaction usable even if persisting the replacement fails.
+        let mut savepoint = tx.savepoint().await?;
+        let result = rotate_session_exec(&mut savepoint, old_hash, replacement, now).await;
+        match &result {
+            Ok(RotateOutcome::Rotated) => savepoint.commit().await?,
+            _ => savepoint.rollback().await?,
+        }
+        result
+    }
+
+    async fn revoke_session_in_tx(
+        &self,
+        tx: &mut Tx<'_, PrimaryDb>,
+        token_hash: &TokenHash,
+        now: Timestamp,
+    ) -> Result<bool> {
+        revoke_session_exec(tx, token_hash, now).await
+    }
+}

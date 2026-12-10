@@ -1,5 +1,4 @@
-//! Framework Toasty models (`OutboxEntry`, `FlashEntry`, `CronCursor`, `CronTick`) and
-//! collision-checked `with_framework_models`.
+//! Framework Toasty model registration and collision-checked `with_framework_models`.
 
 use std::fmt;
 
@@ -9,6 +8,7 @@ use toasty::{Embed, Model};
 use toasty_core::schema::app::{Model as SchemaModel, ModelId, ModelSet};
 
 use crate::{
+    auth_store::{BEARER_TOKENS_TABLE_NAME, CadreBearerToken, CadreSession, SESSIONS_TABLE_NAME},
     flash_store::FlashEntry,
     outbox::{OutboxEntry, OutboxId},
 };
@@ -140,7 +140,14 @@ impl std::error::Error for MissingFrameworkModelsError {}
 /// Returns the Toasty [`ModelSet`] containing all framework models owned by `cadre-data`.
 #[must_use]
 pub fn framework_models() -> ModelSet {
-    toasty::models!(OutboxEntry, FlashEntry, CronCursor, CronTick)
+    toasty::models!(
+        OutboxEntry,
+        FlashEntry,
+        CronCursor,
+        CronTick,
+        CadreSession,
+        CadreBearerToken
+    )
 }
 
 /// Merges `cadre-data`'s framework models into an application's [`ModelSet`], failing loudly
@@ -191,6 +198,8 @@ pub(crate) fn verify_db_models(db: &toasty::Db) -> Result<(), MissingFrameworkMo
         FLASH_TABLE_NAME,
         CRON_CURSORS_TABLE_NAME,
         CRON_TICKS_TABLE_NAME,
+        SESSIONS_TABLE_NAME,
+        BEARER_TOKENS_TABLE_NAME,
     ];
     let schema = db.schema();
     let missing_tables: Vec<&'static str> = required
