@@ -19,7 +19,7 @@ use std::{
 use cadre_auth::{Action, AuthBackend, CredentialGrant, Decision, Resource};
 use cadre_core::{Clock, redact_diagnostic};
 use cadre_data::{
-    AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, DEFAULT_QUEUE, OutboxEntry, OutboxId, OutboxState, Tx,
+    __internal_outbox::NewOutboxEntry, AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, OutboxId, Tx,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -499,8 +499,23 @@ impl Delivery {
     }
 }
 
+/// Logical outbox queue identified by its stable persisted name.
+pub trait Queue: Send + Sync + 'static {
+    const NAME: &'static str;
+}
+
+/// The framework's default outbox queue.
+pub struct DefaultQueue;
+
+impl Queue for DefaultQueue {
+    const NAME: &'static str = cadre_data::DEFAULT_QUEUE;
+}
+
 /// Frozen typed background job contract (`docs/5-system.md` §5.4, K24).
 pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
+    /// Queue polled by workers handling this job.
+    type Queue: Queue;
+
     /// Stable machine job name across deployments.
     const NAME: &'static str;
 
@@ -533,7 +548,7 @@ pub struct JobEnqueueOptions {
     pub max_age: Option<SignedDuration>,
     /// Optional override for `max_attempts` (must be `>= 1`).
     pub max_attempts: Option<u32>,
-    /// Logical queue name (default `"default"`).
+    /// Optional explicit queue name, which must match the job's declared queue.
     pub queue: Option<String>,
     /// Sealed worker authority persisted at enqueue time (default [`EnqueueAuthority::Service`]).
     pub authority: EnqueueAuthority,
@@ -561,7 +576,7 @@ impl JobEnqueueOptions {
         self
     }
 
-    /// Routes the job to an explicit logical queue name.
+    /// Requires the job's declared queue to match this name.
     #[must_use]
     pub fn queue(mut self, queue: impl Into<String>) -> Self {
         self.queue = Some(queue.into());
@@ -780,6 +795,7 @@ type JobDispatchFn = Arc<
 pub(crate) struct RegisteredJob {
     pub(crate) type_id: TypeId,
     pub(crate) name: &'static str,
+    pub(crate) queue: &'static str,
     pub(crate) version: u32,
     pub(crate) max_attempts: u32,
     pub(crate) max_age: Option<SignedDuration>,
@@ -842,6 +858,28 @@ impl JobRegistry {
         self.inner.by_key.is_empty()
     }
 
+    /// Returns distinct registered queue names in lexical order.
+    #[must_use]
+    pub fn registered_queues(&self) -> Vec<&'static str> {
+        let mut queues: Vec<_> = self.inner.by_key.values().map(|job| job.queue).collect();
+        queues.sort_unstable();
+        queues.dedup();
+        queues
+    }
+
+    /// Returns registered (name, version, queue) tuples, ordered by name and version.
+    #[must_use]
+    pub fn registered_jobs(&self) -> Vec<(&'static str, u32, &'static str)> {
+        let mut jobs: Vec<_> = self
+            .inner
+            .by_key
+            .values()
+            .map(|job| (job.name, job.version, job.queue))
+            .collect();
+        jobs.sort_unstable();
+        jobs
+    }
+
     pub(crate) fn lookup(&self, name: &str, version: u32) -> Option<&RegisteredJob> {
         self.inner
             .by_key
@@ -857,7 +895,7 @@ impl JobRegistry {
     ///
     /// Fails immediately (before any SQL write) if `J` is not registered, if `max_age` tries to
     /// lengthen `J::MAX_AGE`, if `run_at >= deadline_utc`, or if payload serialization exceeds
-    /// `J::MAX_PAYLOAD_BYTES`.
+    /// `J::MAX_PAYLOAD_BYTES`. An explicit queue must match `J::Queue::NAME`.
     pub async fn enqueue_in<J: Job>(
         &self,
         tx: &mut Tx<'_>,
@@ -886,9 +924,13 @@ impl JobRegistry {
             return Err(Error::msg("job max_attempts must be at least 1"));
         }
 
-        let queue = options.queue.unwrap_or_else(|| DEFAULT_QUEUE.to_owned());
-        if queue.trim().is_empty() {
-            return Err(Error::msg("job queue name must not be empty"));
+        if let Some(queue) = options.queue.as_deref()
+            && queue != spec.queue
+        {
+            return Err(Error::msg(format!(
+                "job `{}@v{}` queue mismatch: declared `{}`, requested `{queue}`",
+                spec.name, spec.version, spec.queue
+            )));
         }
 
         let payload_json = serde_json::to_string(&job)
@@ -926,36 +968,29 @@ impl JobRegistry {
             )));
         }
 
-        let (auth_kind, delegated_actor_json) = match options.authority {
-            EnqueueAuthority::Service => (AUTH_KIND_SERVICE.to_owned(), None),
+        let delegated_actor_json = match options.authority {
+            EnqueueAuthority::Service => None,
             EnqueueAuthority::Delegated(actor_id) => {
                 let encoded = serde_json::to_string(&actor_id).map_err(|e| {
                     Error::msg(format!("failed to serialize delegated actor id: {e}"))
                 })?;
-                (AUTH_KIND_DELEGATED.to_owned(), Some(encoded))
+                Some(encoded)
             }
         };
 
-        let entry = OutboxEntry::create()
-            .queue(queue)
-            .state(OutboxState::Ready)
-            .job_name(spec.name.to_owned())
-            .job_version(i64::from(spec.version))
-            .payload_json(payload_json)
-            .auth_kind(auth_kind)
-            .delegated_actor_json(delegated_actor_json)
-            .generation(0)
-            .attempt(1)
-            .max_attempts(i64::from(max_attempts))
-            .run_at(run_at)
-            .lease_until(None)
-            .deadline_utc(deadline_utc)
-            .last_error(None)
-            .created_at(now)
-            .exec(tx)
-            .await?;
-
-        Ok(entry.id)
+        NewOutboxEntry {
+            queue: spec.queue,
+            job_name: spec.name,
+            job_version: spec.version,
+            payload_json,
+            delegated_actor_json,
+            max_attempts,
+            run_at,
+            deadline_utc,
+            created_at: now,
+        }
+        .insert(tx)
+        .await
     }
 }
 
@@ -964,7 +999,7 @@ impl JobRegistry {
 #[derive(Default)]
 pub struct JobRegistryBuilder {
     by_key: HashMap<(&'static str, u32), RegisteredJob>,
-    services: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+    services: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
     errors: Vec<String>,
 }
 
@@ -977,6 +1012,14 @@ impl JobRegistryBuilder {
             self.errors.push(format!(
                 "Job::NAME must not be empty for `{}`",
                 type_name::<J>()
+            ));
+            return self;
+        }
+        if J::Queue::NAME.trim().is_empty() {
+            self.errors.push(format!(
+                "Queue::NAME must not be empty for `{}@v{}`",
+                J::NAME,
+                J::VERSION
             ));
             return self;
         }
@@ -1024,6 +1067,7 @@ impl JobRegistryBuilder {
             RegisteredJob {
                 type_id: TypeId::of::<J>(),
                 name: J::NAME,
+                queue: J::Queue::NAME,
                 version: J::VERSION,
                 max_attempts: J::MAX_ATTEMPTS,
                 max_age: J::MAX_AGE,
@@ -1040,13 +1084,37 @@ impl JobRegistryBuilder {
     #[must_use]
     pub fn with_service<T: Send + Sync + 'static>(mut self, service: T) -> Self {
         let tid = TypeId::of::<T>();
-        if let Entry::Vacant(entry) = self.services.entry(tid) {
+        if let Entry::Vacant(entry) = Arc::make_mut(&mut self.services).entry(tid) {
             entry.insert(Arc::new(service));
         } else {
             self.errors.push(format!(
                 "duplicate worker service registered on JobRegistry: `{}`",
                 type_name::<T>()
             ));
+        }
+        self
+    }
+
+    /// Shares services with the application. Types supplied by multiple registrations are
+    /// reported as build errors, including types already added via [`Self::with_service`].
+    #[must_use]
+    pub fn with_shared_services(
+        mut self,
+        services: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+    ) -> Self {
+        if self.services.is_empty() {
+            self.services = services;
+        } else if !services.is_empty() {
+            let existing = Arc::make_mut(&mut self.services);
+            for (id, service) in services.iter() {
+                if let Entry::Vacant(entry) = existing.entry(*id) {
+                    entry.insert(Arc::clone(service));
+                } else {
+                    self.errors.push(format!(
+                        "duplicate shared worker service registered on JobRegistry: {id:?}"
+                    ));
+                }
+            }
         }
         self
     }
@@ -1077,7 +1145,7 @@ impl JobRegistryBuilder {
         Ok(JobRegistry {
             inner: Arc::new(JobRegistryInner {
                 by_key: self.by_key,
-                services: Arc::new(self.services),
+                services: self.services,
             }),
         })
     }

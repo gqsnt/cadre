@@ -13,8 +13,8 @@ use std::{
 use cadre_core::{Clock, TestClock};
 use cadre_data::{CronTick, OutboxEntry, Tx, with_framework_models};
 use cadre_jobs::{
-    CronConfig, CronSchedule, CronScheduler, Delivery, Job, JobCx, JobRegistry, MissedTickPolicy,
-    ScheduleExpr, SingleTickOutcome, cron_tick_key, resolve_civil_in_tz,
+    CronConfig, CronSchedule, CronScheduler, DefaultQueue, Delivery, Job, JobCx, JobRegistry,
+    MissedTickPolicy, ScheduleExpr, SingleTickOutcome, cron_tick_key, resolve_civil_in_tz,
 };
 use jiff::{SignedDuration, Timestamp, civil::date, tz::TimeZone};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,7 @@ struct ScheduledPing {
 }
 
 impl Job for ScheduledPing {
+    type Queue = DefaultQueue;
     const NAME: &'static str = "test.scheduled_ping";
     async fn run(self, _cx: &JobCx, _delivery: Delivery) -> Result<()> {
         Ok(())
@@ -595,4 +596,79 @@ fn zero_interval_every_errors_without_panic_and_default_owner_ids_differ() {
         CronConfig::default().owner_id,
         CronConfig::default().owner_id
     );
+}
+
+#[tokio::test]
+async fn flash_purge_schedule_enqueues_on_default_queue_and_keeps_unexpired_rows() {
+    use cadre_data::{DEFAULT_QUEUE, FlashEntry, OutboxState};
+    use cadre_jobs::{
+        CancellationToken, CronScheduleBuilder, ProcessOutcome, PurgeExpiredFlash, WorkerConfig,
+        WorkerPool,
+    };
+
+    let mut db = fresh_memory_db().await;
+    let start: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let clock = TestClock::new(start);
+    let interval = SignedDuration::from_secs(60);
+    let tick = start.checked_add(interval).unwrap();
+    for (nonce, expires_at) in [
+        ("expired", tick),
+        (
+            "unexpired",
+            tick.checked_add(SignedDuration::from_nanos(1)).unwrap(),
+        ),
+    ] {
+        FlashEntry::create()
+            .nonce_hash(nonce.to_owned())
+            .recipient_hash("guest".to_owned())
+            .destination("/".to_owned())
+            .payload_json("{}".to_owned())
+            .created_at(start)
+            .expires_at(expires_at)
+            .exec(&mut db)
+            .await
+            .unwrap();
+    }
+
+    let (schedules, registry) = CronScheduleBuilder::new()
+        .flash_purge(ScheduleExpr::every(interval).unwrap())
+        .build_with_registry(JobRegistry::builder())
+        .unwrap();
+    let schedule_id = schedules[0].id().to_owned();
+    let scheduler = CronScheduler::new(
+        db.clone(),
+        clock.clone(),
+        registry.clone(),
+        schedules,
+        CronConfig::default(),
+    )
+    .unwrap();
+    scheduler.seed_cursor(&schedule_id, start).await.unwrap();
+
+    let pool =
+        WorkerPool::new(db.clone(), clock.clone(), registry, WorkerConfig::default()).unwrap();
+    assert!(matches!(
+        pool.process_one(CancellationToken::new()).await.unwrap(),
+        ProcessOutcome::Idle
+    ));
+    clock.advance(interval);
+
+    let report = scheduler.tick_once().await.unwrap();
+    let [(id, scheduled_for, outbox_id)] = report.committed.as_slice() else {
+        panic!("expected one flash purge tick, got {report:?}");
+    };
+    assert_eq!(id, &schedule_id);
+    assert_eq!(*scheduled_for, tick);
+
+    pool.process_one(CancellationToken::new()).await.unwrap();
+    let rows = OutboxEntry::all().exec(&mut db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, *outbox_id);
+    assert_eq!(rows[0].queue, DEFAULT_QUEUE);
+    assert_eq!(rows[0].job_name, PurgeExpiredFlash::NAME);
+    assert_eq!(rows[0].state, OutboxState::Done);
+
+    let remaining = FlashEntry::all().exec(&mut db).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].nonce_hash, "unexpired");
 }

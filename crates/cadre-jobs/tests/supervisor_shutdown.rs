@@ -15,9 +15,9 @@ use std::{
 use cadre_core::{Profile, SystemClock};
 use cadre_data::{CadreApp, OutboxEntry, OutboxState, Tx, with_framework_models};
 use cadre_jobs::{
-    CadreAppJobsExt, CronConfig, CronScheduler, Delivery, Job, JobCx, JobEnqueueOptions,
-    JobRegistry, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool, livez, readyz,
-    tracked_upgrade,
+    CadreAppJobsExt, CronConfig, CronScheduler, DefaultQueue, Delivery, Job, JobCx,
+    JobEnqueueOptions, JobRegistry, Queue, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool,
+    livez, readyz, tracked_upgrade,
 };
 use cadre_route::{Mountable, RouteTree, RouterBuilderExt, Scope};
 use futures_util::StreamExt;
@@ -128,6 +128,7 @@ struct JobSignals {
 }
 
 impl Job for DrainTestJob {
+    type Queue = DefaultQueue;
     const NAME: &'static str = "test.drain_job";
     const MAX_ATTEMPTS: u32 = 3;
 
@@ -689,4 +690,220 @@ async fn supervisor_enforces_signed_response_headers_after_the_custom_hook() {
                 .drained_cleanly
         );
     }
+}
+
+struct BulkQueue;
+
+impl Queue for BulkQueue {
+    const NAME: &'static str = "bulk";
+}
+
+#[derive(Serialize, Deserialize)]
+struct BulkDrainJob;
+
+#[derive(Default)]
+struct BulkSignals {
+    started: Notify,
+    release: Notify,
+}
+
+impl Job for BulkDrainJob {
+    type Queue = BulkQueue;
+    const NAME: &'static str = "test.bulk_drain";
+
+    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
+        let signals = cx.service::<BulkSignals>()?;
+        signals.started.notify_one();
+        signals.release.notified().await;
+        Ok(())
+    }
+}
+
+async fn multi_queue_db() -> toasty::Db {
+    let db = toasty::Db::builder()
+        .models(with_framework_models(toasty::models!()).unwrap())
+        .max_pool_size(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db.push_schema().await.unwrap();
+    db
+}
+
+#[tokio::test]
+async fn typed_queue_routes_enqueues_and_rejects_mismatches() {
+    let mut db = multi_queue_db().await;
+    let registry = JobRegistry::builder()
+        .register::<DrainTestJob>()
+        .register::<BulkDrainJob>()
+        .build()
+        .unwrap();
+    assert_eq!(
+        registry.registered_queues(),
+        vec![BulkQueue::NAME, DefaultQueue::NAME]
+    );
+    assert_eq!(
+        registry.registered_jobs(),
+        vec![
+            (BulkDrainJob::NAME, BulkDrainJob::VERSION, BulkQueue::NAME),
+            (
+                DrainTestJob::NAME,
+                DrainTestJob::VERSION,
+                DefaultQueue::NAME
+            ),
+        ],
+    );
+
+    let mut tx = Tx::begin_immediate_detached(&mut db, SystemClock)
+        .await
+        .unwrap();
+    let err = registry
+        .enqueue_in(
+            &mut tx,
+            BulkDrainJob,
+            JobEnqueueOptions::default().queue(DefaultQueue::NAME),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("queue mismatch"), "{err}");
+    let implicit = registry
+        .enqueue_in(&mut tx, BulkDrainJob, JobEnqueueOptions::default())
+        .await
+        .unwrap();
+    let explicit = registry
+        .enqueue_in(
+            &mut tx,
+            BulkDrainJob,
+            JobEnqueueOptions::default().queue(BulkQueue::NAME),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let rows = OutboxEntry::all().exec(&mut db).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter().map(|row| row.id).collect::<HashSet<_>>(),
+        HashSet::from([implicit, explicit])
+    );
+    assert!(rows.iter().all(|row| row.queue == BulkQueue::NAME));
+}
+
+#[tokio::test]
+async fn serving_supervisor_drains_two_worker_pools_together() {
+    assert_drains_two_worker_pools(true).await;
+}
+
+#[tokio::test]
+async fn background_supervisor_drains_two_worker_pools_together() {
+    assert_drains_two_worker_pools(false).await;
+}
+
+async fn assert_drains_two_worker_pools(serve_http: bool) {
+    use std::{
+        any::{Any, TypeId},
+        collections::HashMap,
+    };
+
+    let mut db = multi_queue_db().await;
+    let default_signals = JobSignals::default();
+    let bulk_signals = Arc::new(BulkSignals::default());
+    let services = Arc::new(HashMap::from([(
+        TypeId::of::<BulkSignals>(),
+        Arc::clone(&bulk_signals) as Arc<dyn Any + Send + Sync>,
+    )]));
+    let registry = JobRegistry::builder()
+        .register::<DrainTestJob>()
+        .register::<BulkDrainJob>()
+        .with_shared_services(services)
+        .with_service(default_signals.clone())
+        .build()
+        .unwrap();
+    let mut tx = Tx::begin_immediate_detached(&mut db, SystemClock)
+        .await
+        .unwrap();
+    registry
+        .enqueue_in(
+            &mut tx,
+            DrainTestJob {
+                kind: "finish_in_drain".into(),
+            },
+            JobEnqueueOptions::default(),
+        )
+        .await
+        .unwrap();
+    registry
+        .enqueue_in(&mut tx, BulkDrainJob, JobEnqueueOptions::default())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let pool = |queue: &str| {
+        WorkerPool::new(
+            db.clone(),
+            SystemClock,
+            registry.clone(),
+            WorkerConfig {
+                queue: queue.to_owned(),
+                concurrency: 1,
+                ..WorkerConfig::default()
+            },
+        )
+        .unwrap()
+    };
+    let handle = SupervisorHandle::new();
+    let (connections, listener) = mpsc::channel(1);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let supervisor = if serve_http {
+        let router = CadreApp::new(db.clone(), Profile::Test)
+            .without_flash()
+            .routes(AppTestRoutes::new(
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+            ))
+            .build_or_panic();
+        Supervisor::with_handle(router, handle.clone())
+            .workers(pool(DefaultQueue::NAME))
+            .workers(pool(BulkQueue::NAME))
+    } else {
+        Supervisor::background_only(handle.clone())
+            .worker_pools([pool(DefaultQueue::NAME), pool(BulkQueue::NAME)])
+    };
+    let task = tokio::spawn(async move {
+        let shutdown = async { shutdown_rx.await.unwrap() };
+        if serve_http {
+            supervisor
+                .serve_until(DuplexListener(listener), shutdown)
+                .await
+                .unwrap()
+        } else {
+            supervisor.run_until(shutdown).await
+        }
+    });
+
+    let timeout = Duration::from_secs(5);
+    tokio::time::timeout(timeout, async {
+        tokio::join!(
+            default_signals.finish_job_started.notified(),
+            bulk_signals.started.notified()
+        );
+    })
+    .await
+    .unwrap();
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(timeout, handle.drain_token().cancelled())
+        .await
+        .unwrap();
+
+    default_signals.finish_job_release.notify_one();
+    bulk_signals.release.notify_one();
+    let report = tokio::time::timeout(timeout, task).await.unwrap().unwrap();
+    assert!(report.drained_cleanly);
+    assert!(!report.hit_cutoff);
+    drop(connections);
+
+    let rows = OutboxEntry::all().exec(&mut db).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.state == OutboxState::Done));
 }

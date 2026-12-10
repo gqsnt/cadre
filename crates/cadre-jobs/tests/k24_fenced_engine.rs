@@ -17,9 +17,9 @@ use cadre_auth::{
 use cadre_core::{Clock, TestClock};
 use cadre_data::{OutboxEntry, OutboxState, Tx, with_framework_models};
 use cadre_jobs::{
-    ActorId, BackoffPolicy, ClaimOutcome, DelegatedAuthBackend, DelegatedGrant, Delivery,
-    FailOutcome, FencedOutcome, Job, JobAuthKind, JobCx, JobEnqueueOptions, JobError, JobRegistry,
-    OutboxEngine, ProcessOutcome, WorkerConfig, WorkerPool,
+    ActorId, BackoffPolicy, ClaimOutcome, DefaultQueue, DelegatedAuthBackend, DelegatedGrant,
+    Delivery, FailOutcome, FencedOutcome, Job, JobAuthKind, JobCx, JobEnqueueOptions, JobError,
+    JobRegistry, OutboxEngine, ProcessOutcome, WorkerConfig, WorkerPool,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,7 @@ struct UnregisteredJob {
 }
 
 impl Job for UnregisteredJob {
+    type Queue = DefaultQueue;
     const NAME: &'static str = "test.unregistered";
     async fn run(self, _cx: &JobCx, _delivery: Delivery) -> Result<()> {
         Ok(())
@@ -62,6 +63,7 @@ struct ReceiptJob {
 }
 
 impl Job for ReceiptJob {
+    type Queue = DefaultQueue;
     const NAME: &'static str = "test.receipt";
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 3;
@@ -777,6 +779,7 @@ async fn handler_panic_stops_renewal_and_preserves_the_worker() {
     struct PanicJob;
 
     impl Job for PanicJob {
+        type Queue = DefaultQueue;
         const NAME: &'static str = "test.panic";
         const MAX_AGE: Option<SignedDuration> = None;
 
@@ -1110,6 +1113,7 @@ struct DelegatedArchiveJob {
 }
 
 impl Job for DelegatedArchiveJob {
+    type Queue = DefaultQueue;
     const NAME: &'static str = "test.delegated_archive";
     const MAX_ATTEMPTS: u32 = 3;
 
@@ -1130,6 +1134,7 @@ impl Job for DelegatedArchiveJob {
 struct ServiceCheckJob;
 
 impl Job for ServiceCheckJob {
+    type Queue = DefaultQueue;
     const NAME: &'static str = "test.service_check";
     async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
         assert_eq!(cx.auth().kind(), JobAuthKind::Service);

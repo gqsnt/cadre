@@ -24,7 +24,11 @@ use tracing::{debug, info, warn};
 
 use crate::{
     engine::{SqlDialect, render_sql},
-    job::{ArcClock, Job, JobEnqueueOptions, JobId, JobRegistry, redacted_error_string},
+    flash::PurgeExpiredFlash,
+    job::{
+        ArcClock, Job, JobEnqueueOptions, JobId, JobRegistry, JobRegistryBuilder,
+        redacted_error_string,
+    },
 };
 
 /// Explicit missed-tick recovery policy when a scheduler starts or resumes after missing
@@ -564,6 +568,63 @@ impl CronSchedule {
     #[must_use]
     pub const fn policy(&self) -> MissedTickPolicy {
         self.missed_policy
+    }
+}
+
+/// Collects the schedules to install on a [`CronScheduler`].
+#[derive(Debug, Default)]
+pub struct CronScheduleBuilder {
+    schedules: Vec<CronSchedule>,
+    flash_purge: bool,
+}
+
+impl CronScheduleBuilder {
+    /// Starts with no scheduled jobs.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a durable cron schedule.
+    #[must_use]
+    pub fn schedule(mut self, schedule: CronSchedule) -> Self {
+        self.schedules.push(schedule);
+        self
+    }
+
+    /// Schedules periodic expiry of flash rows under a stable framework schedule ID.
+    ///
+    /// Use [`Self::build_with_registry`] to register [`PurgeExpiredFlash`] with the scheduler
+    /// and workers, or [`Self::build`] when the shared registry already includes it.
+    #[must_use]
+    pub fn flash_purge(mut self, schedule_expr: ScheduleExpr) -> Self {
+        self.flash_purge = true;
+        self.schedule(CronSchedule::new(
+            PurgeExpiredFlash::NAME,
+            schedule_expr,
+            |_| PurgeExpiredFlash,
+        ))
+    }
+
+    /// Returns the schedules to pass to [`CronScheduler::new`].
+    #[must_use]
+    pub fn build(self) -> Vec<CronSchedule> {
+        self.schedules
+    }
+
+    /// Builds the schedules and the registry to share with the scheduler and worker pools.
+    ///
+    /// Registers the framework job automatically when [`Self::flash_purge`] was called.
+    pub fn build_with_registry(
+        self,
+        jobs: JobRegistryBuilder,
+    ) -> Result<(Vec<CronSchedule>, JobRegistry)> {
+        let jobs = if self.flash_purge {
+            jobs.register::<PurgeExpiredFlash>()
+        } else {
+            jobs
+        };
+        Ok((self.schedules, jobs.build()?))
     }
 }
 

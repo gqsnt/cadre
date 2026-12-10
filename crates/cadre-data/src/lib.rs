@@ -46,20 +46,23 @@
 //! }
 //! ```
 //!
-//! 4. [`enqueue`] requires `&mut Tx<'_>` — passing a raw `toasty::Db` fails to compile:
+//! 4. Raw outbox enqueueing is sealed off the crate root:
 //!
 //! ```compile_fail
-//! use cadre_data::{OutboxJob, enqueue};
-//! use serde::{Deserialize, Serialize};
+//! use cadre_data::enqueue;
+//! ```
 //!
-//! #[derive(Serialize, Deserialize)]
-//! struct Ping;
-//! impl OutboxJob for Ping {
-//!     const NAME: &'static str = "ping";
-//! }
+//! ```compile_fail
+//! use cadre_data::enqueue_with;
+//! ```
 //!
-//! async fn bad(db: &mut toasty::Db) {
-//!     let _ = enqueue(db, &Ping).await;
+//! The internal enqueue function still requires a guarded transaction:
+//!
+//! ```compile_fail
+//! use cadre_data::{OutboxJob, __internal_outbox::enqueue};
+//!
+//! async fn bad<J: OutboxJob>(db: &mut toasty::Db, job: &J) {
+//!     let _ = enqueue(db, job).await;
 //! }
 //! ```
 //!
@@ -111,9 +114,15 @@ pub use models::{
 };
 pub use outbox::{
     AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, DEFAULT_QUEUE, EnqueueOptions, OutboxEntry, OutboxId,
-    OutboxJob, OutboxState, enqueue, enqueue_with,
+    OutboxJob, OutboxState,
 };
 pub use sql::{
     TenantAuthority, TenantKey, TenantQuery, TenantStatement, WriteAuthority, sql, sql_query,
 };
 pub use tx::{Data, Tx, begin, begin_immediate, db, now_utc};
+
+/// Internal transactional outbox support for Cadre crates.
+#[doc(hidden)]
+pub mod __internal_outbox {
+    pub use crate::outbox::{NewOutboxEntry, enqueue, enqueue_with};
+}

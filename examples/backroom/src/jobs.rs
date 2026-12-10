@@ -6,10 +6,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use cadre_data::ToastyFlashStore;
 use cadre_jobs::{
-    ActorId, CronSchedule, DelegatedAuthBackend, DelegatedGrant, Delivery, Job, JobCx, JobError,
-    JobRegistry, MissedTickPolicy, ScheduleExpr,
+    ActorId, CronSchedule, DefaultQueue, DelegatedAuthBackend, DelegatedGrant, Delivery, Job,
+    JobCx, JobError, JobRegistry, MissedTickPolicy, ScheduleExpr,
 };
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
@@ -94,6 +93,7 @@ pub struct NotifyRefund {
 }
 
 impl Job for NotifyRefund {
+    type Queue = DefaultQueue;
     const NAME: &'static str = "backroom.notify_refund";
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 5;
@@ -141,6 +141,7 @@ pub struct SendWelcomeEmail {
 }
 
 impl Job for SendWelcomeEmail {
+    type Queue = DefaultQueue;
     const NAME: &'static str = "backroom.send_welcome_email";
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 5;
@@ -175,6 +176,7 @@ pub struct ArchiveOrder {
 }
 
 impl Job for ArchiveOrder {
+    type Queue = DefaultQueue;
     const NAME: &'static str = "backroom.archive_order";
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 3;
@@ -232,15 +234,12 @@ impl Job for ArchiveOrder {
 pub struct PurgeExpiredFlash;
 
 impl Job for PurgeExpiredFlash {
+    type Queue = DefaultQueue;
     const NAME: &'static str = "backroom.purge_expired_flash";
-    const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 3;
-    const MAX_AGE: Option<SignedDuration> = None;
 
-    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
-        let store = ToastyFlashStore::new(cx.db());
-        let _deleted = store.purge_expired(cx.now_utc()).await?;
-        Ok(())
+    async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
+        cadre_jobs::PurgeExpiredFlash.run(cx, delivery).await
     }
 }
 

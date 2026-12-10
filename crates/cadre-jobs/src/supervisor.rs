@@ -23,7 +23,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto,
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use topcoat::{
     Error, Result,
@@ -460,7 +460,7 @@ impl Service<Request<Incoming>> for SupervisedService {
 pub struct Supervisor {
     router: Option<Arc<Router>>,
     handle: SupervisorHandle,
-    workers: Option<WorkerPool>,
+    worker_pools: Vec<WorkerPool>,
     cron: Option<CronScheduler>,
     drain_timeout: Duration,
     readiness_grace: Duration,
@@ -473,7 +473,7 @@ impl std::fmt::Debug for Supervisor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Supervisor")
             .field("has_router", &self.router.is_some())
-            .field("has_workers", &self.workers.is_some())
+            .field("worker_pools", &self.worker_pools.len())
             .field("has_cron", &self.cron.is_some())
             .field("drain_timeout", &self.drain_timeout)
             .field("readiness_grace", &self.readiness_grace)
@@ -495,7 +495,7 @@ impl Supervisor {
         Self {
             router: Some(Arc::new(router)),
             handle,
-            workers: None,
+            worker_pools: Vec::new(),
             cron: None,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             readiness_grace: Duration::ZERO,
@@ -511,7 +511,7 @@ impl Supervisor {
         Self {
             router: None,
             handle,
-            workers: None,
+            worker_pools: Vec::new(),
             cron: None,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             readiness_grace: Duration::ZERO,
@@ -530,7 +530,14 @@ impl Supervisor {
     /// Attaches a [`WorkerPool`] coordinated with this supervisor's drain & cutoff tokens.
     #[must_use]
     pub fn workers(mut self, pool: WorkerPool) -> Self {
-        self.workers = Some(pool);
+        self.worker_pools.push(pool);
+        self
+    }
+
+    /// Appends worker pools to coordinate under the shared drain and cutoff tokens.
+    #[must_use]
+    pub fn worker_pools(mut self, pools: impl IntoIterator<Item = WorkerPool>) -> Self {
+        self.worker_pools.extend(pools);
         self
     }
 
@@ -613,25 +620,7 @@ impl Supervisor {
             remote_addr: None,
         };
 
-        // Spawn coordinated workers & cron before accepting HTTP traffic.
-        let worker_task = self.workers.map(|pool| {
-            let stop = self.handle.drain_token();
-            let cutoff = self.handle.cutoff_token();
-            tokio::spawn(async move {
-                if let Err(err) = pool.run(stop, cutoff).await {
-                    warn!("worker pool exited with error: {err}");
-                }
-            })
-        });
-        let cron_task = self.cron.map(|sched| {
-            let stop = self.handle.drain_token();
-            let cutoff = self.handle.cutoff_token();
-            tokio::spawn(async move {
-                if let Err(err) = sched.run(stop, cutoff).await {
-                    warn!("cron scheduler exited with error: {err}");
-                }
-            })
-        });
+        let mut background = spawn_background(&self.handle, self.worker_pools, self.cron);
 
         // HTTP connection lifecycle channels (mirroring pinned topcoat-router 0.12.1).
         let (http_drain_tx, http_drain_rx) = watch::channel(());
@@ -717,20 +706,13 @@ impl Supervisor {
         drop(http_done_rx);
 
         // Phase 3: Drain HTTP, tracked sockets, workers (with active lease renewal!), and cron.
-        let mut worker_task = worker_task;
-        let mut cron_task = cron_task;
-
         let drain_all = async {
             let http_and_sockets = async {
                 // In-flight HTTP upgrades can still register tracked sockets.
                 http_done_tx.closed().await;
                 self.handle.sockets.wait_until_zero().await;
             };
-            tokio::join!(
-                http_and_sockets,
-                join_task(&mut worker_task),
-                join_task(&mut cron_task),
-            );
+            tokio::join!(http_and_sockets, join_background(&mut background));
         };
 
         let drained_cleanly = tokio::select! {
@@ -749,8 +731,7 @@ impl Supervisor {
             drop(http_cutoff_tx);
             http_done_tx.closed().await;
             self.handle.sockets.wait_until_zero().await;
-            join_task(&mut worker_task).await;
-            join_task(&mut cron_task).await;
+            join_background(&mut background).await;
         } else {
             drop(http_cutoff_rx);
             drop(http_cutoff_tx);
@@ -768,49 +749,32 @@ impl Supervisor {
 
     /// Runs background workers and/or cron without an HTTP listener until `signal` resolves,
     /// executing the same readiness/drain/cutoff coordination.
-    pub async fn run_background_until(self, signal: impl Future<Output = ()>) -> ShutdownReport {
-        let mut worker_task = self.workers.map(|pool| {
-            let stop = self.handle.drain_token();
-            let cutoff = self.handle.cutoff_token();
-            tokio::spawn(async move {
-                if let Err(err) = pool.run(stop, cutoff).await {
-                    warn!("worker pool exited with error: {err}");
-                }
-            })
-        });
-        let mut cron_task = self.cron.map(|sched| {
-            let stop = self.handle.drain_token();
-            let cutoff = self.handle.cutoff_token();
-            tokio::spawn(async move {
-                if let Err(err) = sched.run(stop, cutoff).await {
-                    warn!("cron scheduler exited with error: {err}");
-                }
-            })
-        });
+    pub async fn run_until(self, signal: impl Future<Output = ()>) -> ShutdownReport {
+        let mut background = spawn_background(&self.handle, self.worker_pools, self.cron);
 
         signal.await;
         self.handle.mark_draining();
         self.handle.cancel_drain();
 
-        let drain_all = async {
-            tokio::join!(join_task(&mut worker_task), join_task(&mut cron_task));
-        };
-
         let drained_cleanly = tokio::select! {
-            () = drain_all => true,
+            () = join_background(&mut background) => true,
             () = tokio::time::sleep(self.drain_timeout) => false,
         };
 
         if !drained_cleanly {
             self.handle.cancel_cutoff();
-            join_task(&mut worker_task).await;
-            join_task(&mut cron_task).await;
+            join_background(&mut background).await;
         }
 
         ShutdownReport {
             drained_cleanly,
             hit_cutoff: !drained_cleanly,
         }
+    }
+
+    /// Runs background work until shutdown. See [`Self::run_until`].
+    pub async fn run_background_until(self, signal: impl Future<Output = ()>) -> ShutdownReport {
+        self.run_until(signal).await
     }
 }
 
@@ -862,11 +826,38 @@ fn accept_resources_exhausted(err: &io::Error) -> bool {
     }
 }
 
-async fn join_task(task: &mut Option<tokio::task::JoinHandle<()>>) {
-    if let Some(handle) = task.as_mut() {
-        let _ = handle.await;
-        // Keep pending handles available at cutoff and clear each completed handle.
-        *task = None;
+fn spawn_background(
+    handle: &SupervisorHandle,
+    pools: Vec<WorkerPool>,
+    cron: Option<CronScheduler>,
+) -> JoinSet<()> {
+    let mut tasks = JoinSet::new();
+    for pool in pools {
+        let stop = handle.drain_token();
+        let cutoff = handle.cutoff_token();
+        tasks.spawn(async move {
+            if let Err(err) = pool.run(stop, cutoff).await {
+                warn!("worker pool exited with error: {err}");
+            }
+        });
+    }
+    if let Some(scheduler) = cron {
+        let stop = handle.drain_token();
+        let cutoff = handle.cutoff_token();
+        tasks.spawn(async move {
+            if let Err(err) = scheduler.run(stop, cutoff).await {
+                warn!("cron scheduler exited with error: {err}");
+            }
+        });
+    }
+    tasks
+}
+
+async fn join_background(tasks: &mut JoinSet<()>) {
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(err) = joined {
+            warn!("supervised background task failed: {err}");
+        }
     }
 }
 

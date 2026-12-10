@@ -55,7 +55,7 @@ impl OutboxState {
     }
 }
 
-/// Default queue name used when no explicit queue is specified on [`EnqueueOptions`].
+/// Default queue name for transactional outbox entries.
 pub const DEFAULT_QUEUE: &str = "default";
 
 /// Persisted `auth_kind` value for system/service-authorized jobs (`JobAuthKind::Service`).
@@ -220,26 +220,63 @@ pub async fn enqueue_with<J: OutboxJob>(
         )));
     }
 
-    let entry = OutboxEntry::create()
-        .queue(DEFAULT_QUEUE.to_owned())
-        .state(OutboxState::Ready)
-        .job_name(J::NAME.to_owned())
-        .job_version(i64::from(J::VERSION))
-        .payload_json(payload_json)
-        .auth_kind(AUTH_KIND_SERVICE.to_owned())
-        .delegated_actor_json(None)
-        .generation(0)
-        .attempt(1)
-        .max_attempts(i64::from(max_attempts))
-        .run_at(run_at)
-        .lease_until(None)
-        .deadline_utc(deadline_utc)
-        .last_error(None)
-        .created_at(now)
-        .exec(tx)
-        .await?;
+    NewOutboxEntry {
+        queue: DEFAULT_QUEUE,
+        job_name: J::NAME,
+        job_version: J::VERSION,
+        payload_json,
+        delegated_actor_json: None,
+        max_attempts,
+        run_at,
+        deadline_utc,
+        created_at: now,
+    }
+    .insert(tx)
+    .await
+}
 
-    Ok(entry.id)
+/// Validated, serialized job data for a new outbox row.
+pub struct NewOutboxEntry {
+    pub queue: &'static str,
+    pub job_name: &'static str,
+    pub job_version: u32,
+    pub payload_json: String,
+    pub delegated_actor_json: Option<String>,
+    pub max_attempts: u32,
+    pub run_at: Timestamp,
+    pub deadline_utc: Option<Timestamp>,
+    pub created_at: Timestamp,
+}
+
+impl NewOutboxEntry {
+    /// Writes the initial ready row inside the caller's guarded transaction.
+    pub async fn insert(self, tx: &mut Tx<'_>) -> Result<OutboxId> {
+        let auth_kind = if self.delegated_actor_json.is_some() {
+            AUTH_KIND_DELEGATED
+        } else {
+            AUTH_KIND_SERVICE
+        };
+        let entry = OutboxEntry::create()
+            .queue(self.queue.to_owned())
+            .state(OutboxState::Ready)
+            .job_name(self.job_name.to_owned())
+            .job_version(i64::from(self.job_version))
+            .payload_json(self.payload_json)
+            .auth_kind(auth_kind.to_owned())
+            .delegated_actor_json(self.delegated_actor_json)
+            .generation(0)
+            .attempt(1)
+            .max_attempts(i64::from(self.max_attempts))
+            .run_at(self.run_at)
+            .lease_until(None)
+            .deadline_utc(self.deadline_utc)
+            .last_error(None)
+            .created_at(self.created_at)
+            .exec(tx)
+            .await?;
+
+        Ok(entry.id)
+    }
 }
 
 fn resolve_max_age(

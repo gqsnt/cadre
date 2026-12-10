@@ -65,13 +65,14 @@
 //!    fails at compile time:
 //!
 //! ```compile_fail
-//! use cadre_jobs::{Delivery, Job, JobCx, JobEnqueueOptions, enqueue_in};
+//! use cadre_jobs::{DefaultQueue, Delivery, Job, JobCx, JobEnqueueOptions, enqueue_in};
 //! use serde::{Deserialize, Serialize};
 //! use topcoat::{Result, context::Cx};
 //!
 //! #[derive(Serialize, Deserialize)]
 //! struct Ping;
 //! impl Job for Ping {
+//!     type Queue = DefaultQueue;
 //!     const NAME: &'static str = "ping";
 //!     async fn run(self, _cx: &JobCx, _delivery: Delivery) -> Result<()> {
 //!         Ok(())
@@ -86,6 +87,7 @@
 mod app_ext;
 mod cron;
 mod engine;
+mod flash;
 mod job;
 mod supervisor;
 
@@ -93,17 +95,19 @@ pub use app_ext::CadreAppJobsExt;
 pub use cadre_core::{Clock, Secret, SystemClock, TestClock, jiff, redact_diagnostic};
 pub use cadre_http::HstsPolicy;
 pub use cron::{
-    CommitPhase, CronConfig, CronPattern, CronSchedule, CronScheduler, CronTickReport,
-    MissedTickPolicy, ScheduleExpr, SingleTickOutcome, cron_tick_key, resolve_civil_in_tz,
+    CommitPhase, CronConfig, CronPattern, CronSchedule, CronScheduleBuilder, CronScheduler,
+    CronTickReport, MissedTickPolicy, ScheduleExpr, SingleTickOutcome, cron_tick_key,
+    resolve_civil_in_tz,
 };
 pub use engine::{
     BackoffPolicy, ClaimOutcome, ClaimedJob, FailOutcome, FencedOutcome, OutboxEngine,
     ProcessOutcome, WorkerConfig, WorkerPool,
 };
+pub use flash::PurgeExpiredFlash;
 pub use job::{
-    ActorId, DelegatedAuthBackend, DelegatedGrant, DelegatedProof, Delivery, EnqueueAuthority, Job,
-    JobAuth, JobAuthKind, JobCx, JobEnqueueOptions, JobError, JobId, JobRegistry,
-    JobRegistryBuilder, enqueue_in,
+    ActorId, DefaultQueue, DelegatedAuthBackend, DelegatedGrant, DelegatedProof, Delivery,
+    EnqueueAuthority, Job, JobAuth, JobAuthKind, JobCx, JobEnqueueOptions, JobError, JobId,
+    JobRegistry, JobRegistryBuilder, Queue, enqueue_in,
 };
 pub use supervisor::{
     DEFAULT_DRAIN_TIMEOUT, DEFAULT_READINESS_PROBE_TIMEOUT, ResponseFinalizer, ShutdownReport,
