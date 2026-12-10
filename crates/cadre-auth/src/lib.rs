@@ -340,6 +340,7 @@
 
 mod action;
 mod backend;
+mod guest_csrf;
 mod layer;
 mod password;
 mod policy;
@@ -355,7 +356,8 @@ pub use backend::{
     SessionRecord,
 };
 pub use cadre_core::{AfterCommit, Clock, CommitWitness, Format, Profile, SystemClock, TestClock};
-pub use layer::{Auth, AuthLayer, LoginOptions, SessionCookie};
+pub use guest_csrf::{guest_csrf_token, verify_guest_csrf};
+pub use layer::{Auth, AuthLayer, Identity, LoginOptions, SessionCookie};
 pub use password::{PasswordHashError, PasswordHasher, PasswordHasherConfig, VerifyOutcome};
 pub use policy::{
     Access, BindingPolicyExt, Guard, PolicyError, PolicyErrors, PolicyGroup, RoutePolicy,

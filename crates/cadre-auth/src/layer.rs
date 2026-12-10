@@ -428,6 +428,46 @@ impl<B: AuthBackend> Auth<B> {
         })
     }
 
+    /// Borrows the configured backend, including on public routes.
+    pub fn backend(cx: &Cx) -> Result<&B> {
+        Ok(&Self::frame(cx)?.inner.backend)
+    }
+
+    /// Returns the authenticated identity or fails with `401` for a guest.
+    pub fn identity(cx: &Cx) -> Result<Identity<'_, B>> {
+        Self::try_identity(cx)?.ok_or_else(|| unauthorized().into())
+    }
+
+    /// Returns the authenticated identity, if present. A missing auth layer is an error.
+    pub fn try_identity(cx: &Cx) -> Result<Option<Identity<'_, B>>> {
+        let frame = Self::frame(cx)?;
+        Ok(frame.current_resolved().map(|resolved| Identity {
+            cx,
+            frame,
+            resolved,
+        }))
+    }
+
+    /// Iterates raw occurrences of the configured session cookie, including entries without `=`.
+    /// Recovery handlers can check every decodable value before clearing the cookie.
+    pub fn raw_session_cookies(cx: &Cx) -> Result<impl Iterator<Item = &[u8]>> {
+        let name = Self::frame(cx)?.inner.cookie_name.as_str();
+        Ok(headers(cx)
+            .get_all(header::COOKIE)
+            .into_iter()
+            .flat_map(|header| header.as_bytes().split(|&byte| byte == b';'))
+            .filter_map(move |segment| {
+                let segment = segment.trim_ascii();
+                let key = segment.split(|&byte| byte == b'=').next()?;
+                (key.trim_ascii() == name.as_bytes()).then_some(segment)
+            }))
+    }
+
+    /// Builds the configured session cookie's explicit expiry for a recovery response.
+    pub fn expired_session_cookie(cx: &Cx) -> Result<Cookie<'static>> {
+        Ok(Self::frame(cx)?.inner.build_expired_cookie())
+    }
+
     /// Returns the authenticated user, failing closed with `401` if guest or `500` if `AuthLayer` is absent.
     pub fn user(cx: &Cx) -> Result<&B::User> {
         let frame = Self::frame(cx)?;
@@ -1450,6 +1490,115 @@ impl<B: AuthBackend> AfterCommit for SessionCookie<'_, B> {
     }
 }
 
+/// The authenticated user and credential admitted for this request.
+///
+/// After committing a session transition, acquire a fresh handle to use the new credential.
+pub struct Identity<'cx, B: AuthBackend> {
+    cx: &'cx Cx,
+    frame: &'cx AuthFrame<B>,
+    resolved: &'cx ResolvedAuth<B>,
+}
+
+impl<'cx, B: AuthBackend> Identity<'cx, B> {
+    fn is_current(&self) -> bool {
+        self.frame
+            .current_resolved()
+            .is_some_and(|resolved| std::ptr::eq(resolved, self.resolved))
+    }
+
+    fn require_current(&self) -> Result<()> {
+        self.is_current()
+            .then_some(())
+            .ok_or_else(|| unauthorized().into())
+    }
+
+    /// The request context, for request-scoped extensions to this handle.
+    pub fn context(&self) -> &'cx Cx {
+        self.cx
+    }
+
+    pub fn user(&self) -> &'cx B::User {
+        self.resolved.user()
+    }
+
+    pub fn can<R, A>(&self, action: A, resource: &R) -> Result<bool>
+    where
+        R: Resource<TenantId = B::TenantId>,
+        A: Action<B, R>,
+    {
+        Ok(self.is_current() && Auth::<B>::can(self.cx, action, resource)?)
+    }
+
+    pub fn csrf_token(&self) -> Result<&'cx str> {
+        self.require_current()?;
+        Auth::<B>::csrf_token(self.cx)
+    }
+
+    pub fn csrf_field(&self) -> Result<BoxView<'cx>> {
+        self.require_current()?;
+        Auth::<B>::csrf_field(self.cx)
+    }
+
+    pub async fn authorize_in<'r, Tx, R, A>(
+        &self,
+        tx: &mut Tx,
+        action: A,
+        resource: &'r R,
+    ) -> Result<Proof<'r, B, R, A>>
+    where
+        Tx: ?Sized,
+        'cx: 'r,
+        B: AuthRecheck<Tx>,
+        R: Resource<TenantId = B::TenantId>,
+        A: Action<B, R, Kind = Write>,
+    {
+        self.require_current()?;
+        Auth::<B>::authorize_in_tx(self.cx, tx, action, resource).await
+    }
+
+    pub fn authorize_read<'r, R, A>(
+        &self,
+        action: A,
+        resource: &'r R,
+    ) -> Result<ReadProof<'r, B, R, A>>
+    where
+        'cx: 'r,
+        R: Resource<TenantId = B::TenantId>,
+        A: Action<B, R, Kind = Read>,
+    {
+        self.require_current()?;
+        Auth::<B>::authorize_read(self.cx, action, resource)
+    }
+
+    pub async fn logout_in<Tx: ?Sized>(&self, tx: &mut Tx) -> Result<SessionCookie<'cx, B>>
+    where
+        B: AuthSessionTx<Tx>,
+    {
+        self.require_current()?;
+        Auth::<B>::logout_in_tx(self.cx, tx).await
+    }
+
+    pub async fn rotate_in<Tx: ?Sized>(
+        &self,
+        tx: &mut Tx,
+        meta: B::SessionMeta,
+    ) -> Result<SessionCookie<'cx, B>>
+    where
+        B: AuthSessionTx<Tx>,
+    {
+        self.require_current()?;
+        Auth::<B>::rotate_in_tx_with(self.cx, tx, LoginOptions::with_meta(meta)).await
+    }
+
+    /// Returns the active session digest, if this identity has a current session credential.
+    pub fn session_token_hash(&self) -> Option<&'cx TokenHash> {
+        match &self.resolved.credential {
+            ResolvedCredential::Session { token_hash, .. } if self.is_current() => Some(token_hash),
+            _ => None,
+        }
+    }
+}
+
 impl<B: AuthBackend> Mountable for &Auth<B> {
     /// Installs `AuthLayer` **before** Topcoat's `CookieLayer` at `Some("/")`:
     /// Topcoat's LIFO tie-breaker executes `CookieLayer` outermost and `AuthLayer` inside it,
@@ -1662,6 +1811,12 @@ fn display_path(path: &Path) -> &str {
 /// - Non-UTF8 `Cookie` header, duplicate cookie name, missing `=`, or invalid
 ///   `Token::decode` -> `Err(401 Unauthorized)` with NO `Set-Cookie` emitted.
 fn extract_raw_session_token(cx: &Cx, cookie_name: &str) -> Result<Option<Token>> {
+    raw_request_cookie(cx, cookie_name)?
+        .map(|cookie| Token::decode(cookie.value()).map_err(|_| unauthorized().into()))
+        .transpose()
+}
+
+pub(crate) fn raw_request_cookie<'cx>(cx: &'cx Cx, name: &str) -> Result<Option<Cookie<'cx>>> {
     let mut found_segment: Option<&str> = None;
 
     for raw_header in headers(cx).get_all(header::COOKIE) {
@@ -1672,14 +1827,14 @@ fn extract_raw_session_token(cx: &Cx, cookie_name: &str) -> Result<Option<Token>
                 continue;
             }
             match trimmed.split_once('=') {
-                Some((k, _)) if k.trim() == cookie_name => {
+                Some((k, _)) if k.trim() == name => {
                     if found_segment.is_some() {
                         // Duplicate session cookie header -> fail closed (cookie smuggling guard).
                         return Err(unauthorized().into());
                     }
                     found_segment = Some(trimmed);
                 }
-                None if trimmed == cookie_name => {
+                None if trimmed == name => {
                     // Present without `=` -> malformed presence, never downgrade to guest.
                     return Err(unauthorized().into());
                 }
@@ -1688,16 +1843,10 @@ fn extract_raw_session_token(cx: &Cx, cookie_name: &str) -> Result<Option<Token>
         }
     }
 
-    match found_segment {
-        None => Ok(None),
-        Some(raw_segment) => {
-            // Topcoat's `CookieLayer` emits `cookie.encoded()` (e.g. `%3D` for base64 `=`),
-            // so parse strictly with `Cookie::parse_encoded` rather than Topcoat's lossy `.flatten()`.
-            let parsed = Cookie::parse_encoded(raw_segment).map_err(|_| unauthorized())?;
-            let token = Token::decode(parsed.value()).map_err(|_| unauthorized())?;
-            Ok(Some(token))
-        }
-    }
+    // Topcoat's CookieLayer emits percent-encoded cookie values.
+    found_segment
+        .map(|segment| Cookie::parse_encoded(segment).map_err(|_| unauthorized().into()))
+        .transpose()
 }
 
 /// Inspects `Authorization` headers for a single RFC 9110 `Bearer <non-empty-token>`.

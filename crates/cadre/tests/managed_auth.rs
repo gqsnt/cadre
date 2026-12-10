@@ -1,0 +1,544 @@
+use std::time::Duration;
+
+use cadre::{
+    Access, Action, ActorId, CancellationToken, CredentialGrant, Decision, Guard, Read, Resource,
+    TestClock,
+    auth::{PasswordHasher, PasswordHasherConfig, VerifyOutcome, generate_token},
+    jiff::SignedDuration,
+    jobs::ProcessOutcome,
+    prelude::{
+        App, AppBuilder, Auth, BindingFormatExt, BindingPolicyExt, Config, Cx, Database, Db,
+        DefaultQueue, DelegatedAction, Delivery, Format, IdentityLoader, IdentityRecentAuth, Job,
+        JobCx, JobEnqueueOptions, ManagedAuth, Profile, PublicOrigin, Result, Scope, begin_write,
+        clear_stale_session_response, db, enqueue_in, guest_csrf_token, verify_guest_csrf,
+        with_framework_models,
+    },
+    toasty::{self, Executor},
+    topcoat::{
+        cookie::Cookie,
+        router::{
+            Body, Method, StatusCode, content::Form, header, request::Request, response::Response,
+        },
+    },
+};
+use http_body_util::BodyExt;
+use serde::{Deserialize, Serialize};
+
+const ORIGIN: &str = "https://app.test";
+type TestAuth = Auth<ManagedAuth<TestIdentity>>;
+
+#[derive(Clone, Debug, toasty::Model)]
+struct Account {
+    #[key]
+    id: u64,
+    password_hash: String,
+}
+
+impl cadre::AuthUser for Account {
+    type Id = u64;
+
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn session_auth_hash(&self) -> &[u8] {
+        self.password_hash.as_bytes()
+    }
+}
+
+#[derive(Default)]
+struct TestIdentity;
+
+impl IdentityLoader for TestIdentity {
+    type User = Account;
+    type TenantId = u64;
+    type Membership = u64;
+    type BearerGrant = ();
+    type SessionMeta = ();
+
+    async fn load_user(&self, exec: &mut dyn Executor, id: u64) -> Result<Option<Account>> {
+        Ok(Account::filter(Account::fields().id().eq(id))
+            .first()
+            .exec(exec)
+            .await?)
+    }
+
+    async fn load_membership(
+        &self,
+        exec: &mut dyn Executor,
+        tenant: &u64,
+        user: &Account,
+    ) -> Result<Option<u64>> {
+        Ok(self
+            .load_user(exec, user.id)
+            .await?
+            .filter(|account| &account.id == tenant)
+            .map(|account| account.id))
+    }
+}
+
+struct MainDb;
+impl Database for MainDb {
+    const NAME: &'static str = "main";
+
+    fn models() -> toasty::ModelSet {
+        toasty::models!(Account)
+    }
+}
+
+struct Record(u64);
+
+impl Resource for Record {
+    type TenantId = u64;
+
+    fn tenant_id(&self) -> Option<&u64> {
+        Some(&self.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Inspect;
+
+impl Action<ManagedAuth<TestIdentity>, Record> for Inspect {
+    type Kind = Read;
+
+    fn decide(
+        self,
+        user: &Account,
+        membership: Option<&u64>,
+        _: CredentialGrant<'_, ()>,
+        record: &Record,
+    ) -> Decision {
+        if user.id == record.0 && membership == Some(&record.0) {
+            Decision::Allow
+        } else {
+            Decision::Deny
+        }
+    }
+}
+
+impl DelegatedAction<Record> for Inspect {
+    type Backend = ManagedAuth<TestIdentity>;
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecordJob(u64);
+
+impl Job for RecordJob {
+    type Queue = DefaultQueue;
+    const NAME: &'static str = "managed_auth.record";
+
+    async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
+        let record = Record(self.0);
+        let proof = cx.authorize_action(Inspect, &record).await?;
+        assert_eq!(proof.user().id, self.0);
+        Ok(())
+    }
+}
+
+async fn login_form(cx: &Cx) -> Result<String> {
+    assert!(TestAuth::try_identity(cx)?.is_none());
+    guest_csrf_token(cx, Profile::Test)
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    #[serde(rename = "_csrf", default)]
+    csrf: String,
+}
+
+async fn login(cx: &Cx, Form(form): Form<LoginForm>) -> Result<String> {
+    verify_guest_csrf(cx, Profile::Test, &form.csrf)?;
+    let mut db = db(cx)?;
+    let user = Account::get_by_id(&mut db, 1).await?;
+    let mut tx = begin_write(cx, &mut db).await?;
+    let cookie = TestAuth::login_in_tx(cx, &mut tx, &user).await?;
+    enqueue_in(
+        cx,
+        &mut tx,
+        RecordJob(user.id),
+        JobEnqueueOptions::default().delegated(ActorId::from_display(user.id)),
+    )
+    .await?;
+    tx.commit_and(cookie).await?;
+    Ok(TestAuth::identity(cx)?.csrf_token()?.to_owned())
+}
+
+async fn account(cx: &Cx) -> Result<String> {
+    let identity = TestAuth::identity(cx)?;
+    assert!(identity.session_token_hash().is_some());
+    Ok(format!(
+        "{}:{}",
+        identity.user().id,
+        identity.recent_auth(Duration::from_secs(10)).await?
+    ))
+}
+
+async fn session_change(cx: &Cx, rotate: bool) -> Result<String> {
+    let identity = TestAuth::identity(cx)?;
+    let mut db = db(cx)?;
+    let mut tx = begin_write(cx, &mut db).await?;
+    let cookie = if rotate {
+        identity.rotate_in(&mut tx, ()).await?
+    } else {
+        identity.logout_in(&mut tx).await?
+    };
+    tx.commit_and(cookie).await?;
+    assert!(identity.session_token_hash().is_none());
+    Ok(match TestAuth::try_identity(cx)? {
+        Some(identity) => identity.csrf_token()?.to_owned(),
+        None => String::new(),
+    })
+}
+
+async fn rotate(cx: &Cx) -> Result<String> {
+    session_change(cx, true).await
+}
+
+async fn logout(cx: &Cx) -> Result<String> {
+    session_change(cx, false).await
+}
+
+async fn reset(cx: &Cx) -> Result<Response> {
+    clear_stale_session_response::<TestIdentity>(cx, Scope::root().lit("login").get().url_static())
+        .await
+}
+
+fn routes<const CONFIGURED: bool>(builder: AppBuilder<CONFIGURED>) -> AppBuilder<CONFIGURED> {
+    let root = Scope::root();
+    builder
+        .auth_managed::<TestIdentity>()
+        .queue::<DefaultQueue>()
+        .jobs(|jobs| jobs.register::<RecordJob>())
+        .mount(
+            root.lit("login")
+                .get()
+                .route(login_form)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Html),
+        )
+        .mount(
+            root.lit("login")
+                .post()
+                .route(login)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Html),
+        )
+        .mount(
+            root.lit("account")
+                .get()
+                .route(account)
+                .protected(Guard::Session, Access::Authenticated)
+                .format(Format::Html),
+        )
+        .mount(
+            root.lit("rotate")
+                .post()
+                .route(rotate)
+                .protected(Guard::Session, Access::Authenticated)
+                .format(Format::Html),
+        )
+        .mount(
+            root.lit("logout")
+                .post()
+                .route(logout)
+                .protected(Guard::Session, Access::Authenticated)
+                .format(Format::Html),
+        )
+        .mount(
+            root.lit("reset")
+                .post()
+                .route(reset)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Html),
+        )
+}
+
+async fn seed(mut db: Db) -> Account {
+    Account::create()
+        .id(1)
+        .password_hash("original")
+        .exec(&mut db)
+        .await
+        .unwrap()
+}
+
+async fn ready_app() -> App {
+    let db = Db::builder()
+        .models(with_framework_models(MainDb::models()).unwrap())
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    db.push_schema().await.unwrap();
+    seed(db.clone()).await;
+    routes(App::builder(db, Profile::Test).public_origin(PublicOrigin::parse(ORIGIN).unwrap()))
+        .build_or_panic()
+}
+
+async fn request(
+    app: &App,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: impl Into<Body>,
+) -> Response {
+    let mut request = Request::builder().method(method).uri(path);
+    for &(name, value) in headers {
+        request = request.header(name, value);
+    }
+    app.router()
+        .handle(request.body(body.into()).unwrap())
+        .await
+}
+
+fn set_cookie(response: &Response) -> &str {
+    response
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+}
+
+fn cookie_pair(response: &Response) -> String {
+    set_cookie(response).split(';').next().unwrap().to_owned()
+}
+
+async fn body(response: Response) -> String {
+    String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+async fn login_request(app: &App, cookie: Option<&str>, token: &str) -> Response {
+    let mut headers = vec![("content-type", "application/x-www-form-urlencoded")];
+    headers.extend(cookie.map(|cookie| ("cookie", cookie)));
+    request(
+        app,
+        Method::POST,
+        "/login",
+        &headers,
+        format!("_csrf={token}"),
+    )
+    .await
+}
+
+async fn sign_in(app: &App) -> Response {
+    let form = request(app, Method::GET, "/login", &[], Body::empty()).await;
+    let cookie = cookie_pair(&form);
+    let response = login_request(app, Some(&cookie), &body(form).await).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    response
+}
+
+#[tokio::test]
+async fn managed_config_wires_http_identity_and_delegated_job() {
+    let config = Config::from_toml_str_with_env(
+        r#"
+[app]
+profile = "test"
+public_origin = "https://app.test"
+[auth]
+cookie_base = "managed_session"
+session_ttl_secs = 60
+[databases.main]
+memory = true
+max_pool_size = 1
+auto_schema = true
+[jobs.queues.default]
+"#,
+        None,
+        |_| None,
+    )
+    .unwrap();
+    let clock = TestClock::new("2026-07-01T10:00:00Z".parse().unwrap());
+    let app = routes(
+        App::from_config(config)
+            .database::<MainDb>()
+            .clock(clock.clone()),
+    )
+    .build()
+    .await
+    .unwrap();
+    let mut user = seed(app.db()).await;
+
+    let response = sign_in(&app).await;
+    assert!(set_cookie(&response).contains("Max-Age=60"));
+    let cookie = cookie_pair(&response);
+    assert!(cookie.starts_with("__Host-managed_session="));
+    let rotated = change_session(&app, "/rotate", &cookie, &body(response).await).await;
+    assert_eq!(rotated.status(), StatusCode::OK);
+    let cookie = cookie_pair(&rotated);
+    let account = async || {
+        request(
+            &app,
+            Method::GET,
+            "/account",
+            &[("cookie", &cookie)],
+            Body::empty(),
+        )
+        .await
+    };
+    assert_eq!(body(account().await).await, "1:true");
+    assert!(matches!(
+        app.worker_pool_for::<DefaultQueue>()
+            .unwrap()
+            .process_one(CancellationToken::new())
+            .await
+            .unwrap(),
+        ProcessOutcome::Acked { .. }
+    ));
+    clock.advance(SignedDuration::from_secs(10));
+    assert_eq!(body(account().await).await, "1:false");
+    user.update()
+        .password_hash("changed")
+        .exec(&mut app.db())
+        .await
+        .unwrap();
+    assert_eq!(account().await.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn reset_respects_live_lineage_and_requires_origin() {
+    let app = ready_app().await;
+    let login = sign_in(&app).await;
+    let old = cookie_pair(&login);
+    let csrf = body(login).await;
+    let reset = async |cookie: &str, origin: &str| {
+        request(
+            &app,
+            Method::POST,
+            "/reset",
+            &[
+                ("cookie", cookie),
+                ("origin", origin),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            Body::empty(),
+        )
+        .await
+    };
+
+    let denied = reset(&old, "https://different.test").await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(!denied.headers().contains_key(header::SET_COOKIE));
+    let active = reset(&old, "https://APP.test:443").await;
+    assert_eq!(active.status(), StatusCode::CONFLICT);
+    assert!(!active.headers().contains_key(header::SET_COOKIE));
+
+    let rotated = change_session(&app, "/rotate", &old, &csrf).await;
+    assert_eq!(rotated.status(), StatusCode::OK);
+    let current = cookie_pair(&rotated);
+    let superseded = reset(&old, ORIGIN).await;
+    assert_eq!(superseded.status(), StatusCode::CONFLICT);
+    assert!(!superseded.headers().contains_key(header::SET_COOKIE));
+
+    let csrf = body(rotated).await;
+    let logged_out = change_session(&app, "/logout", &current, &csrf).await;
+    assert_eq!(logged_out.status(), StatusCode::OK);
+    let unknown = format!(
+        "__Host-cadre_session={}",
+        generate_token().unwrap().encode()
+    );
+    for stale in [&*old, &*current, "__Host-cadre_session", &unknown] {
+        let cleared = reset(stale, ORIGIN).await;
+        assert_eq!(cleared.status(), StatusCode::SEE_OTHER);
+        assert_eq!(cleared.headers()[header::LOCATION], "/login");
+        assert!(set_cookie(&cleared).contains("Max-Age=0"));
+    }
+}
+
+async fn change_session(app: &App, path: &str, cookie: &str, csrf: &str) -> Response {
+    request(
+        app,
+        Method::POST,
+        path,
+        &[("cookie", cookie), ("x-csrf-token", csrf)],
+        Body::empty(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn guest_csrf_requires_matching_cookie_and_form_token() {
+    let app = ready_app().await;
+    let form = request(&app, Method::GET, "/login", &[], Body::empty()).await;
+    let cookie = Cookie::parse_encoded(set_cookie(&form)).unwrap();
+    assert_eq!(cookie.name(), "__Host-cadre_guest_csrf");
+    assert_eq!(cookie.secure(), Some(true));
+    assert_eq!(cookie.http_only(), Some(true));
+    assert_eq!(
+        cookie.same_site(),
+        Some(cadre::topcoat::cookie::SameSite::Lax)
+    );
+    assert_eq!(cookie.path(), Some("/"));
+    let pair = cookie_pair(&form);
+    let token = body(form).await;
+    let reused = request(
+        &app,
+        Method::GET,
+        "/login",
+        &[("cookie", &pair)],
+        Body::empty(),
+    )
+    .await;
+    assert!(!reused.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(body(reused).await, token);
+    for (cookie, submitted) in [
+        (None, token.as_str()),
+        (Some(pair.as_str()), ""),
+        (Some(pair.as_str()), "wrong"),
+    ] {
+        assert_eq!(
+            login_request(&app, cookie, submitted).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        login_request(&app, Some(&pair), &token).await.status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn verifies_and_upgrades_only_a_matching_outdated_password() {
+    let baseline = PasswordHasherConfig::fast_for_test();
+    let old = PasswordHasher::new(baseline.clone()).unwrap();
+    let current = PasswordHasher::new(baseline.with_params(64, 1, 1)).unwrap();
+    let stored = old.hash_password("correct").await.unwrap();
+    assert_eq!(
+        current.verify_and_upgrade("correct", None).await.unwrap(),
+        (VerifyOutcome::Invalid, None)
+    );
+    assert_eq!(
+        current
+            .verify_and_upgrade("wrong", Some(&stored))
+            .await
+            .unwrap(),
+        (VerifyOutcome::Invalid, None)
+    );
+    let (outcome, upgraded) = current
+        .verify_and_upgrade("correct", Some(&stored))
+        .await
+        .unwrap();
+    assert_eq!(outcome, VerifyOutcome::Valid { needs_rehash: true });
+    assert_eq!(
+        current
+            .verify_and_upgrade("correct", upgraded.as_deref())
+            .await
+            .unwrap(),
+        (
+            VerifyOutcome::Valid {
+                needs_rehash: false
+            },
+            None
+        )
+    );
+}

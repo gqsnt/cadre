@@ -185,12 +185,40 @@ impl PasswordHasher {
         password: &str,
         stored_hash: Option<&str>,
     ) -> Result<VerifyOutcome, PasswordHashError> {
+        self.verify(password, stored_hash, false)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Checks a password and supplies a fresh Argon2id hash when its verified hash needs upgrading.
+    /// Missing credentials still perform dummy verification.
+    pub async fn verify_and_upgrade(
+        &self,
+        password: &str,
+        stored_hash: Option<&str>,
+    ) -> Result<(VerifyOutcome, Option<String>), PasswordHashError> {
+        self.verify(password, stored_hash, true).await
+    }
+
+    async fn verify(
+        &self,
+        password: &str,
+        stored_hash: Option<&str>,
+        upgrade: bool,
+    ) -> Result<(VerifyOutcome, Option<String>), PasswordHashError> {
         let permit = self.acquire().await?;
         let password = password.to_owned();
         let stored_hash = stored_hash.map(str::to_owned);
         let hasher = self.clone();
         run_blocking(permit, move || {
-            hasher.verify_in_worker(password.as_bytes(), stored_hash.as_deref())
+            let outcome = hasher.verify_in_worker(password.as_bytes(), stored_hash.as_deref())?;
+            let replacement =
+                if upgrade && matches!(outcome, VerifyOutcome::Valid { needs_rehash: true }) {
+                    Some(hash_with_fresh_salt(&hasher.argon2, password.as_bytes())?)
+                } else {
+                    None
+                };
+            Ok((outcome, replacement))
         })
         .await
     }

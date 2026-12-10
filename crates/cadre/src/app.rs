@@ -13,7 +13,9 @@ use std::{
 use cadre_auth::{AuthBackend, PasswordHasher, PasswordHasherConfig, SignedUrlConfig};
 use cadre_core::{Clock, Profile, PublicOrigin, SystemClock};
 pub use cadre_data::StartupErrors;
-use cadre_data::{CadreApp, Database, PrimaryDb, with_framework_models};
+use cadre_data::{
+    CadreApp, Database, IdentityLoader, ManagedAuth, PrimaryDb, with_framework_models,
+};
 use cadre_forms::{ErrorMapper, ErrorObserver, FlashErrorObserver, HtmlErrorRenderer};
 use cadre_http::{HstsPolicy, RateLimiter};
 use cadre_jobs::{
@@ -315,6 +317,31 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
         self.auth_ttl(make_backend, cookie_base_name, None)
     }
 
+    /// Registers an application-owned authentication backend for HTTP.
+    #[track_caller]
+    pub fn auth_custom<B, F>(self, make_backend: F, cookie_base_name: &str) -> Self
+    where
+        B: AuthBackend,
+        F: FnOnce(Db) -> B + 'static,
+    {
+        self.auth(make_backend, cookie_base_name)
+    }
+
+    /// Installs managed HTTP and delegated job authentication on the primary database.
+    /// Without app configuration, uses the `cadre_session` cookie base and the default session TTL.
+    pub fn auth_managed<L: IdentityLoader>(self) -> Self {
+        let make_backend = |db| ManagedAuth::new(db, L::default());
+        let mut builder = if self.config.is_some() {
+            self.auth_from_config(make_backend)
+        } else {
+            self.auth(make_backend, "cadre_session")
+        };
+        builder.db_job_steps.push(Box::new(move |jobs, db| {
+            jobs.with_delegated_auth::<ManagedAuth<L>, _>(make_backend(db))
+        }));
+        builder
+    }
+
     #[track_caller]
     pub fn auth_ttl<B, F>(
         mut self,
@@ -490,8 +517,8 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
             databases: _,
             config,
             configured_signed_urls: _,
-            jobs,
-            db_job_steps: _,
+            mut jobs,
+            db_job_steps,
             services,
             queues,
             mut errors,
@@ -519,6 +546,9 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
         }
         let cron_enabled = config.as_ref().is_none_or(|config| config.cron.enabled);
         let db = http.db();
+        for step in db_job_steps {
+            jobs = step(jobs, db.clone());
+        }
         let profile = http.profile();
         let clock = http.clock().0;
         let handle = SupervisorHandle::new();
@@ -716,9 +746,6 @@ impl ConfigAppBuilder {
         };
         for step in steps {
             http = step(http);
-        }
-        for step in std::mem::take(&mut self.db_job_steps) {
-            self.jobs = step(self.jobs, http.db());
         }
         let mut app = self.finish(http)?;
         app.databases = opened;

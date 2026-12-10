@@ -3,6 +3,7 @@
 pub mod app;
 pub mod config;
 pub mod database;
+mod managed_auth;
 pub mod prelude;
 
 pub use app::{App, AppBuilder, ConfigAppBuilder};
@@ -19,8 +20,9 @@ pub use topcoat;
 
 pub use auth::{
     Access, Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BindingPolicyExt,
-    CredentialGrant, Decision, Guard, PasswordHasher, PolicyGroup, Proof, Read, ReadProof,
-    Resource, SessionCookie, SignedUrlConfig, Write,
+    CredentialGrant, Decision, Guard, Identity, PasswordHasher, PolicyGroup, Proof, Read,
+    ReadProof, Resource, SessionCookie, SignedUrlConfig, Write, guest_csrf_token,
+    verify_guest_csrf,
 };
 pub use config::{
     AppConfig, AuthConfig, Config, ConfigError, ConfigSection, CronSectionConfig, DatabaseConfig,
@@ -28,9 +30,10 @@ pub use config::{
 };
 pub use core::{AfterCommit, Clock, Format, Profile, PublicOrigin, Secret, SystemClock, TestClock};
 pub use data::{
-    CadreApp, Data, Database, Paged, PerPage, PrimaryDb, StartupErrors, Tx, begin, begin_for,
-    begin_immediate, begin_write, begin_write_for, begin_write_raw, db, db_for, framework_models,
-    now_utc, password_hasher, public_origin, rate_limiter, sql, sql_query, with_framework_models,
+    AuthUser, CadreApp, ClearStaleDecision, Data, Database, IdentityLoader, ManagedAuth, Paged,
+    PerPage, PrimaryDb, StartupErrors, Tx, begin, begin_for, begin_immediate, begin_write,
+    begin_write_for, begin_write_raw, db, db_for, framework_models, now_utc, password_hasher,
+    public_origin, rate_limiter, sql, sql_query, with_framework_models,
 };
 pub use database::{
     MigrationFile, MigrationReport, MigrationSet, connect_database, migrate_database,
@@ -43,11 +46,12 @@ pub use forms::{
 pub use http::{HstsPolicy, RateLimit, RateLimiter, RouteLimitExt};
 pub use jobs::{
     ActorId, CancellationToken, CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler,
-    DefaultQueue, DelegatedAuthBackend, Delivery, Job, JobCx, JobEnqueueOptions, JobError, JobId,
-    JobRegistry, JobRegistryBuilder, MissedTickPolicy, PurgeExpiredFlash, Queue, ScheduleExpr,
-    ShutdownReport, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool, enqueue_in, livez,
-    readyz, shutdown_signal, shutdown_token, tracked_upgrade,
+    DefaultQueue, DelegatedAction, DelegatedAuthBackend, Delivery, Job, JobCx, JobEnqueueOptions,
+    JobError, JobId, JobRegistry, JobRegistryBuilder, MissedTickPolicy, PurgeExpiredFlash, Queue,
+    ScheduleExpr, ShutdownReport, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool,
+    enqueue_in, livez, readyz, shutdown_signal, shutdown_token, tracked_upgrade,
 };
+pub use managed_auth::{IdentityRecentAuth, clear_stale_session_response};
 pub use route::{
     Delete, Endpoint, Get, Head, Mountable, Options, Patch, Post, Put, RouteTree, RouteUrl,
     RouterBuilderExt, Scope,

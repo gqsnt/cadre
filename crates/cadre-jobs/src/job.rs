@@ -19,8 +19,8 @@ use std::{
 use cadre_auth::{Action, AuthBackend, CredentialGrant, Decision, Resource};
 use cadre_core::{Clock, redact_diagnostic};
 use cadre_data::{
-    __internal_outbox::NewOutboxEntry, AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, Database, OutboxId,
-    PrimaryDb, Tx,
+    __internal_outbox::NewOutboxEntry, AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, Database,
+    IdentityLoader, ManagedAuth, OutboxId, PrimaryDb, Tx,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -262,6 +262,35 @@ pub trait DelegatedAuthBackend<B: AuthBackend>: Send + Sync + 'static {
         tenant_id: &B::TenantId,
         user: &B::User,
     ) -> impl Future<Output = Result<Option<B::Membership>>> + Send;
+}
+
+impl<L: IdentityLoader> DelegatedAuthBackend<ManagedAuth<L>> for ManagedAuth<L> {
+    async fn load_delegated_actor(
+        &self,
+        actor_id: &ActorId,
+    ) -> Result<Option<DelegatedGrant<Self>>> {
+        let Ok(id) = actor_id.as_str().parse() else {
+            return Ok(None);
+        };
+        Ok(self
+            .loader()
+            .load_user(&mut self.db(), id)
+            .await?
+            .map(|user| DelegatedGrant { user, grant: None }))
+    }
+
+    async fn load_delegated_membership(
+        &self,
+        tenant_id: &L::TenantId,
+        user: &L::User,
+    ) -> Result<Option<L::Membership>> {
+        self.load_membership(tenant_id, user).await
+    }
+}
+
+/// Associates a delegated action with the backend used to authorize it.
+pub trait DelegatedAction<R: Resource>: Action<Self::Backend, R> {
+    type Backend: AuthBackend<TenantId = R::TenantId>;
 }
 
 type DelegatedLookup<'a, T> = Pin<Box<dyn Future<Output = Result<Option<T>>> + Send + 'a>>;
@@ -723,6 +752,20 @@ impl JobCx {
         options: JobEnqueueOptions,
     ) -> Result<JobId> {
         self.registry.enqueue_in(tx, job, options).await
+    }
+
+    /// Reloads the actor and membership using the action's declared backend.
+    pub async fn authorize_action<'r, R, A>(
+        &self,
+        action: A,
+        resource: &'r R,
+    ) -> Result<DelegatedProof<'r, A::Backend, R, A>>
+    where
+        R: Resource,
+        A: DelegatedAction<R>,
+    {
+        self.authorize_delegated::<A::Backend, _, _>(action, resource)
+            .await
     }
 
     /// Authorizes a [`JobAuthKind::Delegated`] job against `action` and `resource` by reloading
