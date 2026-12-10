@@ -6,8 +6,11 @@ pub mod jobs;
 pub mod models;
 pub mod routes;
 
-pub use auth::ArchiveOrderAction;
-pub use handlers::order_receipt;
+pub use auth::{
+    AppAuth, ArchiveOrderAction, BackroomAuth, BackroomIdentity, BearerScopes, RefundOrder,
+    SessionMeta,
+};
+pub use handlers::{login_page, order_receipt, session_reset};
 pub use jobs::{ArchiveOrder, MailConfig, MailProvider, MailQueue};
 
 use std::{path::Path, sync::Arc};
@@ -16,9 +19,9 @@ use cadre::{ErrorMapper, ScheduleExpr, SystemClock, prelude::*};
 use jiff::SignedDuration;
 
 use crate::{
-    auth::{BackroomAuth, SESSION_COOKIE_BASE},
+    auth::SESSION_COOKIE_BASE,
     handlers::BackroomError,
-    jobs::{BackroomDelegatedAuth, NotifyRefund, SendWelcomeEmail},
+    jobs::{NotifyRefund, SendWelcomeEmail},
     routes::AppRoutes,
 };
 
@@ -120,10 +123,8 @@ pub fn build_app_with(
     config.app.name = "backroom".into();
     config.app.public_origin = Some(origin.into());
     config.auth.cookie_base = Some(SESSION_COOKIE_BASE.into());
-    let delegated_auth = BackroomDelegatedAuth::new(db.clone());
-    configure_app(App::from_config_with_db(config, db), mail)
+    configure_app(App::from_config_with_db(config, db), profile, mail)
         .shared_clock(clock.unwrap_or_else(|| Arc::new(SystemClock)))
-        .delegated_auth::<BackroomAuth, _>(delegated_auth)
         .build_or_panic()
 }
 
@@ -133,9 +134,9 @@ pub async fn build_app_from_config(
     clock: Option<Arc<dyn Clock>>,
     mail: MailProvider,
 ) -> Result<App> {
-    configure_app(App::from_config(config).database::<MainDb>(), mail)
+    let profile = config.profile;
+    configure_app(App::from_config(config).database::<MainDb>(), profile, mail)
         .shared_clock(clock.unwrap_or_else(|| Arc::new(SystemClock)))
-        .delegated_auth_from_db::<BackroomAuth, _, _>(BackroomDelegatedAuth::new)
         .build()
         .await
         .map_err(Into::into)
@@ -143,9 +144,10 @@ pub async fn build_app_from_config(
 
 fn configure_app<const OPEN_DATABASES: bool>(
     app: AppBuilder<OPEN_DATABASES>,
+    profile: Profile,
     mail: MailProvider,
 ) -> AppBuilder<OPEN_DATABASES> {
-    app.auth_from_config(BackroomAuth::new)
+    app.auth_managed::<BackroomIdentity>()
         .error_mapper(BackroomErrorMapper)
         .service(mail)
         .queue::<DefaultQueue>()
@@ -161,5 +163,5 @@ fn configure_app<const OPEN_DATABASES: bool>(
                     .expect("valid flash purge interval"),
             )
         })
-        .routes(AppRoutes::new())
+        .routes(AppRoutes::for_profile(profile))
 }

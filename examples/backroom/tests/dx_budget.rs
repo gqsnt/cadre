@@ -114,19 +114,19 @@ fn backroom_dx_budget_does_not_regress() {
         }
     }
 
-    // R2c ceilings reflect the move to config-driven startup.
+    // R4c ceilings reflect the move to managed authentication.
     let measurements = [
-        ("total LOC", total, 1980),
-        ("LOC excluding routes.rs", total - routes, 1760),
+        ("total LOC", total, 1700),
+        ("LOC excluding routes.rs", total - routes, 1460),
         ("main.rs LOC", main, 25),
         ("lib.rs LOC", lib, 170),
-        ("auth.rs LOC", auth, 371),
+        ("auth.rs LOC", auth, 110),
         (
             "Cadre dependencies",
             cadre_dependencies(&backroom.join("Cargo.toml")),
             1,
         ),
-        ("authorize_delegated turbofish", turbofish, 1),
+        ("authorize_delegated turbofish", turbofish, 0),
         ("generic Clock builders in lib.rs", clock_builders, 0),
     ];
     let regressions: Vec<_> = measurements

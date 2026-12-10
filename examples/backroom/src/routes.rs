@@ -8,7 +8,7 @@
 use std::num::NonZeroU32;
 
 use cadre::{
-    Guard, PolicyGroup, RateLimit,
+    Guard, PolicyGroup, Profile, RateLimit,
     auth::{Access, TenantScope},
     http::LimitKey,
     livez,
@@ -88,12 +88,15 @@ impl Mountable for &OrdersRoutes {
 #[derive(Clone, Debug)]
 pub struct AppRoutes {
     root: Scope,
+    pub(crate) profile: Profile,
     api_tenant: TenantScope,
     pub home: Endpoint<Get>,
     pub livez: Endpoint<Get>,
     pub readyz: Endpoint<Get>,
     pub signup: Endpoint<Post>,
-    pub login: Endpoint<Post>,
+    pub login: Endpoint<Get>,
+    pub login_submit: Endpoint<Post>,
+    pub session_reset: Endpoint<Post>,
     pub logout: Endpoint<Post>,
     pub orders: OrdersRoutes,
     pub legacy_orders: OrdersRoutes,
@@ -109,6 +112,10 @@ impl Default for AppRoutes {
 impl AppRoutes {
     #[must_use]
     pub fn new() -> Self {
+        Self::for_profile(Profile::Test)
+    }
+
+    pub(crate) fn for_profile(profile: Profile) -> Self {
         let root = Scope::root();
         let orgs = root.lit("orgs").param::<OrgId>("org_id");
         let legacy_orgs = root.lit("legacy").lit("orgs").param::<OrgId>("org_id");
@@ -120,11 +127,14 @@ impl AppRoutes {
         let api_order = api_orgs.lit("orders").param::<OrderId>("order_id");
 
         Self {
+            profile,
             home: root.get(),
             livez: root.lit("livez").get(),
             readyz: root.lit("readyz").get(),
             signup: root.lit("signup").post(),
-            login: root.lit("login").post(),
+            login: root.lit("login").get(),
+            login_submit: root.lit("login").post(),
+            session_reset: root.lit("session").lit("reset").post(),
             logout: root.lit("logout").post(),
             orders: OrdersRoutes::under(&orgs),
             legacy_orders: OrdersRoutes::under_with_receipt_leaf(
@@ -166,7 +176,7 @@ impl Mountable for &AppRoutes {
         builder
             .mount(
                 self.home
-                    .page(handlers::home)
+                    .page_with(self.clone(), handlers::home)
                     .protected(Guard::Session, Access::Public)
                     .format(Format::Html),
             )
@@ -196,6 +206,18 @@ impl Mountable for &AppRoutes {
             )
             .mount(
                 self.login
+                    .page_with(self.clone(), handlers::login_page)
+                    .protected(Guard::None, Access::Public)
+                    .format(Format::Html),
+            )
+            .mount(
+                self.session_reset
+                    .route_with(self.clone(), handlers::session_reset)
+                    .protected(Guard::None, Access::Public)
+                    .format(Format::Html),
+            )
+            .mount(
+                self.login_submit
                     .route_with(self.clone(), handlers::login)
                     .protected(Guard::None, Access::Public)
                     .format(Format::Html)

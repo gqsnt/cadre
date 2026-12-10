@@ -4,7 +4,7 @@
 //! Notice what disappeared compared to `examples/backroom-raw/src/handlers.rs`:
 //! - Zero hardcoded route URL strings or `parse_path_id` helpers (M1).
 //! - Zero `raw_cookie_present`, `resolve_session`, `require_session`, `load_membership` (M2).
-//! - Zero manual CSRF checks, zero `CsrfOnlyForm`, zero `_csrf` field on `RefundFormInput` (M2).
+//! - Zero manual session CSRF checks, zero `CsrfOnlyForm`, zero `_csrf` field on `RefundFormInput` (M2).
 //! - Zero manual Bearer parsing, zero duplicated `can_refund` role/status checks, zero
 //!   hand-written in-transaction session/bearer/membership recheck boilerplate (M2).
 //! - Zero `problem_response(...)` helper, zero `.validate()` boilerplate, and zero
@@ -36,12 +36,13 @@ use topcoat::{
         content::Json,
         error::{SeeOther, bad_request, not_found},
         request::headers,
+        response::Response,
     },
     view::{BoxView, ViewExt, view},
 };
 
 use crate::{
-    auth::{AppAuth, RefundOrder, SessionMeta, format_sqlite_timestamp},
+    auth::{AppAuth, BackroomIdentity, RefundOrder, SessionMeta},
     jobs::{NotifyRefund, SendWelcomeEmail},
     models::{
         AuditEvent, Membership, Order, OrderId, OrderStatus, Org, OrgId, Refund, RefundId, Role,
@@ -75,6 +76,9 @@ impl std::error::Error for BackroomError {}
 #[derive(Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct SignupForm {
+    #[serde(default, rename = "_csrf")]
+    #[garde(skip)]
+    pub csrf: String,
     #[garde(email)]
     pub email: String,
     #[garde(length(min = 1, max = 120))]
@@ -87,6 +91,9 @@ pub struct SignupForm {
 
 #[derive(Deserialize, Validate)]
 pub struct LoginForm {
+    #[serde(default, rename = "_csrf")]
+    #[garde(skip)]
+    pub csrf: String,
     #[garde(email)]
     pub email: String,
     #[garde(length(min = 1, max = 200))]
@@ -153,20 +160,57 @@ pub fn hash_secret(raw: &str) -> String {
     BearerHash::from_raw(raw).to_hex()
 }
 
-pub fn home(cx: &Cx) -> BoxView<'_> {
-    let greeting = match AppAuth::try_user(cx) {
-        Some(user) => format!("Signed in as {}", user.name),
-        None => "Guest".to_string(),
-    };
+pub fn home(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
     view! {
+        let identity = AppAuth::try_identity(cx)?;
         <html>
             <body>
                 <h1>"Backroom (Module 4: cadre-data)"</h1>
-                <p>(greeting)</p>
+                if let Some(identity) = identity {
+                    <p>"Signed in as " (identity.user().name.as_str())</p>
+                } else {
+                    <p>"Guest"</p>
+                    <a href=(routes.login.url_static())>"Sign in or create an account"</a>
+                }
             </body>
         </html>
     }
     .boxed()
+}
+
+pub fn login_page(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
+    view! {
+        let csrf = guest_csrf_token(cx, routes.profile)?;
+        <html>
+            <body>
+                <h1>"Sign in"</h1>
+                <form (routes.login_submit.url_static().form_attrs())>
+                    <input type="hidden" name="_csrf" value=(&csrf)>
+                    <label>"Email" <input type="email" name="email" required=(true)></label>
+                    <label>"Password" <input type="password" name="password" required=(true)></label>
+                    <label><input type="checkbox" name="remember_me" value="true"> "Remember me"</label>
+                    <button type="submit">"Sign in"</button>
+                </form>
+                <h2>"Create an account"</h2>
+                <form (routes.signup.url_static().form_attrs())>
+                    <input type="hidden" name="_csrf" value=(&csrf)>
+                    <label>"Name" <input name="name" required=(true)></label>
+                    <label>"Organization" <input name="org_name" required=(true)></label>
+                    <label>"Email" <input type="email" name="email" required=(true)></label>
+                    <label>"Password" <input type="password" name="password" minlength="8" required=(true)></label>
+                    <button type="submit">"Sign up"</button>
+                </form>
+                <form (routes.session_reset.url_static().form_attrs())>
+                    <button type="submit">"Clear a stale session"</button>
+                </form>
+            </body>
+        </html>
+    }
+    .boxed()
+}
+
+pub async fn session_reset(cx: &Cx, routes: AppRoutes) -> Result<Response> {
+    clear_stale_session_response::<BackroomIdentity>(cx, routes.login.url_static()).await
 }
 
 fn request_user_agent(cx: &Cx) -> String {
@@ -189,6 +233,7 @@ pub async fn signup(
     ValidatedForm(input): ValidatedForm<SignupForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
+    verify_guest_csrf(cx, routes.profile, &input.csrf)?;
     let user_agent = request_user_agent(cx);
     let password_hash = password_hasher(cx)
         .ok_or_else(|| topcoat::Error::msg("Backroom password hasher is missing"))?
@@ -270,6 +315,7 @@ pub async fn login(
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
+    verify_guest_csrf(cx, routes.profile, &input.csrf)?;
     let user_agent = request_user_agent(cx);
 
     let mut handle = db(cx)?;
@@ -280,51 +326,36 @@ pub async fn login(
         .next();
     let hasher = password_hasher(cx)
         .ok_or_else(|| topcoat::Error::msg("Backroom password hasher is missing"))?;
-    let outcome = hasher
-        .verify_password(
+    let (outcome, upgraded_hash) = hasher
+        .verify_and_upgrade(
             &input.password,
             user.as_ref().map(|user| user.password_hash.as_str()),
         )
         .await
         .map_err(PasswordHashError::into_topcoat_error)?;
-    let VerifyOutcome::Valid { needs_rehash } = outcome else {
+    let VerifyOutcome::Valid { .. } = outcome else {
         return Err(BackroomError::InvalidCredentials.into());
     };
     let verified_user = user.ok_or(BackroomError::InvalidCredentials)?;
-    let upgraded_hash = if needs_rehash {
-        Some(
-            hasher
-                .hash_password(&input.password)
-                .await
-                .map_err(PasswordHashError::into_topcoat_error)?,
-        )
-    } else {
-        None
-    };
 
     // Recheck the verified hash under the writer lock in case the password was reset.
     let mut tx = begin_immediate(cx, &mut handle).await?;
     let now = tx.now_utc();
-    let updated = toasty::sql::statement(
-        "UPDATE users SET last_login_at = ?1, password_hash = COALESCE(?2, password_hash)
-         WHERE id = ?3 AND password_hash = ?4",
-    )
-    .bind(format_sqlite_timestamp(now))
-    .bind_typed(upgraded_hash, toasty_core::schema::db::Type::Text)
-    .bind(verified_user.id.as_i64()?)
-    .bind(verified_user.password_hash)
-    .exec(&mut tx)
-    .await?;
-    if updated != 1 {
-        return Err(BackroomError::InvalidCredentials.into());
-    }
-
-    let user = User::filter(User::fields().id().eq(verified_user.id))
+    let mut user = User::filter(User::fields().id().eq(verified_user.id))
+        .filter(
+            User::fields()
+                .password_hash()
+                .eq(verified_user.password_hash),
+        )
+        .first()
         .exec(&mut tx)
         .await?
-        .into_iter()
-        .next()
         .ok_or(BackroomError::InvalidCredentials)?;
+    let mut update = user.update().last_login_at(Some(now));
+    if let Some(hash) = upgraded_hash {
+        update = update.password_hash(hash);
+    }
+    update.exec(&mut tx).await?;
 
     let mut options = LoginOptions::with_meta(SessionMeta {
         user_agent: user_agent.clone(),
@@ -351,16 +382,17 @@ pub async fn login(
     Ok(SafeRedirect::or_fallback(next, routes.home.url_static()).into_see_other())
 }
 
-/// Realistic atomic logout: revokes the active session via `AppAuth::logout_in_tx` and records
+/// Realistic atomic logout: revokes the active session via `Identity::logout_in` and records
 /// an `AuditEvent` inside ONE transaction, staging the expired cookie ONLY after commit confirms
-/// revocation via `tx.commit_and(cookie)` (ZERO `SessionRow` SQL in handlers!).
+/// revocation via `tx.commit_and(cookie)`.
 pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
-    let user_id = AppAuth::user(cx)?.id;
+    let identity = AppAuth::identity(cx)?;
+    let user_id = identity.user().id;
     let mut handle = db(cx)?;
     let mut tx = begin_immediate(cx, &mut handle).await?;
     let now = tx.now_utc();
 
-    let cookie = AppAuth::logout_in_tx(cx, &mut tx).await?;
+    let cookie = identity.logout_in(&mut tx).await?;
 
     AuditEvent::create()
         .user_id(user_id)
@@ -440,14 +472,15 @@ pub fn order_show(
             .next()
             .ok_or_else(not_found)?;
 
-        let can_refund = AppAuth::can(cx, RefundOrder, &order)?;
+        let identity = AppAuth::identity(cx)?;
+        let can_refund = identity.can(RefundOrder, &order)?;
         let receipt = AppAuth::sign_url(
             cx,
             &routes.receipt.url((org_id, order_id))?,
             routes.receipt_leaf_name(),
             SignedDuration::from_mins(15),
         )?;
-        let csrf = AppAuth::csrf_field(cx)?;
+        let csrf = identity.csrf_field()?;
         let refund_form = routes.refund_form.url((org_id, order_id))?.form_attrs();
         let banner = flash_message(cx).map(str::to_owned);
         let old_amount = flash_old(cx, "amount_cents").to_owned();
@@ -531,7 +564,9 @@ async fn refund_order(
         .ok_or_else(not_found)?;
 
     // Authoritative 1-step in-transaction check of live session/bearer + membership + order.
-    let proof = AppAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &live_order).await?;
+    let proof = AppAuth::identity(cx)?
+        .authorize_in(&mut tx, RefundOrder, &live_order)
+        .await?;
 
     let prior_refunds = Refund::filter(Refund::fields().org_id().eq(org_id))
         .filter(Refund::fields().order_id().eq(order_id))

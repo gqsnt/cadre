@@ -7,24 +7,26 @@ use std::{
 
 use backroom::{
     ArchiveOrder, MailConfig, MailProvider, MailQueue, MainDb,
-    auth::{AppAuth, BackroomAuth, RefundOrder, SESSION_COOKIE_BASE},
+    auth::{
+        AppAuth, BackroomAuth, BackroomIdentity, BearerScopes, RefundOrder, SESSION_COOKIE_BASE,
+        SessionMeta,
+    },
     build_app, build_app_from_config, build_app_with, connect_file, connect_file_with_auto_schema,
     connect_memory,
     handlers::{RefundDto, hash_secret},
-    models::{
-        AuditEvent, BearerTokenRow, Membership, Order, OrderStatus, Org, Refund, Role, SessionRow,
-        User,
-    },
+    models::{AuditEvent, Membership, Order, OrderStatus, Org, Refund, Role, User},
     routes::AppRoutes,
 };
 use cadre::{
-    Access, ActorId, App, BindingPolicyExt, CancellationToken, Clock, Config, Cx, Data, Database,
-    DatabaseConfig, DatabaseDriver, DefaultQueue, Guard, Job, JobEnqueueOptions, PasswordHasher,
-    Profile, PurgeExpiredFlash, Queue, Result, Router, RouterBuilderExt, Scope, StartupErrors,
-    TestClock, Tx,
-    auth::{PasswordHasherConfig, TenantScope, VerifyOutcome},
+    Access, ActorId, App, AuthBackend, BindingPolicyExt, CancellationToken, Clock, Config, Cx,
+    Data, Database, DatabaseConfig, DatabaseDriver, DefaultQueue, Guard, Job, JobEnqueueOptions,
+    ManagedAuth, PasswordHasher, Profile, PurgeExpiredFlash, Queue, Result, Router,
+    RouterBuilderExt, Scope, StartupErrors, TestClock, Tx,
+    auth::{
+        NewSession, PasswordHasherConfig, RotateOutcome, TenantScope, VerifyOutcome, token_hash_hex,
+    },
     begin_immediate,
-    data::{FlashEntry, OutboxEntry, OutboxState},
+    data::{CadreBearerToken, CadreSession, FlashEntry, OutboxEntry, OutboxState},
     forms::ProblemBody,
     http::finalize_response,
     jobs::ProcessOutcome,
@@ -37,6 +39,7 @@ use topcoat::router::{Body, RemoteAddr, response::Response};
 
 const ORIGIN: &str = "https://backroom.test";
 const SESSION_COOKIE: &str = "__Host-backroom_session";
+const GUEST_CSRF_COOKIE: &str = "__Host-cadre_guest_csrf";
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000);
 
 async fn body_string(res: topcoat::router::response::Response) -> String {
@@ -134,12 +137,8 @@ async fn seed(db: &mut toasty::Db) -> Seeded {
         .await
         .unwrap();
 
-    let bearer_raw = "br_live_secret_token_for_m1".to_string();
-    BearerTokenRow::create()
-        .token_hash(hash_secret(&bearer_raw))
-        .user_id(admin.id)
-        .can_refund(true)
-        .exec(db)
+    let bearer_raw = ManagedAuth::new(db.clone(), BackroomIdentity)
+        .create_bearer_token(db, &admin, &BearerScopes { can_refund: true }, None, now)
         .await
         .unwrap();
 
@@ -154,9 +153,36 @@ async fn seed(db: &mut toasty::Db) -> Seeded {
     }
 }
 
+struct GuestCsrf {
+    cookie: String,
+    token: String,
+}
+
+async fn guest_csrf(router: &Router, routes: &AppRoutes) -> GuestCsrf {
+    let res = router
+        .handle(
+            routes
+                .login
+                .url_static()
+                .request(ORIGIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let cookie = extract_cookie_pair(&res, GUEST_CSRF_COOKIE).expect("guest CSRF cookie");
+    let token = extract_hidden_csrf(&body_string(res).await);
+    GuestCsrf { cookie, token }
+}
+
 async fn login_cookie(router: &Router, routes: &AppRoutes, email: &str, password: &str) -> String {
+    let csrf = guest_csrf(router, routes).await;
     let req = login_request(routes, PEER)
-        .body(Body::from(format!("email={email}&password={password}")))
+        .header(header::COOKIE, &csrf.cookie)
+        .body(Body::from(format!(
+            "email={email}&password={password}&_csrf={}",
+            csrf.token
+        )))
         .unwrap();
     let res = router.handle(req).await;
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
@@ -166,12 +192,28 @@ async fn login_cookie(router: &Router, routes: &AppRoutes, email: &str, password
 
 fn login_request(routes: &AppRoutes, peer: SocketAddr) -> http::request::Builder {
     routes
-        .login
+        .login_submit
         .url_static()
         .request(ORIGIN)
         .extension(RemoteAddr(peer))
         .header(header::ORIGIN, ORIGIN)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+}
+
+fn session_token(cookie: &str) -> topcoat::session::Token {
+    let parsed = topcoat::cookie::Cookie::parse_encoded(cookie).unwrap();
+    assert_eq!(parsed.name(), SESSION_COOKIE);
+    topcoat::session::Token::decode(parsed.value()).unwrap()
+}
+
+async fn session_row(db: &mut toasty::Db, cookie: &str) -> CadreSession {
+    let hash = token_hash_hex(&session_token(cookie).hash());
+    CadreSession::filter(CadreSession::fields().token_hash().eq(hash))
+        .first()
+        .exec(db)
+        .await
+        .unwrap()
+        .expect("managed session row")
 }
 
 #[tokio::test]
@@ -367,17 +409,7 @@ async fn staff_gets_403_and_cross_tenant_gets_404() {
     let staff_cookie = login_cookie(router, &routes, &s.staff.email, "correct-horse").await;
     let admin_cookie = login_cookie(router, &routes, &s.admin.email, "correct-horse").await;
 
-    let staff_session = backroom::models::SessionRow::filter(
-        backroom::models::SessionRow::fields()
-            .user_id()
-            .eq(s.staff.id),
-    )
-    .exec(&mut db)
-    .await
-    .unwrap()
-    .into_iter()
-    .next()
-    .unwrap();
+    let staff_session = session_row(&mut db, &staff_cookie).await;
 
     let staff_refund = routes
         .orders
@@ -516,6 +548,21 @@ async fn missing_csrf_gets_403_and_invalid_form_gets_422() {
 async fn bearer_api_refund_works_and_session_cookie_is_not_bearer_fallback() {
     let mut db = connect_memory().await.unwrap();
     let s = seed(&mut db).await;
+    let bearer = CadreBearerToken::filter(
+        CadreBearerToken::fields()
+            .user_id()
+            .eq(s.admin.id.to_string()),
+    )
+    .first()
+    .exec(&mut db)
+    .await
+    .unwrap()
+    .expect("managed bearer row");
+    assert_eq!(bearer.token_hash, hash_secret(&s.bearer_raw));
+    assert_eq!(
+        serde_json::from_str::<BearerScopes>(&bearer.grant_json).unwrap(),
+        BearerScopes { can_refund: true },
+    );
     let app = build_app(db.clone());
     let router = app.router();
     let routes = AppRoutes::new();
@@ -697,7 +744,7 @@ async fn logout_stale_cookie_and_test_clock_expiry_fail_closed() {
 
     let cookie = login_cookie(router, &routes, &s.admin.email, "correct-horse").await;
 
-    // Home page recognizes signed-in user via AppAuth::try_user.
+    // Home page recognizes the signed-in identity.
     let home_res = router
         .handle(
             routes
@@ -864,11 +911,13 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
         let mut conn_b = st.db_b.connection().await?;
         match mode.as_str() {
             "revoke" => {
-                toasty::sql::statement("UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2")
-                    .bind(format!("{:.9}", Timestamp::now()))
-                    .bind(st.admin_id.as_i64()?)
-                    .exec(&mut conn_b)
-                    .await?;
+                toasty::sql::statement(
+                    "UPDATE cadre_sessions SET revoked_at = ?1 WHERE user_id = ?2",
+                )
+                .bind(format!("{:.9}", Timestamp::now()))
+                .bind(st.admin_id.to_string())
+                .exec(&mut conn_b)
+                .await?;
             }
             "demote" => {
                 toasty::sql::statement(
@@ -924,7 +973,7 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
 
     let data = Data::new(db_a.clone());
     let auth = AppAuth::new(
-        BackroomAuth::new(db_a.clone()),
+        BackroomAuth::new(db_a.clone(), BackroomIdentity),
         Profile::Test,
         SESSION_COOKIE_BASE,
     );
@@ -1062,7 +1111,7 @@ async fn subsecond_sqlite_session_rotation_works_inside_final_second() {
         .unwrap();
     let clock = TestClock::new(t0);
     let auth = AppAuth::new(
-        BackroomAuth::new(db.clone()),
+        BackroomAuth::new(db.clone(), BackroomIdentity),
         Profile::Test,
         SESSION_COOKIE_BASE,
     )
@@ -1340,7 +1389,8 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
     let router = app.router();
     let routes = AppRoutes::new();
 
-    // 1. Atomic signup creates User + Org + Membership + custom SessionRow(user_agent) + AuditEvent + welcome Outbox!
+    // 1. Atomic signup creates User + Org + Membership + custom CadreSession with user-agent metadata + AuditEvent + welcome Outbox!
+    let csrf = guest_csrf(router, &routes).await;
     let signup_res = router
         .handle(
             routes
@@ -1348,12 +1398,13 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
                 .url_static()
                 .request(ORIGIN)
                 .extension(RemoteAddr(PEER))
+                .header(header::COOKIE, &csrf.cookie)
                 .header(header::ORIGIN, ORIGIN)
                 .header(header::USER_AGENT, "CadreBrowser/1.0")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "email=founder%40nova.test&name=Nora&org_name=Nova+Labs&password=correct-horse-battery",
-                ))
+                .body(Body::from(format!(
+                    "email=founder%40nova.test&name=Nora&org_name=Nova+Labs&password=correct-horse-battery&_csrf={}", csrf.token
+                )))
                 .unwrap(),
         )
         .await;
@@ -1410,12 +1461,11 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
         "replayed flash cookie must disclose nothing"
     );
 
-    // Custom SessionRow metadata (user_agent), AuditEvent, and welcome Outbox all persisted atomically!
-    let sessions = SessionRow::filter(SessionRow::fields().user_agent().eq("CadreBrowser/1.0"))
-        .exec(&mut db)
-        .await
-        .unwrap();
-    assert_eq!(sessions.len(), 1);
+    // Custom session metadata (user_agent), AuditEvent, and welcome Outbox all persisted atomically!
+    assert_eq!(CadreSession::all().exec(&mut db).await.unwrap().len(), 1);
+    let signup_session = session_row(&mut db, &signup_cookie).await;
+    let meta: SessionMeta = serde_json::from_str(&signup_session.meta_json).unwrap();
+    assert_eq!(meta.user_agent, "CadreBrowser/1.0");
     let welcome_jobs = OutboxEntry::filter(
         OutboxEntry::fields()
             .job_name()
@@ -1436,11 +1486,12 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
                 .url_static()
                 .request(ORIGIN)
                 .extension(RemoteAddr(PEER))
+                .header(header::COOKIE, &csrf.cookie)
                 .header(header::ORIGIN, ORIGIN)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(
-                    "email=founder%40nova.test&name=Clone&org_name=Evil+Org&password=correct-horse-battery",
-                ))
+                .body(Body::from(format!(
+                    "email=founder%40nova.test&name=Clone&org_name=Evil+Org&password=correct-horse-battery&_csrf={}", csrf.token
+                )))
                 .unwrap(),
         )
         .await;
@@ -1467,10 +1518,11 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
     let login_res = router
         .handle(
             login_request(&routes, PEER)
+                .header(header::COOKIE, &csrf.cookie)
                 .header(header::USER_AGENT, "MobileApp/2.0")
-                .body(Body::from(
-                    "email=founder%40nova.test&password=correct-horse-battery&remember_me=true",
-                ))
+                .body(Body::from(format!(
+                    "email=founder%40nova.test&password=correct-horse-battery&remember_me=true&_csrf={}", csrf.token
+                )))
                 .unwrap(),
         )
         .await;
@@ -1499,6 +1551,9 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
     assert_eq!(still_alive.status(), StatusCode::OK);
 
     // 4. Atomic logout revokes session + records AuditEvent("logout")!
+    let remembered_session = session_row(&mut db, &remembered_cookie).await;
+    let meta: SessionMeta = serde_json::from_str(&remembered_session.meta_json).unwrap();
+    assert_eq!(meta.user_agent, "MobileApp/2.0");
     let logout_res = router
         .handle(
             routes
@@ -1507,15 +1562,7 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
                 .request(ORIGIN)
                 .header(header::ORIGIN, ORIGIN)
                 .header(header::COOKIE, &remembered_cookie)
-                .header(
-                    "x-csrf-token",
-                    SessionRow::filter(SessionRow::fields().user_agent().eq("MobileApp/2.0"))
-                        .exec(&mut db)
-                        .await
-                        .unwrap()[0]
-                        .csrf_token
-                        .as_str(),
-                )
+                .header("x-csrf-token", &remembered_session.csrf_token)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2133,15 +2180,18 @@ async fn sixth_signup_attempt_is_rate_limited() {
     let router = app.router();
     let routes = AppRoutes::new();
 
+    let csrf = guest_csrf(router, &routes).await;
     for attempt in 1..=6 {
         let form = format!(
-            "email=new{attempt}%40example.test&name=New+User&org_name=New+Org&password=correct-horse"
+            "email=new{attempt}%40example.test&name=New+User&org_name=New+Org&password=correct-horse&_csrf={}",
+            csrf.token
         );
         let req = routes
             .signup
             .url_static()
             .request(ORIGIN)
             .extension(RemoteAddr(PEER))
+            .header(header::COOKIE, &csrf.cookie)
             .header(header::ORIGIN, ORIGIN)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(form))
@@ -2155,6 +2205,180 @@ async fn sixth_signup_attempt_is_rate_limited() {
             assert!(!res.headers().contains_key(header::SET_COOKIE));
         }
     }
+}
+
+#[tokio::test]
+async fn login_and_signup_require_guest_csrf() {
+    let mut db = connect_memory().await.unwrap();
+    let seeded = seed(&mut db).await;
+    let app = build_app(db.clone());
+    let router = app.router();
+    let routes = AppRoutes::new();
+    let csrf = guest_csrf(router, &routes).await;
+    let login = async |cookie: &str, submitted: &str| {
+        let form = serde_urlencoded::to_string([
+            ("email", seeded.admin.email.as_str()),
+            ("password", "correct-horse"),
+            ("_csrf", submitted),
+        ])
+        .unwrap();
+        router
+            .handle(
+                login_request(&routes, PEER)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await
+    };
+
+    for (cookie, submitted) in [
+        ("", csrf.token.as_str()),
+        (csrf.cookie.as_str(), ""),
+        (csrf.cookie.as_str(), "mismatch"),
+    ] {
+        let res = login(cookie, submitted).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert!(extract_cookie_pair(&res, SESSION_COOKIE).is_none());
+    }
+    let signup = router
+        .handle(
+            routes
+                .signup
+                .url_static()
+                .request(ORIGIN)
+                .extension(RemoteAddr(PEER))
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "email=new%40example.test&name=New&org_name=New+Org&password=correct-horse",
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(signup.status(), StatusCode::FORBIDDEN);
+    assert!(CadreSession::all().exec(&mut db).await.unwrap().is_empty());
+
+    let res = login(&csrf.cookie, &csrf.token).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let cookie = extract_cookie_pair(&res, SESSION_COOKIE).unwrap();
+    assert_eq!(
+        session_row(&mut db, &cookie).await.user_id,
+        seeded.admin.id.to_string()
+    );
+}
+
+#[tokio::test]
+async fn password_change_invalidates_an_existing_session() {
+    let mut db = connect_memory().await.unwrap();
+    let mut seeded = seed(&mut db).await;
+    let app = build_app(db.clone());
+    let router = app.router();
+    let routes = AppRoutes::new();
+    let old_cookie = login_cookie(router, &routes, &seeded.admin.email, "correct-horse").await;
+    let orders = |cookie: &str| {
+        routes
+            .orders
+            .index
+            .url(seeded.org.id)
+            .unwrap()
+            .request(ORIGIN)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        router.handle(orders(&old_cookie)).await.status(),
+        StatusCode::OK
+    );
+
+    let hasher = PasswordHasher::new(PasswordHasherConfig::fast_for_test()).unwrap();
+    seeded
+        .admin
+        .update()
+        .password_hash(hasher.hash_password("replacement-password").await.unwrap())
+        .exec(&mut db)
+        .await
+        .unwrap();
+
+    let stale = router.handle(orders(&old_cookie)).await;
+    assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+    assert!(!stale.headers().contains_key(header::SET_COOKIE));
+    let new_cookie =
+        login_cookie(router, &routes, &seeded.admin.email, "replacement-password").await;
+    assert_eq!(
+        router.handle(orders(&new_cookie)).await.status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn session_reset_preserves_active_successor_and_clears_expired_lineage() {
+    let mut db = connect_memory().await.unwrap();
+    let seeded = seed(&mut db).await;
+    let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
+    let app = build_app_with(
+        db.clone(),
+        Profile::Test,
+        Some(Arc::new(clock.clone())),
+        MailProvider::new(),
+    );
+    let router = app.router();
+    let routes = AppRoutes::new();
+    let old_cookie = login_cookie(router, &routes, &seeded.admin.email, "correct-horse").await;
+    let old_hash = session_token(&old_cookie).hash();
+    let new_hash = topcoat::session::Token::random().hash();
+    let now = clock.now_utc();
+    let backend = BackroomAuth::new(db.clone(), BackroomIdentity);
+    assert_eq!(
+        backend
+            .rotate_session(
+                &old_hash,
+                NewSession {
+                    user: &seeded.admin,
+                    token_hash: &new_hash,
+                    csrf_token: "successor-csrf",
+                    expires_at: now + SignedDuration::from_hours(1),
+                    created_at: now,
+                    meta: &SessionMeta::default()
+                },
+                now
+            )
+            .await
+            .unwrap(),
+        RotateOutcome::Rotated
+    );
+    let reset = |origin: &str| {
+        routes
+            .session_reset
+            .url_static()
+            .request(ORIGIN)
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, &old_cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let foreign = router.handle(reset("https://elsewhere.test")).await;
+    assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    assert!(!foreign.headers().contains_key(header::SET_COOKIE));
+    let barrier = router.handle(reset(ORIGIN)).await;
+    assert_eq!(barrier.status(), StatusCode::CONFLICT);
+    assert!(!barrier.headers().contains_key(header::SET_COOKIE));
+
+    clock.advance(SignedDuration::from_hours(1));
+    let clearable = router.handle(reset(ORIGIN)).await;
+    assert_eq!(clearable.status(), StatusCode::SEE_OTHER);
+    assert_eq!(clearable.headers()[header::LOCATION], "/login");
+    assert!(
+        clearable
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|header| {
+                let value = header.to_str().unwrap();
+                value.starts_with("__Host-backroom_session=") && value.contains("Max-Age=0")
+            })
+    );
 }
 
 #[tokio::test]
@@ -2189,7 +2413,19 @@ async fn login_upgrades_a_valid_lower_cost_password_hash() {
     let router = app.router();
     let routes = AppRoutes::new();
 
-    login_cookie(router, &routes, &user.email, password).await;
+    let cookie = login_cookie(router, &routes, &user.email, password).await;
+    let home = router
+        .handle(
+            routes
+                .home
+                .url_static()
+                .request(ORIGIN)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert!(body_string(home).await.contains("Signed in as Legacy User"));
 
     let stored = User::filter(User::fields().id().eq(user.id))
         .exec(&mut db)
@@ -2222,9 +2458,18 @@ async fn m5_5_sixth_login_attempt_is_429_with_retry_after_and_peer_isolation() {
     );
     let router = app.router();
     let routes = AppRoutes::new();
+    let csrf = guest_csrf(router, &routes).await;
     let login = |email, password, peer| {
-        let form = serde_urlencoded::to_string([("email", email), ("password", password)]).unwrap();
-        login_request(&routes, peer).body(Body::from(form)).unwrap()
+        let form = serde_urlencoded::to_string([
+            ("email", email),
+            ("password", password),
+            ("_csrf", csrf.token.as_str()),
+        ])
+        .unwrap();
+        login_request(&routes, peer)
+            .header(header::COOKIE, &csrf.cookie)
+            .body(Body::from(form))
+            .unwrap()
     };
 
     let mut invalid_credentials = None;
@@ -2291,6 +2536,7 @@ async fn m5_5_login_next_redirect_enforces_k14_safe_local_targets() {
     let router = app.router();
     let routes = AppRoutes::new();
 
+    let csrf = guest_csrf(router, &routes).await;
     for (target, expected) in [
         ("/orgs/1/orders", "/orgs/1/orders"),
         ("https://evil.example", "/"),
@@ -2303,9 +2549,13 @@ async fn m5_5_login_next_redirect_enforces_k14_safe_local_targets() {
             ("email", seeded.admin.email.as_str()),
             ("password", "correct-horse"),
             ("next", target),
+            ("_csrf", &csrf.token),
         ])
         .unwrap();
-        let req = login_request(&routes, PEER).body(Body::from(form)).unwrap();
+        let req = login_request(&routes, PEER)
+            .header(header::COOKIE, &csrf.cookie)
+            .body(Body::from(form))
+            .unwrap();
         let res = dispatch_at_boundary(router, req).await;
         assert_eq!(res.status(), StatusCode::SEE_OTHER, "next={target}");
         assert_eq!(res.headers()[header::LOCATION], expected, "next={target}");

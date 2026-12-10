@@ -5,13 +5,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use cadre::{ActorId, DelegatedAuthBackend, JobError, Secret, jobs::DelegatedGrant, prelude::*};
+use cadre::{JobError, Secret, prelude::*};
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    auth::{ArchiveOrderAction, BackroomAuth},
-    models::{Membership, Order, OrderId, OrderStatus, OrgId, Refund, RefundId, User, UserId},
+    auth::ArchiveOrderAction,
+    models::{Order, OrderId, OrderStatus, OrgId, Refund, RefundId, User, UserId},
 };
 
 /// Settings for the outbound mail service.
@@ -221,12 +221,7 @@ impl Job for ArchiveOrder {
             .into_iter()
             .next()
             .ok_or_else(|| JobError::dead_letter("order_not_found"))?;
-        let proof = cx
-            .authorize_delegated::<BackroomAuth, Order, ArchiveOrderAction>(
-                ArchiveOrderAction,
-                &order,
-            )
-            .await?;
+        let proof = cx.authorize_action(ArchiveOrderAction, &order).await?;
 
         let mut tx = cx.begin_immediate(&mut db).await?;
         // Check the order version and live role again at the write boundary.
@@ -257,53 +252,5 @@ impl Job for ArchiveOrder {
         }
         tx.commit().await?;
         Ok(())
-    }
-}
-
-/// Toasty-backed [`DelegatedAuthBackend`] reloading fresh user + org membership grants for
-/// `JobAuthKind::Delegated` background jobs in Backroom.
-#[derive(Clone)]
-pub struct BackroomDelegatedAuth {
-    db: toasty::Db,
-}
-
-impl BackroomDelegatedAuth {
-    #[must_use]
-    pub fn new(db: toasty::Db) -> Self {
-        Self { db }
-    }
-}
-
-impl DelegatedAuthBackend<BackroomAuth> for BackroomDelegatedAuth {
-    async fn load_delegated_actor(
-        &self,
-        actor_id: &ActorId,
-    ) -> Result<Option<DelegatedGrant<BackroomAuth>>> {
-        let Ok(raw_id) = actor_id.as_str().parse::<u64>() else {
-            return Ok(None);
-        };
-        let mut db = self.db.clone();
-        let user = User::filter(User::fields().id().eq(UserId(raw_id)))
-            .exec(&mut db)
-            .await?
-            .into_iter()
-            .next();
-        Ok(user.map(|u| DelegatedGrant {
-            user: u,
-            grant: None,
-        }))
-    }
-
-    async fn load_delegated_membership(
-        &self,
-        tenant_id: &OrgId,
-        user: &User,
-    ) -> Result<Option<Membership>> {
-        let mut db = self.db.clone();
-        let rows = Membership::filter(Membership::fields().org_id().eq(*tenant_id))
-            .filter(Membership::fields().user_id().eq(user.id))
-            .exec(&mut db)
-            .await?;
-        Ok(rows.into_iter().next())
     }
 }

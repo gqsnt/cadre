@@ -3,7 +3,7 @@
 //! Only crystal-clear standard Rust boundaries live here:
 //! - Typed ID newtypes (`#[derive(toasty::Embed)]`) enforcing SQLite's signed `i64` range.
 //! - Unit enums (`#[derive(toasty::Embed)]`) for role and order status.
-//! - Custom `fmt::Debug` on `User`, `SessionRow`, and `BearerTokenRow` so secrets are never printed.
+//! - Custom `fmt::Debug` on `User` so secrets are never printed.
 
 use std::{fmt, str::FromStr};
 
@@ -68,8 +68,6 @@ macro_rules! id_type {
 id_type!(OrgId);
 id_type!(UserId);
 id_type!(MembershipId);
-id_type!(SessionId);
-id_type!(BearerTokenId);
 id_type!(OrderId);
 id_type!(RefundId);
 id_type!(AuditEventId);
@@ -126,6 +124,18 @@ pub struct User {
     pub last_login_at: Option<Timestamp>,
 }
 
+impl cadre::AuthUser for User {
+    type Id = UserId;
+
+    fn id(&self) -> UserId {
+        self.id
+    }
+
+    fn session_auth_hash(&self) -> &[u8] {
+        self.password_hash.as_bytes()
+    }
+}
+
 impl fmt::Debug for User {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("User")
@@ -149,62 +159,6 @@ pub struct Membership {
     #[index]
     pub user_id: UserId,
     pub role: Role,
-}
-
-#[derive(Clone, Model)]
-#[table = "sessions"]
-pub struct SessionRow {
-    #[key]
-    #[auto]
-    pub id: SessionId,
-    #[unique]
-    pub token_hash: String,
-    #[index]
-    pub user_id: UserId,
-    pub csrf_token: String,
-    pub user_agent: String,
-    pub expires_at: Timestamp,
-    pub revoked_at: Option<Timestamp>,
-}
-
-impl fmt::Debug for SessionRow {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SessionRow")
-            .field("id", &self.id)
-            .field("user_id", &self.user_id)
-            .field("token_hash", &"[REDACTED]")
-            .field("csrf_token", &"[REDACTED]")
-            .field("user_agent", &self.user_agent)
-            .field("expires_at", &self.expires_at)
-            .field("revoked_at", &self.revoked_at)
-            .finish()
-    }
-}
-
-#[derive(Clone, Model)]
-#[table = "bearer_tokens"]
-pub struct BearerTokenRow {
-    #[key]
-    #[auto]
-    pub id: BearerTokenId,
-    #[unique]
-    pub token_hash: String,
-    #[index]
-    pub user_id: UserId,
-    pub can_refund: bool,
-    pub revoked_at: Option<Timestamp>,
-}
-
-impl fmt::Debug for BearerTokenRow {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BearerTokenRow")
-            .field("id", &self.id)
-            .field("user_id", &self.user_id)
-            .field("token_hash", &"[REDACTED]")
-            .field("can_refund", &self.can_refund)
-            .field("revoked_at", &self.revoked_at)
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone, Model)]

@@ -9,14 +9,6 @@ CREATE TABLE IF NOT EXISTS "audit_events" (
     "created_at" TEXT NOT NULL
 );
 -- #[toasty::breakpoint]
-CREATE TABLE IF NOT EXISTS "bearer_tokens" (
-    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-    "token_hash" TEXT NOT NULL,
-    "user_id" INTEGER NOT NULL,
-    "can_refund" BOOLEAN NOT NULL,
-    "revoked_at" TEXT
-);
--- #[toasty::breakpoint]
 CREATE TABLE IF NOT EXISTS "cadre_bearer_tokens" (
     "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
     "token_hash" TEXT NOT NULL,
@@ -120,16 +112,6 @@ CREATE TABLE IF NOT EXISTS "refunds" (
     "created_at" TEXT NOT NULL
 );
 -- #[toasty::breakpoint]
-CREATE TABLE IF NOT EXISTS "sessions" (
-    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
-    "token_hash" TEXT NOT NULL,
-    "user_id" INTEGER NOT NULL,
-    "csrf_token" TEXT NOT NULL,
-    "user_agent" TEXT NOT NULL,
-    "expires_at" TEXT NOT NULL,
-    "revoked_at" TEXT
-);
--- #[toasty::breakpoint]
 CREATE TABLE IF NOT EXISTS "users" (
     "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
     "email" TEXT NOT NULL,
@@ -139,10 +121,6 @@ CREATE TABLE IF NOT EXISTS "users" (
 );
 -- #[toasty::breakpoint]
 CREATE INDEX IF NOT EXISTS "index_audit_events_by_user_id" ON "audit_events" ("user_id");
--- #[toasty::breakpoint]
-CREATE UNIQUE INDEX IF NOT EXISTS "index_bearer_tokens_by_token_hash" ON "bearer_tokens" ("token_hash");
--- #[toasty::breakpoint]
-CREATE INDEX IF NOT EXISTS "index_bearer_tokens_by_user_id" ON "bearer_tokens" ("user_id");
 -- #[toasty::breakpoint]
 CREATE UNIQUE INDEX IF NOT EXISTS "index_cadre_bearer_tokens_by_token_hash" ON "cadre_bearer_tokens" ("token_hash");
 -- #[toasty::breakpoint]
@@ -177,9 +155,5 @@ CREATE INDEX IF NOT EXISTS "index_orders_by_org_id" ON "orders" ("org_id");
 CREATE INDEX IF NOT EXISTS "index_refunds_by_order_id" ON "refunds" ("order_id");
 -- #[toasty::breakpoint]
 CREATE INDEX IF NOT EXISTS "index_refunds_by_org_id" ON "refunds" ("org_id");
--- #[toasty::breakpoint]
-CREATE UNIQUE INDEX IF NOT EXISTS "index_sessions_by_token_hash" ON "sessions" ("token_hash");
--- #[toasty::breakpoint]
-CREATE INDEX IF NOT EXISTS "index_sessions_by_user_id" ON "sessions" ("user_id");
 -- #[toasty::breakpoint]
 CREATE UNIQUE INDEX IF NOT EXISTS "index_users_by_email" ON "users" ("email");
