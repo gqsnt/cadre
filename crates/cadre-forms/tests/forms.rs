@@ -7,7 +7,7 @@ use cadre_auth::{
     Access, Auth, AuthBackend, BearerHash, BearerRecord, BindingPolicyExt, Guard, NewSession,
     PolicyGroup, RotateOutcome, SessionRecord,
 };
-use cadre_core::Format;
+use cadre_core::{Format, VerifiedSignedQuery};
 use cadre_forms::{
     BindingFormatExt, ErrorLayer, ErrorMapper, HtmlErrorRenderer, Problem, ProblemBody, Profile,
     Validated, ValidatedForm, ValidatedJson, ValidatedQuery, ValidationError, escape_html,
@@ -63,6 +63,31 @@ struct ListQuery {
     per_page: u32,
     #[garde(length(min = 2))]
     q: String,
+}
+
+#[tokio::test]
+async fn validated_query_uses_verified_application_pairs() {
+    async fn list(_cx: &Cx, ValidatedQuery(query): ValidatedQuery<ListQuery>) -> Result<String> {
+        Ok(format!("{}:{}", query.per_page, query.q))
+    }
+
+    let verified = VerifiedSignedQuery::new(vec![
+        ("per_page".to_owned(), "10".to_owned()),
+        ("q".to_owned(), "café + tea".to_owned()),
+    ]);
+    let router = Router::builder()
+        .mount(Scope::root().lit("list").get().route(list).with(verified))
+        .build();
+    let response = router
+        .handle(
+            Request::builder()
+                .uri("/list?per_page=0&q=raw&kid=primary&exp=123&sig=signature")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_string(response).await, "10:café + tea");
 }
 
 #[derive(Debug)]

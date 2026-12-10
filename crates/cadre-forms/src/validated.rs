@@ -2,13 +2,14 @@
 
 use std::{fmt, ops::Deref};
 
+use cadre_core::VerifiedSignedQuery;
 use cadre_route::FromQuery;
 use garde::{Report, Validate};
 use http::StatusCode;
 use serde::de::DeserializeOwned;
 use topcoat::{
     Result,
-    context::Cx,
+    context::{Cx, try_context},
     router::{
         Body,
         content::{Form, Json},
@@ -196,7 +197,8 @@ impl<T> Validated<T> {
         Self::check_with(value, ctx)
     }
 
-    /// Extracts and validates the URI query string (`?a=1&b=2`) into `T`.
+    /// Extracts and validates query parameters into `T`.
+    /// Signed requests use their verified application parameters.
     ///
     /// - Strictly rejects malformed `%XX` escapes and invalid UTF-8 (`400 Bad Request`),
     ///   never silently substituting `U+FFFD` replacement characters.
@@ -216,10 +218,16 @@ impl<T> Validated<T> {
     where
         T: DeserializeOwned + Validate,
     {
-        let raw_query = uri(cx).query().unwrap_or("");
-        validate_query_percent_encoding(raw_query)?;
-        let value: T = serde_urlencoded::from_str(raw_query)
-            .map_err(|err| bad_request(format!("invalid query parameters: {err}")))?;
+        let value: T = if let Some(query) = try_context::<VerifiedSignedQuery>(cx) {
+            query
+                .deserialize()
+                .map_err(|err| bad_request(err.to_string()))?
+        } else {
+            let raw_query = uri(cx).query().unwrap_or("");
+            validate_query_percent_encoding(raw_query)?;
+            serde_urlencoded::from_str(raw_query)
+                .map_err(|err| bad_request(format!("invalid query parameters: {err}")))?
+        };
         value
             .validate_with(ctx)
             .map_err(ValidationError::from_query_report)?;

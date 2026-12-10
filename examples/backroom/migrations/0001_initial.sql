@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS "cadre_outbox" (
     "payload_json" TEXT NOT NULL,
     "auth_kind" TEXT NOT NULL,
     "delegated_actor_json" TEXT,
+    "caused_by_request_id" TEXT,
     "generation" BIGINT NOT NULL,
     "attempt" BIGINT NOT NULL,
     "max_attempts" BIGINT NOT NULL,

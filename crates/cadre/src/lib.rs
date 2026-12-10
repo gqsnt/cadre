@@ -28,7 +28,9 @@ pub use config::{
     AppConfig, AuthConfig, Config, ConfigError, ConfigSection, CronSectionConfig, DatabaseConfig,
     DatabaseDriver, DerivedKeys, FlashConfig, JobsConfig, QueueConfig, SecretsConfig, ServerConfig,
 };
-pub use core::{AfterCommit, Clock, Format, Profile, PublicOrigin, Secret, SystemClock, TestClock};
+pub use core::{
+    AfterCommit, Clock, Format, Profile, PublicOrigin, RequestId, Secret, SystemClock, TestClock,
+};
 pub use data::{
     AuthUser, CadreApp, ClearStaleDecision, Data, Database, IdentityLoader, ManagedAuth, Paged,
     PerPage, PrimaryDb, StartupErrors, Tx, begin, begin_for, begin_immediate, begin_write,
@@ -43,7 +45,7 @@ pub use forms::{
     BindingFormatExt, ErrorMapper, ErrorObserver, Flash, FlashPayload, HtmlErrorRenderer, Problem,
     Validated, ValidatedForm, ValidatedJson, ValidatedQuery,
 };
-pub use http::{HstsPolicy, RateLimit, RateLimiter, RouteLimitExt};
+pub use http::{HstsPolicy, RateLimit, RateLimiter, RouteLimitExt, TraceLayer, request_id};
 pub use jobs::{
     ActorId, CancellationToken, CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler,
     DefaultQueue, DelegatedAction, DelegatedAuthBackend, Delivery, Job, JobCx, JobEnqueueOptions,

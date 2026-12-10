@@ -355,7 +355,9 @@ pub use backend::{
     AuthBackend, AuthRecheck, AuthSessionTx, BearerRecord, NewSession, Resource, RotateOutcome,
     SessionRecord,
 };
-pub use cadre_core::{AfterCommit, Clock, CommitWitness, Format, Profile, SystemClock, TestClock};
+pub use cadre_core::{
+    AfterCommit, Clock, CommitWitness, Format, Profile, SystemClock, TestClock, VerifiedSignedQuery,
+};
 pub use guest_csrf::{guest_csrf_token, verify_guest_csrf};
 pub use layer::{Auth, AuthLayer, Identity, LoginOptions, SessionCookie};
 pub use password::{PasswordHashError, PasswordHasher, PasswordHasherConfig, VerifyOutcome};
@@ -364,8 +366,7 @@ pub use policy::{
     TenantScope,
 };
 pub use signed::{
-    SignedHref, SignedUrlConfig, SignedUrlError, SignedUrlKeyRing, VerifiedSignedQuery, sign_url,
-    verify_signed_request,
+    SignedHref, SignedUrlConfig, SignedUrlError, SignedUrlKeyRing, sign_url, verify_signed_request,
 };
 pub use token::{
     BearerHash, constant_time_eq, generate_csrf_token, generate_token, token_hash_hex,

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use cadre_core::{Format, Profile, WwwAuthenticate};
+use cadre_core::{Format, Profile, RequestId, SignedQueryDecodeError, WwwAuthenticate};
 use cadre_route::{Get, Mountable, RouteUrl};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use topcoat::{
@@ -246,7 +246,7 @@ impl ErrorLayer {
     }
 
     fn internal_problem(&self, cx: &Cx, error: &Error) -> Problem {
-        let cid = generate_correlation_id();
+        let cid = correlation_id(cx).unwrap_or_else(generate_correlation_id);
         self.record_server_error(cx, &cid, error);
         let detail = if self.inner.profile.show_error_details() {
             format_error_chain(error)
@@ -268,9 +268,8 @@ impl ErrorLayer {
         if !problem.status().is_server_error() {
             return problem.clone();
         }
-        let cid = problem
-            .correlation_id()
-            .map(ToOwned::to_owned)
+        let cid = correlation_id(cx)
+            .or_else(|| problem.correlation_id().map(ToOwned::to_owned))
             .unwrap_or_else(generate_correlation_id);
         self.record_server_error(cx, &cid, source_error);
 
@@ -332,6 +331,10 @@ impl ErrorLayer {
             if let Some(path) = bad.path() {
                 problem = problem.with_field_error(path, bad.description());
             }
+            return Ok(self.build_response(cx, &problem, extra_headers));
+        }
+        if let Some(bad) = error.downcast_ref::<SignedQueryDecodeError>() {
+            let problem = Problem::bad_request("bad_request", bad.to_string());
             return Ok(self.build_response(cx, &problem, extra_headers));
         }
         if error.is::<UnauthorizedError>() {
@@ -407,7 +410,9 @@ impl ErrorLayer {
                 "Service Unavailable",
             )
             .with_detail("Service temporarily unavailable. Please retry later.");
-            return Ok(self.build_response(cx, &problem, extra_headers));
+            let cid = correlation_id(cx).unwrap_or_else(generate_correlation_id);
+            self.record_server_error(cx, &cid, &error);
+            return Ok(self.build_response(cx, &problem.with_correlation_id(cid), extra_headers));
         }
 
         // Step 6: Chainable `ErrorMapper`s for unclassified application/database errors.
@@ -464,6 +469,10 @@ impl Mountable for &ErrorLayer {
     fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
         builder.layer(self.clone())
     }
+}
+
+fn correlation_id(cx: &Cx) -> Option<String> {
+    try_context::<RequestId>(cx).map(ToString::to_string)
 }
 
 fn generate_correlation_id() -> String {

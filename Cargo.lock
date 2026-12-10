@@ -439,6 +439,7 @@ dependencies = [
  "http-body-util",
  "jiff",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "toasty",
  "toasty-driver-sqlite",
@@ -462,7 +463,6 @@ dependencies = [
  "http-body-util",
  "jiff",
  "serde",
- "serde_urlencoded",
  "sha2 0.10.9",
  "subtle",
  "tokio",
@@ -473,8 +473,10 @@ dependencies = [
 name = "cadre-core"
 version = "0.1.0"
 dependencies = [
+ "form_urlencoded",
  "jiff",
  "serde",
+ "serde_urlencoded",
 ]
 
 [[package]]
@@ -539,11 +541,14 @@ dependencies = [
  "async-trait",
  "cadre-core",
  "cadre-route",
+ "getrandom 0.4.4",
+ "hex",
  "http",
  "http-body-util",
  "serde_json",
  "tokio",
  "topcoat",
+ "tracing",
 ]
 
 [[package]]

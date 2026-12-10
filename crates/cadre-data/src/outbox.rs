@@ -80,6 +80,7 @@ pub struct OutboxEntry {
     pub payload_json: String,
     pub auth_kind: String,
     pub delegated_actor_json: Option<String>,
+    pub caused_by_request_id: Option<String>,
     pub generation: i64,
     pub attempt: i64,
     pub max_attempts: i64,
@@ -135,6 +136,8 @@ pub struct EnqueueOptions {
     pub max_age: Option<SignedDuration>,
     /// Optional override for `max_attempts` (must be `>= 1`).
     pub max_attempts: Option<u32>,
+    /// Request that caused the job to be enqueued, when known.
+    pub caused_by_request_id: Option<String>,
 }
 
 impl EnqueueOptions {
@@ -226,6 +229,7 @@ pub async fn enqueue_with<J: OutboxJob>(
         job_version: J::VERSION,
         payload_json,
         delegated_actor_json: None,
+        caused_by_request_id: options.caused_by_request_id,
         max_attempts,
         run_at,
         deadline_utc,
@@ -242,6 +246,7 @@ pub struct NewOutboxEntry {
     pub job_version: u32,
     pub payload_json: String,
     pub delegated_actor_json: Option<String>,
+    pub caused_by_request_id: Option<String>,
     pub max_attempts: u32,
     pub run_at: Timestamp,
     pub deadline_utc: Option<Timestamp>,
@@ -264,6 +269,7 @@ impl NewOutboxEntry {
             .payload_json(self.payload_json)
             .auth_kind(auth_kind.to_owned())
             .delegated_actor_json(self.delegated_actor_json)
+            .caused_by_request_id(self.caused_by_request_id)
             .generation(0)
             .attempt(1)
             .max_attempts(i64::from(self.max_attempts))

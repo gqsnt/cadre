@@ -27,7 +27,7 @@ use cadre_forms::{
 };
 use cadre_http::{
     HeadersLayer, HstsPolicy, LimitLayer, LocalRateLimiter, PreAuthLimitLayer, RateLimiter,
-    RuntimeUpgradeOriginLayer, finalize_response_with_hsts,
+    RuntimeUpgradeOriginLayer, TraceLayer, finalize_response_with_hsts,
 };
 use cadre_route::{
     Get, Mountable, RouteTree, RouteUrl, RouterBuilderExt, Scope, verify_route_conflicts,
@@ -665,7 +665,8 @@ impl<C: Clock + Clone> CadreApp<C> {
             builder = builder.layer(RuntimeUpgradeOriginLayer::new(origin));
         }
 
-        let router = builder.build();
+        // Topcoat runs the last pathless layer first, so errors see the request ID.
+        let router = builder.layer(TraceLayer::new()).build();
 
         // 5. Run ALL startup verifications and aggregate every violation.
         for verify in self.verify_steps {

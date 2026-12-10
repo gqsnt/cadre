@@ -18,7 +18,7 @@ use toasty_core::{
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use topcoat::{Error, Result};
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, warn};
 
 use crate::job::{
     Delivery, JobAuth, JobCx, JobError, JobId, JobRegistry, LeaseClock, redacted_error_string,
@@ -75,6 +75,7 @@ pub struct ClaimedJob {
     pub payload_json: String,
     pub auth_kind: String,
     pub delegated_actor_json: Option<String>,
+    pub caused_by_request_id: Option<String>,
     pub generation: i64,
     pub attempt: u32,
     pub max_attempts: u32,
@@ -345,6 +346,7 @@ impl OutboxEngine {
                             payload_json: row.payload_json,
                             auth_kind: row.auth_kind,
                             delegated_actor_json: row.delegated_actor_json,
+                            caused_by_request_id: row.caused_by_request_id,
                             generation: observed_gen + 1,
                             attempt: u32::try_from(row.attempt).unwrap_or(1),
                             max_attempts: u32::try_from(row.max_attempts).unwrap_or(1),
@@ -410,6 +412,7 @@ impl OutboxEngine {
                             payload_json: row.payload_json,
                             auth_kind: row.auth_kind,
                             delegated_actor_json: row.delegated_actor_json,
+                            caused_by_request_id: row.caused_by_request_id,
                             generation: observed_gen + 1,
                             attempt: u32::try_from(row.attempt + 1).unwrap_or(1),
                             max_attempts: u32::try_from(row.max_attempts).unwrap_or(1),
@@ -1185,6 +1188,11 @@ impl WorkerPool {
         }
     }
 
+    #[tracing::instrument(
+        name = "outbox_job",
+        skip_all,
+        fields(job_id = %claimed.id, request_id = claimed.caused_by_request_id.as_deref())
+    )]
     async fn execute_claimed(
         &self,
         claimed: ClaimedJob,
@@ -1246,8 +1254,8 @@ impl WorkerPool {
             self.engine.db.clone(),
             Arc::clone(&self.engine.clock),
             self.registry.clone(),
-            self.registry.services(),
             auth,
+            claimed.caused_by_request_id,
             Arc::clone(&lease_clock),
             force_cancel.clone(),
         );
@@ -1291,12 +1299,15 @@ impl WorkerPool {
             })
         };
 
-        let run_handle = tokio::spawn(async move {
-            if job_cx.shutdown().is_cancelled() {
-                return Ok(());
+        let run_handle = tokio::spawn(
+            async move {
+                if job_cx.shutdown().is_cancelled() {
+                    return Ok(());
+                }
+                (spec.dispatch)(claimed.payload_json, job_cx, delivery).await
             }
-            (spec.dispatch)(claimed.payload_json, job_cx, delivery).await
-        });
+            .in_current_span(),
+        );
         let mut tasks = ClaimedJobTasks {
             job_done,
             renew_handle,

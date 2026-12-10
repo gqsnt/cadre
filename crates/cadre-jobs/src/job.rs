@@ -17,7 +17,7 @@ use std::{
 };
 
 use cadre_auth::{Action, AuthBackend, CredentialGrant, Decision, Resource};
-use cadre_core::{Clock, redact_diagnostic};
+use cadre_core::{Clock, RequestId, redact_diagnostic};
 use cadre_data::{
     __internal_outbox::NewOutboxEntry, AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, Database,
     IdentityLoader, ManagedAuth, OutboxId, PrimaryDb, Tx,
@@ -637,6 +637,7 @@ pub struct JobCx {
     registry: JobRegistry,
     services: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
     auth: JobAuth,
+    caused_by_request_id: Option<String>,
     lease_clock: Arc<LeaseClock>,
     shutdown: CancellationToken,
 }
@@ -655,17 +656,18 @@ impl JobCx {
         db: toasty::Db,
         clock: Arc<dyn Clock>,
         registry: JobRegistry,
-        services: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
         auth: JobAuth,
+        caused_by_request_id: Option<String>,
         lease_clock: Arc<LeaseClock>,
         shutdown: CancellationToken,
     ) -> Self {
         Self {
             db,
             clock,
+            services: registry.services(),
             registry,
-            services,
             auth,
+            caused_by_request_id,
             lease_clock,
             shutdown,
         }
@@ -699,6 +701,12 @@ impl JobCx {
     #[must_use]
     pub fn auth(&self) -> &JobAuth {
         &self.auth
+    }
+
+    /// Returns the ID of the HTTP request that originated this job, when known.
+    #[must_use]
+    pub fn caused_by_request_id(&self) -> Option<&str> {
+        self.caused_by_request_id.as_deref()
     }
 
     /// Returns the cutoff [`CancellationToken`] for cooperative cancellation at drain cutoff.
@@ -751,7 +759,9 @@ impl JobCx {
         job: J,
         options: JobEnqueueOptions,
     ) -> Result<JobId> {
-        self.registry.enqueue_in(tx, job, options).await
+        self.registry
+            .enqueue_correlated_in(tx, job, options, self.caused_by_request_id())
+            .await
     }
 
     /// Reloads the actor and membership using the action's declared backend.
@@ -964,6 +974,16 @@ impl JobRegistry {
         job: J,
         options: JobEnqueueOptions,
     ) -> Result<JobId> {
+        self.enqueue_correlated_in(tx, job, options, None).await
+    }
+
+    async fn enqueue_correlated_in<J: Job>(
+        &self,
+        tx: &mut Tx<'_, <J::Queue as Queue>::Db>,
+        job: J,
+        options: JobEnqueueOptions,
+        caused_by_request_id: Option<&str>,
+    ) -> Result<JobId> {
         let Some(spec) = self.inner.by_key.get(&(J::NAME, J::VERSION)) else {
             return Err(Error::msg(format!(
                 "job `{}@v{}` is not registered on JobRegistry (call `.register::<{}>()`)",
@@ -1046,6 +1066,7 @@ impl JobRegistry {
             job_version: spec.version,
             payload_json,
             delegated_actor_json,
+            caused_by_request_id: caused_by_request_id.map(str::to_owned),
             max_attempts,
             run_at,
             deadline_utc,
@@ -1231,7 +1252,14 @@ pub async fn enqueue_in<J: Job>(
             "cadre_jobs::JobRegistry is not installed on this Router (call `.with(registry)` on CadreApp)",
         )
     })?;
-    registry.enqueue_in(tx, job, options).await
+    registry
+        .enqueue_correlated_in(
+            tx,
+            job,
+            options,
+            try_context::<RequestId>(cx).map(RequestId::as_str),
+        )
+        .await
 }
 
 fn resolve_max_age(

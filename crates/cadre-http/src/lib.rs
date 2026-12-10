@@ -3,6 +3,7 @@
 mod headers;
 mod limit;
 mod runtime_origin;
+mod trace;
 
 pub use headers::{HeadersLayer, HstsPolicy, finalize_response, finalize_response_with_hsts};
 pub use limit::{
@@ -11,3 +12,4 @@ pub use limit::{
     check_rate_limit,
 };
 pub use runtime_origin::RuntimeUpgradeOriginLayer;
+pub use trace::{TraceLayer, request_id};

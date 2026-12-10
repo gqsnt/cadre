@@ -33,7 +33,9 @@ mod format;
 mod origin;
 mod profile;
 mod recipient;
+mod request_id;
 mod secret;
+mod signed_query;
 mod tx_tracker;
 
 pub use clock::{Clock, SystemClock, TestClock};
@@ -42,7 +44,9 @@ pub use jiff;
 pub use origin::{PublicOrigin, PublicOriginError};
 pub use profile::Profile;
 pub use recipient::RequestRecipient;
+pub use request_id::RequestId;
 pub use secret::{SECRET_SERDE_NEWTYPE, Secret, redact_diagnostic, with_secret_serde_check};
+pub use signed_query::{SignedQueryDecodeError, VerifiedSignedQuery};
 pub use tx_tracker::{
     AfterCommit, AfterCommitError, CommitWitness, SavepointGuard, TxTracker, TxTrackerGuard,
 };

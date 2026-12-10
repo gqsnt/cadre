@@ -6,16 +6,14 @@ use std::{
     fmt,
 };
 
-use cadre_core::{Clock, Secret};
+use cadre_core::{Clock, Secret, VerifiedSignedQuery};
 use hmac::{Hmac, Mac};
 use http::Method;
 use jiff::{SignedDuration, Timestamp};
-use serde::de::DeserializeOwned;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use topcoat::{
     context::Cx,
-    router::error::bad_request,
     view::{AttributeValueViewParts, PartsWriter},
 };
 
@@ -189,32 +187,6 @@ impl AttributeValueViewParts for &SignedHref {
 
     fn into_view_parts(self, cx: &Cx, parts: &mut PartsWriter<'_>) {
         self.0.as_str().into_view_parts(cx, parts);
-    }
-}
-
-/// Decoded application query pairs from a verified request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedSignedQuery(Vec<(String, String)>);
-
-impl VerifiedSignedQuery {
-    #[must_use]
-    pub fn pairs(&self) -> &[(String, String)] {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<&str> {
-        self.0
-            .binary_search_by(|(key, _)| key.as_str().cmp(name))
-            .ok()
-            .map(|index| self.0[index].1.as_str())
-    }
-
-    /// Decodes the application query into a DTO after removing signing fields.
-    pub fn deserialize<T: DeserializeOwned>(&self) -> topcoat::Result<T> {
-        let query = encode_query(&self.0);
-        serde_urlencoded::from_str(&query)
-            .map_err(|_| bad_request("invalid signed URL application query").into())
     }
 }
 
@@ -426,5 +398,5 @@ pub fn verify_signed_request(
         return Err(SignedUrlError::InvalidSignature);
     }
     pairs.truncate(pairs.len() - 3);
-    Ok(VerifiedSignedQuery(pairs))
+    Ok(VerifiedSignedQuery::new(pairs))
 }
