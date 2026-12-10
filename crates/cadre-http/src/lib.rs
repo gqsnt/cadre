@@ -1,10 +1,14 @@
 //! HTTP boundary policy and deterministic request admission for Topcoat routers.
 
+mod body_limit;
+mod cors;
 mod headers;
 mod limit;
 mod runtime_origin;
 mod trace;
 
+pub use body_limit::{BodyLimit, RouteBodyLimitExt};
+pub use cors::{CorsLayer, CorsPolicy, RouteCorsExt, verify_and_register_cors};
 pub use headers::{HeadersLayer, HstsPolicy, finalize_response, finalize_response_with_hsts};
 pub use limit::{
     BucketCheck, LimitDecision, LimitKey, LimitLayer, LocalRateLimiter, PreAuthLimitLayer,

@@ -20,14 +20,15 @@ use std::{
     time::Duration,
 };
 
-use cadre_auth::{Auth, AuthBackend, PasswordHasher, SignedUrlConfig};
+use cadre_auth::{Auth, AuthBackend, Guard, PasswordHasher, RoutePolicy, SignedUrlConfig};
 use cadre_core::{Clock, Profile, PublicOrigin, SystemClock};
 use cadre_forms::{
     ErrorLayer, ErrorMapper, ErrorObserver, Flash, FlashErrorObserver, HtmlErrorRenderer,
 };
 use cadre_http::{
-    HeadersLayer, HstsPolicy, LimitLayer, LocalRateLimiter, PreAuthLimitLayer, RateLimiter,
-    RuntimeUpgradeOriginLayer, TraceLayer, finalize_response_with_hsts,
+    CorsLayer, HeadersLayer, HstsPolicy, LimitLayer, LocalRateLimiter, PreAuthLimitLayer,
+    RateLimiter, RuntimeUpgradeOriginLayer, TraceLayer, finalize_response_with_hsts,
+    verify_and_register_cors,
 };
 use cadre_route::{
     Get, Mountable, RouteTree, RouteUrl, RouterBuilderExt, Scope, verify_route_conflicts,
@@ -658,17 +659,32 @@ impl<C: Clock + Clone> CadreApp<C> {
             builder = builder.layer(CookieLayer::new());
         }
 
+        let cors = CorsLayer::default();
+        builder = builder.layer(cors.clone());
         for step in self.mount_steps {
             builder = step(builder);
         }
-        if let Some(origin) = origin {
-            builder = builder.layer(RuntimeUpgradeOriginLayer::new(origin));
-        }
-
-        // Topcoat runs the last pathless layer first, so errors see the request ID.
-        let router = builder.layer(TraceLayer::new()).build();
+        // The last pathless layer runs first and gates upgrades before the runtime.
+        let router = builder
+            .layer(TraceLayer::new())
+            .layer(
+                origin
+                    .map(RuntimeUpgradeOriginLayer::new)
+                    .unwrap_or_default(),
+            )
+            .build();
 
         // 5. Run ALL startup verifications and aggregate every violation.
+        verify_and_register_cors(
+            &router,
+            &cors,
+            |route| {
+                route.context().get::<RoutePolicy>().is_some_and(|policy| {
+                    policy.route_id() == route.id() && policy.guard() == Guard::Bearer
+                })
+            },
+            &mut errors,
+        );
         for verify in self.verify_steps {
             verify(&router, &mut errors);
         }

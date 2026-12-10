@@ -239,6 +239,7 @@ impl Mountable for &AppRoutes {
             .mount(
                 self.api_refund_json
                     .route(handlers::api_refund_json)
+                    .body_limit(16 * 1024)
                     .protected(Guard::Bearer, Access::tenant(&self.api_tenant))
                     .format(Format::Json),
             )

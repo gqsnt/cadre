@@ -1,7 +1,8 @@
+use crate::CorsPolicy;
 use cadre_core::PublicOrigin;
 use http::{Method, StatusCode, header};
 use topcoat::{
-    context::Cx,
+    context::{Cx, try_context},
     router::{
         Body, Layer, LayerFuture, Next, Path,
         request::{headers, method},
@@ -11,14 +12,16 @@ use topcoat::{
 
 /// Requires the configured public origin on Topcoat runtime WebSocket requests.
 /// Register it after the runtime layer so it runs first.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RuntimeUpgradeOriginLayer {
-    public_origin: PublicOrigin,
+    public_origin: Option<PublicOrigin>,
 }
 
 impl RuntimeUpgradeOriginLayer {
     pub fn new(public_origin: PublicOrigin) -> Self {
-        Self { public_origin }
+        Self {
+            public_origin: Some(public_origin),
+        }
     }
 }
 
@@ -40,13 +43,15 @@ impl Layer for RuntimeUpgradeOriginLayer {
                     .flat_map(|value| value.split(','))
                     .any(|token| token.trim() == "topcoat-runtime");
 
-            if runtime_requested {
+            if runtime_requested
+                && (self.public_origin.is_some() || try_context::<CorsPolicy>(cx).is_some())
+            {
                 let mut origins = headers.get_all(header::ORIGIN).iter();
                 let origin = origins
                     .next()
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| PublicOrigin::parse(value).ok());
-                if origins.next().is_some() || origin.as_ref() != Some(&self.public_origin) {
+                if origins.next().is_some() || origin.is_none() || origin != self.public_origin {
                     let problem = serde_json::json!({
                         "type": "about:blank",
                         "title": "Forbidden",

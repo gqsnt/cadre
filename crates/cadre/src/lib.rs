@@ -45,7 +45,10 @@ pub use forms::{
     BindingFormatExt, ErrorMapper, ErrorObserver, Flash, FlashPayload, HtmlErrorRenderer, Problem,
     Validated, ValidatedForm, ValidatedJson, ValidatedQuery,
 };
-pub use http::{HstsPolicy, RateLimit, RateLimiter, RouteLimitExt, TraceLayer, request_id};
+pub use http::{
+    BodyLimit, CorsPolicy, HstsPolicy, RateLimit, RateLimiter, RouteBodyLimitExt, RouteCorsExt,
+    RouteLimitExt, TraceLayer, request_id,
+};
 pub use jobs::{
     ActorId, CancellationToken, CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler,
     DefaultQueue, DelegatedAction, DelegatedAuthBackend, Delivery, Job, JobCx, JobEnqueueOptions,

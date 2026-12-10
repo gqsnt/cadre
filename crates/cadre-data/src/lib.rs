@@ -114,6 +114,8 @@ pub use error::{
     is_serialization_failure, is_transaction_timeout, is_unique_violation,
 };
 pub use flash_store::{FlashEntry, FlashId, ToastyFlashStore, timestamp_bind_value};
+#[doc(hidden)]
+pub use garde;
 pub use models::{
     CRON_CURSORS_TABLE_NAME, CRON_TICKS_TABLE_NAME, CronCursor, CronTick, CronTickId,
     FLASH_TABLE_NAME, MissingFrameworkModelsError, ModelMergeError, OUTBOX_TABLE_NAME,
