@@ -106,6 +106,11 @@ pub trait AuthBackend: Send + Sync + 'static {
     /// to supply it explicitly.
     type SessionMeta: Send + Sync + 'static;
 
+    /// Returns a stable user identifier for request rate limiting, if available.
+    fn rate_limit_user_key(&self, _user: &Self::User) -> Option<String> {
+        None
+    }
+
     /// Loads a session record by its SHA-256 [`TokenHash`] during request admission.
     fn load_session(
         &self,

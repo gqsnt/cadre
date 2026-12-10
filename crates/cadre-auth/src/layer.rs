@@ -10,10 +10,10 @@ use std::{
 };
 
 use cadre_core::{
-    AfterCommit, AfterCommitError, Clock, CommitWitness, Profile, RequestRecipient, SystemClock,
-    TxTracker,
+    AfterCommit, AfterCommitError, Clock, CommitWitness, Profile, RateLimitSubject,
+    RequestRecipient, SystemClock, TxTracker,
 };
-use cadre_route::Mountable;
+use cadre_route::{Get, Head, MethodMarker, Mountable, RouteUrl};
 use http::header;
 use jiff::{SignedDuration, Timestamp};
 use topcoat::{
@@ -23,7 +23,7 @@ use topcoat::{
     router::{
         Body, Layer, LayerFuture, Next, Path, Router, RouterBuilder,
         error::{forbidden, not_found, unauthorized},
-        request::{Bytes, FromRequest, content_type, headers},
+        request::{Bytes, FromRequest, content_type, headers, method, uri},
         try_route,
     },
     session::{Token, TokenHash},
@@ -40,6 +40,7 @@ use crate::{
         Access, AuthAdmitted, AuthLayerMounted, Guard, PolicyErrors, RoutePolicy,
         verify_router_policies,
     },
+    signed::{SignedHref, SignedUrlConfig, sign_url, verify_signed_request},
     token::{BearerHash, constant_time_eq, generate_csrf_token, generate_token, token_hash_hex},
 };
 
@@ -51,6 +52,7 @@ struct AuthInner<B: AuthBackend> {
     profile: Profile,
     cookie_name: String,
     session_ttl: SignedDuration,
+    signed_urls: Option<SignedUrlConfig>,
 }
 
 impl<B: AuthBackend> AuthInner<B> {
@@ -100,6 +102,20 @@ impl<B: AuthBackend> ResolvedAuth<B> {
         match &self.credential {
             ResolvedCredential::Session { .. } => CredentialGrant::Session,
             ResolvedCredential::Bearer { grant, .. } => CredentialGrant::Bearer(grant),
+        }
+    }
+
+    fn rate_limit_subject(&self, backend: &B) -> RateLimitSubject {
+        let user_id = backend.rate_limit_user_key(self.user());
+        match &self.credential {
+            ResolvedCredential::Session { token_hash, .. } => RateLimitSubject {
+                user_id: user_id.or_else(|| Some(token_hash_hex(token_hash))),
+                api_token_hash: None,
+            },
+            ResolvedCredential::Bearer { token_hash, .. } => RateLimitSubject {
+                user_id,
+                api_token_hash: Some(token_hash.to_hex()),
+            },
         }
     }
 }
@@ -281,6 +297,7 @@ impl<B: AuthBackend> Auth<B> {
                 profile,
                 cookie_name,
                 session_ttl: SignedDuration::from_hours(DEFAULT_SESSION_TTL_HOURS),
+                signed_urls: None,
             }),
         }
     }
@@ -312,6 +329,58 @@ impl<B: AuthBackend> Auth<B> {
         self
     }
 
+    /// Enables signed URL access using the same clock as session expiry.
+    ///
+    /// Configure this before cloning or mounting the Auth instance.
+    #[must_use]
+    pub fn with_signed_urls(mut self, config: SignedUrlConfig) -> Self {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("with_signed_urls must be called before cloning or mounting Auth");
+        inner.signed_urls = Some(config);
+        self
+    }
+
+    /// Signs a typed GET URL for a leaf that requires signed URL access.
+    pub fn sign_url(
+        cx: &Cx,
+        url: &RouteUrl<Get>,
+        leaf_name: &'static str,
+        ttl: SignedDuration,
+    ) -> Result<SignedHref> {
+        Self::sign_route_url(cx, url, leaf_name, ttl)
+    }
+
+    /// Signs a typed HEAD URL for a leaf that requires signed URL access.
+    pub fn sign_head_url(
+        cx: &Cx,
+        url: &RouteUrl<Head>,
+        leaf_name: &'static str,
+        ttl: SignedDuration,
+    ) -> Result<SignedHref> {
+        Self::sign_route_url(cx, url, leaf_name, ttl)
+    }
+
+    fn sign_route_url<M: MethodMarker>(
+        cx: &Cx,
+        url: &RouteUrl<M>,
+        leaf_name: &'static str,
+        ttl: SignedDuration,
+    ) -> Result<SignedHref> {
+        let inner = &Self::frame(cx)?.inner;
+        let config = inner
+            .signed_urls
+            .as_ref()
+            .ok_or_else(|| Error::msg("signed URLs require `Auth::with_signed_urls`"))?;
+        Ok(sign_url(
+            config,
+            inner.clock.as_ref(),
+            M::METHOD,
+            leaf_name,
+            url.as_str(),
+            ttl,
+        )?)
+    }
+
     /// The resolved cookie name for the active [`Profile`] (e.g. `"__Host-backroom_session"`).
     #[must_use]
     pub fn cookie_name(&self) -> &str {
@@ -332,10 +401,9 @@ impl<B: AuthBackend> Auth<B> {
         }
     }
 
-    /// Verifies that every route registered on `router` carries a valid [`RoutePolicy`],
-    /// has no `Guard::None` + non-public mismatch, and binds `B::TenantId` on tenant scopes.
+    /// Verifies that every route registered on `router` carries a valid [`RoutePolicy`].
     pub fn verify_policies(&self, router: &Router) -> std::result::Result<(), PolicyErrors> {
-        verify_router_policies::<B::TenantId>(router)
+        verify_router_policies::<B::TenantId>(router, self.inner.signed_urls.is_some())
     }
 
     /// Panics at startup if any route on `router` violates deny-by-default policy rules.
@@ -644,6 +712,11 @@ impl<B: AuthBackend> Auth<B> {
         A: Action<B, R>,
     {
         let frame = Self::frame(cx)?;
+        if try_context::<RoutePolicy>(cx)
+            .is_some_and(|p| matches!(p.access(), Access::SignedUrl { .. }))
+        {
+            return Ok(false);
+        }
         let Some(resolved) = frame.current_resolved() else {
             return Ok(false);
         };
@@ -1407,7 +1480,9 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
 
     fn context(&self) -> ContextMap {
         let mut map = ContextMap::new();
-        map.insert(AuthLayerMounted);
+        map.insert(AuthLayerMounted {
+            signed_urls_configured: self.inner.signed_urls.is_some(),
+        });
         map
     }
 
@@ -1429,13 +1504,31 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
                 )));
             }
 
+            let mut context = ContextMap::new();
+            if let Access::SignedUrl { leaf_name } = policy.access() {
+                if policy.guard() != Guard::None {
+                    return Err(forbidden().into());
+                }
+                let config = self.inner.signed_urls.as_ref().ok_or_else(forbidden)?;
+                let target = uri(cx).path_and_query().ok_or_else(forbidden)?;
+                let verified = verify_signed_request(
+                    config,
+                    self.inner.clock.as_ref(),
+                    method(cx),
+                    leaf_name,
+                    target.as_str(),
+                )
+                .map_err(|_| forbidden())?;
+                context.insert(verified);
+            }
+
             // Step 2: Strict full-capture precheck (malformed URL captures -> 400 before auth).
             policy.precheck_captures(cx)?;
 
             // Step 3: Decode tenant key if tenant-bound (malformed tenant -> 400).
             let tenant_id = match policy.access() {
                 Access::Tenant(scope) => Some(scope.extract_typed::<B::TenantId>(cx)?),
-                Access::Public | Access::Authenticated => None,
+                Access::Public | Access::Authenticated | Access::SignedUrl { .. } => None,
             };
 
             // Step 4: Resolve credential strictly per Guard (no cross-transport fallback).
@@ -1498,7 +1591,8 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
 
             // Step 5: Enforce authentication requirement before CSRF so unauthenticated
             // POST requests return 401 rather than leaking CSRF status as 403.
-            let requires_auth = !matches!(policy.access(), Access::Public);
+            let requires_auth =
+                matches!(policy.access(), Access::Authenticated | Access::Tenant(_));
             if requires_auth && resolved.is_none() {
                 return Err(unauthorized().into());
             }
@@ -1534,6 +1628,9 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
                 ResolvedCredential::Bearer { .. } => None,
             });
             let recipient = RequestRecipient::new(initial_recipient);
+            if let Some(resolved) = &resolved {
+                context.insert(resolved.rate_limit_subject(&self.inner.backend));
+            }
             let frame = AuthFrame {
                 inner: Arc::clone(&self.inner),
                 is_safe: policy.is_safe(),
@@ -1544,10 +1641,10 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
                 tenant_id,
                 membership,
             };
-            let child = cx
-                .with(frame)
-                .with(recipient)
-                .with(AuthAdmitted(matched.id()));
+            context.insert(frame);
+            context.insert(recipient);
+            context.insert(AuthAdmitted(matched.id()));
+            let child = cx.with_many(context);
             next.run(&child, body).await
         })
     }

@@ -343,6 +343,7 @@ mod backend;
 mod layer;
 mod password;
 mod policy;
+mod signed;
 mod token;
 
 pub use action::{
@@ -359,6 +360,10 @@ pub use password::{PasswordHashError, PasswordHasher, PasswordHasherConfig, Veri
 pub use policy::{
     Access, BindingPolicyExt, Guard, PolicyError, PolicyErrors, PolicyGroup, RoutePolicy,
     TenantScope,
+};
+pub use signed::{
+    SignedHref, SignedUrlConfig, SignedUrlError, SignedUrlKeyRing, VerifiedSignedQuery, sign_url,
+    verify_signed_request,
 };
 pub use token::{
     BearerHash, constant_time_eq, generate_csrf_token, generate_token, token_hash_hex,

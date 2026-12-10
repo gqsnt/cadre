@@ -12,8 +12,11 @@ cadre-route = { path = "../cadre-route" }
 form_urlencoded = "1.2"
 getrandom = "0.4"
 hex = "0.4"
+hmac = "0.12"
 http = "1"
 jiff = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_urlencoded = "0.7"
 sha2 = "0.10"
 subtle = "2.6"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
@@ -21,5 +24,4 @@ topcoat = { version = "=0.12.1", default-features = false, features = ["cookie",
 
 [dev-dependencies]
 http-body-util = "0.1"
-serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

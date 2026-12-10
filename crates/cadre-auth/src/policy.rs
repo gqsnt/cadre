@@ -7,15 +7,17 @@ use std::{
     sync::Arc,
 };
 
-use cadre_core::{Format, WwwAuthenticate};
+use cadre_core::{Format, LeafSecurityClass, WwwAuthenticate};
 use cadre_route::{
     Endpoint, MethodMarker, Mountable, PageBinding, ParamSegment, Params, RouteBinding, Scope,
 };
 use topcoat::{
     Error, Result,
     context::{Cx, try_context},
-    router::{Path, PathBuf, RouteId, Router, RouterBuilder},
+    router::{Methods, Path, PathBuf, RouteId, Router, RouterBuilder},
 };
+
+use crate::signed::supports_method;
 
 /// Private context marker inserted ONLY by `AuthLayer` after all admission checks pass for a
 /// specific matched `RouteId`. Verified by `.protected(...)`'s per-route pre-check so deleting
@@ -26,7 +28,9 @@ pub(crate) struct AuthAdmitted(pub(crate) RouteId);
 /// Private layer-context marker attached by `AuthLayer::context()` so `Auth::verify_policies`
 /// fails at startup if `.mount(&auth)` (or `.layer(auth.layer())`) was omitted.
 #[derive(Clone, Copy)]
-pub(crate) struct AuthLayerMounted;
+pub(crate) struct AuthLayerMounted {
+    pub(crate) signed_urls_configured: bool,
+}
 
 /// Explicit credential transport for a route.
 ///
@@ -34,7 +38,7 @@ pub(crate) struct AuthLayerMounted;
 /// transport to another (e.g. a session cookie sent to `Guard::Bearer` is ignored).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Guard {
-    /// No credential is read; guest only. Valid only with [`Access::Public`].
+    /// No session or bearer credential is read. Supports public and signed URL access.
     None,
     /// Session cookie transport (`__Host-*` in `Production`/`Test`, `cadre_dev_*` in `Development`).
     /// Unsafe HTTP methods (`POST`/`PUT`/`PATCH`/`DELETE`) require CSRF evidence.
@@ -122,6 +126,8 @@ pub enum Access {
     /// Requires an authenticated principal **and** active membership in the decoded tenant
     /// (`401` if unauthenticated, `404` if not a member so tenant existence is never leaked).
     Tenant(TenantScope),
+    /// Requires a valid signature for the stable leaf name on a GET or HEAD request.
+    SignedUrl { leaf_name: &'static str },
 }
 
 impl Access {
@@ -129,6 +135,11 @@ impl Access {
     #[must_use]
     pub fn tenant(scope: &TenantScope) -> Self {
         Self::Tenant(scope.clone())
+    }
+
+    #[must_use]
+    pub const fn signed_url(leaf_name: &'static str) -> Self {
+        Self::SignedUrl { leaf_name }
     }
 }
 
@@ -197,6 +208,14 @@ impl RoutePolicy {
     pub(crate) fn precheck_captures(&self, cx: &Cx) -> Result<()> {
         (self.precheck_captures)(cx)
     }
+
+    fn security_class(&self) -> LeafSecurityClass {
+        match (self.guard, &self.access) {
+            (_, Access::SignedUrl { .. }) => LeafSecurityClass::Signed,
+            (Guard::None, Access::Public) => LeafSecurityClass::Public,
+            _ => LeafSecurityClass::Authenticated,
+        }
+    }
 }
 
 /// Extension trait attaching a [`RoutePolicy`] directly to a `cadre-route`
@@ -232,7 +251,7 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> BindingPolicy
         let expected_id = self.endpoint().id();
         let path_label = display_path(self.endpoint().path()).to_owned();
         let policy = RoutePolicy::for_endpoint(self.endpoint(), guard, access);
-        let mut binding = self.with(policy).with_precheck(move |cx| {
+        let mut binding = self.with(policy.security_class()).with(policy).with_precheck(move |cx| {
             if try_context::<AuthAdmitted>(cx).is_some_and(|a| a.0 == expected_id) {
                 Ok(())
             } else {
@@ -269,7 +288,7 @@ impl<P: Params, S: Clone + Send + Sync + 'static> BindingPolicyExt for PageBindi
         let expected_id = self.endpoint().id();
         let path_label = display_path(self.endpoint().path()).to_owned();
         let policy = RoutePolicy::for_endpoint(self.endpoint(), guard, access);
-        let mut binding = self.with(policy).with_precheck(move |cx| {
+        let mut binding = self.with(policy.security_class()).with(policy).with_precheck(move |cx| {
             if try_context::<AuthAdmitted>(cx).is_some_and(|a| a.0 == expected_id) {
                 Ok(())
             } else {
@@ -414,6 +433,12 @@ pub enum PolicyError {
     },
     /// `Guard::None` was paired with `Access::Authenticated` or `Access::Tenant`.
     GuardNoneRequiresPublic { path: String },
+    /// Signed URL access must not be combined with a session or bearer guard.
+    SignedUrlRequiresGuardNone { path: String },
+    /// Signed URL access can only be mounted on GET or HEAD.
+    SignedUrlRequiresGetOrHead { path: String },
+    /// Signed URL access was mounted without a signed URL configuration.
+    SignedUrlConfigMissing { path: String },
     /// `Guard::Session` + `Access::Public` was mounted on an unsafe HTTP method
     /// (`POST`/`PUT`/`PATCH`/`DELETE`), where guests cannot hold a session CSRF token.
     UnsafePublicSessionRoute { path: String },
@@ -450,6 +475,18 @@ impl fmt::Display for PolicyError {
             Self::GuardNoneRequiresPublic { path } => write!(
                 f,
                 "route `{path}` uses `Guard::None` with non-public access (use `Guard::Session` or `Guard::Bearer`)"
+            ),
+            Self::SignedUrlRequiresGuardNone { path } => write!(
+                f,
+                "route `{path}` uses signed URL access, which requires `Guard::None`"
+            ),
+            Self::SignedUrlRequiresGetOrHead { path } => write!(
+                f,
+                "route `{path}` uses signed URL access, which requires GET or HEAD"
+            ),
+            Self::SignedUrlConfigMissing { path } => write!(
+                f,
+                "route `{path}` uses signed URL access without `Auth::with_signed_urls`"
             ),
             Self::UnsafePublicSessionRoute { path } => write!(
                 f,
@@ -499,6 +536,7 @@ impl std::error::Error for PolicyErrors {}
 
 pub(crate) fn verify_router_policies<TenantId: 'static>(
     router: &Router,
+    signed_urls_configured: bool,
 ) -> std::result::Result<(), PolicyErrors> {
     let mut errors = Vec::new();
     let expected_tid = TypeId::of::<TenantId>();
@@ -509,9 +547,8 @@ pub(crate) fn verify_router_policies<TenantId: 'static>(
 
     for registered in router.routes() {
         any_route = true;
-        if registered.context().get::<AuthLayerMounted>().is_some() {
-            auth_mounted = true;
-        }
+        let mounted = registered.context().get::<AuthLayerMounted>();
+        auth_mounted |= mounted.is_some();
         let raw_path = registered.path().as_str();
         let path = if raw_path.is_empty() {
             "/".to_owned()
@@ -530,6 +567,21 @@ pub(crate) fn verify_router_policies<TenantId: 'static>(
                 expected: registered.id(),
                 found: policy.route_id(),
             });
+        }
+
+        if matches!(policy.access(), Access::SignedUrl { .. }) {
+            if policy.guard() != Guard::None {
+                errors.push(PolicyError::SignedUrlRequiresGuardNone { path: path.clone() });
+            }
+            if !matches!(registered.methods(), Methods::Only(methods) if !methods.is_empty() && methods.iter().all(supports_method))
+            {
+                errors.push(PolicyError::SignedUrlRequiresGetOrHead { path: path.clone() });
+            }
+            if !signed_urls_configured || mounted.is_some_and(|layer| !layer.signed_urls_configured)
+            {
+                errors.push(PolicyError::SignedUrlConfigMissing { path });
+            }
+            continue;
         }
 
         if policy.guard() == Guard::None && !matches!(policy.access(), Access::Public) {
