@@ -81,6 +81,22 @@
 //!     let _ = sql(proof, "UPDATE orders SET version = 2 WHERE org_id = {tenant}").exec(db).await;
 //! }
 //! ```
+//!
+//! 6. Mutating [`sql`] rejects a delegated proof for a read action:
+//!
+//! ```compile_fail,E0271
+//! use cadre_auth::{Action, AuthBackend, DelegatedProof, Read, Resource};
+//! use cadre_data::sql;
+//!
+//! fn bad<B, R, A>(proof: &DelegatedProof<'_, B, R, A>)
+//! where
+//!     B: AuthBackend<TenantId = i64>,
+//!     R: Resource<TenantId = i64>,
+//!     A: Action<B, R, Kind = Read>,
+//! {
+//!     let _ = sql(proof, "UPDATE orders SET status = 'archived' WHERE org_id = {tenant}");
+//! }
+//! ```
 
 mod app;
 mod auth_store;

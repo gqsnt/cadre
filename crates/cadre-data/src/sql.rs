@@ -4,8 +4,8 @@
 use std::fmt::Write as _;
 
 use cadre_auth::{
-    Action, AuthBackend, Proof, Read, ReadProof, Resource, TenantAction, TenantProof,
-    TenantReadProof, Write,
+    Action, AuthBackend, DelegatedProof, Proof, Read, ReadProof, Resource, TenantAction,
+    TenantProof, TenantReadProof, Write,
 };
 use toasty::Executor;
 use toasty_core::{
@@ -62,10 +62,7 @@ pub trait TenantAuthority: sealed::Sealed {
     fn authorized_tenant_value(&self) -> Result<Value>;
 }
 
-/// Write-capable in-transaction authorization proof (`Proof` or `TenantProof` only).
-///
-/// Deliberately NOT implemented for `ReadProof` or `TenantReadProof`, so mutating
-/// [`sql`] statements fail to compile if handed a non-transactional read proof.
+/// Authorization proof for a write action.
 pub trait WriteAuthority: TenantAuthority {
     /// Returns the request-scoped guarded `Tx` ID in which this write proof was minted, if any.
     fn authorized_tx_id(&self) -> Option<u64>;
@@ -180,6 +177,42 @@ where
     }
 }
 
+impl<B, R, A> sealed::Sealed for DelegatedProof<'_, B, R, A>
+where
+    B: AuthBackend,
+    B::TenantId: TenantKey,
+    R: Resource<TenantId = B::TenantId>,
+    A: Action<B, R>,
+{
+}
+
+impl<B, R, A> TenantAuthority for DelegatedProof<'_, B, R, A>
+where
+    B: AuthBackend,
+    B::TenantId: TenantKey,
+    R: Resource<TenantId = B::TenantId>,
+    A: Action<B, R>,
+{
+    fn authorized_tenant_value(&self) -> Result<Value> {
+        let tenant = self.tenant_id().ok_or_else(|| {
+            Error::msg("cannot bind `{tenant}` from a proof over a non-tenant resource")
+        })?;
+        tenant.to_sql_value()
+    }
+}
+
+impl<B, R, A> WriteAuthority for DelegatedProof<'_, B, R, A>
+where
+    B: AuthBackend,
+    B::TenantId: TenantKey,
+    R: Resource<TenantId = B::TenantId>,
+    A: Action<B, R, Kind = Write>,
+{
+    fn authorized_tx_id(&self) -> Option<u64> {
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 enum BindParam {
     Infer(Value),
@@ -187,11 +220,12 @@ enum BindParam {
 }
 
 /// Starts a proof-bound mutating SQL statement (`UPDATE` / `DELETE` / `INSERT`) that:
-/// - requires a compile-time write proof ([`Proof`] or [`TenantProof`]),
+/// - requires a write [`Proof`], [`TenantProof`], or [`DelegatedProof`],
 /// - requires a static SQL template (`&'static str`),
 /// - requires `{tenant}` to appear in `template` and binds it from `proof`,
 /// - rewrites `{tenant}` and `{1}`, `{2}`, ... to the active driver's placeholder syntax, and
-/// - executes ONLY inside the **same** guarded [`Tx`] that minted `proof`.
+/// - executes request-scoped proofs in their original guarded [`Tx`] and delegated proofs in a
+///   detached [`Tx`].
 ///
 /// Note: `{tenant}` presence is enforced automatically, while the SQL semantics of the `WHERE`
 /// clause remain the caller's responsibility.
@@ -251,7 +285,8 @@ impl TenantStatement {
 
     /// Executes the statement inside `tx` and returns the affected-row count.
     ///
-    /// Fails closed if `proof` was minted in a different or already-ended transaction.
+    /// Requires the original transaction for a request-scoped proof, or a detached transaction
+    /// for a delegated proof.
     pub async fn exec(self, tx: &mut Tx<'_, impl Database>) -> Result<u64> {
         if self.proof_tx_id != tx.tx_id() {
             return Err(Error::msg(format!(

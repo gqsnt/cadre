@@ -340,6 +340,7 @@
 
 mod action;
 mod backend;
+mod delegated;
 mod guest_csrf;
 mod layer;
 mod password;
@@ -357,6 +358,10 @@ pub use backend::{
 };
 pub use cadre_core::{
     AfterCommit, Clock, CommitWitness, Format, Profile, SystemClock, TestClock, VerifiedSignedQuery,
+};
+pub use delegated::{
+    ActorId, DelegatedAction, DelegatedAuthBackend, DelegatedAuthError, DelegatedGrant,
+    DelegatedProof, authorize_delegated,
 };
 pub use guest_csrf::{guest_csrf_token, verify_guest_csrf};
 pub use layer::{

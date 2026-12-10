@@ -115,6 +115,9 @@ mod idempotency;
 mod job;
 mod supervisor;
 
+pub use cadre_auth::{
+    ActorId, DelegatedAction, DelegatedAuthBackend, DelegatedGrant, DelegatedProof,
+};
 pub use cadre_core::{Clock, Secret, SystemClock, TestClock, jiff, redact_diagnostic};
 pub use cadre_http::HstsPolicy;
 pub use cron::{
@@ -129,9 +132,8 @@ pub use engine::{
 pub use flash::PurgeExpiredFlash;
 pub use idempotency::PurgeExpiredIdempotency;
 pub use job::{
-    ActorId, DefaultQueue, DelegatedAction, DelegatedAuthBackend, DelegatedGrant, DelegatedProof,
-    Delivery, EnqueueAuthority, Job, JobAuth, JobAuthKind, JobCx, JobEnqueueOptions, JobError,
-    JobId, JobRegistry, JobRegistryBuilder, Queue, enqueue_in,
+    DefaultQueue, Delivery, EnqueueAuthority, Job, JobAuth, JobAuthKind, JobCx, JobEnqueueOptions,
+    JobError, JobId, JobRegistry, JobRegistryBuilder, Queue, enqueue_in,
 };
 pub use supervisor::{
     DEFAULT_DRAIN_TIMEOUT, DEFAULT_READINESS_PROBE_TIMEOUT, ResponseFinalizer, ShutdownReport,

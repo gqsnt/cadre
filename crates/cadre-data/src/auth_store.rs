@@ -3,8 +3,9 @@
 use std::{fmt::Display, future::Future, hash::Hash, str::FromStr};
 
 use cadre_auth::{
-    AuthBackend, AuthRecheck, AuthSessionTx, BearerHash, BearerRecord, NewSession, RotateOutcome,
-    SessionRecord, constant_time_eq, generate_token, token_hash_hex,
+    ActorId, AuthBackend, AuthRecheck, AuthSessionTx, BearerHash, BearerRecord,
+    DelegatedAuthBackend, DelegatedGrant, NewSession, RotateOutcome, SessionRecord,
+    constant_time_eq, generate_token, token_hash_hex,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -381,6 +382,30 @@ impl<L: IdentityLoader> AuthBackend for ManagedAuth<L> {
 
     async fn revoke_session(&self, token_hash: &TokenHash, now: Timestamp) -> Result<bool> {
         revoke_session_exec(&mut self.db(), token_hash, now).await
+    }
+}
+
+impl<L: IdentityLoader> DelegatedAuthBackend<ManagedAuth<L>> for ManagedAuth<L> {
+    async fn load_delegated_actor(
+        &self,
+        actor_id: &ActorId,
+    ) -> Result<Option<DelegatedGrant<Self>>> {
+        let Ok(id) = actor_id.as_str().parse() else {
+            return Ok(None);
+        };
+        Ok(self
+            .loader()
+            .load_user(&mut self.db(), id)
+            .await?
+            .map(|user| DelegatedGrant { user, grant: None }))
+    }
+
+    async fn load_delegated_membership(
+        &self,
+        tenant_id: &L::TenantId,
+        user: &L::User,
+    ) -> Result<Option<L::Membership>> {
+        self.load_membership(tenant_id, user).await
     }
 }
 

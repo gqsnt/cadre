@@ -16,14 +16,17 @@ use std::{
     time::Duration,
 };
 
-use cadre_auth::{Action, AuthBackend, CredentialGrant, Decision, Resource};
+use cadre_auth::{
+    Action, ActorId, AuthBackend, DelegatedAction, DelegatedAuthBackend, DelegatedAuthError,
+    DelegatedGrant, DelegatedProof, Resource,
+};
 use cadre_core::{Clock, RequestId, redact_diagnostic};
 use cadre_data::{
-    __internal_outbox::NewOutboxEntry, AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, Database,
-    IdentityLoader, ManagedAuth, OutboxId, PrimaryDb, Tx,
+    __internal_outbox::NewOutboxEntry, AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, Database, OutboxId,
+    PrimaryDb, Tx,
 };
 use jiff::{SignedDuration, Timestamp};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use tokio_util::sync::CancellationToken;
 use topcoat::{
     Error, Result,
@@ -103,45 +106,6 @@ impl std::error::Error for JobError {}
 #[must_use]
 pub(crate) fn redacted_error_string(err: &dyn fmt::Display) -> String {
     redact_diagnostic(&err.to_string(), MAX_DIAGNOSTIC_BYTES)
-}
-
-/// Canonical identifier of an actor for [`JobAuthKind::Delegated`] background jobs.
-///
-/// Stored on the `cadre_outbox` row at enqueue time (never trusted from the job payload) and
-/// reloaded against live grants via [`DelegatedAuthBackend`] before a delegated job acts.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ActorId(String);
-
-impl ActorId {
-    /// Creates an [`ActorId`] from any canonical string representation (e.g., user ID).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `raw` is empty or whitespace-only.
-    #[must_use]
-    pub fn new(raw: impl Into<String>) -> Self {
-        let s = raw.into();
-        assert!(!s.trim().is_empty(), "ActorId must not be empty");
-        Self(s)
-    }
-
-    /// Creates an [`ActorId`] from a `Display` value (such as a typed numeric or UUID user ID).
-    #[must_use]
-    pub fn from_display(value: impl fmt::Display) -> Self {
-        Self::new(value.to_string())
-    }
-
-    /// Returns the raw canonical string representation.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for ActorId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
 }
 
 /// Authority kind persisted on the `cadre_outbox` row at enqueue time.
@@ -238,61 +202,6 @@ impl JobAuth {
     }
 }
 
-/// Fresh actor + optional bearer scope loaded for a [`JobAuthKind::Delegated`] job.
-#[derive(Debug, Clone)]
-pub struct DelegatedGrant<B: AuthBackend> {
-    pub user: B::User,
-    /// `None` evaluates with `CredentialGrant::Session` (user-level authority);
-    /// `Some(g)` evaluates with `CredentialGrant::Bearer(&g)`.
-    pub grant: Option<B::BearerGrant>,
-}
-
-/// Application persistence adapter enabling [`JobCx::authorize_delegated`] to reload fresh actor
-/// grants and tenant membership for [`JobAuthKind::Delegated`] background jobs.
-pub trait DelegatedAuthBackend<B: AuthBackend>: Send + Sync + 'static {
-    /// Reloads the live actor for `actor_id` (return `Ok(None)` if deleted, disabled, or revoked).
-    fn load_delegated_actor(
-        &self,
-        actor_id: &ActorId,
-    ) -> impl Future<Output = Result<Option<DelegatedGrant<B>>>> + Send;
-
-    /// Reloads the live tenant membership for `(tenant_id, user)` against the record's own tenant.
-    fn load_delegated_membership(
-        &self,
-        tenant_id: &B::TenantId,
-        user: &B::User,
-    ) -> impl Future<Output = Result<Option<B::Membership>>> + Send;
-}
-
-impl<L: IdentityLoader> DelegatedAuthBackend<ManagedAuth<L>> for ManagedAuth<L> {
-    async fn load_delegated_actor(
-        &self,
-        actor_id: &ActorId,
-    ) -> Result<Option<DelegatedGrant<Self>>> {
-        let Ok(id) = actor_id.as_str().parse() else {
-            return Ok(None);
-        };
-        Ok(self
-            .loader()
-            .load_user(&mut self.db(), id)
-            .await?
-            .map(|user| DelegatedGrant { user, grant: None }))
-    }
-
-    async fn load_delegated_membership(
-        &self,
-        tenant_id: &L::TenantId,
-        user: &L::User,
-    ) -> Result<Option<L::Membership>> {
-        self.load_membership(tenant_id, user).await
-    }
-}
-
-/// Associates a delegated action with the backend used to authorize it.
-pub trait DelegatedAction<R: Resource>: Action<Self::Backend, R> {
-    type Backend: AuthBackend<TenantId = R::TenantId>;
-}
-
 type DelegatedLookup<'a, T> = Pin<Box<dyn Future<Output = Result<Option<T>>> + Send + 'a>>;
 
 /// Type-erased wrapper stored in the job service map for `DelegatedAuthBackend<B>`.
@@ -337,51 +246,17 @@ impl<B: AuthBackend> Clone for DelegatedAuthSlot<B> {
     }
 }
 
-/// Unforgeable proof minted exclusively by [`JobCx::authorize_delegated`], proving that:
-/// 1. The job ran under sealed [`JobAuthKind::Delegated`].
-/// 2. The actor's live record and membership in `resource.tenant_id()` were freshly reloaded.
-/// 3. `A::decide` returned [`Decision::Allow`].
-pub struct DelegatedProof<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>>
-{
-    actor_id: ActorId,
-    user: B::User,
-    membership: Option<B::Membership>,
-    resource: &'r R,
-    tenant_id: Option<B::TenantId>,
-    _action: PhantomData<A>,
-}
-
-impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>>
-    DelegatedProof<'r, B, R, A>
-{
-    /// Returns the delegated [`ActorId`] from the sealed job authority.
-    #[must_use]
-    pub fn actor_id(&self) -> &ActorId {
-        &self.actor_id
+impl<B: AuthBackend> DelegatedAuthBackend<B> for DelegatedAuthSlot<B> {
+    async fn load_delegated_actor(&self, actor_id: &ActorId) -> Result<Option<DelegatedGrant<B>>> {
+        self.0.load_actor(actor_id).await
     }
 
-    /// Returns the freshly reloaded user record.
-    #[must_use]
-    pub fn user(&self) -> &B::User {
-        &self.user
-    }
-
-    /// Returns the freshly reloaded membership for the record's own tenant, if tenant-scoped.
-    #[must_use]
-    pub fn membership(&self) -> Option<&B::Membership> {
-        self.membership.as_ref()
-    }
-
-    /// Returns the authorized resource.
-    #[must_use]
-    pub fn resource(&self) -> &'r R {
-        self.resource
-    }
-
-    /// Returns the record's own tenant ID verified during authorization.
-    #[must_use]
-    pub fn tenant_id(&self) -> Option<&B::TenantId> {
-        self.tenant_id.as_ref()
+    async fn load_delegated_membership(
+        &self,
+        tenant_id: &B::TenantId,
+        user: &B::User,
+    ) -> Result<Option<B::Membership>> {
+        self.0.load_membership(tenant_id, user).await
     }
 }
 
@@ -798,7 +673,7 @@ impl JobCx {
         A: Action<B, R>,
     {
         let actor_id = match self.auth.kind() {
-            JobAuthKind::Delegated(actor_id) => actor_id.clone(),
+            JobAuthKind::Delegated(actor_id) => actor_id,
             JobAuthKind::Service => {
                 return Err(JobError::dead_letter(
                     "delegated_authority_required: job ran with Service authority",
@@ -814,33 +689,20 @@ impl JobCx {
             )))
         })?;
 
-        let Some(loaded) = slot.0.load_actor(&actor_id).await? else {
-            return Err(JobError::dead_letter("delegated_actor_not_found_or_revoked").into());
-        };
-
-        let tenant_id = resource.tenant_id().cloned();
-        let membership = match tenant_id.as_ref() {
-            Some(tid) => slot.0.load_membership(tid, &loaded.user).await?,
-            None => None,
-        };
-
-        let grant = match loaded.grant.as_ref() {
-            Some(g) => CredentialGrant::Bearer(g),
-            None => CredentialGrant::Session,
-        };
-
-        match action.decide(&loaded.user, membership.as_ref(), grant, resource) {
-            Decision::Allow => Ok(DelegatedProof {
-                actor_id,
-                user: loaded.user,
-                membership,
-                resource,
-                tenant_id,
-                _action: PhantomData,
-            }),
-            Decision::Deny => Err(JobError::dead_letter("delegated_authorization_denied").into()),
-            Decision::Hide => Err(JobError::dead_letter("delegated_authorization_hidden").into()),
-        }
+        cadre_auth::authorize_delegated(slot, actor_id, action, resource)
+            .await
+            .map_err(|error| match error {
+                DelegatedAuthError::ActorNotFound => {
+                    JobError::dead_letter("delegated_actor_not_found_or_revoked").into()
+                }
+                DelegatedAuthError::Denied => {
+                    JobError::dead_letter("delegated_authorization_denied").into()
+                }
+                DelegatedAuthError::Hidden => {
+                    JobError::dead_letter("delegated_authorization_hidden").into()
+                }
+                DelegatedAuthError::Backend(error) => error,
+            })
     }
 }
 

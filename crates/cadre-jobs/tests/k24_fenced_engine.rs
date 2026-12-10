@@ -17,9 +17,10 @@ use cadre_auth::{
 use cadre_core::{Clock, TestClock};
 use cadre_data::{OutboxEntry, OutboxState, Tx, with_framework_models};
 use cadre_jobs::{
-    ActorId, BackoffPolicy, ClaimOutcome, DefaultQueue, DelegatedAuthBackend, DelegatedGrant,
-    Delivery, FailOutcome, FencedOutcome, Job, JobAuthKind, JobCx, JobEnqueueOptions, JobError,
-    JobRegistry, OutboxEngine, ProcessOutcome, WorkerConfig, WorkerPool,
+    ActorId, BackoffPolicy, ClaimOutcome, DefaultQueue, DelegatedAction, DelegatedAuthBackend,
+    DelegatedGrant, Delivery, FailOutcome, FencedOutcome, Job, JobAuthKind, JobCx,
+    JobEnqueueOptions, JobError, JobRegistry, OutboxEngine, ProcessOutcome, WorkerConfig,
+    WorkerPool,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -1105,6 +1106,84 @@ impl Action<MemAuthBackend, TestRecord> for ArchiveRecord {
             None => Decision::Hide,
         }
     }
+}
+
+impl DelegatedAction<TestRecord> for ArchiveRecord {
+    type Backend = MemAuthBackend;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DelegatedSqlJob;
+
+impl Job for DelegatedSqlJob {
+    type Queue = DefaultQueue;
+    const NAME: &'static str = "test.delegated_sql";
+
+    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
+        let record = TestRecord { tenant: 1 };
+        let proof = cx.authorize_action(ArchiveRecord, &record).await?;
+        let mut db = cx.db();
+        let mut tx = cx.begin_write(&mut db).await?;
+        let changed = cadre_data::sql(
+            &proof,
+            "UPDATE delegated_records SET archived = 1 WHERE org_id = {tenant}",
+        )
+        .exec(&mut tx)
+        .await?;
+        assert_eq!(changed, 1);
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn delegated_write_proof_executes_tenant_sql_in_job_tx() {
+    let mut db = fresh_db().await;
+    toasty::sql::statement(
+        "CREATE TABLE delegated_records (org_id INTEGER PRIMARY KEY, archived INTEGER NOT NULL)",
+    )
+    .exec(&mut db)
+    .await
+    .unwrap();
+    toasty::sql::statement("INSERT INTO delegated_records VALUES (1, 0), (2, 0)")
+        .exec(&mut db)
+        .await
+        .unwrap();
+
+    let clock = TestClock::new(t0());
+    let auth = MemAuthBackend::default();
+    auth.users.lock().unwrap().insert(10, TestUser { id: 10 });
+    auth.roles.lock().unwrap().insert((1, 10), TestRole::Admin);
+    let registry = JobRegistry::builder()
+        .register::<DelegatedSqlJob>()
+        .with_delegated_auth::<MemAuthBackend, _>(auth)
+        .build()
+        .unwrap();
+    let mut tx = Tx::begin_write_detached(&mut db, clock.clone())
+        .await
+        .unwrap();
+    let id = registry
+        .enqueue_in(
+            &mut tx,
+            DelegatedSqlJob,
+            JobEnqueueOptions::default().delegated(ActorId::new("10")),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let pool = WorkerPool::new(db.clone(), clock, registry, WorkerConfig::default()).unwrap();
+    assert_eq!(
+        pool.process_one(CancellationToken::new()).await.unwrap(),
+        ProcessOutcome::Acked { id }
+    );
+    let rows = toasty::sql::query(
+        "SELECT org_id FROM delegated_records WHERE (org_id = 1 AND archived = 1) OR (org_id = 2 AND archived = 0)",
+    )
+    .exec(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
