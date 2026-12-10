@@ -7,17 +7,19 @@ publish = false
 
 [dependencies]
 cadre-auth = { path = "../../crates/cadre-auth" }
+cadre-core = { path = "../../crates/cadre-core" }
 cadre-data = { path = "../../crates/cadre-data" }
 cadre-forms = { path = "../../crates/cadre-forms" }
+cadre-http = { path = "../../crates/cadre-http" }
 cadre-jobs = { path = "../../crates/cadre-jobs" }
 cadre-route = { path = "../../crates/cadre-route" }
 garde = { version = "0.22", features = ["derive", "email"] }
+getrandom = "0.4"
 hex = "0.4"
 http = "1"
 jiff = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
 toasty = { version = "=0.11.0", features = ["sqlite", "jiff"] }
 toasty-core = "=0.11.0"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
@@ -25,4 +27,5 @@ topcoat = { version = "=0.12.1", default-features = false, features = ["cookie",
 
 [dev-dependencies]
 http-body-util = "0.1"
+serde_urlencoded = "0.7"
 tempfile = "3"

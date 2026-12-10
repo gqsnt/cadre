@@ -1,3 +1,8 @@
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Duration,
+};
+
 use backroom::{
     ArchiveOrder, ProductionKeys,
     auth::{AppAuth, BackroomAuth, RefundOrder, SESSION_COOKIE_BASE},
@@ -11,11 +16,16 @@ use backroom::{
     },
     routes::AppRoutes,
 };
-use cadre_auth::{Access, BindingPolicyExt, Clock, Guard, Profile, TenantScope, TestClock};
+use cadre_auth::{
+    Access, BindingPolicyExt, Clock, Guard, PasswordHasher, PasswordHasherConfig, Profile,
+    TenantScope, TestClock,
+};
+use cadre_core::PublicOrigin;
 use cadre_data::{
     CadreApp, Data, FlashEntry, OutboxEntry, OutboxState, StartupErrors, Tx, begin_immediate,
 };
 use cadre_forms::ProblemBody;
+use cadre_http::finalize_response;
 use cadre_jobs::{ActorId, CancellationToken, JobEnqueueOptions, ProcessOutcome, Secret};
 use cadre_route::{RouterBuilderExt, Scope};
 use http::{Method, Request, StatusCode, header};
@@ -25,11 +35,12 @@ use toasty_core::driver::operation::TransactionMode;
 use topcoat::{
     Result,
     context::Cx,
-    router::{Body, Router},
+    router::{Body, RemoteAddr, Router, response::Response},
 };
 
 const ORIGIN: &str = "https://backroom.test";
 const SESSION_COOKIE: &str = "__Host-backroom_session";
+const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000);
 
 async fn body_string(res: topcoat::router::response::Response) -> String {
     let bytes = res
@@ -72,18 +83,19 @@ struct Seeded {
 async fn seed(db: &mut toasty::Db) -> Seeded {
     let org = Org::create().name("Acme").exec(db).await.unwrap();
     let other_org = Org::create().name("Beta").exec(db).await.unwrap();
+    let hasher = PasswordHasher::new(PasswordHasherConfig::fast_for_test()).unwrap();
 
     let admin = User::create()
         .email("admin@acme.test")
         .name("Ada Admin")
-        .password_hash(hash_secret("correct-horse"))
+        .password_hash(hasher.hash_password("correct-horse").await.unwrap())
         .exec(db)
         .await
         .unwrap();
     let staff = User::create()
         .email("staff@acme.test")
         .name("Sam Staff")
-        .password_hash(hash_secret("correct-horse"))
+        .password_hash(hasher.hash_password("correct-horse").await.unwrap())
         .exec(db)
         .await
         .unwrap();
@@ -146,18 +158,23 @@ async fn seed(db: &mut toasty::Db) -> Seeded {
 }
 
 async fn login_cookie(router: &Router, routes: &AppRoutes, email: &str, password: &str) -> String {
-    let req = routes
-        .login
-        .url_static()
-        .request(ORIGIN)
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+    let req = login_request(routes, PEER)
         .body(Body::from(format!("email={email}&password={password}")))
         .unwrap();
     let res = router.handle(req).await;
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     assert_eq!(res.headers()[header::LOCATION], "/");
     extract_cookie_pair(&res, SESSION_COOKIE).expect("session cookie")
+}
+
+fn login_request(routes: &AppRoutes, peer: SocketAddr) -> http::request::Builder {
+    routes
+        .login
+        .url_static()
+        .request(ORIGIN)
+        .extension(RemoteAddr(peer))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
 }
 
 #[tokio::test]
@@ -1415,13 +1432,8 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
     clock.advance(SignedDuration::from_hours(1));
     let login_res = router
         .handle(
-            routes
-                .login
-                .url_static()
-                .request(ORIGIN)
-                .header(header::ORIGIN, ORIGIN)
+            login_request(&routes, PEER)
                 .header(header::USER_AGENT, "MobileApp/2.0")
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(Body::from(
                     "email=founder%40nova.test&password=correct-horse-battery&remember_me=true",
                 ))
@@ -1436,6 +1448,7 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
         .await
         .unwrap();
     assert_eq!(updated_user[0].last_login_at, Some(clock.now_utc()));
+    assert!(updated_user[0].password_hash.starts_with("$argon2id$"));
 
     clock.advance(SignedDuration::from_hours(24 * 29));
     let still_alive = router
@@ -1777,10 +1790,15 @@ async fn m5_production_keys_are_redacted_and_boot_the_app() {
     let keys = ProductionKeys {
         cursor_key: Secret::new([42; 32]),
         flash_key: Secret::new([73; 32]),
+        signed_url_key: Secret::new([94; 32]),
+        public_origin: PublicOrigin::parse(ORIGIN).unwrap(),
     };
     assert_eq!(
         format!("{keys:?}"),
-        "ProductionKeys { cursor_key: [REDACTED], flash_key: [REDACTED] }"
+        format!(
+            "ProductionKeys {{ cursor_key: [REDACTED], flash_key: [REDACTED], signed_url_key: [REDACTED], public_origin: {:?} }}",
+            keys.public_origin
+        )
     );
 
     let directory = tempfile::tempdir().unwrap();
@@ -1906,4 +1924,229 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
             assert_eq!(stored_order.status, OrderStatus::Archived);
         }
     }
+}
+
+async fn dispatch_at_boundary(router: &Router, req: Request<Body>) -> Response {
+    let mut res = router.handle(req).await;
+    finalize_response(&mut res, Profile::Test);
+    res
+}
+
+#[tokio::test]
+async fn m5_5_sixth_login_attempt_is_429_with_retry_after_and_peer_isolation() {
+    let mut db = connect_memory().await.unwrap();
+    let seeded = seed(&mut db).await;
+    let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
+    let (router, routes) = build_app_with(db, Profile::Test, clock.clone());
+    let login = |email, password, peer| {
+        let form = serde_urlencoded::to_string([("email", email), ("password", password)]).unwrap();
+        login_request(&routes, peer).body(Body::from(form)).unwrap()
+    };
+
+    let mut invalid_credentials = None;
+    for email in [
+        seeded.admin.email.as_str(),
+        "unknown@acme.test",
+        seeded.admin.email.as_str(),
+        "unknown@acme.test",
+        seeded.admin.email.as_str(),
+    ] {
+        let res = dispatch_at_boundary(&router, login(email, "wrong-password", PEER)).await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            res.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        assert!(!res.headers().contains_key(header::SET_COOKIE));
+        let html = body_string(res).await;
+        assert!(html.contains("data-problem-code=\"invalid_credentials\""));
+        assert_eq!(
+            &html,
+            invalid_credentials.get_or_insert_with(|| html.clone())
+        );
+    }
+
+    // Even correct credentials are blocked after five attempts from this IP.
+    let limited = |peer| login(&seeded.admin.email, "correct-horse", peer);
+    let same_ip_new_port = SocketAddr::new(PEER.ip(), 40001);
+    let res = dispatch_at_boundary(&router, limited(same_ip_new_port)).await;
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(res.headers()[header::RETRY_AFTER], "12");
+    assert!(!res.headers().contains_key(header::SET_COOKIE));
+
+    clock.set(clock.now_utc() + SignedDuration::from_hours(1));
+    let res = dispatch_at_boundary(&router, limited(PEER)).await;
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(res.headers()[header::RETRY_AFTER], "12");
+
+    clock.advance_monotonic(Duration::from_secs(12));
+    let res = dispatch_at_boundary(&router, limited(PEER)).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert!(extract_cookie_pair(&res, SESSION_COOKIE).is_some());
+    let res = dispatch_at_boundary(&router, limited(PEER)).await;
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(res.headers()[header::RETRY_AFTER], "12");
+
+    let second_peer = SocketAddr::from(([127, 0, 0, 2], 40000));
+    let res = dispatch_at_boundary(&router, limited(second_peer)).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert!(extract_cookie_pair(&res, SESSION_COOKIE).is_some());
+}
+
+#[tokio::test]
+async fn m5_5_login_next_redirect_enforces_k14_safe_local_targets() {
+    let mut db = connect_memory().await.unwrap();
+    let seeded = seed(&mut db).await;
+    let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
+    let (router, routes) = build_app_with(db, Profile::Test, clock.clone());
+
+    for (target, expected) in [
+        ("/orgs/1/orders", "/orgs/1/orders"),
+        ("https://evil.example", "/"),
+        ("//evil.example", "/"),
+        (r"/\evil", "/"),
+        ("/%2f/evil", "/"),
+        ("/_topcoat/x", "/"),
+    ] {
+        let form = serde_urlencoded::to_string([
+            ("email", seeded.admin.email.as_str()),
+            ("password", "correct-horse"),
+            ("next", target),
+        ])
+        .unwrap();
+        let req = login_request(&routes, PEER).body(Body::from(form)).unwrap();
+        let res = dispatch_at_boundary(&router, req).await;
+        assert_eq!(res.status(), StatusCode::SEE_OTHER, "next={target}");
+        assert_eq!(res.headers()[header::LOCATION], expected, "next={target}");
+        assert!(extract_cookie_pair(&res, SESSION_COOKIE).is_some());
+        clock.advance_monotonic(Duration::from_secs(12));
+    }
+}
+
+#[tokio::test]
+async fn m5_5_signed_order_receipt_and_headers_boundary() {
+    let mut db = connect_memory().await.unwrap();
+    let seeded = seed(&mut db).await;
+    let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
+    let (router, routes) = build_app_with(db.clone(), Profile::Test, clock.clone());
+    let cookie = login_cookie(&router, &routes, &seeded.admin.email, "correct-horse").await;
+    let receipt_request = |method, target: &str| {
+        Request::builder()
+            .method(method)
+            .uri(format!("{ORIGIN}{target}"))
+            .extension(RemoteAddr(PEER))
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let mut signed_hrefs = Vec::new();
+    for (orders, prefix, leaf_name) in [
+        (&routes.orders, "/orgs", "orders.receipt"),
+        (
+            &routes.legacy_orders,
+            "/legacy/orgs",
+            "legacy_orders.receipt",
+        ),
+    ] {
+        assert_eq!(orders.receipt_leaf_name(), leaf_name);
+        let show = orders
+            .show
+            .url((seeded.org.id, seeded.order.id))
+            .unwrap()
+            .request(ORIGIN)
+            .extension(RemoteAddr(PEER))
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let res = dispatch_at_boundary(&router, show).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let html = body_string(res).await;
+        let path = format!(
+            "{prefix}/{}/orders/{}/receipt",
+            seeded.org.id, seeded.order.id
+        );
+        let (_, href_and_rest) = html
+            .split_once(&format!("href=\"{path}?"))
+            .expect("receipt link");
+        let (query, _) = href_and_rest.split_once('"').unwrap();
+        let href = format!("{path}?{}", query.replace("&amp;", "&"));
+        assert!(href.contains("&sig="));
+
+        let res = dispatch_at_boundary(&router, receipt_request(Method::GET, &href)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        for (name, value) in [
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ] {
+            assert_eq!(res.headers().get_all(&name).iter().count(), 1);
+            assert_eq!(res.headers()[name], value);
+        }
+        let receipt = body_string(res).await;
+        assert!(receipt.contains("Receipt for INV-1001"));
+        assert!(receipt.contains("1000 cents - paid"));
+        assert!(!receipt.contains("<form"));
+        signed_hrefs.push(href);
+    }
+
+    let [href, legacy_href] = signed_hrefs.as_slice() else {
+        unreachable!("both order mounts were exercised")
+    };
+    let (target_without_sig, sig) = href.rsplit_once("&sig=").unwrap();
+    let replacement = if sig.starts_with('A') { 'B' } else { 'A' };
+    let tampered = format!("{target_without_sig}&sig={replacement}{}", &sig[1..]);
+    let (path, query) = href.split_once('?').unwrap();
+    let legacy_path = legacy_href.split_once('?').unwrap().0;
+    let replayed = format!("{legacy_path}?{query}");
+
+    for (method, target) in [
+        (Method::GET, path),
+        (Method::GET, tampered.as_str()),
+        (Method::HEAD, href.as_str()),
+        (Method::GET, replayed.as_str()),
+    ] {
+        let res = dispatch_at_boundary(&router, receipt_request(method.clone(), target)).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{method} {target}");
+    }
+
+    // A valid signature grants access only while the order belongs to the signed org.
+    let changed = toasty::sql::statement("UPDATE orders SET org_id = ?1 WHERE id = ?2")
+        .bind(seeded.other_org.id.as_i64().unwrap())
+        .bind(seeded.order.id.as_i64().unwrap())
+        .exec(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+    let res = dispatch_at_boundary(&router, receipt_request(Method::GET, href)).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    clock.advance(SignedDuration::from_mins(15) + SignedDuration::from_secs(1));
+    let res = dispatch_at_boundary(&router, receipt_request(Method::GET, href)).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn m5_5_runtime_upgrade_origin_rejects_foreign_origin() {
+    let db = connect_memory().await.unwrap();
+    let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
+    let (router, routes) = build_app_with(db, Profile::Test, clock);
+    let req = routes
+        .home
+        .url_static()
+        .request(ORIGIN)
+        .extension(RemoteAddr(PEER))
+        .header(header::SEC_WEBSOCKET_PROTOCOL, "topcoat-runtime")
+        .header(header::ORIGIN, "https://foreign.test")
+        .body(Body::empty())
+        .unwrap();
+
+    let res = dispatch_at_boundary(&router, req).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        res.headers()[header::CONTENT_TYPE],
+        "application/problem+json"
+    );
+    assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-store");
+    let problem: ProblemBody = serde_json::from_str(&body_string(res).await).unwrap();
+    assert_eq!(problem.code, "runtime_upgrade_origin_denied");
 }

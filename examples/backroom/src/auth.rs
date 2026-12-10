@@ -249,6 +249,10 @@ impl AuthBackend for BackroomAuth {
     type BearerGrant = BearerScopes;
     type SessionMeta = SessionMeta;
 
+    fn rate_limit_user_key(&self, user: &User) -> Option<String> {
+        Some(user.id.0.to_string())
+    }
+
     async fn load_session(&self, token_hash: &TokenHash) -> Result<Option<SessionRecord<User>>> {
         let mut db = self.db.clone();
         load_session_exec(&mut db, token_hash).await

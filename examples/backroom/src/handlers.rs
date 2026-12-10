@@ -17,20 +17,21 @@
 
 use std::fmt;
 
-use cadre_auth::LoginOptions;
+use cadre_auth::{BearerHash, LoginOptions, PasswordHashError, VerifyOutcome};
 use cadre_data::{
-    Paged, PerPage, ToastyErrorExt, begin_immediate, db, next_cursor, open_cursor, sql,
+    Paged, PerPage, ToastyErrorExt, begin_immediate, db, next_cursor, open_cursor, password_hasher,
+    public_origin, sql,
 };
 use cadre_forms::{
     Flash, FlashOldInput, FlashPayload, Flashable, Validated, ValidatedForm, ValidatedJson,
     flash_field_errors, flash_message, flash_old,
 };
 use cadre_jobs::{JobEnqueueOptions, enqueue_in};
+use cadre_route::SafeRedirect;
 use garde::Validate;
 use http::header;
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use topcoat::{
     Result,
     context::Cx,
@@ -96,6 +97,9 @@ pub struct LoginForm {
     #[serde(default)]
     #[garde(skip)]
     pub remember_me: bool,
+    #[serde(default)]
+    #[garde(skip)]
+    pub next: Option<String>,
 }
 
 #[derive(Deserialize, Validate)]
@@ -146,11 +150,10 @@ pub struct RefundDto {
     pub status: OrderStatus,
 }
 
+/// Hashes a high-entropy bearer token for storage.
 #[must_use]
 pub fn hash_secret(raw: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(raw.as_bytes());
-    hex::encode(hasher.finalize())
+    BearerHash::from_raw(raw).to_hex()
 }
 
 pub fn home(cx: &Cx) -> BoxView<'_> {
@@ -190,6 +193,11 @@ pub async fn signup(
 ) -> Result<SeeOther> {
     let input = input.into_inner();
     let user_agent = request_user_agent(cx);
+    let password_hash = password_hasher(cx)
+        .ok_or_else(|| topcoat::Error::msg("Backroom password hasher is missing"))?
+        .hash_password(&input.password)
+        .await
+        .map_err(PasswordHashError::into_topcoat_error)?;
 
     let mut handle = db(cx)?;
     let mut tx = begin_immediate(cx, &mut handle).await?;
@@ -198,7 +206,7 @@ pub async fn signup(
     let user = match User::create()
         .email(input.email)
         .name(input.name)
-        .password_hash(hash_secret(&input.password))
+        .password_hash(password_hash)
         .last_login_at(Some(now))
         .exec(&mut tx)
         .await
@@ -264,19 +272,37 @@ pub async fn login(
     routes: AppRoutes,
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
+    let input = input.into_inner();
     let user_agent = request_user_agent(cx);
 
     let mut handle = db(cx)?;
-    let mut tx = begin_immediate(cx, &mut handle).await?;
-    let users = User::filter(User::fields().email().eq(input.email.clone()))
-        .exec(&mut tx)
-        .await?;
-    let Some(user) = users.into_iter().next() else {
-        return Err(BackroomError::InvalidCredentials.into());
-    };
-    if user.password_hash != hash_secret(&input.password) {
+    let user = User::filter(User::fields().email().eq(input.email))
+        .exec(&mut handle)
+        .await?
+        .into_iter()
+        .next();
+    let outcome = password_hasher(cx)
+        .ok_or_else(|| topcoat::Error::msg("Backroom password hasher is missing"))?
+        .verify_password(
+            &input.password,
+            user.as_ref().map(|user| user.password_hash.as_str()),
+        )
+        .await
+        .map_err(PasswordHashError::into_topcoat_error)?;
+    if outcome == VerifyOutcome::Invalid {
         return Err(BackroomError::InvalidCredentials.into());
     }
+    let verified_user = user.ok_or(BackroomError::InvalidCredentials)?;
+
+    // Recheck the verified hash under the writer lock in case the password was reset.
+    let mut tx = begin_immediate(cx, &mut handle).await?;
+    let user = User::filter(User::fields().id().eq(verified_user.id))
+        .exec(&mut tx)
+        .await?
+        .into_iter()
+        .next()
+        .filter(|user| user.password_hash == verified_user.password_hash)
+        .ok_or(BackroomError::InvalidCredentials)?;
 
     let now = tx.now_utc();
     let _ = toasty::sql::statement("UPDATE users SET last_login_at = ?1 WHERE id = ?2")
@@ -304,7 +330,10 @@ pub async fn login(
 
     tx.commit_and(cookie).await?;
 
-    Ok(routes.home.url_static().see_other())
+    let next = input
+        .next
+        .and_then(|target| SafeRedirect::parse(&target, public_origin(cx)));
+    Ok(SafeRedirect::or_fallback(next, routes.home.url_static()).into_see_other())
 }
 
 /// Realistic atomic logout: revokes the active session via `AppAuth::logout_in_tx` and records
@@ -397,6 +426,12 @@ pub fn order_show(
             .ok_or_else(not_found)?;
 
         let can_refund = AppAuth::can(cx, RefundOrder, &order)?;
+        let receipt = AppAuth::sign_url(
+            cx,
+            &routes.receipt.url((org_id, order_id))?,
+            routes.receipt_leaf_name(),
+            SignedDuration::from_mins(15),
+        )?;
         let csrf = AppAuth::csrf_field(cx)?;
         let refund_form = routes.refund_form.url((org_id, order_id))?.form_attrs();
         let banner = flash_message(cx).map(str::to_owned);
@@ -418,6 +453,7 @@ pub fn order_show(
                     <p data-flash="message">(msg)</p>
                 }
                 <p>(order.total_cents) " cents - " (order.status.label())</p>
+                <a href=(receipt)>"View receipt"</a>
                 if can_refund {
                     <form (refund_form)>
                         (csrf)
@@ -432,6 +468,28 @@ pub fn order_show(
                         <button type="submit">"Refund"</button>
                     </form>
                 }
+            </body>
+        </html>
+    }
+    .boxed()
+}
+
+/// Renders the order details granted by this signed receipt URL.
+pub fn order_receipt(cx: &Cx, (org_id, order_id): (OrgId, OrderId)) -> BoxView<'_> {
+    view! {
+        let mut handle = db(cx)?;
+        let order = Order::filter(Order::fields().org_id().eq(org_id))
+            .filter(Order::fields().id().eq(order_id))
+            .exec(&mut handle)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(not_found)?;
+
+        <html>
+            <body>
+                <h1>"Receipt for " (order.reference)</h1>
+                <p>(order.total_cents) " cents - " (order.status.label())</p>
             </body>
         </html>
     }

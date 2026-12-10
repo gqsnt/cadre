@@ -5,8 +5,11 @@
 //! so it mounts cleanly under both `/orgs/{org_id}` and `/legacy/orgs/{org_id}`
 //! with isolated `RouteId`s, tenant membership checks, links, forms, and redirects.
 
+use std::num::NonZeroU32;
+
 use cadre_auth::{Access, BindingPolicyExt, Format, Guard, PolicyGroup, TenantScope};
 use cadre_forms::BindingFormatExt;
+use cadre_http::{LimitKey, RateLimit, RouteLimitExt};
 use cadre_route::{
     Endpoint, Get, Mountable, Post, RouteTree, RouterBuilderExt, Scope, UnmountedEndpoints,
 };
@@ -21,37 +24,60 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct OrdersRoutes {
     tenant: TenantScope,
+    receipt_leaf_name: &'static str,
     pub index: Endpoint<Get, (OrgId,)>,
     pub show: Endpoint<Get, (OrgId, OrderId)>,
+    pub receipt: Endpoint<Get, (OrgId, OrderId)>,
     pub refund_form: Endpoint<Post, (OrgId, OrderId)>,
 }
 
 impl OrdersRoutes {
     #[must_use]
     pub fn under(org_scope: &Scope<(OrgId,)>) -> Self {
+        Self::under_with_receipt_leaf(org_scope, "orders.receipt")
+    }
+
+    fn under_with_receipt_leaf(
+        org_scope: &Scope<(OrgId,)>,
+        receipt_leaf_name: &'static str,
+    ) -> Self {
         let orders = org_scope.lit("orders");
         let one = orders.param::<OrderId>("order_id");
         Self {
             tenant: TenantScope::new(org_scope),
+            receipt_leaf_name,
             index: orders.get(),
             show: one.get(),
+            receipt: one.lit("receipt").get(),
             refund_form: one.lit("refund").post(),
         }
+    }
+
+    #[must_use]
+    pub fn receipt_leaf_name(&self) -> &'static str {
+        self.receipt_leaf_name
     }
 }
 
 impl Mountable for &OrdersRoutes {
     fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
-        builder.mount(
-            PolicyGroup::new(Guard::Session, Access::tenant(&self.tenant))
-                .format(Format::Html)
-                .mount(self.index.page_with(self.clone(), handlers::orders_index))
-                .mount(self.show.page_with(self.clone(), handlers::order_show))
-                .mount(
-                    self.refund_form
-                        .route_with(self.clone(), handlers::order_refund_form),
-                ),
-        )
+        builder
+            .mount(
+                PolicyGroup::new(Guard::Session, Access::tenant(&self.tenant))
+                    .format(Format::Html)
+                    .mount(self.index.page_with(self.clone(), handlers::orders_index))
+                    .mount(self.show.page_with(self.clone(), handlers::order_show))
+                    .mount(
+                        self.refund_form
+                            .route_with(self.clone(), handlers::order_refund_form),
+                    ),
+            )
+            .mount(
+                self.receipt
+                    .page(handlers::order_receipt)
+                    .protected(Guard::None, Access::signed_url(self.receipt_leaf_name))
+                    .format(Format::Html),
+            )
     }
 }
 
@@ -98,7 +124,10 @@ impl AppRoutes {
             login: root.lit("login").post(),
             logout: root.lit("logout").post(),
             orders: OrdersRoutes::under(&orgs),
-            legacy_orders: OrdersRoutes::under(&legacy_orgs),
+            legacy_orders: OrdersRoutes::under_with_receipt_leaf(
+                &legacy_orgs,
+                "legacy_orders.receipt",
+            ),
             api_tenant: TenantScope::new(&api_orgs),
             api_refund_json: api_order.lit("refunds").post(),
             root,
@@ -160,7 +189,13 @@ impl Mountable for &AppRoutes {
                 self.login
                     .route_with(self.clone(), handlers::login)
                     .protected(Guard::None, Access::Public)
-                    .format(Format::Html),
+                    .format(Format::Html)
+                    .pre_auth_rate_limited(
+                        "backroom.login",
+                        RateLimit::per_min(NonZeroU32::new(5).unwrap())
+                            .burst(NonZeroU32::new(5).unwrap())
+                            .by(LimitKey::Ip),
+                    ),
             )
             .mount(
                 self.logout
