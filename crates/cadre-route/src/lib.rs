@@ -146,6 +146,7 @@
 mod codec;
 mod method;
 mod params;
+mod redirect;
 mod scope;
 mod url;
 
@@ -154,6 +155,7 @@ pub use method::{
     BodyMode, Delete, Get, Head, MethodMarker, NoBody, Options, Patch, Post, Put, WithBody,
 };
 pub use params::{ParamSegment, Params, PushParam};
+pub use redirect::SafeRedirect;
 pub use scope::{
     BodyExtract, Endpoint, FromQuery, Mountable, NoExtract, PageBinding, PageHandler,
     PageHandlerWith, QueryExtract, RouteBinding, RouteConflict, RouteConflicts, RouteHandler,

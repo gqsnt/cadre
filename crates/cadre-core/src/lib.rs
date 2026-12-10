@@ -1,6 +1,8 @@
 //! Shared minimal core primitives for Cadre crates:
 //! - [`Clock`], [`SystemClock`], [`TestClock`] (injected UTC wall time)
 //! - [`Profile`] (explicit deployment profile with no `Default`)
+//! - [`PublicOrigin`] (canonical deployment origin)
+//! - [`LeafSecurityClass`], [`RateLimitSubject`] (shared request security metadata)
 //! - [`Format`] (explicit wire format: HTML vs. JSON / RFC 9457 Problem Details)
 //! - [`TxTracker`], [`CommitWitness`], [`AfterCommit`] (ORM-free commit-coupled hooks)
 //! - [`RequestRecipient`] (session-to-flash recipient handoff & pending-transition guard)
@@ -20,6 +22,7 @@
 
 mod clock;
 mod format;
+mod origin;
 mod profile;
 mod recipient;
 mod secret;
@@ -28,12 +31,28 @@ mod tx_tracker;
 pub use clock::{Clock, SystemClock, TestClock};
 pub use format::Format;
 pub use jiff;
+pub use origin::{PublicOrigin, PublicOriginError};
 pub use profile::Profile;
 pub use recipient::RequestRecipient;
 pub use secret::{Secret, redact_diagnostic};
 pub use tx_tracker::{
     AfterCommit, AfterCommitError, CommitWitness, SavepointGuard, TxTracker, TxTrackerGuard,
 };
+
+/// Security classification used by response policy for a route leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LeafSecurityClass {
+    Public,
+    Authenticated,
+    Signed,
+}
+
+/// Authenticated identifiers available to request rate limiting.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct RateLimitSubject {
+    pub user_id: Option<String>,
+    pub api_token_hash: Option<String>,
+}
 
 /// RFC 9110 `WWW-Authenticate` challenge header value attached to route metadata (e.g., `"Bearer"`
 /// on `Guard::Bearer` routes) so `ErrorLayer` emits the challenge on `401 Unauthorized` responses

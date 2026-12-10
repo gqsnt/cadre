@@ -6,10 +6,12 @@ rust-version = "1.99"
 publish = false
 
 [dependencies]
+cadre-core = { path = "../cadre-core" }
 http = "1"
 serde = "1"
 serde_urlencoded = "0.7"
 topcoat = { version = "=0.12.1", default-features = false, features = ["router", "view"] }
+url = "2"
 
 [dev-dependencies]
 http-body-util = "0.1"

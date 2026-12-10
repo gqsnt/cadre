@@ -517,12 +517,14 @@ dependencies = [
 name = "cadre-route"
 version = "0.1.0"
 dependencies = [
+ "cadre-core",
  "http",
  "http-body-util",
  "serde",
  "serde_urlencoded",
  "tokio",
  "topcoat",
+ "url",
 ]
 
 [[package]]
