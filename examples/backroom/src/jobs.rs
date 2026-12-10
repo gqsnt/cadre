@@ -133,19 +133,17 @@ impl Job for NotifyRefund {
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
         let mut db = cx.db();
         let Some(refund) = Refund::filter(Refund::fields().id().eq(self.refund_id))
+            .first()
             .exec(&mut db)
             .await?
-            .into_iter()
-            .next()
         else {
             return Err(JobError::dead_letter("refund_not_found").into());
         };
         let Some(order) = Order::filter(Order::fields().org_id().eq(refund.org_id))
             .filter(Order::fields().id().eq(refund.order_id))
+            .first()
             .exec(&mut db)
             .await?
-            .into_iter()
-            .next()
         else {
             return Err(JobError::dead_letter("order_not_found").into());
         };
@@ -181,10 +179,9 @@ impl Job for SendWelcomeEmail {
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
         let mut db = cx.db();
         let Some(user) = User::filter(User::fields().id().eq(self.user_id))
+            .first()
             .exec(&mut db)
             .await?
-            .into_iter()
-            .next()
         else {
             return Err(JobError::dead_letter("user_not_found").into());
         };
@@ -216,40 +213,38 @@ impl Job for ArchiveOrder {
         let mut db = cx.db();
         let order = Order::filter(Order::fields().org_id().eq(self.org_id))
             .filter(Order::fields().id().eq(self.order_id))
+            .first()
             .exec(&mut db)
             .await?
-            .into_iter()
-            .next()
             .ok_or_else(|| JobError::dead_letter("order_not_found"))?;
         let proof = cx.authorize_action(ArchiveOrderAction, &order).await?;
 
-        let mut tx = cx.begin_immediate(&mut db).await?;
-        // Check the order version and live role again at the write boundary.
+        let mut tx = cx.begin_write(&mut db).await?;
         let next_version = order
             .version
             .checked_add(1)
             .ok_or_else(|| JobError::dead_letter("order_version_overflow"))?;
-        let changed = toasty::sql::statement(
-            "UPDATE orders SET status = ?1, version = ?2
-             WHERE org_id = ?3 AND id = ?4 AND version = ?5 AND status = ?6
+        // Check the order snapshot and the actor's current role in the same statement.
+        cadre::sql(
+            &proof,
+            "UPDATE orders SET status = {1}, version = {2}
+             WHERE org_id = {tenant} AND id = {3} AND version = {4} AND status = {5}
                AND EXISTS (
                    SELECT 1 FROM memberships JOIN users ON users.id = memberships.user_id
-                   WHERE memberships.org_id = ?3 AND memberships.user_id = ?7
+                   WHERE memberships.org_id = {tenant} AND memberships.user_id = {6}
                      AND memberships.role = 'admin'
                )",
         )
         .bind(OrderStatus::Archived.label())
         .bind(next_version)
-        .bind(order.org_id.as_i64()?)
         .bind(order.id.as_i64()?)
         .bind(order.version)
         .bind(order.status.label())
         .bind(proof.user().id.as_i64()?)
-        .exec(&mut tx)
+        .exec_one_or(&mut tx, || {
+            JobError::retryable("order_or_authority_changed")
+        })
         .await?;
-        if changed != 1 {
-            return Err(JobError::retryable("order_or_authority_changed").into());
-        }
         tx.commit().await?;
         Ok(())
     }

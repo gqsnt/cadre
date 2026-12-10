@@ -16,12 +16,34 @@ use cadre::{
     readyz,
     route::UnmountedEndpoints,
 };
-use topcoat::router::{Router, RouterBuilder};
+use topcoat::router::{
+    Body, LayerFn, LayerFuture, Next, Router, RouterBuilder, error::bad_request,
+    try_raw_path_params,
+};
 
 use crate::{
     handlers,
     models::{OrderId, OrgId},
 };
+
+const ORG_ID_PARAM: &str = "org_id";
+const ORDER_ID_PARAM: &str = "order_id";
+
+// Model IDs accept u64. Backroom's HTTP captures must fit its positive signed database keys.
+fn validate_id_captures<'a>(cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {
+    Box::pin(async move {
+        if let Some(params) = try_raw_path_params(cx) {
+            for (name, value) in params {
+                if matches!(name, ORG_ID_PARAM | ORDER_ID_PARAM)
+                    && !value.as_str().parse::<i64>().is_ok_and(|id| id > 0)
+                {
+                    return Err(bad_request(format!("invalid path parameter `{name}`")).into());
+                }
+            }
+        }
+        next.run(cx, body).await
+    })
+}
 
 /// Portable orders subrouter — reusable under any `Scope<(OrgId,)>`.
 #[derive(Clone, Debug)]
@@ -45,7 +67,7 @@ impl OrdersRoutes {
         receipt_leaf_name: &'static str,
     ) -> Self {
         let orders = org_scope.lit("orders");
-        let one = orders.param::<OrderId>("order_id");
+        let one = orders.param::<OrderId>(ORDER_ID_PARAM);
         Self {
             tenant: TenantScope::new(org_scope),
             receipt_leaf_name,
@@ -117,14 +139,14 @@ impl AppRoutes {
 
     pub(crate) fn for_profile(profile: Profile) -> Self {
         let root = Scope::root();
-        let orgs = root.lit("orgs").param::<OrgId>("org_id");
-        let legacy_orgs = root.lit("legacy").lit("orgs").param::<OrgId>("org_id");
+        let orgs = root.lit("orgs").param::<OrgId>(ORG_ID_PARAM);
+        let legacy_orgs = root.lit("legacy").lit("orgs").param::<OrgId>(ORG_ID_PARAM);
         let api_orgs = root
             .lit("api")
             .lit("v1")
             .lit("orgs")
-            .param::<OrgId>("org_id");
-        let api_order = api_orgs.lit("orders").param::<OrderId>("order_id");
+            .param::<OrgId>(ORG_ID_PARAM);
+        let api_order = api_orgs.lit("orders").param::<OrderId>(ORDER_ID_PARAM);
 
         Self {
             profile,
@@ -174,6 +196,7 @@ impl RouteTree for AppRoutes {
 impl Mountable for &AppRoutes {
     fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
         builder
+            .layer(LayerFn::new(Some("/"), validate_id_captures))
             .mount(
                 self.home
                     .page_with(self.clone(), handlers::home)

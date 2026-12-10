@@ -136,15 +136,22 @@ Every abstraction is validated against the **raw hand-written Topcoat + Toasty b
 
 ### Backroom DX Budget
 
-| Metric | R0 baseline ceiling | R8 target |
-|---|---:|---:|
-| Total Rust source LOC | 2091 | ≤ 1220 |
-| Rust source LOC excluding `routes.rs` | 1870 | ≤ 1000 |
-| `main.rs` LOC | 96 | ≤ 20 |
-| `lib.rs` LOC | 202 | ≤ 45 |
-| `auth.rs` LOC | 371 | ≤ 110 |
-| Direct Cadre dependencies | 7 | = 1 |
-| `authorize_delegated` turbofish | 1 | = 0 |
-| Generic `Clock` builders in `lib.rs` | 4 | = 0 |
+| Hard structural invariant | Required |
+|---|---:|
+| Direct Cadre crate dependencies | 1 (`cadre`) |
+| `authorize_delegated` turbofish | 0 |
+| Generic `Clock` builders | 0 |
+| `env::var` reads or hex key plumbing in `main.rs` | 0 |
+| Hand-rolled session or bearer tables | 0 |
 
-The [budget test](../examples/backroom/tests/dx_budget.rs) counts physical lines, including blank lines and comments, in `examples/backroom/src/*.rs`. It counts direct dependency declarations for the `cadre-*` packages and the planned `cadre` facade in Backroom's manifest. R0 gates on the measured baseline. R1–R8 tighten the ceilings as each refinement lands. The [raw Backroom](../examples/backroom-raw) remains the behavioral comparison baseline.
+| Directional Rust LOC metric | R0 baseline | R8 reference |
+|---|---:|---:|
+| Total source | 2091 | ~1220 |
+| Source excluding `routes.rs` | 1870 | ~1000 |
+| `main.rs` | 96 | ~20 |
+| `lib.rs` | 202 | ~45 |
+| `auth.rs` | 371 | ~110 |
+
+LOC is a health indicator. A growing count prompts a review for duplicated framework plumbing. Prioritize readable code and compiler-enforced guarantees over hitting a line count.
+
+The [budget test](../examples/backroom/tests/dx_budget.rs) checks the direct Cadre dependency count, delegated authorization type inference, concrete clock handles, and environment reads in `main.rs`. It reports physical lines in `examples/backroom/src/*.rs`, including comments and blank lines, and retains broad regression bounds. The [raw Backroom](../examples/backroom-raw) is the behavioral comparison baseline.

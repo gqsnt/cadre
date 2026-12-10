@@ -1,31 +1,14 @@
-//! Backroom handlers ported onto `cadre-route` (M1) + `cadre-auth` (M2) + `cadre-forms` (M3)
-//! + `cadre-data` (M4).
-//!
-//! Notice what disappeared compared to `examples/backroom-raw/src/handlers.rs`:
-//! - Zero hardcoded route URL strings or `parse_path_id` helpers (M1).
-//! - Zero `raw_cookie_present`, `resolve_session`, `require_session`, `load_membership` (M2).
-//! - Zero manual session CSRF checks, zero `CsrfOnlyForm`, zero `_csrf` field on `RefundFormInput` (M2).
-//! - Zero manual Bearer parsing, zero duplicated `can_refund` role/status checks, zero
-//!   hand-written in-transaction session/bearer/membership recheck boilerplate (M2).
-//! - Zero `problem_response(...)` helper, zero `.validate()` boilerplate, and zero
-//!   `Result<Response>` return wrappers forced by manual error responses (M3).
-//! - Zero `AppDb`, zero `TransactionMode::Immediate`, zero raw SQLite `?1..6` CAS SQL,
-//!   zero `Timestamp::now()`, zero ad-hoc `OutboxJob` rows, and zero duplicated refund
-//!   transaction logic across HTML & JSON endpoints (M4).
-//!
-//! Modules #5–#6 (workers/shutdown, testkit) remain raw until their turn.
+//! Backroom's account, order, and refund handlers.
 
 use std::fmt;
 
 use cadre::{
     FlashPayload, Paged, PerPage,
     auth::{BearerHash, LoginOptions, PasswordHashError, VerifyOutcome},
-    data::{ToastyErrorExt, next_cursor, open_cursor, sql},
-    forms::{FlashOldInput, Flashable, flash_field_errors, flash_message, flash_old},
-    password_hasher,
+    data::ToastyErrorExt,
+    forms::{FlashOldInput, Flashable},
     prelude::*,
-    public_origin,
-    route::SafeRedirect,
+    sql,
 };
 use garde::Validate;
 use http::header;
@@ -51,7 +34,7 @@ use crate::{
     routes::{AppRoutes, OrdersRoutes},
 };
 
-/// Pure, HTTP-free domain errors mapped to HTTP Problem Details by `BackroomErrorMapper`.
+/// Backroom errors surfaced as Problem Details.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackroomError {
     EmailTaken,
@@ -72,6 +55,24 @@ impl fmt::Display for BackroomError {
 }
 
 impl std::error::Error for BackroomError {}
+
+impl IntoProblem for BackroomError {
+    fn into_problem(&self) -> Problem {
+        match self {
+            Self::EmailTaken => Problem::unprocessable("email_taken", "Validation failed")
+                .with_field_error("email", "This email is already registered"),
+            Self::InvalidCredentials => {
+                Problem::unprocessable("invalid_credentials", "Email or password is wrong")
+            }
+            Self::RefundExceedsTotal => {
+                Problem::conflict("refund_exceeds_total", "Refund exceeds order total")
+            }
+            Self::OrderConflict => {
+                Problem::conflict("order_conflict", "Concurrent order update detected")
+            }
+        }
+    }
+}
 
 #[derive(Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
@@ -162,7 +163,7 @@ pub fn hash_secret(raw: &str) -> String {
 
 pub fn home(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
     view! {
-        let identity = AppAuth::try_identity(cx)?;
+        let identity = cx.try_identity::<BackroomIdentity>()?;
         <html>
             <body>
                 <h1>"Backroom (Module 4: cadre-data)"</h1>
@@ -235,14 +236,14 @@ pub async fn signup(
     let input = input.into_inner();
     verify_guest_csrf(cx, routes.profile, &input.csrf)?;
     let user_agent = request_user_agent(cx);
-    let password_hash = password_hasher(cx)
-        .ok_or_else(|| topcoat::Error::msg("Backroom password hasher is missing"))?
+    let password_hash = cx
+        .password_hasher()?
         .hash_password(&input.password)
         .await
         .map_err(PasswordHashError::into_topcoat_error)?;
 
-    let mut handle = db(cx)?;
-    let mut tx = begin_immediate(cx, &mut handle).await?;
+    let mut db = cx.db()?;
+    let mut tx = begin_immediate(cx, &mut db).await?;
     let now = tx.now_utc();
 
     let user = match User::create()
@@ -318,14 +319,12 @@ pub async fn login(
     verify_guest_csrf(cx, routes.profile, &input.csrf)?;
     let user_agent = request_user_agent(cx);
 
-    let mut handle = db(cx)?;
+    let mut db = cx.db()?;
     let user = User::filter(User::fields().email().eq(input.email))
-        .exec(&mut handle)
-        .await?
-        .into_iter()
-        .next();
-    let hasher = password_hasher(cx)
-        .ok_or_else(|| topcoat::Error::msg("Backroom password hasher is missing"))?;
+        .first()
+        .exec(&mut db)
+        .await?;
+    let hasher = cx.password_hasher()?;
     let (outcome, upgraded_hash) = hasher
         .verify_and_upgrade(
             &input.password,
@@ -339,7 +338,7 @@ pub async fn login(
     let verified_user = user.ok_or(BackroomError::InvalidCredentials)?;
 
     // Recheck the verified hash under the writer lock in case the password was reset.
-    let mut tx = begin_immediate(cx, &mut handle).await?;
+    let mut tx = begin_immediate(cx, &mut db).await?;
     let now = tx.now_utc();
     let mut user = User::filter(User::fields().id().eq(verified_user.id))
         .filter(
@@ -376,20 +375,19 @@ pub async fn login(
 
     tx.commit_and(cookie).await?;
 
-    let next = input
-        .next
-        .and_then(|target| SafeRedirect::parse(&target, public_origin(cx)));
-    Ok(SafeRedirect::or_fallback(next, routes.home.url_static()).into_see_other())
+    Ok(cx
+        .safe_redirect(input.next.as_deref(), &routes.home.url_static())
+        .into_see_other())
 }
 
 /// Realistic atomic logout: revokes the active session via `Identity::logout_in` and records
 /// an `AuditEvent` inside ONE transaction, staging the expired cookie ONLY after commit confirms
 /// revocation via `tx.commit_and(cookie)`.
 pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
-    let identity = AppAuth::identity(cx)?;
+    let identity = cx.identity::<BackroomIdentity>()?;
     let user_id = identity.user().id;
-    let mut handle = db(cx)?;
-    let mut tx = begin_immediate(cx, &mut handle).await?;
+    let mut db = cx.db()?;
+    let mut tx = begin_immediate(cx, &mut db).await?;
     let now = tx.now_utc();
 
     let cookie = identity.logout_in(&mut tx).await?;
@@ -414,22 +412,22 @@ pub fn orders_index(cx: &Cx, org_id: OrgId, routes: OrdersRoutes) -> BoxView<'_>
         let q = q.into_inner();
         let binding = (org_id, "active-orders-v1", &q.filter, "id", "desc");
 
-        let mut handle = db(cx)?;
+        let mut db = cx.db()?;
         let query = Order::filter(Order::fields().org_id().eq(org_id))
             .filter(Order::fields().status().ne(OrderStatus::Archived))
             .order_by(Order::fields().id().desc())
             .paginate(q.filter.per_page.as_usize());
         let page = match q.cursor.as_deref() {
-            Some(token) => query.after(open_cursor(cx, &binding, token)?).exec(&mut handle).await?,
-            None => query.exec(&mut handle).await?,
+            Some(token) => query.after(cx.open_cursor(&binding, token)?).exec(&mut db).await?,
+            None => query.exec(&mut db).await?,
         };
-        let next = next_cursor(cx, &binding, &page)?;
-        let banner = flash_message(cx).map(str::to_owned);
+        let next = cx.next_cursor(&page, &binding)?;
+        let flash = cx.flash();
 
         <html>
             <body>
                 <h1>"Orders"</h1>
-                if let Some(msg) = banner {
+                if let Some(msg) = flash.message() {
                     <p data-flash="message">(msg)</p>
                 }
                 <ul>
@@ -463,41 +461,26 @@ pub fn order_show(
     routes: OrdersRoutes,
 ) -> BoxView<'_> {
     view! {
-        let mut handle = db(cx)?;
+        let mut db = cx.db()?;
         let order = Order::filter(Order::fields().org_id().eq(org_id))
             .filter(Order::fields().id().eq(order_id))
-            .exec(&mut handle)
+            .first()
+            .exec(&mut db)
             .await?
-            .into_iter()
-            .next()
             .ok_or_else(not_found)?;
 
-        let identity = AppAuth::identity(cx)?;
+        let identity = cx.identity::<BackroomIdentity>()?;
         let can_refund = identity.can(RefundOrder, &order)?;
-        let receipt = AppAuth::sign_url(
-            cx,
-            &routes.receipt.url((org_id, order_id))?,
-            routes.receipt_leaf_name(),
-            SignedDuration::from_mins(15),
-        )?;
+        let receipt_url = routes.receipt.url((org_id, order_id))?;
+        let receipt = cx.sign_url(&receipt_url, SignedDuration::from_mins(15))?;
         let csrf = identity.csrf_field()?;
         let refund_form = routes.refund_form.url((org_id, order_id))?.form_attrs();
-        let banner = flash_message(cx).map(str::to_owned);
-        let old_amount = flash_old(cx, "amount_cents").to_owned();
-        let old_reason = flash_old(cx, "reason").to_owned();
-        let amount_errs: Vec<String> = flash_field_errors(cx, "amount_cents")
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let reason_errs: Vec<String> = flash_field_errors(cx, "reason")
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let flash = cx.flash();
 
         <html>
             <body>
                 <h1>(order.reference)</h1>
-                if let Some(msg) = banner {
+                if let Some(msg) = flash.message() {
                     <p data-flash="message">(msg)</p>
                 }
                 <p>(order.total_cents) " cents - " (order.status.label())</p>
@@ -505,14 +488,14 @@ pub fn order_show(
                 if can_refund {
                     <form (refund_form)>
                         (csrf)
-                        for err in amount_errs {
+                        for err in flash.errors("amount_cents") {
                             <p data-flash-error="amount_cents">(err)</p>
                         }
-                        <input name="amount_cents" type="number" min="1" value=(old_amount)>
-                        for err in reason_errs {
+                        <input name="amount_cents" type="number" min="1" value=(flash.old("amount_cents").unwrap_or_default())>
+                        for err in flash.errors("reason") {
                             <p data-flash-error="reason">(err)</p>
                         }
-                        <input name="reason" type="text" value=(old_reason)>
+                        <input name="reason" type="text" value=(flash.old("reason").unwrap_or_default())>
                         <button type="submit">"Refund"</button>
                     </form>
                 }
@@ -525,13 +508,12 @@ pub fn order_show(
 /// Renders the order details granted by this signed receipt URL.
 pub fn order_receipt(cx: &Cx, (org_id, order_id): (OrgId, OrderId)) -> BoxView<'_> {
     view! {
-        let mut handle = db(cx)?;
+        let mut db = cx.db()?;
         let order = Order::filter(Order::fields().org_id().eq(org_id))
             .filter(Order::fields().id().eq(order_id))
-            .exec(&mut handle)
+            .first()
+            .exec(&mut db)
             .await?
-            .into_iter()
-            .next()
             .ok_or_else(not_found)?;
 
         <html>
@@ -552,12 +534,12 @@ async fn refund_order(
     input: ApiRefundInput,
     key: Option<IdempotencyKey>,
 ) -> Result<RefundDto> {
-    let mut handle = db(cx)?;
-    let mut tx = begin_immediate(cx, &mut handle).await?;
+    let mut db = cx.db()?;
+    let mut tx = begin_immediate(cx, &mut db).await?;
     let amount_cents = input.amount_cents;
     let reason = input.reason.as_str();
     let dto = if let Some(key) = key {
-        let actor_id = AppAuth::user(cx)?.id;
+        let actor_id = cx.identity::<BackroomIdentity>()?.user().id;
         let input = (actor_id, org_id, order_id, &input);
         tx.idempotent(cx, key, &input, async move |tx| {
             apply_refund(cx, tx, org_id, order_id, amount_cents, reason).await
@@ -580,14 +562,14 @@ async fn apply_refund(
 ) -> Result<RefundDto> {
     let live_order = Order::filter(Order::fields().org_id().eq(org_id))
         .filter(Order::fields().id().eq(order_id))
+        .first()
         .exec(tx)
         .await?
-        .into_iter()
-        .next()
         .ok_or_else(not_found)?;
 
     // Authoritative 1-step in-transaction check of live session/bearer + membership + order.
-    let proof = AppAuth::identity(cx)?
+    let proof = cx
+        .identity::<BackroomIdentity>()?
         .authorize_in(tx, RefundOrder, &live_order)
         .await?;
 
@@ -686,7 +668,7 @@ pub async fn api_refund_json(
     (org_id, order_id): (OrgId, OrderId),
     ValidatedJson(input): ValidatedJson<ApiRefundInput>,
 ) -> Result<Json<RefundDto>> {
-    let key = try_idempotency_key(cx)?;
+    let key = cx.try_idempotency_key()?;
     let dto = refund_order(cx, org_id, order_id, input.into_inner(), key).await?;
     Ok(Json(dto))
 }

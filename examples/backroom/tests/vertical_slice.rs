@@ -870,6 +870,10 @@ async fn malformed_captures_return_400_on_pages_and_api() {
             "https://backroom.test/orgs/not-a-number/orders",
         ),
         (Method::GET, "https://backroom.test/orgs/1/orders/0"),
+        (
+            Method::GET,
+            "https://backroom.test/legacy/orgs/9223372036854775808/orders",
+        ),
         (Method::GET, "https://backroom.test/orgs/1/orders/%FF"),
         (
             Method::POST,
@@ -1530,22 +1534,26 @@ async fn orders_index_cursor_pagination_and_test_clock_outbox_timestamps() {
         );
     }
 
-    // 2. Replaying org 1's cursor against org 2 must fail with 400 Bad Request!
-    let cross_tenant = router
-        .handle(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "{ORIGIN}/orgs/{}/orders?per_page=25&cursor={captured_org1_cursor}",
-                    s.other_org.id
-                ))
-                .header(header::HOST, "backroom.test")
-                .header(header::COOKIE, &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(cross_tenant.status(), StatusCode::BAD_REQUEST);
+    // 2. A cursor can only be reused on the same tenant and route.
+    for path in [
+        format!("/orgs/{}/orders", s.other_org.id),
+        format!("/legacy/orgs/{}/orders", s.org.id),
+    ] {
+        let response = router
+            .handle(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "{ORIGIN}{path}?per_page=25&cursor={captured_org1_cursor}"
+                    ))
+                    .header(header::HOST, "backroom.test")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
 
     // 3. Refund via Bearer API uses TestClock for both Refund.created_at and OutboxEntry timestamps!
     let api_res = router

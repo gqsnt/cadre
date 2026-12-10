@@ -1,82 +1,12 @@
-//! Toasty 0.11.0 models and typed IDs for Backroom.
-//!
-//! Only crystal-clear standard Rust boundaries live here:
-//! - Typed ID newtypes (`#[derive(toasty::Embed)]`) enforcing SQLite's signed `i64` range.
-//! - Unit enums (`#[derive(toasty::Embed)]`) for role and order status.
-//! - Custom `fmt::Debug` on `User` so secrets are never printed.
+//! Backroom's Toasty models, typed IDs, and domain enums.
 
-use std::{fmt, str::FromStr};
+use std::fmt;
 
-use cadre::data::TenantKey;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use toasty::{Embed, Model};
-use toasty_core::stmt::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InvalidId;
-
-impl fmt::Display for InvalidId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("identifier must be a positive integer in SQLite signed range")
-    }
-}
-
-impl std::error::Error for InvalidId {}
-
-macro_rules! id_type {
-    ($name:ident) => {
-        #[derive(
-            Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Embed,
-        )]
-        pub struct $name(pub u64);
-
-        impl $name {
-            pub fn as_i64(self) -> Result<i64, InvalidId> {
-                i64::try_from(self.0).map_err(|_| InvalidId)
-            }
-        }
-
-        impl TryFrom<u64> for $name {
-            type Error = InvalidId;
-
-            fn try_from(value: u64) -> Result<Self, InvalidId> {
-                if value == 0 || i64::try_from(value).is_err() {
-                    return Err(InvalidId);
-                }
-                Ok(Self(value))
-            }
-        }
-
-        impl FromStr for $name {
-            type Err = InvalidId;
-
-            fn from_str(s: &str) -> Result<Self, InvalidId> {
-                let raw: u64 = s.parse().map_err(|_| InvalidId)?;
-                Self::try_from(raw)
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}", self.0)
-            }
-        }
-    };
-}
-
-id_type!(OrgId);
-id_type!(UserId);
-id_type!(MembershipId);
-id_type!(OrderId);
-id_type!(RefundId);
-id_type!(AuditEventId);
-
-impl TenantKey for OrgId {
-    fn to_sql_value(&self) -> topcoat::Result<Value> {
-        Ok(Value::from(self.as_i64()?))
-    }
-}
+cadre::id_types!(OrgId, UserId, MembershipId, OrderId, RefundId, AuditEventId);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Embed)]
 pub enum Role {

@@ -12,48 +12,20 @@ pub use auth::{
     SessionMeta,
 };
 pub use cli::BackroomCli;
-pub use handlers::{login_page, order_receipt, session_reset};
+pub use handlers::{BackroomError, login_page, order_receipt, session_reset};
 pub use jobs::{ArchiveOrder, MailConfig, MailProvider, MailQueue};
 
 use std::{path::Path, sync::Arc};
 
-use cadre::{
-    ErrorMapper, PasswordHasher, ScheduleExpr, SystemClock, auth::PasswordHasherConfig, prelude::*,
-};
+use cadre::{PasswordHasher, ScheduleExpr, SystemClock, auth::PasswordHasherConfig, prelude::*};
 use jiff::SignedDuration;
 
 use crate::{
     auth::SESSION_COOKIE_BASE,
-    handlers::BackroomError,
     jobs::{NotifyRefund, SendWelcomeEmail},
     models::{Membership, Order, OrderStatus, Org, Role, User},
     routes::AppRoutes,
 };
-
-struct BackroomErrorMapper;
-
-impl ErrorMapper for BackroomErrorMapper {
-    fn map(&self, _cx: &Cx, error: &Error) -> Option<Problem> {
-        match error.downcast_ref::<BackroomError>()? {
-            BackroomError::EmailTaken => Some(
-                Problem::unprocessable("email_taken", "Validation failed")
-                    .with_field_error("email", "This email is already registered"),
-            ),
-            BackroomError::InvalidCredentials => Some(Problem::unprocessable(
-                "invalid_credentials",
-                "Email or password is wrong",
-            )),
-            BackroomError::RefundExceedsTotal => Some(Problem::conflict(
-                "refund_exceeds_total",
-                "Refund exceeds order total",
-            )),
-            BackroomError::OrderConflict => Some(Problem::conflict(
-                "order_conflict",
-                "Concurrent order update detected",
-            )),
-        }
-    }
-}
 
 /// Backroom's primary database.
 pub struct MainDb;
@@ -153,7 +125,7 @@ fn configure_app<const OPEN_DATABASES: bool>(
     mail: MailProvider,
 ) -> AppBuilder<OPEN_DATABASES> {
     app.auth_managed::<BackroomIdentity>()
-        .error_mapper(BackroomErrorMapper)
+        .error_type::<BackroomError>()
         .seeder(|app| seed_demo(app.db(), app.clock().now_utc()))
         .service(mail)
         .queue::<DefaultQueue>()
