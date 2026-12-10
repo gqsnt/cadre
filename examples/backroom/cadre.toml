@@ -1,5 +1,7 @@
 # For production, set CADRE_PROFILE=production and add a sibling cadre.production.toml.
-# Example overlay (provision the database schema before starting):
+# Apply the Backroom migration in development with auto_schema enabled
+# against the target SQLite file before starting in production.
+# Example overlay:
 # app.profile = 'production'
 # app.public_origin = 'https://backroom.example'
 # databases.main.auto_schema = false

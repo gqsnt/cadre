@@ -1,16 +1,5 @@
 //! Backroom reference app built on the Cadre facade.
 //!
-//! Currently on **Module #1 (`cadre-route`), Module #2 (`cadre-auth`), Module #3 (`cadre-forms`),
-//! Module #4 (`cadre-data`), and Module #5 (`cadre-jobs`)**: typed path scopes, compile-time checked URLs/links/forms/redirects, reusable
-//! double-mounted `OrdersRoutes`, deny-by-default route policies, explicit
-//! session/bearer guards, constant-time CSRF with `_csrf` stripping, unforgeable
-//! single-step transactional authorization proofs, `Validated<T>` input proofs & extractors,
-//! format-aware `ErrorLayer` (HTML + RFC 9457 Problem Details + 500 redaction),
-//! guarded `Data` / `Tx` transactions with active-tx escape guard, proof-bound tenant SQL/CAS,
-//! transactional outbox persistence (`cadre_outbox`), bound HMAC cursor pagination,
-//! delegated jobs, durable cron, and supervised shutdown
-//! over Topcoat 0.12.1 + Toasty 0.11.0.
-
 pub mod auth;
 pub mod handlers;
 pub mod jobs;
@@ -23,7 +12,7 @@ pub use jobs::{ArchiveOrder, MailConfig, MailProvider, MailQueue};
 
 use std::{path::Path, sync::Arc};
 
-use cadre::{ErrorMapper, ScheduleExpr, prelude::*};
+use cadre::{ErrorMapper, ScheduleExpr, SystemClock, prelude::*};
 use jiff::SignedDuration;
 
 use crate::{
@@ -58,42 +47,47 @@ impl ErrorMapper for BackroomErrorMapper {
     }
 }
 
-pub async fn connect_memory() -> toasty::Result<toasty::Db> {
-    let models = with_framework_models(toasty::models!(crate::*))
-        .expect("Backroom models must merge cleanly with Cadre framework models");
-    let db = toasty::Db::builder()
-        .models(models)
-        .connect("sqlite::memory:")
-        .await?;
+/// Backroom's primary database.
+pub struct MainDb;
+
+impl Database for MainDb {
+    const NAME: &'static str = "main";
+
+    fn models() -> toasty::ModelSet {
+        // Toasty 0.11 discovers models by crate. Backroom's models all live in `models`.
+        toasty::models!(crate::*)
+    }
+
+    fn migrations() -> MigrationSet {
+        const INITIAL: MigrationFile =
+            MigrationFile::new(1, "initial", include_str!("../migrations/0001_initial.sql"));
+        MigrationSet::new(&[INITIAL])
+    }
+}
+
+pub async fn connect_memory() -> toasty::Result<Db> {
+    let db = connect("sqlite::memory:").await?;
     db.push_schema().await?;
     Ok(db)
 }
 
 /// Opens Backroom's SQLite database and creates the schema on first startup.
-pub async fn connect_file(path: &Path) -> toasty::Result<toasty::Db> {
+pub async fn connect_file(path: &Path) -> toasty::Result<Db> {
     connect_file_with_auto_schema(path, true).await
 }
 
 /// Opens Backroom's SQLite database, with optional first-start schema creation.
-pub async fn connect_file_with_auto_schema(
-    path: &Path,
-    auto_schema: bool,
-) -> toasty::Result<toasty::Db> {
-    let models = with_framework_models(toasty::models!(crate::*))
-        .expect("Backroom models must merge cleanly with Cadre framework models");
-    let url = format!("sqlite://{}", path.display());
-    let mut db = toasty::Db::builder().models(models).connect(&url).await?;
+pub async fn connect_file_with_auto_schema(path: &Path, auto_schema: bool) -> toasty::Result<Db> {
+    let db = connect(&format!("sqlite://{}", path.display())).await?;
     if auto_schema {
-        let initialized = toasty::sql::query(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'orders'",
-        )
-        .exec(&mut db)
-        .await?;
-        if initialized.is_empty() {
-            db.push_schema().await?;
-        }
+        MainDb::migrations().apply(&db).await?;
     }
     Ok(db)
+}
+
+async fn connect(url: &str) -> toasty::Result<Db> {
+    let models = with_framework_models(MainDb::models()).expect("distinct Backroom model IDs");
+    Db::builder().models(models).connect(url).await
 }
 
 /// Builds Backroom in the test profile with the system clock and a fresh mail provider.
@@ -126,22 +120,31 @@ pub fn build_app_with(
     config.app.name = "backroom".into();
     config.app.public_origin = Some(origin.into());
     config.auth.cookie_base = Some(SESSION_COOKIE_BASE.into());
-    build_app_from_config(db, config, clock, mail).expect("valid Backroom test configuration")
+    let delegated_auth = BackroomDelegatedAuth::new(db.clone());
+    configure_app(App::from_config_with_db(config, db), mail)
+        .shared_clock(clock.unwrap_or_else(|| Arc::new(SystemClock)))
+        .delegated_auth::<BackroomAuth, _>(delegated_auth)
+        .build_or_panic()
 }
 
 /// Builds Backroom with loaded settings and an optional clock override.
-pub fn build_app_from_config(
-    db: Db,
+pub async fn build_app_from_config(
     config: Config,
     clock: Option<Arc<dyn Clock>>,
     mail: MailProvider,
-) -> cadre::Result<cadre::App> {
-    let delegated_auth = BackroomDelegatedAuth::new(db.clone());
-    let app = App::from_config_with_db(config, db);
-    let app = match clock {
-        Some(clock) => app.shared_clock(clock),
-        None => app,
-    };
+) -> Result<App> {
+    configure_app(App::from_config(config).database::<MainDb>(), mail)
+        .shared_clock(clock.unwrap_or_else(|| Arc::new(SystemClock)))
+        .delegated_auth_from_db::<BackroomAuth, _, _>(BackroomDelegatedAuth::new)
+        .build()
+        .await
+        .map_err(Into::into)
+}
+
+fn configure_app<const OPEN_DATABASES: bool>(
+    app: AppBuilder<OPEN_DATABASES>,
+    mail: MailProvider,
+) -> AppBuilder<OPEN_DATABASES> {
     app.auth_from_config(BackroomAuth::new)
         .error_mapper(BackroomErrorMapper)
         .service(mail)
@@ -152,7 +155,6 @@ pub fn build_app_from_config(
                 .register::<SendWelcomeEmail>()
                 .register::<ArchiveOrder>()
         })
-        .delegated_auth::<BackroomAuth, _>(delegated_auth)
         .cron(|cron| {
             cron.flash_purge(
                 ScheduleExpr::every(SignedDuration::from_mins(15))
@@ -160,6 +162,4 @@ pub fn build_app_from_config(
             )
         })
         .routes(AppRoutes::new())
-        .build()
-        .map_err(Into::into)
 }

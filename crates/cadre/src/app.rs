@@ -55,6 +55,7 @@ impl Clock for SharedClock {
 
 type HttpApp = CadreApp<SharedClock>;
 type HttpStep = Box<dyn FnOnce(HttpApp) -> HttpApp>;
+type DbJobStep = Box<dyn FnOnce(JobRegistryBuilder, Db) -> JobRegistryBuilder>;
 
 enum HttpAssembly {
     Ready(Box<HttpApp>),
@@ -84,6 +85,7 @@ pub struct AppBuilder<const OPEN_DATABASES: bool = false> {
     config: Option<Config>,
     configured_signed_urls: Option<SignedUrlConfig>,
     jobs: JobRegistryBuilder,
+    db_job_steps: Vec<DbJobStep>,
     services: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
     queues: BTreeMap<&'static str, WorkerConfig>,
     errors: Vec<String>,
@@ -105,6 +107,7 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
             config: None,
             configured_signed_urls: None,
             jobs: JobRegistry::builder(),
+            db_job_steps: Vec::new(),
             services: HashMap::new(),
             queues: BTreeMap::new(),
             errors: Vec::new(),
@@ -488,6 +491,7 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
             config,
             configured_signed_urls: _,
             jobs,
+            db_job_steps: _,
             services,
             queues,
             mut errors,
@@ -606,6 +610,19 @@ impl AppBuilder {
 }
 
 impl ConfigAppBuilder {
+    /// Registers a delegated job auth backend built from the primary database at startup.
+    pub fn delegated_auth_from_db<B, D, F>(mut self, make_backend: F) -> Self
+    where
+        B: AuthBackend,
+        D: DelegatedAuthBackend<B>,
+        F: FnOnce(Db) -> D + 'static,
+    {
+        self.db_job_steps.push(Box::new(move |jobs, db| {
+            jobs.with_delegated_auth::<B, D>(make_backend(db))
+        }));
+        self
+    }
+
     /// Declares a configured database. The first declaration is the primary database.
     pub fn database<D: Database>(mut self) -> Self {
         self.databases.push(DatabaseDeclaration {
@@ -699,6 +716,9 @@ impl ConfigAppBuilder {
         };
         for step in steps {
             http = step(http);
+        }
+        for step in std::mem::take(&mut self.db_job_steps) {
+            self.jobs = step(self.jobs, http.db());
         }
         let mut app = self.finish(http)?;
         app.databases = opened;

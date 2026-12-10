@@ -6,7 +6,7 @@ use std::{
 };
 
 use backroom::{
-    ArchiveOrder, MailConfig, MailProvider, MailQueue,
+    ArchiveOrder, MailConfig, MailProvider, MailQueue, MainDb,
     auth::{AppAuth, BackroomAuth, RefundOrder, SESSION_COOKIE_BASE},
     build_app, build_app_from_config, build_app_with, connect_file, connect_file_with_auto_schema,
     connect_memory,
@@ -18,10 +18,10 @@ use backroom::{
     routes::AppRoutes,
 };
 use cadre::{
-    Access, ActorId, App, BindingPolicyExt, CancellationToken, Clock, Config, Cx, Data,
-    DatabaseDriver, DefaultQueue, Guard, Job, JobEnqueueOptions, PasswordHasher, Profile,
-    PurgeExpiredFlash, Queue, Result, Router, RouterBuilderExt, Scope, StartupErrors, TestClock,
-    Tx,
+    Access, ActorId, App, BindingPolicyExt, CancellationToken, Clock, Config, Cx, Data, Database,
+    DatabaseConfig, DatabaseDriver, DefaultQueue, Guard, Job, JobEnqueueOptions, PasswordHasher,
+    Profile, PurgeExpiredFlash, Queue, Result, Router, RouterBuilderExt, Scope, StartupErrors,
+    TestClock, Tx,
     auth::{PasswordHasherConfig, TenantScope, VerifyOutcome},
     begin_immediate,
     data::{FlashEntry, OutboxEntry, OutboxState},
@@ -1885,30 +1885,35 @@ master_key = "${secret:master}"
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("backroom.db");
-    let mut db = connect_file(&path).await.unwrap();
+    let database = DatabaseConfig {
+        path: Some(path.clone()),
+        ..DatabaseConfig::default()
+    };
+    let models = cadre::with_framework_models(MainDb::models()).unwrap();
+    let mut db = cadre::connect_database(&database, models).await.unwrap();
+    db.push_schema().await.unwrap();
     let seeded = seed(&mut db).await;
     drop(db);
 
+    // Register the baseline for a database provisioned before Backroom used migrations.
+    connect_file(&path).await.unwrap();
     let mut db = connect_file_with_auto_schema(&path, false).await.unwrap();
     let orders = Order::all().exec(&mut db).await.unwrap();
     assert!(orders.iter().any(|order| order.id == seeded.order.id));
 
     let clock = Arc::new(TestClock::new("2026-12-09T12:00:00Z".parse().unwrap()));
-    let build = |config: Config| {
+    let build = async |config: Config| {
+        let config = config.with_database(MainDb::NAME, database.clone());
         let mail = config.require::<MailConfig>().unwrap();
         assert_eq!(mail.api_key.expose(), "resolved-mail-key");
         assert!(format!("{mail:?}").contains("[REDACTED]"));
         assert!(!format!("{mail:?}").contains("resolved-mail-key"));
-        build_app_from_config(
-            db.clone(),
-            config,
-            Some(clock.clone()),
-            MailProvider::from_config(mail),
-        )
-        .unwrap()
+        build_app_from_config(config, Some(clock.clone()), MailProvider::from_config(mail))
+            .await
+            .unwrap()
     };
-    let old = build(old);
-    let rotated = build(rotated);
+    let old = build(old).await;
+    let rotated = build(rotated).await;
     assert_eq!(rotated.profile(), Profile::Production);
     let request = |target: &str| {
         Request::get(format!("{ORIGIN}{target}"))
@@ -1961,7 +1966,7 @@ master_key = "${secret:master}"
 #[tokio::test]
 async fn committed_backroom_config_loads_and_builds_the_app() {
     let directory = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let config = Config::load_from_dir(directory).unwrap();
+    let mut config = Config::load_from_dir(directory).unwrap();
     assert_eq!(config.app.name, "backroom");
     assert_eq!(config.profile, Profile::Development);
     assert_eq!(config.public_origin(), Some("http://127.0.0.1:3000"));
@@ -1983,10 +1988,20 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
     let mail_config = mail.config().unwrap();
     assert_eq!(mail_config.from, "receipts@backroom.example");
     assert_eq!(mail_config.api_key.expose(), "dev-local-mail-key");
-    let db = connect_memory().await.unwrap();
-    let app = build_app_from_config(db, config, None, mail).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    config.databases.get_mut(MainDb::NAME).unwrap().path =
+        Some(directory.path().join("backroom.db"));
+    let app = build_app_from_config(config.clone(), None, mail.clone())
+        .await
+        .unwrap();
     assert_eq!(app.bind_addr(), "127.0.0.1:3000");
     assert_eq!(app.queue_names(), ["default", "mail"]);
+    let seeded = seed(&mut app.db_for::<MainDb>().unwrap()).await;
+    drop(app);
+
+    let restarted = build_app_from_config(config, None, mail).await.unwrap();
+    let orders = Order::all().exec(&mut restarted.db()).await.unwrap();
+    assert!(orders.iter().any(|order| order.id == seeded.order.id));
 }
 
 #[tokio::test]
@@ -2011,15 +2026,14 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
         ),
         (Authority::Service, Some("delegated_authority_required")),
     ] {
-        let mut db = connect_memory().await.unwrap();
-        let s = seed(&mut db).await;
         let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
-        let app = build_app_with(
-            db.clone(),
-            Profile::Test,
-            Some(Arc::new(clock.clone())),
-            MailProvider::new(),
-        );
+        let mut config = Config::test().with_queue(MailQueue::NAME, Default::default());
+        config.databases.get_mut(MainDb::NAME).unwrap().auto_schema = true;
+        let app = build_app_from_config(config, Some(Arc::new(clock.clone())), MailProvider::new())
+            .await
+            .unwrap();
+        let mut db = app.db_for::<MainDb>().unwrap();
+        let s = seed(&mut db).await;
         let order = match authority {
             Authority::OtherTenant => s.foreign_order,
             _ => s.order,
