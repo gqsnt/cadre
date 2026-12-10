@@ -13,11 +13,16 @@ cadre-forms = { path = "../cadre-forms" }
 cadre-http = { path = "../cadre-http" }
 cadre-jobs = { path = "../cadre-jobs" }
 cadre-route = { path = "../cadre-route" }
+getrandom = "0.3"
+hex = "0.4"
+hkdf = "0.12"
 jiff = "0.2"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+toml = "1"
 toasty = { version = "=0.11.0", default-features = false, features = ["jiff"] }
 topcoat = { version = "=0.12.1", default-features = false, features = ["cookie", "router", "websocket"] }
 
 [dev-dependencies]
-serde = { version = "1", features = ["derive"] }
 toasty = { version = "=0.11.0", features = ["sqlite", "jiff"] }
 tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }

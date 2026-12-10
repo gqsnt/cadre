@@ -7,3 +7,4 @@ publish = false
 
 [dependencies]
 jiff = "0.2"
+serde = "1"

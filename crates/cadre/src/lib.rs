@@ -1,6 +1,7 @@
 //! Cadre's application runtime and public framework surface.
 
 pub mod app;
+pub mod config;
 pub mod prelude;
 
 pub use app::{App, AppBuilder};
@@ -19,6 +20,10 @@ pub use auth::{
     Access, Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BindingPolicyExt,
     CredentialGrant, Decision, Guard, PasswordHasher, PolicyGroup, Proof, Read, ReadProof,
     Resource, SessionCookie, SignedUrlConfig, Write,
+};
+pub use config::{
+    AuthConfig, Config, ConfigError, ConfigSection, CronSectionConfig, DatabaseConfig,
+    DatabaseDriver, DerivedKeys, FlashConfig, QueueConfig, SecretsConfig, ServerConfig,
 };
 pub use core::{AfterCommit, Clock, Format, Profile, PublicOrigin, Secret, SystemClock, TestClock};
 pub use data::{

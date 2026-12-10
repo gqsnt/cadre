@@ -435,10 +435,15 @@ dependencies = [
  "cadre-http",
  "cadre-jobs",
  "cadre-route",
+ "getrandom 0.3.4",
+ "hex",
+ "hkdf",
  "jiff",
  "serde",
+ "sha2 0.10.9",
  "toasty",
  "tokio",
+ "toml",
  "topcoat",
 ]
 
@@ -469,6 +474,7 @@ name = "cadre-core"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "serde",
 ]
 
 [[package]]

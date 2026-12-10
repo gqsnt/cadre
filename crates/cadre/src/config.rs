@@ -1,0 +1,715 @@
+//! Typed configuration, layered TOML loading, and application key derivation.
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    fmt, fs, io,
+    path::Path,
+};
+
+use cadre_auth::SignedUrlKeyRing;
+use cadre_core::{Profile, SECRET_SERDE_NEWTYPE, Secret, with_secret_serde_check};
+use hkdf::Hkdf;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, DeserializeOwned, IntoDeserializer, Visitor, value},
+};
+use sha2::{Digest, Sha256};
+use toml::{Table, Value};
+
+/// A configuration error with diagnostics that omit input values.
+#[derive(Debug)]
+pub struct ConfigError {
+    path: String,
+    problem: &'static str,
+}
+
+impl ConfigError {
+    fn new(path: impl Into<String>, problem: &'static str) -> Self {
+        Self {
+            path: path.into(),
+            problem,
+        }
+    }
+
+    fn at(mut self, path: &str) -> Self {
+        if self.path.is_empty() {
+            self.path = path.to_owned();
+        }
+        self
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.path.is_empty() {
+            write!(f, "`{}` ", self.path)?;
+        }
+        f.write_str(self.problem)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl de::Error for ConfigError {
+    fn custom<T: fmt::Display>(_: T) -> Self {
+        Self::new("", "has an invalid value or type")
+    }
+
+    fn unknown_field(_: &str, _: &'static [&'static str]) -> Self {
+        Self::new("", "contains an unknown field")
+    }
+
+    fn missing_field(field: &'static str) -> Self {
+        Self::new("", "is missing a required field").at(field)
+    }
+}
+
+/// A typed application configuration section, addressed by a dotted TOML path.
+///
+/// In Production, deserialize secret fields directly. Serde representations that buffer
+/// and replay secret fields (such as untagged enums) cannot prove their provenance.
+pub trait ConfigSection: DeserializeOwned + Send + Sync + 'static {
+    const PATH: &'static str;
+}
+
+/// Database backend selected by the application.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum DatabaseDriver {
+    #[default]
+    Sqlite,
+    Postgres,
+    Mysql,
+}
+
+impl TryFrom<String> for DatabaseDriver {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "sqlite" => Ok(Self::Sqlite),
+            "postgres" => Ok(Self::Postgres),
+            "mysql" => Ok(Self::Mysql),
+            _ => Err("invalid database driver"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DatabaseConfig {
+    pub driver: DatabaseDriver,
+    pub url: Option<Secret<String>>,
+    pub auto_schema: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QueueConfig {
+    pub concurrency: usize,
+    pub lease_duration_secs: u64,
+    pub renew_interval_secs: u64,
+    pub poll_interval_ms: u64,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            concurrency: 4,
+            lease_duration_secs: 30,
+            renew_interval_secs: 10,
+            poll_interval_ms: 50,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    pub bind: String,
+    pub public_origin: Option<String>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:3000".to_owned(),
+            public_origin: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthConfig {
+    pub session_ttl_secs: Option<u64>,
+    pub signed_url_audience: Option<String>,
+    pub signed_url_max_ttl_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FlashConfig {
+    pub enabled: bool,
+    pub ttl_secs: u64,
+    pub max_payload_bytes: Option<usize>,
+}
+
+impl Default for FlashConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ttl_secs: 300,
+            max_payload_bytes: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CronSectionConfig {
+    pub enabled: bool,
+    pub lease_duration_secs: u64,
+    pub poll_interval_ms: u64,
+}
+
+impl Default for CronSectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            lease_duration_secs: 15,
+            poll_interval_ms: 250,
+        }
+    }
+}
+
+/// Master key and optional subsystem overrides. Previous masters are keyed by signing key ID.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecretsConfig {
+    pub master_key: Option<Secret<String>>,
+    pub key_id: Option<String>,
+    pub previous_keys: BTreeMap<String, Secret<String>>,
+    pub cursor_key: Option<Secret<String>>,
+    pub flash_key: Option<Secret<String>>,
+    pub signed_url_key: Option<Secret<String>>,
+}
+
+/// Keys for the configured subsystems, separated by HKDF context.
+#[derive(Clone, Debug)]
+pub struct DerivedKeys {
+    pub cursor_key: Secret<[u8; 32]>,
+    pub flash_key: Secret<[u8; 32]>,
+    pub signed_url_keys: SignedUrlKeyRing,
+}
+
+const CURSOR: &[u8] = b"cadre/v1/cursor";
+const FLASH: &[u8] = b"cadre/v1/flash";
+const SIGNED_URL: &[u8] = b"cadre/v1/signed-url";
+
+impl SecretsConfig {
+    fn derive(&self, profile: Profile) -> Result<DerivedKeys, ConfigError> {
+        let mut ephemeral = [0; 32];
+        let master = match &self.master_key {
+            Some(key) => key_material(key, "secrets.master_key")?,
+            None if profile == Profile::Production => {
+                return Err(ConfigError::new(
+                    "secrets.master_key",
+                    "is required in Production",
+                ));
+            }
+            None => {
+                getrandom::fill(&mut ephemeral).map_err(|_| {
+                    ConfigError::new("secrets.master_key", "could not generate an ephemeral key")
+                })?;
+                Cow::Borrowed(ephemeral.as_slice())
+            }
+        };
+        let hkdf = Hkdf::<Sha256>::new(None, &master);
+        let cursor_key = subsystem_key(&hkdf, CURSOR, &self.cursor_key, "secrets.cursor_key")?;
+        let flash_key = subsystem_key(&hkdf, FLASH, &self.flash_key, "secrets.flash_key")?;
+        let signed_url_key = subsystem_key(
+            &hkdf,
+            SIGNED_URL,
+            &self.signed_url_key,
+            "secrets.signed_url_key",
+        )?;
+        let kid = self
+            .key_id
+            .clone()
+            .unwrap_or_else(|| hex::encode(&Sha256::digest(signed_url_key.expose())[..16]));
+        let mut signed_url_keys = SignedUrlKeyRing::new(kid, signed_url_key)
+            .map_err(|_| ConfigError::new("secrets.key_id", "is an invalid signing key ID"))?;
+        for (kid, key) in &self.previous_keys {
+            let path = child_path("secrets.previous_keys", kid);
+            let former = Hkdf::<Sha256>::new(None, &key_material(key, &path)?);
+            signed_url_keys = signed_url_keys
+                .with_key(kid, expand(&former, SIGNED_URL))
+                .map_err(|_| ConfigError::new(path, "is an invalid or duplicate signing key ID"))?;
+        }
+        Ok(DerivedKeys {
+            cursor_key,
+            flash_key,
+            signed_url_keys,
+        })
+    }
+}
+
+fn key_material<'a>(key: &'a Secret<String>, path: &str) -> Result<Cow<'a, [u8]>, ConfigError> {
+    let bytes = key.expose().as_bytes();
+    if bytes.len() == 64
+        && let Ok(decoded) = hex::decode(bytes)
+    {
+        return Ok(Cow::Owned(decoded));
+    }
+    if bytes.len() >= 32 {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    Err(ConfigError::new(
+        path,
+        "must contain at least 32 bytes or 64 hex digits",
+    ))
+}
+
+fn expand(hkdf: &Hkdf<Sha256>, info: &[u8]) -> Secret<[u8; 32]> {
+    let mut output = [0; 32];
+    hkdf.expand(info, &mut output)
+        .expect("32 bytes is within the HKDF-SHA256 output limit");
+    Secret::new(output)
+}
+
+fn subsystem_key(
+    hkdf: &Hkdf<Sha256>,
+    info: &[u8],
+    key: &Option<Secret<String>>,
+    path: &str,
+) -> Result<Secret<[u8; 32]>, ConfigError> {
+    match key {
+        Some(key) => <[u8; 32]>::try_from(key_material(key, path)?.as_ref())
+            .map(Secret::new)
+            .map_err(|_| ConfigError::new(path, "must contain 32 bytes or 64 hex digits")),
+        None => Ok(expand(hkdf, info)),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FileConfig {
+    database: DatabaseConfig,
+    queue: QueueConfig,
+    server: ServerConfig,
+    auth: AuthConfig,
+    flash: FlashConfig,
+    cron: CronSectionConfig,
+    secrets: SecretsConfig,
+    // Application-defined sections are deserialized on demand from the original tree.
+    #[serde(rename = "app")]
+    _app: Table,
+}
+
+/// Loaded configuration and its derived keys.
+#[derive(Clone)]
+pub struct Config {
+    pub profile: Profile,
+    pub database: DatabaseConfig,
+    pub queue: QueueConfig,
+    pub server: ServerConfig,
+    pub auth: AuthConfig,
+    pub flash: FlashConfig,
+    pub cron: CronSectionConfig,
+    pub secrets: SecretsConfig,
+    pub derived_keys: DerivedKeys,
+    values: Value,
+    secret_paths: HashSet<String>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("profile", &self.profile)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Config {
+    /// Loads `cadre.toml`, an optional profile overlay, and an optional secrets file.
+    pub fn load_from_dir(dir: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        Self::load_files(dir.as_ref().join("cadre.toml"), None)
+    }
+
+    /// The explicit secrets path takes precedence over `CADRE_SECRETS_FILE` and the sibling
+    /// `cadre.secrets.toml`. An explicit or environment-selected file must exist.
+    pub fn load_files(
+        config_path: impl AsRef<Path>,
+        secrets_path_override: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        Self::load_files_with_env(config_path.as_ref(), secrets_path_override, |name| {
+            std::env::var(name).ok()
+        })
+    }
+
+    fn load_files_with_env(
+        config_path: &Path,
+        secrets_path_override: Option<&Path>,
+        env_lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        let mut values = read_table(config_path, "base configuration file", false)?;
+        let (profile, suffixes) = select_profile(&values, &env_lookup)?;
+        for suffix in suffixes {
+            let overlay_path = config_path.with_extension(format!("{suffix}.toml"));
+            if let Some(mut overlay) = read_optional_table(&overlay_path, "profile overlay file")? {
+                if let Some(value) = overlay.remove("profile")
+                    && value.as_str().and_then(parse_profile) != Some(profile)
+                {
+                    return Err(ConfigError::new(
+                        "profile",
+                        "must match the selected overlay",
+                    ));
+                }
+                merge(&mut values, overlay);
+                break;
+            }
+        }
+        let env_path = env_lookup("CADRE_SECRETS_FILE");
+        let explicit = secrets_path_override.or_else(|| env_path.as_deref().map(Path::new));
+        let default_path = config_path.with_file_name("cadre.secrets.toml");
+        let secrets = read_table(
+            explicit.unwrap_or(&default_path),
+            "secrets file",
+            explicit.is_none(),
+        )?;
+        Self::finish(values, &secrets, profile, env_lookup)
+    }
+
+    /// Loads TOML strings with the process environment as the secret fallback.
+    pub fn from_toml_str<'a>(
+        base: &str,
+        secrets: impl Into<Option<&'a str>>,
+    ) -> Result<Self, ConfigError> {
+        Self::from_toml_str_with_env(base, secrets, |name| std::env::var(name).ok())
+    }
+
+    /// Loads TOML strings with an injected environment lookup.
+    pub fn from_toml_str_with_env<'a>(
+        base: &str,
+        secrets: impl Into<Option<&'a str>>,
+        env_lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        let values = parse_table(base, "base configuration")?;
+        let (profile, _) = select_profile(&values, &env_lookup)?;
+        let secrets = parse_table(secrets.into().unwrap_or_default(), "secrets")?;
+        Self::finish(values, &secrets, profile, env_lookup)
+    }
+
+    /// Builds default configuration with a fresh ephemeral master key for tests.
+    pub fn test() -> Self {
+        Self::finish(Table::new(), &Table::new(), Profile::Test, |_| None)
+            .expect("test configuration requires system randomness")
+    }
+
+    /// Loads a required typed section.
+    pub fn require<S: ConfigSection>(&self) -> Result<S, ConfigError> {
+        self.optional()?
+            .ok_or_else(|| ConfigError::new(S::PATH, "is a required configuration section"))
+    }
+
+    /// Loads a typed section when present, with the same secret policy as the built-in sections.
+    pub fn optional<S: ConfigSection>(&self) -> Result<Option<S>, ConfigError> {
+        find_value(
+            self.values
+                .as_table()
+                .expect("configuration root is a table"),
+            S::PATH,
+        )
+        .map(|value| {
+            CheckedValueDeserializer {
+                value,
+                path: S::PATH
+                    .split('.')
+                    .fold(String::new(), |parent, key| child_path(&parent, key)),
+                profile: self.profile,
+                secret_paths: &self.secret_paths,
+            }
+            .decode()
+        })
+        .transpose()
+    }
+
+    fn finish(
+        mut table: Table,
+        secrets: &Table,
+        profile: Profile,
+        env_lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        table.remove("profile");
+        let mut values = Value::Table(table);
+        let mut secret_paths = HashSet::new();
+        resolve(&mut values, "", secrets, &env_lookup, &mut secret_paths)?;
+        let config: FileConfig = CheckedValueDeserializer {
+            value: &values,
+            path: String::new(),
+            profile,
+            secret_paths: &secret_paths,
+        }
+        .decode()?;
+        if profile == Profile::Production && config.database.auto_schema {
+            return Err(ConfigError::new(
+                "database.auto_schema",
+                "must be false in Production",
+            ));
+        }
+        let derived_keys = config.secrets.derive(profile)?;
+        Ok(Self {
+            profile,
+            database: config.database,
+            queue: config.queue,
+            server: config.server,
+            auth: config.auth,
+            flash: config.flash,
+            cron: config.cron,
+            secrets: config.secrets,
+            derived_keys,
+            values,
+            secret_paths,
+        })
+    }
+}
+
+fn parse_profile(name: &str) -> Option<Profile> {
+    match name {
+        "production" | "prod" => Some(Profile::Production),
+        "development" | "dev" => Some(Profile::Development),
+        "test" => Some(Profile::Test),
+        _ => None,
+    }
+}
+
+fn select_profile(
+    table: &Table,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<(Profile, [&'static str; 2]), ConfigError> {
+    let env = env_lookup("CADRE_PROFILE");
+    let name = match (env.as_deref(), table.get("profile")) {
+        (Some(name), _) => name,
+        (None, Some(value)) => value
+            .as_str()
+            .ok_or_else(|| ConfigError::new("profile", "must be a string"))?,
+        (None, None) => "production",
+    };
+    let profile = parse_profile(name)
+        .or_else(|| env.is_some().then_some(Profile::Production))
+        .ok_or_else(|| ConfigError::new("profile", "must be production, development, or test"))?;
+    let suffixes = match (profile, name) {
+        (Profile::Production, "prod") => ["prod", "production"],
+        (Profile::Production, _) => ["production", "prod"],
+        (Profile::Development, "dev") => ["dev", "development"],
+        (Profile::Development, _) => ["development", "dev"],
+        (Profile::Test, _) => ["test", "test"],
+    };
+    Ok((profile, suffixes))
+}
+
+fn read_optional_table(path: &Path, label: &'static str) -> Result<Option<Table>, ConfigError> {
+    match fs::read_to_string(path) {
+        Ok(source) => parse_table(&source, label).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(ConfigError::new(label, "could not be read")),
+    }
+}
+
+fn read_table(path: &Path, label: &'static str, optional: bool) -> Result<Table, ConfigError> {
+    match read_optional_table(path, label)? {
+        Some(table) => Ok(table),
+        None if optional => Ok(Table::new()),
+        None => Err(ConfigError::new(label, "was not found")),
+    }
+}
+
+fn parse_table(source: &str, label: &'static str) -> Result<Table, ConfigError> {
+    source
+        .parse()
+        .map_err(|_| ConfigError::new(label, "contains invalid TOML"))
+}
+
+fn merge(base: &mut Table, overlay: Table) {
+    for (key, value) in overlay {
+        match (base.get_mut(&key), value) {
+            (Some(Value::Table(base)), Value::Table(overlay)) => merge(base, overlay),
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+fn bare_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn child_path(parent: &str, key: &str) -> String {
+    let separator = if parent.is_empty() { "" } else { "." };
+    if bare_key(key) {
+        format!("{parent}{separator}{key}")
+    } else {
+        format!("{parent}{separator}{key:?}")
+    }
+}
+
+fn find_value<'a>(table: &'a Table, path: &str) -> Option<&'a Value> {
+    let mut segments = path.split('.');
+    let first = table.get(segments.next()?)?;
+    segments.try_fold(first, |value, segment| value.get(segment))
+}
+
+fn resolve(
+    value: &mut Value,
+    path: &str,
+    secrets: &Table,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+    secret_paths: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    match value {
+        Value::Table(table) => {
+            for (key, value) in table {
+                resolve(
+                    value,
+                    &child_path(path, key),
+                    secrets,
+                    env_lookup,
+                    secret_paths,
+                )?;
+            }
+        }
+        Value::Array(values) => {
+            for (index, value) in values.iter_mut().enumerate() {
+                resolve(
+                    value,
+                    &format!("{path}[{index}]"),
+                    secrets,
+                    env_lookup,
+                    secret_paths,
+                )?;
+            }
+        }
+        Value::String(text) if text.contains("${secret") => {
+            let reference = text
+                .strip_prefix("${secret:")
+                .and_then(|s| s.strip_suffix('}'))
+                .filter(|s| s.split('.').all(bare_key))
+                .ok_or_else(|| ConfigError::new(path, "contains a malformed secret reference"))?;
+            let resolved = match find_value(secrets, reference) {
+                Some(Value::String(secret)) => Some(secret.clone()),
+                Some(_) => {
+                    return Err(ConfigError::new(
+                        path,
+                        "references a secret that must be a string",
+                    ));
+                }
+                None => {
+                    let env_name = reference
+                        .replace('.', "__")
+                        .replace('-', "_")
+                        .to_ascii_uppercase();
+                    env_lookup(&format!("CADRE_SECRET_{env_name}"))
+                }
+            };
+            *text =
+                resolved.ok_or_else(|| ConfigError::new(path, "references a missing secret"))?;
+            secret_paths.insert(path.to_owned());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+struct CheckedValueDeserializer<'a> {
+    value: &'a Value,
+    path: String,
+    profile: Profile,
+    secret_paths: &'a HashSet<String>,
+}
+
+impl<'a> CheckedValueDeserializer<'a> {
+    fn decode<T: DeserializeOwned>(self) -> Result<T, ConfigError> {
+        let path = self.path.clone();
+        let result = if self.profile == Profile::Production {
+            with_secret_serde_check(false, || T::deserialize(self))
+        } else {
+            T::deserialize(self)
+        };
+        result.map_err(|error| error.at(&path))
+    }
+
+    fn child(&self, value: &'a Value, path: String) -> Self {
+        Self {
+            value,
+            path,
+            profile: self.profile,
+            secret_paths: self.secret_paths,
+        }
+    }
+}
+
+impl<'de> IntoDeserializer<'de, ConfigError> for CheckedValueDeserializer<'de> {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+impl<'de> Deserializer<'de> for CheckedValueDeserializer<'de> {
+    type Error = ConfigError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ConfigError> {
+        let result = match self.value {
+            Value::String(text) => visitor.visit_borrowed_str(text),
+            Value::Integer(value) => visitor.visit_i64(*value),
+            Value::Float(value) => visitor.visit_f64(*value),
+            Value::Boolean(value) => visitor.visit_bool(*value),
+            Value::Datetime(value) => visitor.visit_string(value.to_string()),
+            Value::Array(values) => value::SeqDeserializer::new(
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| self.child(value, format!("{}[{index}]", self.path))),
+            )
+            .deserialize_any(visitor),
+            Value::Table(table) => value::MapDeserializer::new(table.iter().map(|(key, value)| {
+                (key.as_str(), self.child(value, child_path(&self.path, key)))
+            }))
+            .deserialize_any(visitor),
+        };
+        result.map_err(|error| error.at(&self.path))
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ConfigError> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, ConfigError> {
+        if name == SECRET_SERDE_NEWTYPE && self.profile == Profile::Production {
+            if self.secret_paths.contains(&self.path) {
+                return with_secret_serde_check(true, || visitor.visit_newtype_struct(self));
+            }
+            return Err(ConfigError::new(
+                self.path,
+                "must use a secret reference in Production",
+            ));
+        }
+        visitor.visit_newtype_struct(self)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+        unit unit_struct seq tuple tuple_struct map struct enum identifier ignored_any
+    }
+}

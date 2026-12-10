@@ -8,7 +8,7 @@
 //! - [`RequestRecipient`] (session-to-flash recipient handoff & pending-transition guard)
 //! - [`WwwAuthenticate`] (RFC 9110 `WWW-Authenticate` challenge metadata shared between auth & errors)
 //!
-//! `cadre-core` has a single dependency (`jiff`), zero proc macros, and zero HTTP or ORM dependencies.
+//! `cadre-core` has zero HTTP or ORM dependencies.
 //!
 //! # Compile-time guarantees
 //!
@@ -18,6 +18,14 @@
 //! ```compile_fail
 //! use cadre_core::Profile;
 //! let _: Profile = Profile::default();
+//! ```
+//!
+//! `Secret<String>` cannot be serialized:
+//!
+//! ```compile_fail
+//! use cadre_core::Secret;
+//! fn serializable<T: serde::Serialize>() {}
+//! serializable::<Secret<String>>();
 //! ```
 
 mod clock;
@@ -34,7 +42,7 @@ pub use jiff;
 pub use origin::{PublicOrigin, PublicOriginError};
 pub use profile::Profile;
 pub use recipient::RequestRecipient;
-pub use secret::{Secret, redact_diagnostic};
+pub use secret::{SECRET_SERDE_NEWTYPE, Secret, redact_diagnostic, with_secret_serde_check};
 pub use tx_tracker::{
     AfterCommit, AfterCommitError, CommitWitness, SavepointGuard, TxTracker, TxTrackerGuard,
 };

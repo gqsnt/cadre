@@ -1,6 +1,33 @@
 //! Redacted secret wrapper (`Secret<T>`) and diagnostic redaction helpers (K10).
 
-use std::fmt;
+use std::{cell::Cell, fmt};
+
+use serde::{Deserialize, Deserializer, de::Visitor};
+
+/// Serde newtype name used by Cadre's configuration loader to check secret provenance.
+pub const SECRET_SERDE_NEWTYPE: &str = "__cadre_secret_slot";
+
+thread_local! {
+    // None outside strict loading, false while awaiting a provenance check.
+    static SECRET_SERDE_CHECK: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Scopes Cadre's secret provenance check to a synchronous Serde call.
+#[doc(hidden)]
+pub fn with_secret_serde_check<R>(checked: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore<'a>(&'a Cell<Option<bool>>, Option<bool>);
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    SECRET_SERDE_CHECK.with(|state| {
+        let _restore = Restore(state, state.replace(Some(checked)));
+        f()
+    })
+}
 
 /// Wrapper for secrets, credentials, and signing keys whose `Debug` and `Display`
 /// implementations are unconditionally redacted (`[REDACTED]`).
@@ -34,6 +61,42 @@ impl<T> Secret<T> {
 impl<T> From<T> for Secret<T> {
     fn from(value: T) -> Self {
         Self::new(value)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Secret<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SecretVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for SecretVisitor<T> {
+            type Value = Secret<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a secret value")
+            }
+
+            fn visit_newtype_struct<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                // Serde buffering can replay a value without calling the original deserializer.
+                // Require a direct provenance check before accepting a secret in that context.
+                match SECRET_SERDE_CHECK.with(Cell::get) {
+                    None => T::deserialize(deserializer).map(Secret::new),
+                    Some(true) => with_secret_serde_check(false, || {
+                        T::deserialize(deserializer).map(Secret::new)
+                    }),
+                    Some(false) => Err(serde::de::Error::custom(
+                        "secret provenance was not checked",
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_newtype_struct(
+            SECRET_SERDE_NEWTYPE,
+            SecretVisitor(std::marker::PhantomData),
+        )
     }
 }
 
