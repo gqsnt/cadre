@@ -39,7 +39,7 @@ use topcoat::{
     router::{Body, Layer, Next, Path, RouteFuture, Router, RouterBuilder, TrustedProxies},
 };
 
-use crate::{Data, DataErrorMapper, ToastyFlashStore};
+use crate::{Data, DataErrorMapper, Database, ToastyFlashStore};
 
 #[derive(Clone)]
 struct SharedClock(Arc<dyn Clock>);
@@ -144,8 +144,15 @@ impl fmt::Display for StartupErrors {
 
 impl std::error::Error for StartupErrors {}
 
+impl From<Vec<String>> for StartupErrors {
+    fn from(errors: Vec<String>) -> Self {
+        Self { errors }
+    }
+}
+
 type MountStep = Box<dyn FnOnce(RouterBuilder) -> RouterBuilder>;
 type VerifyStep = Box<dyn FnOnce(&Router, &mut Vec<String>)>;
+type DatabaseStep = Box<dyn FnOnce(Data) -> Data>;
 
 /// Type-erased auth factory evaluated at [`CadreApp::build`] time so builder call order
 /// (e.g. `.with_clock(...)` before vs. after `.with_auth(...)`) never matters.
@@ -163,6 +170,7 @@ type AuthFactory = Box<
 /// running every startup check inside [`build`](Self::build) / [`build_or_panic`](Self::build_or_panic).
 pub struct CadreApp<C: Clock + Clone = SystemClock> {
     db: toasty::Db,
+    database_steps: Vec<DatabaseStep>,
     profile: Profile,
     clock: C,
     cursor_key: Option<[u8; 32]>,
@@ -195,6 +203,7 @@ impl CadreApp<SystemClock> {
     pub fn new(db: toasty::Db, profile: Profile) -> Self {
         Self {
             db,
+            database_steps: Vec::new(),
             profile,
             clock: SystemClock,
             cursor_key: None,
@@ -226,6 +235,14 @@ impl<C: Clock + Clone> CadreApp<C> {
     #[must_use]
     pub fn db(&self) -> toasty::Db {
         self.db.clone()
+    }
+
+    /// Registers a database handle for typed access through the request context.
+    #[must_use]
+    pub fn with_database<D: Database>(mut self, db: toasty::Db) -> Self {
+        self.database_steps
+            .push(Box::new(move |data| data.with_database::<D>(db)));
+        self
     }
 
     /// Returns the explicit [`Profile`] configured on this app.
@@ -274,6 +291,7 @@ impl<C: Clock + Clone> CadreApp<C> {
     pub fn with_clock<C2: Clock + Clone>(self, clock: C2) -> CadreApp<C2> {
         CadreApp {
             db: self.db,
+            database_steps: self.database_steps,
             profile: self.profile,
             clock,
             cursor_key: self.cursor_key,
@@ -570,6 +588,9 @@ impl<C: Clock + Clone> CadreApp<C> {
 
         // 1. Configure Data with shared db + clock + optional explicit cursor key.
         let mut data = Data::new(self.db.clone()).with_clock(shared_clock.clone());
+        for register in self.database_steps {
+            data = register(data);
+        }
         if let Some(key) = self.cursor_key {
             data = data.with_cursor_key(key);
         }

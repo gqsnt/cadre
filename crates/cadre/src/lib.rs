@@ -2,9 +2,10 @@
 
 pub mod app;
 pub mod config;
+pub mod database;
 pub mod prelude;
 
-pub use app::{App, AppBuilder};
+pub use app::{App, AppBuilder, ConfigAppBuilder};
 pub use cadre_auth as auth;
 pub use cadre_core as core;
 pub use cadre_data as data;
@@ -30,6 +31,10 @@ pub use data::{
     CadreApp, Data, Database, Paged, PerPage, PrimaryDb, StartupErrors, Tx, begin, begin_for,
     begin_immediate, begin_write, begin_write_for, begin_write_raw, db, db_for, framework_models,
     now_utc, password_hasher, public_origin, rate_limiter, with_framework_models,
+};
+pub use database::{
+    MigrationFile, MigrationReport, MigrationSet, connect_database, migrate_database,
+    migrate_database_locked, prepare_database_schema, verify_migrations_applied,
 };
 pub use forms::{
     BindingFormatExt, ErrorMapper, ErrorObserver, Flash, FlashPayload, HtmlErrorRenderer, Problem,

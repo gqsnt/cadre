@@ -2,7 +2,7 @@
 
 use std::{
     any::{Any, TypeId, type_name},
-    collections::{BTreeMap, HashMap, btree_map, hash_map},
+    collections::{BTreeMap, BTreeSet, HashMap, btree_map, hash_map},
     fmt,
     future::Future,
     io,
@@ -12,8 +12,8 @@ use std::{
 
 use cadre_auth::{AuthBackend, PasswordHasher, PasswordHasherConfig, SignedUrlConfig};
 use cadre_core::{Clock, Profile, PublicOrigin, SystemClock};
-use cadre_data::CadreApp;
 pub use cadre_data::StartupErrors;
+use cadre_data::{CadreApp, Database, PrimaryDb, with_framework_models};
 use cadre_forms::{ErrorMapper, ErrorObserver, FlashErrorObserver, HtmlErrorRenderer};
 use cadre_http::{HstsPolicy, RateLimiter};
 use cadre_jobs::{
@@ -23,10 +23,17 @@ use cadre_jobs::{
 };
 use cadre_route::{Get, Mountable, Params, RouteTree, RouteUrl, Scope};
 use jiff::{SignedDuration, Timestamp};
-use toasty::Db;
+use toasty::{Db, ModelSet};
 use topcoat::router::{Listener, Router, RouterBuilder, TrustedProxies};
 
-use crate::config::{Config, DEFAULT_BIND_ADDR};
+use crate::{
+    Error,
+    config::{Config, DEFAULT_BIND_ADDR, DatabaseConfig},
+    database::{
+        MigrationReport, MigrationSet, connect_database, migrate_database_locked,
+        prepare_database_schema,
+    },
+};
 
 fn positive_seconds(seconds: u64) -> Option<SignedDuration> {
     let seconds = i64::try_from(seconds).ok().filter(|&seconds| seconds > 0)?;
@@ -46,10 +53,34 @@ impl Clock for SharedClock {
     }
 }
 
+type HttpApp = CadreApp<SharedClock>;
+type HttpStep = Box<dyn FnOnce(HttpApp) -> HttpApp>;
+
+enum HttpAssembly {
+    Ready(Box<HttpApp>),
+    Deferred(Vec<HttpStep>),
+}
+
+struct DatabaseDeclaration {
+    name: &'static str,
+    marker: TypeId,
+    models: fn() -> ModelSet,
+    migrations: fn() -> MigrationSet,
+    register: fn(HttpApp, Db) -> HttpApp,
+}
+
+struct OpenDatabase {
+    marker: TypeId,
+    db: Db,
+    config: DatabaseConfig,
+    migrations: MigrationSet,
+}
+
 /// Configures the HTTP router and the background runtime before startup.
 #[must_use]
-pub struct AppBuilder {
-    http: CadreApp<SharedClock>,
+pub struct AppBuilder<const OPEN_DATABASES: bool = false> {
+    http: HttpAssembly,
+    databases: Vec<DatabaseDeclaration>,
     config: Option<Config>,
     configured_signed_urls: Option<SignedUrlConfig>,
     jobs: JobRegistryBuilder,
@@ -63,16 +94,47 @@ pub struct AppBuilder {
     hsts_policy: HstsPolicy,
 }
 
-impl AppBuilder {
+/// Application builder that opens the declared databases from configuration at startup.
+pub type ConfigAppBuilder = AppBuilder<true>;
+
+impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
+    fn new(http: HttpAssembly) -> Self {
+        Self {
+            http,
+            databases: Vec::new(),
+            config: None,
+            configured_signed_urls: None,
+            jobs: JobRegistry::builder(),
+            services: HashMap::new(),
+            queues: BTreeMap::new(),
+            errors: Vec::new(),
+            cron: CronScheduleBuilder::new(),
+            cron_config: CronConfig::default(),
+            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            readiness_grace: Duration::ZERO,
+            hsts_policy: HstsPolicy::Disabled,
+        }
+    }
+
+    fn configure_http(mut self, step: impl FnOnce(HttpApp) -> HttpApp + 'static) -> Self {
+        self.http = match self.http {
+            HttpAssembly::Ready(http) => HttpAssembly::Ready(Box::new(step(*http))),
+            HttpAssembly::Deferred(mut steps) => {
+                steps.push(Box::new(step));
+                HttpAssembly::Deferred(steps)
+            }
+        };
+        self
+    }
+
     /// Shares a clock across HTTP, the job registry, workers, and cron.
     pub fn clock(self, clock: impl Clock) -> Self {
         self.shared_clock(Arc::new(clock))
     }
 
     /// Installs an existing shared clock across HTTP, workers, and cron.
-    pub fn shared_clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.http = self.http.with_clock(SharedClock(clock));
-        self
+    pub fn shared_clock(self, clock: Arc<dyn Clock>) -> Self {
+        self.configure_http(move |http| http.with_clock(SharedClock(clock)))
     }
 
     /// Installs a typed service for HTTP handlers and job handlers.
@@ -83,7 +145,7 @@ impl AppBuilder {
         match self.services.entry(TypeId::of::<T>()) {
             hash_map::Entry::Vacant(entry) => {
                 entry.insert(Arc::new(service.clone()));
-                self.http = self.http.with(service);
+                return self.configure_http(move |http| http.with(service));
             }
             hash_map::Entry::Occupied(_) => self.errors.push(format!(
                 "duplicate application service registered via AppBuilder::service: `{}`",
@@ -171,91 +233,74 @@ impl AppBuilder {
     }
 
     /// Configures the public origin used by HTTP.
-    pub fn public_origin(mut self, origin: PublicOrigin) -> Self {
-        self.http = self.http.with_public_origin(origin);
-        self
+    pub fn public_origin(self, origin: PublicOrigin) -> Self {
+        self.configure_http(move |http| http.with_public_origin(origin))
     }
 
     pub fn signed_urls(mut self, config: SignedUrlConfig) -> Self {
         self.configured_signed_urls = None;
-        self.http = self.http.with_signed_urls(config);
-        self
+        self.configure_http(move |http| http.with_signed_urls(config))
     }
 
-    pub fn password_hasher(mut self, hasher: PasswordHasher) -> Self {
-        self.http = self.http.with_password_hasher(hasher);
-        self
+    pub fn password_hasher(self, hasher: PasswordHasher) -> Self {
+        self.configure_http(move |http| http.with_password_hasher(hasher))
     }
 
-    pub fn rate_limiter(mut self, limiter: Arc<dyn RateLimiter>) -> Self {
-        self.http = self.http.with_rate_limiter(limiter);
-        self
+    pub fn rate_limiter(self, limiter: Arc<dyn RateLimiter>) -> Self {
+        self.configure_http(move |http| http.with_rate_limiter(limiter))
     }
 
     pub fn hsts_policy(mut self, policy: HstsPolicy) -> Self {
-        self.http = self.http.with_hsts_policy(policy);
         self.hsts_policy = policy;
-        self
+        self.configure_http(move |http| http.with_hsts_policy(policy))
     }
 
-    pub fn trusted_proxies(mut self, proxies: TrustedProxies) -> Self {
-        self.http = self.http.with_trusted_proxies(proxies);
-        self
+    pub fn trusted_proxies(self, proxies: TrustedProxies) -> Self {
+        self.configure_http(move |http| http.with_trusted_proxies(proxies))
     }
 
-    pub fn cursor_key(mut self, key: [u8; 32]) -> Self {
-        self.http = self.http.with_cursor_key(key);
-        self
+    pub fn cursor_key(self, key: [u8; 32]) -> Self {
+        self.configure_http(move |http| http.with_cursor_key(key))
     }
 
-    pub fn flash_key(mut self, key: [u8; 32]) -> Self {
-        self.http = self.http.with_flash_key(key);
-        self
+    pub fn flash_key(self, key: [u8; 32]) -> Self {
+        self.configure_http(move |http| http.with_flash_key(key))
     }
 
-    pub fn flash_ttl(mut self, ttl: SignedDuration) -> Self {
-        self.http = self.http.with_flash_ttl(ttl);
-        self
+    pub fn flash_ttl(self, ttl: SignedDuration) -> Self {
+        self.configure_http(move |http| http.with_flash_ttl(ttl))
     }
 
-    pub fn flash_max_payload_bytes(mut self, max_bytes: usize) -> Self {
-        self.http = self.http.with_flash_max_payload_bytes(max_bytes);
-        self
+    pub fn flash_max_payload_bytes(self, max_bytes: usize) -> Self {
+        self.configure_http(move |http| http.with_flash_max_payload_bytes(max_bytes))
     }
 
-    pub fn flash_error_observer(mut self, observer: impl FlashErrorObserver) -> Self {
-        self.http = self.http.with_flash_error_observer(observer);
-        self
+    pub fn flash_error_observer(self, observer: impl FlashErrorObserver) -> Self {
+        self.configure_http(move |http| http.with_flash_error_observer(observer))
     }
 
-    pub fn without_flash(mut self) -> Self {
-        self.http = self.http.without_flash();
-        self
+    pub fn without_flash(self) -> Self {
+        self.configure_http(move |http| http.without_flash())
     }
 
-    pub fn error_mapper(mut self, mapper: impl ErrorMapper) -> Self {
-        self.http = self.http.with_error_mapper(mapper);
-        self
+    pub fn error_mapper(self, mapper: impl ErrorMapper) -> Self {
+        self.configure_http(move |http| http.with_error_mapper(mapper))
     }
 
-    pub fn without_default_data_error_mapper(mut self) -> Self {
-        self.http = self.http.without_default_data_error_mapper();
-        self
+    pub fn without_default_data_error_mapper(self) -> Self {
+        self.configure_http(move |http| http.without_default_data_error_mapper())
     }
 
-    pub fn html_error_renderer(mut self, renderer: impl HtmlErrorRenderer) -> Self {
-        self.http = self.http.with_html_error_renderer(renderer);
-        self
+    pub fn html_error_renderer(self, renderer: impl HtmlErrorRenderer) -> Self {
+        self.configure_http(move |http| http.with_html_error_renderer(renderer))
     }
 
-    pub fn error_observer(mut self, observer: impl ErrorObserver) -> Self {
-        self.http = self.http.with_error_observer(observer);
-        self
+    pub fn error_observer(self, observer: impl ErrorObserver) -> Self {
+        self.configure_http(move |http| http.with_error_observer(observer))
     }
 
-    pub fn html_unauthorized_redirect(mut self, login_url: RouteUrl<Get>) -> Self {
-        self.http = self.http.with_html_unauthorized_redirect(login_url);
-        self
+    pub fn html_unauthorized_redirect(self, login_url: RouteUrl<Get>) -> Self {
+        self.configure_http(move |http| http.with_html_unauthorized_redirect(login_url))
     }
 
     #[track_caller]
@@ -278,13 +323,14 @@ impl AppBuilder {
         B: AuthBackend,
         F: FnOnce(Db) -> B + 'static,
     {
-        if let Some(config) = self.configured_signed_urls.take() {
-            self.http = self.http.with_signed_urls(config);
-        }
-        self.http = self
-            .http
-            .with_auth_ttl(make_backend, cookie_base_name, session_ttl);
-        self
+        let signed_urls = self.configured_signed_urls.take();
+        let cookie_base_name = cookie_base_name.to_owned();
+        self.configure_http(move |mut http| {
+            if let Some(config) = signed_urls {
+                http = http.with_signed_urls(config);
+            }
+            http.with_auth_ttl(make_backend, &cookie_base_name, session_ttl)
+        })
     }
 
     /// Registers auth using the cookie base name and session TTL from the loaded configuration.
@@ -294,8 +340,9 @@ impl AppBuilder {
         F: FnOnce(Db) -> B + 'static,
     {
         let Some(config) = &self.config else {
-            self.errors
-                .push("auth_from_config requires App::from_config_with_db".into());
+            self.errors.push(
+                "auth_from_config requires App::from_config or App::from_config_with_db".into(),
+            );
             return self;
         };
         let cookie_base = config
@@ -329,41 +376,115 @@ impl AppBuilder {
         self.auth_ttl(make_backend, &cookie_base, session_ttl)
     }
 
-    pub fn routes(mut self, routes: impl RouteTree + 'static) -> Self {
-        self.http = self.http.routes(routes);
-        self
+    pub fn routes(self, routes: impl RouteTree + 'static) -> Self {
+        self.configure_http(move |http| http.routes(routes))
     }
 
-    pub fn mount(mut self, mountable: impl Mountable + 'static) -> Self {
-        self.http = self.http.mount(mountable);
-        self
+    pub fn mount(self, mountable: impl Mountable + 'static) -> Self {
+        self.configure_http(move |http| http.mount(mountable))
     }
 
-    pub fn verify_scope<P: Params>(mut self, scope: &Scope<P>) -> Self {
-        self.http = self.http.verify_scope(scope);
-        self
+    pub fn verify_scope<P: Params>(self, scope: &Scope<P>) -> Self {
+        let scope = scope.clone();
+        self.configure_http(move |http| http.verify_scope(&scope))
     }
 
-    pub fn mount_raw(
-        mut self,
-        mount: impl FnOnce(RouterBuilder) -> RouterBuilder + 'static,
-    ) -> Self {
-        self.http = self.http.mount_raw(mount);
-        self
+    pub fn mount_raw(self, mount: impl FnOnce(RouterBuilder) -> RouterBuilder + 'static) -> Self {
+        self.configure_http(move |http| http.mount_raw(mount))
     }
 
-    pub fn startup_check(
-        mut self,
-        check: impl FnOnce(&Router, &mut Vec<String>) + 'static,
-    ) -> Self {
-        self.http = self.http.with_startup_check(check);
-        self
+    pub fn startup_check(self, check: impl FnOnce(&Router, &mut Vec<String>) + 'static) -> Self {
+        self.configure_http(move |http| http.with_startup_check(check))
     }
 
-    /// Builds the router and background components, aggregating startup errors.
-    pub fn build(self) -> Result<App, StartupErrors> {
+    fn configure(self, config: Config) -> Self {
+        let mut builder = self
+            .cursor_key(*config.derived_keys.cursor_key.expose())
+            .flash_key(*config.derived_keys.flash_key.expose())
+            .hsts_policy(config.server.hsts_policy())
+            .drain_timeout(Duration::from_secs(config.server.drain_timeout_secs))
+            .readiness_grace(Duration::from_secs(config.server.readiness_grace_secs));
+
+        if let Some(origin) = config.public_origin() {
+            match PublicOrigin::parse(origin) {
+                Ok(origin) => builder = builder.public_origin(origin),
+                Err(_) => builder.errors.push(
+                    "invalid public origin in app.public_origin or server.public_origin".into(),
+                ),
+            }
+        }
+
+        let audience = config
+            .auth
+            .signed_url_audience
+            .as_deref()
+            .unwrap_or(&config.app.name);
+        let max_ttl = positive_seconds(config.auth.signed_url_max_ttl_secs.unwrap_or(3600));
+        match max_ttl {
+            Some(ttl) => match SignedUrlConfig::new(
+                audience,
+                config.derived_keys.signed_url_keys.clone(),
+                ttl,
+            ) {
+                Ok(signed_urls) => builder.configured_signed_urls = Some(signed_urls),
+                Err(error) => builder
+                    .errors
+                    .push(format!("signed URL configuration: {error}")),
+            },
+            None => builder.errors.push(
+                "auth.signed_url_max_ttl_secs must be a positive signed duration in seconds".into(),
+            ),
+        }
+
+        if config.flash.enabled {
+            match positive_seconds(config.flash.ttl_secs) {
+                Some(ttl) => builder = builder.flash_ttl(ttl),
+                None => builder
+                    .errors
+                    .push("flash.ttl_secs must be a positive signed duration in seconds".into()),
+            }
+            match config.flash.max_payload_bytes {
+                Some(0) => builder
+                    .errors
+                    .push("flash.max_payload_bytes must be positive".into()),
+                Some(bytes) => builder = builder.flash_max_payload_bytes(bytes),
+                None => {}
+            }
+        } else {
+            builder = builder.without_flash();
+        }
+
+        let hasher_config = match config.profile {
+            Profile::Test => PasswordHasherConfig::fast_for_test(),
+            Profile::Development | Profile::Production => PasswordHasherConfig::default(),
+        };
+        match PasswordHasher::new(hasher_config) {
+            Ok(hasher) => builder = builder.password_hasher(hasher),
+            Err(error) => builder
+                .errors
+                .push(format!("password hasher configuration: {error}")),
+        }
+
+        if config.cron.enabled {
+            match positive_seconds(config.cron.lease_duration_secs) {
+                Some(lease_duration) => {
+                    builder.cron_config.lease_duration = lease_duration;
+                    builder.cron_config.poll_interval =
+                        Duration::from_millis(config.cron.poll_interval_ms);
+                }
+                None => builder.errors.push(
+                    "cron.lease_duration_secs must be a positive signed duration in seconds".into(),
+                ),
+            }
+        }
+        builder.config = Some(config);
+        builder
+    }
+
+    fn finish(self, mut http: HttpApp) -> Result<App, StartupErrors> {
         let Self {
-            mut http,
+            http: _,
+            databases: _,
             config,
             configured_signed_urls: _,
             jobs,
@@ -452,6 +573,7 @@ impl AppBuilder {
             router,
             config,
             db,
+            databases: BTreeMap::new(),
             profile,
             clock,
             handle,
@@ -463,11 +585,129 @@ impl AppBuilder {
             jobs: registry.expect("successful startup requires a job registry"),
         })
     }
+}
+
+impl AppBuilder {
+    /// Builds the router and background components, aggregating startup errors.
+    pub fn build(mut self) -> Result<App, StartupErrors> {
+        let HttpAssembly::Ready(http) =
+            std::mem::replace(&mut self.http, HttpAssembly::Deferred(Vec::new()))
+        else {
+            unreachable!("AppBuilder has an existing database")
+        };
+        self.finish(*http)
+    }
 
     /// Builds the application or panics with the startup diagnostics.
     #[track_caller]
     pub fn build_or_panic(self) -> App {
         self.build().unwrap_or_else(|err| panic!("{err}"))
+    }
+}
+
+impl ConfigAppBuilder {
+    /// Declares a configured database. The first declaration is the primary database.
+    pub fn database<D: Database>(mut self) -> Self {
+        self.databases.push(DatabaseDeclaration {
+            name: D::NAME,
+            marker: TypeId::of::<D>(),
+            models: D::models,
+            migrations: D::migrations,
+            register: HttpApp::with_database::<D>,
+        });
+        self
+    }
+
+    /// Opens the declared databases and builds the application.
+    pub async fn build(mut self) -> Result<App, StartupErrors> {
+        let config = self
+            .config
+            .as_ref()
+            .expect("ConfigAppBuilder has configuration");
+        let mut declared = BTreeSet::new();
+        for (index, db) in self.databases.iter().enumerate() {
+            if !declared.insert(db.name) {
+                self.errors
+                    .push(format!("duplicate database declaration for `{}`", db.name));
+            }
+            if index != 0 && db.marker == TypeId::of::<PrimaryDb>() {
+                self.errors
+                    .push("PrimaryDb is reserved for the first database declaration".into());
+            }
+            if !config.databases.contains_key(db.name) {
+                self.errors.push(format!(
+                    "database `{}` declared in Rust is missing from config.databases",
+                    db.name
+                ));
+            }
+        }
+        for name in config.databases.keys() {
+            if !declared.contains(name.as_str()) {
+                self.errors.push(format!(
+                    "database `{name}` in config.databases has no matching Rust declaration via .database::<D>()"
+                ));
+            }
+        }
+        if self.databases.is_empty() {
+            self.errors
+                .push("declare a primary database via .database::<D>()".into());
+        }
+        if !self.errors.is_empty() {
+            return Err(self.errors.into());
+        }
+
+        let mut opened = BTreeMap::new();
+        let mut http = None;
+        for declaration in std::mem::take(&mut self.databases) {
+            let name = declaration.name;
+            let db_config = &config.databases[name];
+            let mut models = (declaration.models)();
+            if http.is_none() {
+                models = with_framework_models(models).map_err(|error| {
+                    StartupErrors::from(vec![format!("database `{name}`: {error}")])
+                })?;
+            }
+            let db = connect_database(db_config, models).await.map_err(|error| {
+                StartupErrors::from(vec![format!("database `{name}`: {error}")])
+            })?;
+            let migrations = (declaration.migrations)();
+            prepare_database_schema(&db, db_config, config.profile, &migrations)
+                .await
+                .map_err(|error| {
+                    StartupErrors::from(vec![format!("database `{name}`: {error}")])
+                })?;
+            let http_app = http.take().unwrap_or_else(|| {
+                CadreApp::new(db.clone(), config.profile)
+                    .with_clock(SharedClock(Arc::new(SystemClock)))
+            });
+            http = Some((declaration.register)(http_app, db.clone()));
+            opened.insert(
+                name,
+                OpenDatabase {
+                    marker: declaration.marker,
+                    db,
+                    config: db_config.clone(),
+                    migrations,
+                },
+            );
+        }
+        let mut http = http.expect("database mirror validation requires a primary database");
+        let HttpAssembly::Deferred(steps) =
+            std::mem::replace(&mut self.http, HttpAssembly::Deferred(Vec::new()))
+        else {
+            unreachable!("ConfigAppBuilder defers HTTP setup until databases are open")
+        };
+        for step in steps {
+            http = step(http);
+        }
+        let mut app = self.finish(http)?;
+        app.databases = opened;
+        Ok(app)
+    }
+
+    /// Opens the configured databases and panics with startup diagnostics on failure.
+    pub async fn build_or_panic(self) -> App {
+        self.build().await.unwrap_or_else(|err| panic!("{err}"))
     }
 }
 
@@ -478,6 +718,7 @@ pub struct App {
     router: Router,
     config: Option<Config>,
     db: Db,
+    databases: BTreeMap<&'static str, OpenDatabase>,
     profile: Profile,
     clock: Arc<dyn Clock>,
     jobs: JobRegistry,
@@ -502,105 +743,20 @@ impl fmt::Debug for App {
 impl App {
     /// Starts app configuration with an explicit profile and the system clock.
     pub fn builder(db: Db, profile: Profile) -> AppBuilder {
-        AppBuilder {
-            http: CadreApp::new(db, profile).with_clock(SharedClock(Arc::new(SystemClock))),
-            config: None,
-            configured_signed_urls: None,
-            jobs: JobRegistry::builder(),
-            services: HashMap::new(),
-            queues: BTreeMap::new(),
-            errors: Vec::new(),
-            cron: CronScheduleBuilder::new(),
-            cron_config: CronConfig::default(),
-            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
-            readiness_grace: Duration::ZERO,
-            hsts_policy: HstsPolicy::Disabled,
-        }
+        AppBuilder::new(HttpAssembly::Ready(Box::new(
+            CadreApp::new(db, profile).with_clock(SharedClock(Arc::new(SystemClock))),
+        )))
+    }
+
+    /// Starts an application that opens its databases from typed settings at build time.
+    /// The primary database uses Cadre's fixed framework table names.
+    pub fn from_config(config: Config) -> ConfigAppBuilder {
+        ConfigAppBuilder::new(HttpAssembly::Deferred(Vec::new())).configure(config)
     }
 
     /// Starts an application from typed settings and an already connected database.
     pub fn from_config_with_db(config: Config, db: Db) -> AppBuilder {
-        let mut builder = Self::builder(db, config.profile)
-            .cursor_key(*config.derived_keys.cursor_key.expose())
-            .flash_key(*config.derived_keys.flash_key.expose())
-            .hsts_policy(config.server.hsts_policy())
-            .drain_timeout(Duration::from_secs(config.server.drain_timeout_secs))
-            .readiness_grace(Duration::from_secs(config.server.readiness_grace_secs));
-
-        if let Some(origin) = config.public_origin() {
-            match PublicOrigin::parse(origin) {
-                Ok(origin) => builder = builder.public_origin(origin),
-                Err(_) => builder.errors.push(
-                    "invalid public origin in app.public_origin or server.public_origin".into(),
-                ),
-            }
-        }
-
-        let audience = config
-            .auth
-            .signed_url_audience
-            .as_deref()
-            .unwrap_or(&config.app.name);
-        let max_ttl = positive_seconds(config.auth.signed_url_max_ttl_secs.unwrap_or(3600));
-        match max_ttl {
-            Some(ttl) => match SignedUrlConfig::new(
-                audience,
-                config.derived_keys.signed_url_keys.clone(),
-                ttl,
-            ) {
-                Ok(signed_urls) => builder.configured_signed_urls = Some(signed_urls),
-                Err(error) => builder
-                    .errors
-                    .push(format!("signed URL configuration: {error}")),
-            },
-            None => builder.errors.push(
-                "auth.signed_url_max_ttl_secs must be a positive signed duration in seconds".into(),
-            ),
-        }
-
-        if config.flash.enabled {
-            match positive_seconds(config.flash.ttl_secs) {
-                Some(ttl) => builder = builder.flash_ttl(ttl),
-                None => builder
-                    .errors
-                    .push("flash.ttl_secs must be a positive signed duration in seconds".into()),
-            }
-            match config.flash.max_payload_bytes {
-                Some(0) => builder
-                    .errors
-                    .push("flash.max_payload_bytes must be positive".into()),
-                Some(bytes) => builder = builder.flash_max_payload_bytes(bytes),
-                None => {}
-            }
-        } else {
-            builder = builder.without_flash();
-        }
-
-        let hasher_config = match config.profile {
-            Profile::Test => PasswordHasherConfig::fast_for_test(),
-            Profile::Development | Profile::Production => PasswordHasherConfig::default(),
-        };
-        match PasswordHasher::new(hasher_config) {
-            Ok(hasher) => builder = builder.password_hasher(hasher),
-            Err(error) => builder
-                .errors
-                .push(format!("password hasher configuration: {error}")),
-        }
-
-        if config.cron.enabled {
-            match positive_seconds(config.cron.lease_duration_secs) {
-                Some(lease_duration) => {
-                    builder.cron_config.lease_duration = lease_duration;
-                    builder.cron_config.poll_interval =
-                        Duration::from_millis(config.cron.poll_interval_ms);
-                }
-                None => builder.errors.push(
-                    "cron.lease_duration_secs must be a positive signed duration in seconds".into(),
-                ),
-            }
-        }
-        builder.config = Some(config);
-        builder
+        Self::builder(db, config.profile).configure(config)
     }
 
     /// Returns the loaded settings for applications assembled from configuration.
@@ -625,6 +781,42 @@ impl App {
 
     pub fn db(&self) -> Db {
         self.db.clone()
+    }
+
+    /// Returns a handle to the database registered for the given marker.
+    pub fn db_for<D: Database>(&self) -> crate::Result<Db> {
+        if TypeId::of::<D>() == TypeId::of::<PrimaryDb>() {
+            return Ok(self.db());
+        }
+        self.databases
+            .get(D::NAME)
+            .filter(|database| database.marker == TypeId::of::<D>())
+            .map(|database| database.db.clone())
+            .ok_or_else(|| Error::msg(format!("database `{}` is not registered on App", D::NAME)))
+    }
+
+    /// Returns database names in lexicographic order.
+    pub fn database_names(&self) -> Vec<&str> {
+        if self.databases.is_empty() {
+            return vec![PrimaryDb::NAME];
+        }
+        self.databases.keys().copied().collect()
+    }
+
+    /// Applies pending migrations for the declared databases and returns their reports.
+    pub async fn migrate_all(&self) -> crate::Result<BTreeMap<String, MigrationReport>> {
+        let mut reports = BTreeMap::new();
+        for (&name, database) in &self.databases {
+            let report = if database.migrations.migrations().is_empty() {
+                MigrationReport::default()
+            } else {
+                migrate_database_locked(&database.config, &database.db, &database.migrations)
+                    .await
+                    .map_err(|error| error.context(format!("database `{name}`")))?
+            };
+            reports.insert(name.to_owned(), report);
+        }
+        Ok(reports)
     }
 
     pub fn profile(&self) -> Profile {
