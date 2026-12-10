@@ -111,6 +111,7 @@
 mod cron;
 mod engine;
 mod flash;
+mod idempotency;
 mod job;
 mod supervisor;
 
@@ -126,6 +127,7 @@ pub use engine::{
     ProcessOutcome, WorkerConfig, WorkerPool,
 };
 pub use flash::PurgeExpiredFlash;
+pub use idempotency::PurgeExpiredIdempotency;
 pub use job::{
     ActorId, DefaultQueue, DelegatedAction, DelegatedAuthBackend, DelegatedGrant, DelegatedProof,
     Delivery, EnqueueAuthority, Job, JobAuth, JobAuthKind, JobCx, JobEnqueueOptions, JobError,

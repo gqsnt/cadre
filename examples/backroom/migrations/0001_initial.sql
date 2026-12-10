@@ -47,6 +47,15 @@ CREATE TABLE IF NOT EXISTS "cadre_flash" (
     "created_at" TEXT NOT NULL
 );
 -- #[toasty::breakpoint]
+CREATE TABLE IF NOT EXISTS "cadre_idempotency" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "scope_key" TEXT NOT NULL,
+    "request_hash" TEXT NOT NULL,
+    "response_json" TEXT NOT NULL,
+    "expires_at" TEXT NOT NULL,
+    "created_at" TEXT NOT NULL
+);
+-- #[toasty::breakpoint]
 CREATE TABLE IF NOT EXISTS "cadre_outbox" (
     "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
     "queue" TEXT NOT NULL,
@@ -134,6 +143,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS "index_cadre_cron_ticks_by_tick_key" ON "cadre
 CREATE INDEX IF NOT EXISTS "index_cadre_flash_by_expires_at" ON "cadre_flash" ("expires_at");
 -- #[toasty::breakpoint]
 CREATE UNIQUE INDEX IF NOT EXISTS "index_cadre_flash_by_nonce_hash" ON "cadre_flash" ("nonce_hash");
+-- #[toasty::breakpoint]
+CREATE INDEX IF NOT EXISTS "index_cadre_idempotency_by_expires_at" ON "cadre_idempotency" ("expires_at");
+-- #[toasty::breakpoint]
+CREATE UNIQUE INDEX IF NOT EXISTS "index_cadre_idempotency_by_scope_key" ON "cadre_idempotency" ("scope_key");
 -- #[toasty::breakpoint]
 CREATE INDEX IF NOT EXISTS "index_cadre_outbox_by_queue" ON "cadre_outbox" ("queue");
 -- #[toasty::breakpoint]

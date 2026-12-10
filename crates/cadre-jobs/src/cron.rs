@@ -24,6 +24,7 @@ use tracing::{debug, info, warn};
 use crate::{
     engine::{SqlDialect, render_sql},
     flash::PurgeExpiredFlash,
+    idempotency::PurgeExpiredIdempotency,
     job::{
         ArcClock, Job, JobEnqueueOptions, JobId, JobRegistry, JobRegistryBuilder, Queue,
         redacted_error_string,
@@ -575,6 +576,7 @@ impl CronSchedule {
 pub struct CronScheduleBuilder {
     schedules: Vec<CronSchedule>,
     flash_purge: bool,
+    idempotency_purge: bool,
 }
 
 impl CronScheduleBuilder {
@@ -605,6 +607,26 @@ impl CronScheduleBuilder {
         ))
     }
 
+    /// Schedules periodic expiry of idempotency receipts under a stable framework schedule ID.
+    ///
+    /// Use [`Self::build_with_registry`] to register [`PurgeExpiredIdempotency`] with the
+    /// scheduler and workers, or [`Self::build`] when the shared registry already includes it.
+    #[must_use]
+    pub fn idempotency_purge(mut self, schedule_expr: ScheduleExpr) -> Self {
+        self.idempotency_purge = true;
+        self.schedule(CronSchedule::new(
+            PurgeExpiredIdempotency::NAME,
+            schedule_expr,
+            |_| PurgeExpiredIdempotency,
+        ))
+    }
+
+    /// Returns whether idempotency receipt purging was scheduled.
+    #[must_use]
+    pub const fn has_idempotency_purge(&self) -> bool {
+        self.idempotency_purge
+    }
+
     /// Returns the schedules to pass to [`CronScheduler::new`].
     #[must_use]
     pub fn build(self) -> Vec<CronSchedule> {
@@ -613,13 +635,18 @@ impl CronScheduleBuilder {
 
     /// Builds the schedules and the registry to share with the scheduler and worker pools.
     ///
-    /// Registers the framework job automatically when [`Self::flash_purge`] was called.
+    /// Registers the framework jobs enabled by [`Self::flash_purge`] and [`Self::idempotency_purge`].
     pub fn build_with_registry(
         self,
         jobs: JobRegistryBuilder,
     ) -> Result<(Vec<CronSchedule>, JobRegistry)> {
         let jobs = if self.flash_purge {
             jobs.register::<PurgeExpiredFlash>()
+        } else {
+            jobs
+        };
+        let jobs = if self.idempotency_purge {
+            jobs.register::<PurgeExpiredIdempotency>()
         } else {
             jobs
         };

@@ -672,3 +672,61 @@ async fn flash_purge_schedule_enqueues_on_default_queue_and_keeps_unexpired_rows
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].nonce_hash, "unexpired");
 }
+
+#[tokio::test]
+async fn idempotency_purge_cron_runs_on_default_queue() {
+    use cadre_data::{DEFAULT_QUEUE, IdempotencyEntry, OutboxState};
+    use cadre_jobs::{
+        CancellationToken, CronScheduleBuilder, PurgeExpiredIdempotency, WorkerConfig, WorkerPool,
+    };
+
+    let mut db = fresh_memory_db().await;
+    let start: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    let clock = TestClock::new(start);
+    let interval = SignedDuration::from_secs(60);
+    for (key, expires_at) in [
+        ("expired", start.checked_add(interval).unwrap()),
+        ("live", start.checked_add(interval * 2).unwrap()),
+    ] {
+        IdempotencyEntry::create()
+            .scope_key(key)
+            .request_hash("test")
+            .response_json("{}")
+            .created_at(start)
+            .expires_at(expires_at)
+            .exec(&mut db)
+            .await
+            .unwrap();
+    }
+
+    let builder = CronScheduleBuilder::new();
+    assert!(!builder.has_idempotency_purge());
+    let builder = builder.idempotency_purge(ScheduleExpr::every(interval).unwrap());
+    assert!(builder.has_idempotency_purge());
+    let (schedules, registry) = builder.build_with_registry(JobRegistry::builder()).unwrap();
+    let scheduler = CronScheduler::new(
+        db.clone(),
+        clock.clone(),
+        registry.clone(),
+        schedules,
+        CronConfig::default(),
+    )
+    .unwrap();
+    scheduler
+        .seed_cursor(PurgeExpiredIdempotency::NAME, start)
+        .await
+        .unwrap();
+    clock.advance(interval);
+    assert_eq!(scheduler.tick_once().await.unwrap().committed.len(), 1);
+    let pool = WorkerPool::new(db.clone(), clock, registry, WorkerConfig::default()).unwrap();
+    pool.process_one(CancellationToken::new()).await.unwrap();
+
+    let rows = OutboxEntry::all().exec(&mut db).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].job_name, PurgeExpiredIdempotency::NAME);
+    assert_eq!(rows[0].queue, DEFAULT_QUEUE);
+    assert_eq!(rows[0].state, OutboxState::Done);
+    let remaining = IdempotencyEntry::all().exec(&mut db).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].scope_key, "live");
+}

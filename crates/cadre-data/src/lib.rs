@@ -88,6 +88,7 @@ mod cursor;
 mod database;
 mod error;
 mod flash_store;
+mod idempotency;
 mod models;
 mod outbox;
 mod sql;
@@ -116,6 +117,11 @@ pub use error::{
 pub use flash_store::{FlashEntry, FlashId, ToastyFlashStore, timestamp_bind_value};
 #[doc(hidden)]
 pub use garde;
+pub use idempotency::{
+    IdempotencyConflictError, IdempotencyEntry, IdempotencyEntryId, IdempotencyKey,
+    IdempotencyOperation, IdempotencyScope, idempotency_key, purge_expired_idempotency,
+    try_idempotency_key,
+};
 pub use models::{
     CRON_CURSORS_TABLE_NAME, CRON_TICKS_TABLE_NAME, CronCursor, CronTick, CronTickId,
     FLASH_TABLE_NAME, MissingFrameworkModelsError, ModelMergeError, OUTBOX_TABLE_NAME,

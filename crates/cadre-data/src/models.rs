@@ -10,6 +10,7 @@ use toasty_core::schema::app::{Model as SchemaModel, ModelId, ModelSet};
 use crate::{
     auth_store::{BEARER_TOKENS_TABLE_NAME, CadreBearerToken, CadreSession, SESSIONS_TABLE_NAME},
     flash_store::FlashEntry,
+    idempotency::{IDEMPOTENCY_TABLE_NAME, IdempotencyEntry},
     outbox::{OutboxEntry, OutboxId},
 };
 
@@ -146,7 +147,8 @@ pub fn framework_models() -> ModelSet {
         CronCursor,
         CronTick,
         CadreSession,
-        CadreBearerToken
+        CadreBearerToken,
+        IdempotencyEntry
     )
 }
 
@@ -200,6 +202,7 @@ pub(crate) fn verify_db_models(db: &toasty::Db) -> Result<(), MissingFrameworkMo
         CRON_TICKS_TABLE_NAME,
         SESSIONS_TABLE_NAME,
         BEARER_TOKENS_TABLE_NAME,
+        IDEMPOTENCY_TABLE_NAME,
     ];
     let schema = db.schema();
     let missing_tables: Vec<&'static str> = required

@@ -498,6 +498,7 @@ async fn framework_model_merge_catches_duplicate_id_table_collision_and_unregist
             "cadre_cron_ticks",
             "cadre_sessions",
             "cadre_bearer_tokens",
+            "cadre_idempotency",
         ]
     );
 }
@@ -2531,4 +2532,210 @@ async fn app_guards_runtime_before_raw_layers_and_limits_on_both_sides_of_auth()
         }
     }
     assert_eq!(raw_calls.load(Ordering::SeqCst), 5);
+}
+
+#[tokio::test]
+async fn idempotency_replays_by_matched_route_and_rejects_changed_payload() {
+    use cadre_data::{DataErrorMapper, IdempotencyEntry, idempotency_key, try_idempotency_key};
+
+    async fn handle(cx: &Cx, _name: String, body: Body) -> Result<String> {
+        let key = idempotency_key(cx)?;
+        assert_eq!(try_idempotency_key(cx)?, Some(key.clone()));
+        let body = body
+            .collect()
+            .await
+            .expect("collect test request")
+            .to_bytes();
+        let input: serde_json::Value = serde_json::from_slice(&body)?;
+        let mut handle = db(cx)?;
+        let mut tx = begin(cx, &mut handle).await?;
+        let response = tx
+            .idempotent(cx, key, &input, async move |tx| {
+                let item = Item::create()
+                    .tenant_id(TenantId(1))
+                    .sku(topcoat::router::request::uri(cx).path().to_owned())
+                    .version(1)
+                    .label("created once".to_owned())
+                    .exec(tx)
+                    .await?;
+                Ok(item.sku)
+            })
+            .await?;
+        tx.commit().await?;
+        Ok(response)
+    }
+
+    let mut conn = connect_memory().await;
+    let data = Data::new(conn.clone());
+    let root = Scope::root();
+    let create = root.lit("orders").param::<String>("name").post();
+    let other = root.lit("refunds").param::<String>("name").post();
+    let router = Router::builder()
+        .mount(&data)
+        .mount(ErrorLayer::new(Profile::Development).with_mapper(DataErrorMapper))
+        .mount(create.route(handle).format(Format::Json))
+        .mount(other.route(handle).format(Format::Json))
+        .build();
+    let send = |path, key: Option<&str>, body: &'static str| {
+        let mut request = Request::post(path);
+        if let Some(key) = key {
+            request = request.header(
+                "Idempotency-Key",
+                header::HeaderValue::from_bytes(key.as_bytes()).unwrap(),
+            );
+        }
+        router.handle(request.body(Body::from(body)).unwrap())
+    };
+
+    let first = send(
+        "/orders/first",
+        Some("create:1"),
+        r#"{"b":2,"a":{"z":0,"x":1}}"#,
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let response = body_string(first).await;
+    let replay = send(
+        "/orders/second",
+        Some("create:1"),
+        r#"{"a":{"x":1,"z":0},"b":2}"#,
+    )
+    .await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(body_string(replay).await, response);
+
+    let conflict = send("/orders/second", Some("create:1"), r#"{"b":3}"#).await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert!(body_string(conflict).await.contains("idempotency_conflict"));
+
+    let separate_route = send("/refunds/first", Some("create:1"), r#"{"b":3}"#).await;
+    assert_eq!(separate_route.status(), StatusCode::OK);
+    assert_ne!(body_string(separate_route).await, response);
+    for key in [None, Some(""), Some("a\tb"), Some("é")] {
+        assert_eq!(
+            send("/orders/first", key, "{}").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    assert_eq!(Item::all().exec(&mut conn).await.unwrap().len(), 2);
+    assert_eq!(
+        IdempotencyEntry::all().exec(&mut conn).await.unwrap().len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn idempotency_failure_stays_retryable_even_if_caller_commits() {
+    use cadre_data::{IdempotencyEntry, IdempotencyKey, IdempotencyScope};
+
+    struct Orders;
+    impl IdempotencyScope for Orders {
+        const NAME: &'static str = "orders";
+    }
+
+    let mut conn = connect_memory().await;
+    let clock = TestClock::new("2026-06-01T12:00:00Z".parse().unwrap());
+    let key = IdempotencyKey::new("retry").unwrap();
+    let mut tx = Tx::begin_detached(&mut conn, clock.clone()).await.unwrap();
+    let result: Result<()> = tx
+        .idempotent_scoped::<Orders, _>(&key, &"retry", async |tx| {
+            Item::create()
+                .tenant_id(TenantId(1))
+                .sku("retry".to_owned())
+                .version(1)
+                .label("rolled back".to_owned())
+                .exec(tx)
+                .await?;
+            Err(topcoat::Error::msg("business failure"))
+        })
+        .await;
+    assert!(result.unwrap_err().to_string().contains("business failure"));
+    tx.commit().await.unwrap();
+
+    assert!(Item::all().exec(&mut conn).await.unwrap().is_empty());
+    assert!(
+        IdempotencyEntry::all()
+            .exec(&mut conn)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut tx = Tx::begin_detached(&mut conn, clock).await.unwrap();
+    let response = tx
+        .idempotent_scoped::<Orders, _>(&key, &"retry", async |_| Ok(42))
+        .await
+        .unwrap();
+    assert_eq!(response, 42);
+    tx.commit().await.unwrap();
+    assert_eq!(
+        IdempotencyEntry::all().exec(&mut conn).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn idempotency_expiry_allows_reuse_and_purge_is_inclusive() {
+    use cadre_data::{IdempotencyEntry, idempotency_key, purge_expired_idempotency};
+
+    async fn handle(cx: &Cx, body: Body) -> Result<String> {
+        let key = idempotency_key(cx)?;
+        let body = body
+            .collect()
+            .await
+            .expect("collect test request")
+            .to_bytes();
+        let input: i32 = serde_json::from_slice(&body)?;
+        let mut handle = db(cx)?;
+        let mut tx = begin(cx, &mut handle).await?;
+        let response = tx
+            .idempotent_with_ttl(
+                cx,
+                key,
+                SignedDuration::from_secs(60),
+                &input,
+                async move |_| Ok(input),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(response.to_string())
+    }
+
+    let mut conn = connect_memory().await;
+    let clock = TestClock::new("2026-06-01T12:00:00Z".parse().unwrap());
+    let root = Scope::root();
+    let router = Router::builder()
+        .mount(Data::new(conn.clone()).with_clock(clock.clone()))
+        .mount(root.lit("orders").post().route(handle).format(Format::Json))
+        .build();
+    let send = |key, input| {
+        router.handle(
+            Request::post("/orders")
+                .header("Idempotency-Key", key)
+                .body(Body::from(input))
+                .unwrap(),
+        )
+    };
+    assert_eq!(send("reuse", "1").await.status(), StatusCode::OK);
+    assert_eq!(send("purge", "1").await.status(), StatusCode::OK);
+    clock.advance(SignedDuration::from_secs(60));
+    let reused = send("reuse", "2").await;
+    assert_eq!(reused.status(), StatusCode::OK);
+    assert_eq!(body_string(reused).await, "2");
+
+    assert_eq!(
+        purge_expired_idempotency(&conn, clock.now_utc())
+            .await
+            .unwrap(),
+        1
+    );
+    let remaining = IdempotencyEntry::all().exec(&mut conn).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].response_json, "2");
+    assert_eq!(
+        purge_expired_idempotency(&conn, clock.now_utc())
+            .await
+            .unwrap(),
+        0
+    );
 }

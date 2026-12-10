@@ -62,6 +62,12 @@ pub struct DataErrorMapper;
 
 impl ErrorMapper for DataErrorMapper {
     fn map(&self, _cx: &Cx, error: &topcoat::Error) -> Option<Problem> {
+        if let Some(conflict) = error.downcast_ref::<crate::IdempotencyConflictError>() {
+            return Some(Problem::conflict(
+                "idempotency_conflict",
+                conflict.to_string(),
+            ));
+        }
         let toasty_err = find_toasty_error(error)?;
         if is_record_not_found(toasty_err) {
             return Some(Problem::not_found(
