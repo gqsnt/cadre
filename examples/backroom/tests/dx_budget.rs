@@ -1,4 +1,8 @@
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn cadre_dependencies(manifest: &Path) -> usize {
     let output = Command::new(env!("CARGO"))
@@ -76,7 +80,9 @@ fn generic_clock_builders(source: &str) -> usize {
 
 #[test]
 fn backroom_dx_budget_does_not_regress() {
-    let backroom = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let backroom = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     let mut total = 0;
     let mut routes = 0;
     let mut main = 0;
