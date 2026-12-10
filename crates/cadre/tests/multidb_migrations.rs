@@ -215,6 +215,30 @@ const V1: MigrationSet = MigrationSet::new(&[CREATE_LEDGER]);
 const V2: MigrationSet = MigrationSet::new(&[CREATE_LEDGER, ADD_CATEGORY]);
 
 #[tokio::test]
+async fn migration_verification_rejects_a_renamed_applied_id() {
+    const RENAMED: MigrationSet = MigrationSet::new(&[MigrationFile::new(
+        1,
+        "create_records",
+        "CREATE TABLE ledger (id BIGINT PRIMARY KEY, title TEXT NOT NULL);",
+    )]);
+    let cfg = DatabaseConfig {
+        memory: true,
+        ..DatabaseConfig::default()
+    };
+    let db = connect_database(&cfg, ModelSet::new()).await.unwrap();
+    migrate_database(&db, &V1).await.unwrap();
+    let error = verify_migrations_applied(&db, &RENAMED)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("name mismatch for ID 1"), "{error}");
+    assert!(
+        error.contains("create_records") && error.contains("create_ledger"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn migrations_upgrade_a_populated_database() {
     let cfg = DatabaseConfig {
         url: Some("sqlite::memory:".to_owned().into()),

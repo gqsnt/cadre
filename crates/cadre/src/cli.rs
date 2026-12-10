@@ -118,6 +118,17 @@ impl App {
         cli: Cli<C>,
         mut output: impl Write,
     ) -> Result<()> {
+        if self.supervisor_handle().is_draining()
+            && matches!(
+                &cli.command,
+                CadreCommand::Serve
+                    | CadreCommand::ServeHttp
+                    | CadreCommand::Worker { .. }
+                    | CadreCommand::Cron
+            )
+        {
+            return Err(Error::msg("application is already draining"));
+        }
         match cli.command {
             CadreCommand::Serve => {
                 let listener = TcpListener::bind(self.bind_addr()).await?;
@@ -129,6 +140,9 @@ impl App {
                     .await?;
             }
             CadreCommand::Worker { queues } => {
+                if queues.is_empty() && self.queue_names().is_empty() {
+                    return Err(Error::msg("no worker queues configured"));
+                }
                 let names: Vec<_> = queues.iter().map(String::as_str).collect();
                 let filter = (!names.is_empty()).then_some(names.as_slice());
                 self.run_workers_until_ref(filter, shutdown_signal())

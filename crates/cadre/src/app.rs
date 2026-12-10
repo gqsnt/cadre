@@ -94,7 +94,7 @@ pub struct AppBuilder<const OPEN_DATABASES: bool = false> {
     jobs: JobRegistryBuilder,
     db_job_steps: Vec<DbJobStep>,
     services: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
-    queues: BTreeMap<&'static str, WorkerConfig>,
+    queues: BTreeMap<&'static str, (&'static str, WorkerConfig)>,
     errors: Vec<String>,
     cron: CronScheduleBuilder,
     cron_config: CronConfig,
@@ -189,7 +189,7 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
         match self.queues.entry(Q::NAME) {
             btree_map::Entry::Vacant(entry) => {
                 config.queue = Q::NAME.to_owned();
-                entry.insert(config);
+                entry.insert((Q::Db::NAME, config));
             }
             btree_map::Entry::Occupied(_) => self
                 .errors
@@ -539,7 +539,7 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
     fn finish(self, mut http: HttpApp) -> Result<App, StartupErrors> {
         let Self {
             http: _,
-            databases: _,
+            databases,
             config,
             configured_signed_urls: _,
             mut jobs,
@@ -554,6 +554,7 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
             readiness_grace,
             hsts_policy,
         } = self;
+        let primary_name = databases.first().map_or(PrimaryDb::NAME, |db| db.name);
         if let Some(config) = &config {
             for name in config.jobs.queues.keys() {
                 if !queues.contains_key(name.as_str()) {
@@ -592,7 +593,13 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
                         ));
                     }
                 }
-                for (queue, config) in queues {
+                for (queue, (db_name, config)) in queues {
+                    if db_name != primary_name {
+                        errors.push(format!(
+                            "queue `{queue}` uses database `{db_name}` but workers require the primary database `{primary_name}`"
+                        ));
+                        continue;
+                    }
                     queue_descriptions.push(QueueDescription {
                         name: queue.to_owned(),
                         concurrency: config.concurrency,
@@ -620,8 +627,8 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
                         Ok(cron) => scheduler = Some(cron),
                         Err(err) => errors.push(format!("cron configuration: {err}")),
                     }
+                    cron_schedules = schedules;
                 }
-                cron_schedules = schedules;
                 http = http.with(registry.clone());
                 Some(registry)
             }
@@ -757,7 +764,7 @@ impl ConfigAppBuilder {
 
         let mut opened = BTreeMap::new();
         let mut http = None;
-        for declaration in std::mem::take(&mut self.databases) {
+        for declaration in &self.databases {
             let name = declaration.name;
             let db_config = &config.databases[name];
             let mut models = (declaration.models)();

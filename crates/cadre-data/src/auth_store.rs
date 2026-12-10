@@ -163,16 +163,22 @@ impl<L: IdentityLoader> ManagedAuth<L> {
     ) -> Result<ClearStaleDecision> {
         let mut db = self.db();
         let mut hash = token_hash_hex(token_hash);
-        for _ in 0..=MAX_LINEAGE_HOPS {
+        for hops in 0..=MAX_LINEAGE_HOPS {
             let Some(session) = find_session(&mut db, hash).await? else {
                 break;
             };
-            if session.revoked_at.is_none() && session.expires_at > now {
+            if session.revoked_at.is_none()
+                && session.expires_at > now
+                && self.load_session_user(&mut db, &session).await?.is_some()
+            {
                 return Ok(ClearStaleDecision::ActiveOrSuperseded);
             }
             let Some(successor) = session.replaced_by else {
                 break;
             };
+            if hops == MAX_LINEAGE_HOPS {
+                return Ok(ClearStaleDecision::ActiveOrSuperseded);
+            }
             hash = successor;
         }
         Ok(ClearStaleDecision::Clearable)
@@ -200,18 +206,26 @@ impl<L: IdentityLoader> ManagedAuth<L> {
         let Some(session) = find_session(exec, token_hash_hex(token_hash)).await? else {
             return Ok(None);
         };
-        let Some(user) = self.load_stored_user(exec, &session.user_id).await? else {
+        let Some(user) = self.load_session_user(exec, &session).await? else {
             return Ok(None);
         };
-        if !constant_time_eq(&session.auth_hash, &session_auth_digest(&user)) {
-            return Ok(None);
-        }
         Ok(Some(SessionRecord {
             user,
             csrf_token: session.csrf_token,
             expires_at: session.expires_at,
             revoked_at: session.revoked_at,
         }))
+    }
+
+    async fn load_session_user(
+        &self,
+        exec: &mut dyn Executor,
+        session: &CadreSession,
+    ) -> Result<Option<L::User>> {
+        Ok(self
+            .load_stored_user(exec, &session.user_id)
+            .await?
+            .filter(|user| constant_time_eq(&session.auth_hash, &session_auth_digest(user))))
     }
 
     async fn load_bearer_exec(

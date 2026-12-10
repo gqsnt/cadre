@@ -1,6 +1,6 @@
 //! Database connections and Toasty migration lifecycle.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 pub use toasty::migration::{MigrationFile, MigrationReport, MigrationSet};
 
@@ -118,7 +118,7 @@ pub async fn migrate_database_locked(
     }
 }
 
-/// Verifies every declared migration ID against Toasty's migration history.
+/// Verifies every declared migration ID and name against Toasty's migration history.
 /// Missing or unreadable history fails verification for all declared migrations.
 pub async fn verify_migrations_applied(db: &Db, migrations: &MigrationSet) -> Result<()> {
     let migrations = migrations.migrations();
@@ -127,24 +127,36 @@ pub async fn verify_migrations_applied(db: &Db, migrations: &MigrationSet) -> Re
     }
 
     let mut db = db.clone();
-    let rows = sql::query("SELECT id FROM __toasty_migrations")
+    let rows = sql::query("SELECT id, name FROM __toasty_migrations")
         .exec(&mut db)
         .await;
-    let mut applied = HashSet::new();
+    let mut applied = HashMap::new();
     if let Ok(rows) = &rows {
         for row in rows {
             if let Value::Record(row) = row
-                && let [Value::I64(id)] = &row[..]
+                && let [Value::I64(id), Value::String(name)] = &row[..]
             {
                 // Both Toasty drivers store migration IDs as signed 64-bit integers.
-                applied.insert(*id as u64);
+                applied.insert(*id as u64, name.as_str());
             }
+        }
+    }
+
+    for migration in migrations {
+        if let Some(&name) = applied.get(&migration.id())
+            && name != migration.name()
+        {
+            return Err(Error::msg(format!(
+                "migration name mismatch for ID {}: expected `{}`, found `{name}` in migration history",
+                migration.id(),
+                migration.name()
+            )));
         }
     }
 
     let missing: Vec<_> = migrations
         .iter()
-        .filter(|migration| !applied.contains(&migration.id()))
+        .filter(|migration| !applied.contains_key(&migration.id()))
         .map(|migration| format!("{} ({})", migration.id(), migration.name()))
         .collect();
     if missing.is_empty() {

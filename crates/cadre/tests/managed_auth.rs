@@ -411,20 +411,7 @@ async fn reset_respects_live_lineage_and_requires_origin() {
     let login = sign_in(&app).await;
     let old = cookie_pair(&login);
     let csrf = body(login).await;
-    let reset = async |cookie: &str, origin: &str| {
-        request(
-            &app,
-            Method::POST,
-            "/reset",
-            &[
-                ("cookie", cookie),
-                ("origin", origin),
-                ("sec-fetch-site", "same-origin"),
-            ],
-            Body::empty(),
-        )
-        .await
-    };
+    let reset = async |cookie: &str, origin: &str| reset_session(&app, cookie, origin).await;
 
     let denied = reset(&old, "https://different.test").await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
@@ -453,6 +440,50 @@ async fn reset_respects_live_lineage_and_requires_origin() {
         assert_eq!(cleared.headers()[header::LOCATION], "/login");
         assert!(set_cookie(&cleared).contains("Max-Age=0"));
     }
+}
+
+#[tokio::test]
+async fn reset_clears_cookies_after_password_change_or_user_deletion() {
+    for delete_user in [false, true] {
+        let app = ready_app().await;
+        let login = sign_in(&app).await;
+        let old = cookie_pair(&login);
+        let rotated = change_session(&app, "/rotate", &old, &body(login).await).await;
+        assert_eq!(rotated.status(), StatusCode::OK);
+        let current = cookie_pair(&rotated);
+
+        let mut db = app.db();
+        let mut user = Account::get_by_id(&mut db, 1).await.unwrap();
+        if delete_user {
+            user.delete().exec(&mut db).await.unwrap();
+        } else {
+            user.update()
+                .password_hash("changed")
+                .exec(&mut db)
+                .await
+                .unwrap();
+        }
+        for stale in [&old, &current] {
+            let cleared = reset_session(&app, stale, ORIGIN).await;
+            assert_eq!(cleared.status(), StatusCode::SEE_OTHER);
+            assert!(set_cookie(&cleared).contains("Max-Age=0"));
+        }
+    }
+}
+
+async fn reset_session(app: &App, cookie: &str, origin: &str) -> Response {
+    request(
+        app,
+        Method::POST,
+        "/reset",
+        &[
+            ("cookie", cookie),
+            ("origin", origin),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        Body::empty(),
+    )
+    .await
 }
 
 async fn change_session(app: &App, path: &str, cookie: &str, csrf: &str) -> Response {

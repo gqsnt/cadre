@@ -176,6 +176,51 @@ async fn check_session(db: toasty::Db) {
     );
     tx.commit().await.unwrap();
     assert!(auth.load_session(&hash).await.unwrap().is_none());
+    assert_eq!(
+        auth.check_clear_stale_lineage(&hash, now).await.unwrap(),
+        ClearStaleDecision::Clearable
+    );
+
+    let hash = generate_token().unwrap().hash();
+    auth.create_session(session(&user, &hash, now, expires, &meta))
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.check_clear_stale_lineage(&hash, now).await.unwrap(),
+        ClearStaleDecision::ActiveOrSuperseded
+    );
+    user.delete().exec(&mut db).await.unwrap();
+    assert_eq!(
+        auth.check_clear_stale_lineage(&hash, now).await.unwrap(),
+        ClearStaleDecision::Clearable
+    );
+}
+
+#[tokio::test]
+async fn reset_protects_lineages_that_extend_past_the_walk_limit() {
+    let (auth, user, now, expires) = fixture(connect("sqlite::memory:").await).await;
+    let initial = generate_token().unwrap().hash();
+    let meta = String::new();
+    auth.create_session(session(&user, &initial, now, expires, &meta))
+        .await
+        .unwrap();
+
+    let mut current = initial.clone();
+    for _ in 0..33 {
+        let next = generate_token().unwrap().hash();
+        assert_eq!(
+            auth.rotate_session(&current, session(&user, &next, now, expires, &meta), now)
+                .await
+                .unwrap(),
+            RotateOutcome::Rotated
+        );
+        current = next;
+    }
+
+    assert_eq!(
+        auth.check_clear_stale_lineage(&initial, now).await.unwrap(),
+        ClearStaleDecision::ActiveOrSuperseded
+    );
 }
 
 // A waiting SQLite writer blocks one runtime worker in Toasty's SQLite driver.

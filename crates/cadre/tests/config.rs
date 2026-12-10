@@ -204,6 +204,57 @@ fn production_cannot_bypass_checks_through_serde_buffering() {
 }
 
 #[test]
+fn singular_and_named_database_or_queue_settings_conflict() {
+    for (singular, plural) in [
+        ("database", "databases.main"),
+        ("queue", "jobs.queues.default"),
+    ] {
+        let source = format!("profile = 'test'\n[{singular}]\n[{plural}]");
+        let error = Config::from_toml_str_with_env(&source, None, |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(singular) && error.contains("cannot be combined"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn production_sections_deserialize_unit_enums_and_check_secrets() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Transport {
+        Smtp,
+        Http,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct MailTransport {
+        transport: Transport,
+        token: Secret<String>,
+    }
+
+    impl ConfigSection for MailTransport {
+        const PATH: &'static str = "services.mail";
+    }
+
+    let secrets = format!("master = '{MASTER}'\nmail = 'resolved-token'");
+    let base =
+        format!("{PRODUCTION}\n[services.mail]\ntransport = 'smtp'\ntoken = '${{secret:mail}}'");
+    let section = load(&base, &secrets).require::<MailTransport>().unwrap();
+    assert_eq!(section.transport, Transport::Smtp);
+    assert_eq!(section.token.expose(), "resolved-token");
+
+    let base = base.replace("${secret:mail}", "literal-token");
+    let error = load(&base, &secrets)
+        .require::<MailTransport>()
+        .unwrap_err();
+    assert!(error.to_string().contains("services.mail.token"));
+    assert!(!format!("{error} {error:?}").contains("literal-token"));
+}
+
+#[test]
 fn unknown_fields_and_production_auto_schema_are_rejected() {
     for source in ["typo = true", "[database]\nauto_shema = true"] {
         let error =

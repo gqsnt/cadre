@@ -7,7 +7,7 @@ use std::{
 };
 
 use cadre::{
-    Access, Guard, PurgeExpiredFlash, RateLimit, ScheduleExpr, Secret, clap,
+    Access, Guard, PurgeExpiredFlash, RateLimit, ScheduleExpr, Secret, Supervisor, clap,
     jiff::SignedDuration,
     prelude::*,
     toasty::{Executor, ModelSet},
@@ -265,6 +265,47 @@ async fn operations_check_seed_worker_and_custom_dispatch() {
     }
 }
 
+#[tokio::test]
+async fn describe_omits_disabled_cron_schedules() {
+    let mut config = Config::test();
+    config.cron.enabled = false;
+    let app = App::from_config_with_db(config, db_fixture().await)
+        .queue::<DefaultQueue>()
+        .cron(|cron| cron.flash_purge(ScheduleExpr::every(SignedDuration::from_secs(60)).unwrap()))
+        .build_or_panic();
+    assert!(app.cron_scheduler().is_none());
+    assert!(app.describe().crons.is_empty());
+}
+
+#[tokio::test]
+async fn worker_requires_queues_and_supervisor_commands_reject_a_draining_app() {
+    let app = App::builder(db_fixture().await, Profile::Test).build_or_panic();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        app.run(parse(["app", "worker"])),
+    )
+    .await
+    .expect("worker without queues must exit immediately")
+    .unwrap_err();
+    assert!(error.to_string().contains("no worker queues configured"));
+
+    let handle = app.supervisor_handle();
+    Supervisor::background_only(handle.clone())
+        .run_until(std::future::ready(()))
+        .await;
+    assert!(handle.is_draining());
+    for command in ["serve", "serve-http", "worker", "cron"] {
+        let error = app.run(parse(["app", command])).await.unwrap_err();
+        assert!(
+            error.to_string().contains("already draining"),
+            "{command}: {error}"
+        );
+    }
+    app.run_with_output(parse(["app", "describe"]), Vec::new())
+        .await
+        .unwrap();
+}
+
 struct MainDb;
 const CREATE_LEDGER: MigrationFile = MigrationFile::new(
     1,
@@ -286,7 +327,42 @@ impl Database for MainDb {
 }
 
 #[tokio::test]
-async fn migrate_can_apply_pending_migrations_before_regular_startup() {
+async fn queue_must_use_the_primary_database() {
+    struct ReportsDb;
+    impl Database for ReportsDb {
+        const NAME: &'static str = "reports";
+
+        fn models() -> ModelSet {
+            ModelSet::new()
+        }
+    }
+
+    let mut config = Config::test();
+    config.databases.get_mut("main").unwrap().auto_schema = true;
+    let config = config.with_database(
+        ReportsDb::NAME,
+        DatabaseConfig {
+            memory: true,
+            ..DatabaseConfig::default()
+        },
+    );
+    let error = App::from_config(config)
+        .database::<ReportsDb>()
+        .database::<MainDb>()
+        .queue::<DefaultQueue>()
+        .build()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("queue `default` uses database `main`")
+            && error.contains("primary database `reports`"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn production_migrate_can_apply_pending_migrations_before_regular_startup() {
     let path =
         std::env::temp_dir().join(format!("cadre-cli-migrate-{}.sqlite", std::process::id()));
     struct Cleanup(std::path::PathBuf);
@@ -296,7 +372,21 @@ async fn migrate_can_apply_pending_migrations_before_regular_startup() {
         }
     }
     let file = Cleanup(path);
-    let config = Config::test().with_database(
+    let config = Config::from_toml_str_with_env(
+        r#"
+[app]
+name = "ledger"
+profile = "production"
+public_origin = "https://app.test"
+[secrets]
+master_key = "${secret:master}"
+[jobs.queues.default]
+"#,
+        "master = '0123456789abcdef0123456789abcdef'",
+        |_| None,
+    )
+    .unwrap()
+    .with_database(
         "main",
         DatabaseConfig {
             path: Some(file.0.clone()),
@@ -310,6 +400,8 @@ async fn migrate_can_apply_pending_migrations_before_regular_startup() {
     };
 
     let error = builder().build().await.unwrap_err();
+    assert!(error.to_string().contains("create_ledger"));
+    let error = builder().run(parse(["app", "check"])).await.unwrap_err();
     assert!(error.to_string().contains("create_ledger"));
     builder().run(parse(["app", "migrate"])).await.unwrap();
     let app = builder().build().await.unwrap();

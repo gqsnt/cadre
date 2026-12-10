@@ -580,6 +580,18 @@ memory = true
             secret_paths: &secret_paths,
         }
         .decode()?;
+        if config.database.is_some() && !config.databases.is_empty() {
+            return Err(ConfigError::new(
+                "database",
+                "cannot be combined with [databases.*]",
+            ));
+        }
+        if config.queue.is_some() && !config.jobs.queues.is_empty() {
+            return Err(ConfigError::new(
+                "queue",
+                "cannot be combined with [jobs.queues.*]",
+            ));
+        }
         if profile == Profile::Production {
             if config.database.as_ref().is_some_and(|db| db.auto_schema) {
                 return Err(ConfigError::new(
@@ -850,6 +862,21 @@ impl<'de> Deserializer<'de> for CheckedValueDeserializer<'de> {
         visitor.visit_some(self)
     }
 
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, ConfigError> {
+        let variant = self
+            .value
+            .as_str()
+            .ok_or_else(|| ConfigError::new(&self.path, "must be an enum variant string"))?;
+        visitor
+            .visit_enum(variant.into_deserializer())
+            .map_err(|error: ConfigError| error.at(&self.path))
+    }
+
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
         name: &'static str,
@@ -869,6 +896,6 @@ impl<'de> Deserializer<'de> for CheckedValueDeserializer<'de> {
 
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
-        unit unit_struct seq tuple tuple_struct map struct enum identifier ignored_any
+        unit unit_struct seq tuple tuple_struct map struct identifier ignored_any
     }
 }
