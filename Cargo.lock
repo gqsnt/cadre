@@ -230,6 +230,7 @@ name = "backroom"
 version = "0.1.0"
 dependencies = [
  "cadre",
+ "clap",
  "garde",
  "http",
  "http-body-util",

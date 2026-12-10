@@ -1,6 +1,7 @@
 //! Backroom reference app built on the Cadre facade.
 //!
 pub mod auth;
+pub mod cli;
 pub mod handlers;
 pub mod jobs;
 pub mod models;
@@ -10,18 +11,22 @@ pub use auth::{
     AppAuth, ArchiveOrderAction, BackroomAuth, BackroomIdentity, BearerScopes, RefundOrder,
     SessionMeta,
 };
+pub use cli::BackroomCli;
 pub use handlers::{login_page, order_receipt, session_reset};
 pub use jobs::{ArchiveOrder, MailConfig, MailProvider, MailQueue};
 
 use std::{path::Path, sync::Arc};
 
-use cadre::{ErrorMapper, ScheduleExpr, SystemClock, prelude::*};
+use cadre::{
+    ErrorMapper, PasswordHasher, ScheduleExpr, SystemClock, auth::PasswordHasherConfig, prelude::*,
+};
 use jiff::SignedDuration;
 
 use crate::{
     auth::SESSION_COOKIE_BASE,
     handlers::BackroomError,
     jobs::{NotifyRefund, SendWelcomeEmail},
+    models::{Membership, Order, OrderStatus, Org, Role, User},
     routes::AppRoutes,
 };
 
@@ -149,6 +154,7 @@ fn configure_app<const OPEN_DATABASES: bool>(
 ) -> AppBuilder<OPEN_DATABASES> {
     app.auth_managed::<BackroomIdentity>()
         .error_mapper(BackroomErrorMapper)
+        .seeder(|app| seed_demo(app.db(), app.clock().now_utc()))
         .service(mail)
         .queue::<DefaultQueue>()
         .queue::<MailQueue>()
@@ -164,4 +170,63 @@ fn configure_app<const OPEN_DATABASES: bool>(
                 .idempotency_purge(interval)
         })
         .routes(AppRoutes::for_profile(profile))
+}
+
+async fn seed_demo(mut db: Db, now: jiff::Timestamp) -> Result<()> {
+    const ORG_NAME: &str = "Backroom Demo";
+    const ADMIN_EMAIL: &str = "admin@backroom.test";
+    const ORDER_REFERENCE: &str = "DEMO-1001";
+
+    let mut tx = begin_write_raw(&mut db).await?;
+    let org = match Org::filter(Org::fields().name().eq(ORG_NAME))
+        .first()
+        .exec(&mut tx)
+        .await?
+    {
+        Some(org) => org,
+        None => Org::create().name(ORG_NAME).exec(&mut tx).await?,
+    };
+    let admin = match User::filter(User::fields().email().eq(ADMIN_EMAIL))
+        .first()
+        .exec(&mut tx)
+        .await?
+    {
+        Some(user) => user,
+        None => {
+            let hasher = PasswordHasher::new(PasswordHasherConfig::default())?;
+            // Demo credentials are installed only by the development/test seed command.
+            let password_hash = hasher.hash_password("backroom-demo").await?;
+            User::create()
+                .email(ADMIN_EMAIL)
+                .name("Demo Admin")
+                .password_hash(password_hash)
+                .exec(&mut tx)
+                .await?
+        }
+    };
+    let membership = Membership::filter(Membership::fields().org_id().eq(org.id))
+        .filter(Membership::fields().user_id().eq(admin.id));
+    if membership.first().exec(&mut tx).await?.is_none() {
+        Membership::create()
+            .org_id(org.id)
+            .user_id(admin.id)
+            .role(Role::Admin)
+            .exec(&mut tx)
+            .await?;
+    }
+    let order = Order::filter(Order::fields().org_id().eq(org.id))
+        .filter(Order::fields().reference().eq(ORDER_REFERENCE));
+    if order.first().exec(&mut tx).await?.is_none() {
+        Order::create()
+            .org_id(org.id)
+            .reference(ORDER_REFERENCE)
+            .status(OrderStatus::Paid)
+            .total_cents(1_000)
+            .version(1)
+            .created_at(now)
+            .exec(&mut tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }

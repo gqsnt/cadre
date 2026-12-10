@@ -1,19 +1,21 @@
 use std::path::Path;
 
-use backroom::{MailConfig, MailProvider, build_app_from_config};
-use cadre::{Config, Result, shutdown_signal};
-use tokio::net::TcpListener;
+use backroom::{BackroomCli, MailConfig, MailProvider};
+use cadre::{Cli, Result};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let example = Path::new("examples/backroom/cadre.toml");
-    let fallback = Path::new("cadre.toml");
-    let path = if example.is_file() { example } else { fallback };
-    let config = Config::load_files(path, None)?;
+    let cli = Cli::<BackroomCli>::parse();
+    let example = Path::new("examples/backroom");
+    let default_dir = if example.join("cadre.toml").is_file() {
+        example
+    } else {
+        Path::new(".")
+    };
+    let config = cli.load_config_from(default_dir)?;
     let mail = MailProvider::from_config(config.require::<MailConfig>()?);
-    let app = build_app_from_config(config, None, mail).await?;
-    let listener = TcpListener::bind(app.bind_addr()).await?;
-    eprintln!("Backroom listening on {}", listener.local_addr()?);
-    app.serve_until(listener, shutdown_signal()).await?;
-    Ok(())
+    backroom::build_app_from_config(config, None, mail)
+        .await?
+        .run(cli)
+        .await
 }

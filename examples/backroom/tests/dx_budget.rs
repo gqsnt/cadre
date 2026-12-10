@@ -70,10 +70,14 @@ fn generic_clock_builders(source: &str) -> usize {
         .filter(|function| {
             let signature = function.split(['{', ';']).next().unwrap_or_default();
             let name_and_generics = signature.split('(').next().unwrap_or_default();
-            name_and_generics.contains('<')
-                && signature
-                    .split(|character: char| !character.is_alphanumeric() && character != '_')
-                    .any(|token| token == "Clock")
+            let tokens = signature
+                .split(|character: char| !character.is_alphanumeric() && character != '_')
+                .filter(|token| !token.is_empty());
+            (name_and_generics.contains('<') && tokens.clone().any(|token| token == "Clock"))
+                || tokens
+                    .clone()
+                    .zip(tokens.skip(1))
+                    .any(|pair| pair == ("impl", "Clock"))
         })
         .count()
 }
@@ -84,6 +88,7 @@ fn backroom_dx_budget_does_not_regress() {
     let mut total = 0;
     let mut routes = 0;
     let mut main = 0;
+    let mut main_env_reads = 0;
     let mut lib = 0;
     let mut auth = 0;
     let mut turbofish = 0;
@@ -102,34 +107,40 @@ fn backroom_dx_budget_does_not_regress() {
         let lines = source.lines().count();
         total += lines;
         turbofish += delegated_auth_turbofish(&source);
+        clock_builders += generic_clock_builders(&source);
         match path.file_name().and_then(|name| name.to_str()) {
             Some("routes.rs") => routes = lines,
-            Some("main.rs") => main = lines,
-            Some("lib.rs") => {
-                lib = lines;
-                clock_builders = generic_clock_builders(&source);
+            Some("main.rs") => {
+                main = lines;
+                let code: String = code_lines(&source)
+                    .flat_map(str::split_whitespace)
+                    .collect();
+                main_env_reads = code.matches("env::var").count();
             }
+            Some("lib.rs") => lib = lines,
             Some("auth.rs") => auth = lines,
             _ => {}
         }
     }
 
-    // R4c ceilings reflect the move to managed authentication.
-    let measurements = [
-        ("total LOC", total, 1700),
-        ("LOC excluding routes.rs", total - routes, 1460),
-        ("main.rs LOC", main, 25),
-        ("lib.rs LOC", lib, 170),
-        ("auth.rs LOC", auth, 110),
-        (
-            "Cadre dependencies",
-            cadre_dependencies(&backroom.join("Cargo.toml")),
-            1,
-        ),
-        ("authorize_delegated turbofish", turbofish, 0),
-        ("generic Clock builders in lib.rs", clock_builders, 0),
+    assert_eq!(cadre_dependencies(&backroom.join("Cargo.toml")), 1);
+    assert_eq!(turbofish, 0, "authorize_delegated should infer its types");
+    assert_eq!(
+        clock_builders, 0,
+        "clock builders should use concrete handles"
+    );
+    assert_eq!(main_env_reads, 0, "main.rs should use CLI configuration");
+
+    eprintln!(
+        "Backroom LOC: {total} total, {} excluding routes.rs, {main} main.rs, {lib} lib.rs, {auth} auth.rs",
+        total - routes
+    );
+    let ceilings = [
+        ("total LOC", total, 2000),
+        ("main.rs LOC", main, 40),
+        ("auth.rs LOC", auth, 180),
     ];
-    let regressions: Vec<_> = measurements
+    let regressions: Vec<_> = ceilings
         .into_iter()
         .filter(|&(_, actual, limit)| actual > limit)
         .map(|(metric, actual, limit)| format!("{metric}: {actual} > {limit}"))

@@ -1,12 +1,13 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    process::Command,
     sync::Arc,
     time::Duration,
 };
 
 use backroom::{
-    ArchiveOrder, MailConfig, MailProvider, MailQueue, MainDb,
+    ArchiveOrder, BackroomCli, MailConfig, MailProvider, MailQueue, MainDb,
     auth::{
         AppAuth, BackroomAuth, BackroomIdentity, BearerScopes, RefundOrder, SESSION_COOKIE_BASE,
         SessionMeta,
@@ -18,7 +19,7 @@ use backroom::{
     routes::AppRoutes,
 };
 use cadre::{
-    Access, ActorId, App, AuthBackend, BindingPolicyExt, CancellationToken, Clock, Config, Cx,
+    Access, ActorId, App, AuthBackend, BindingPolicyExt, CancellationToken, Cli, Clock, Config, Cx,
     Data, Database, DatabaseConfig, DatabaseDriver, DefaultQueue, Guard, IdempotencyEntry, Job,
     JobEnqueueOptions, ManagedAuth, PasswordHasher, Profile, PurgeExpiredFlash,
     PurgeExpiredIdempotency, Queue, Result, Router, RouterBuilderExt, Scope, StartupErrors,
@@ -42,6 +43,136 @@ const ORIGIN: &str = "https://backroom.test";
 const SESSION_COOKIE: &str = "__Host-backroom_session";
 const GUEST_CSRF_COOKIE: &str = "__Host-cadre_guest_csrf";
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000);
+
+fn backroom_command<const N: usize>(directory: &Path, args: [&str; N]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_backroom"))
+        .current_dir(directory)
+        .args(args)
+        .output()
+        .expect("start Backroom");
+    assert!(
+        output.status.success(),
+        "{args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn cli_help_works_without_config_or_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let help = backroom_command(directory.path(), ["--help", "--config", "missing.toml"]);
+    for command in ["check", "describe", "seed", "cli"] {
+        assert!(
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(command))
+        );
+    }
+
+    let help = backroom_command(directory.path(), ["cli", "reconcile-dead", "--help"]);
+    assert!(help.contains("--limit"));
+    assert!(help.contains("[default: 50]"));
+    assert_eq!(directory.path().read_dir().unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn cli_checks_describes_and_seeds_backroom() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    std::fs::write(cwd.join("backroom.toml"), include_str!("../cadre.toml")).unwrap();
+
+    assert_eq!(
+        backroom_command(cwd, ["--config", "backroom.toml", "check"]),
+        "OK\n"
+    );
+    let table = backroom_command(cwd, ["--config", "backroom.toml", "describe"]);
+    assert_eq!(
+        table,
+        backroom_command(cwd, ["--config", "backroom.toml", "routes"])
+    );
+    assert!(table.starts_with("METHOD"));
+    assert!(
+        table
+            .lines()
+            .any(|line| line.contains("GET") && line.contains("/login"))
+    );
+
+    for _ in 0..2 {
+        backroom_command(cwd, ["--config", "backroom.toml", "seed"]);
+    }
+    let mut db = connect_file_with_auto_schema(&cwd.join("backroom.db"), false)
+        .await
+        .unwrap();
+    let orgs = Org::all().exec(&mut db).await.unwrap();
+    let users = User::all().exec(&mut db).await.unwrap();
+    let memberships = Membership::all().exec(&mut db).await.unwrap();
+    let orders = Order::all().exec(&mut db).await.unwrap();
+    assert_eq!(
+        (orgs.len(), users.len(), memberships.len(), orders.len()),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(memberships[0].role, Role::Admin);
+    assert_eq!(memberships[0].user_id, users[0].id);
+    assert_eq!(memberships[0].org_id, orgs[0].id);
+    assert_eq!(orders[0].org_id, orgs[0].id);
+}
+
+#[tokio::test]
+async fn cli_reconcile_dead_requeues_only_the_requested_batch() {
+    let mut db = connect_memory().await.unwrap();
+    let now: Timestamp = "2026-12-09T12:00:00Z".parse().unwrap();
+    let later = now.checked_add(SignedDuration::from_secs(60)).unwrap();
+    for state in [OutboxState::Done]
+        .into_iter()
+        .chain([OutboxState::Dead; 11])
+    {
+        OutboxEntry::create()
+            .queue(DefaultQueue::NAME)
+            .state(state)
+            .job_name(ArchiveOrder::NAME)
+            .job_version(1)
+            .payload_json("{}")
+            .auth_kind("service")
+            .generation(5)
+            .attempt(5)
+            .max_attempts(5)
+            .run_at(later)
+            .lease_until(Some(later))
+            .last_error(Some("previous failure".to_owned()))
+            .deadline_utc(Some(later))
+            .created_at(now)
+            .exec(&mut db)
+            .await
+            .unwrap();
+    }
+    let app = build_app_with(
+        db.clone(),
+        Profile::Test,
+        Some(Arc::new(TestClock::new(now))),
+        MailProvider::new(),
+    );
+    let cli =
+        Cli::<BackroomCli>::try_parse_from(["backroom", "cli", "reconcile-dead", "--limit", "10"])
+            .unwrap();
+    app.run(cli).await.unwrap();
+
+    let rows = OutboxEntry::all()
+        .order_by(OutboxEntry::fields().id().asc())
+        .exec(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[0].state, OutboxState::Done);
+    for row in &rows[1..11] {
+        assert_eq!(row.state, OutboxState::Ready);
+        assert_eq!(row.attempt, 1);
+        assert_eq!(row.run_at, now);
+        assert_eq!(row.deadline_utc, Some(later));
+        assert!(row.lease_until.is_none());
+        assert!(row.last_error.is_none());
+    }
+    assert_eq!(rows[11].state, OutboxState::Dead);
+}
 
 async fn body_string(res: topcoat::router::response::Response) -> String {
     let bytes = res
@@ -2051,6 +2182,9 @@ master_key = "${secret:master}"
     let old = build(old).await;
     let rotated = build(rotated).await;
     assert_eq!(rotated.profile(), Profile::Production);
+    let cli = Cli::<BackroomCli>::try_parse_from(["backroom", "seed"]).unwrap();
+    let error = rotated.run(cli).await.unwrap_err();
+    assert!(error.to_string().contains("refusing to seed in Production"));
     let request = |target: &str| {
         Request::get(format!("{ORIGIN}{target}"))
             .body(Body::empty())
