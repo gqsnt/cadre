@@ -341,6 +341,7 @@
 mod action;
 mod backend;
 mod layer;
+mod password;
 mod policy;
 mod token;
 
@@ -354,6 +355,7 @@ pub use backend::{
 };
 pub use cadre_core::{AfterCommit, Clock, CommitWitness, Format, Profile, SystemClock, TestClock};
 pub use layer::{Auth, AuthLayer, LoginOptions, SessionCookie};
+pub use password::{PasswordHashError, PasswordHasher, PasswordHasherConfig, VerifyOutcome};
 pub use policy::{
     Access, BindingPolicyExt, Guard, PolicyError, PolicyErrors, PolicyGroup, RoutePolicy,
     TenantScope,
