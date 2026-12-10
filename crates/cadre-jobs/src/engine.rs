@@ -12,7 +12,7 @@ use cadre_data::{
 use jiff::{SignedDuration, Timestamp};
 use toasty::Executor;
 use toasty_core::{
-    driver::{Capability, SqlPlaceholder},
+    driver::{Capability, Dialect, SqlPlaceholder},
     stmt::Value,
 };
 use tokio::task::{JoinHandle, JoinSet};
@@ -29,6 +29,7 @@ use crate::job::{
 pub(crate) struct SqlDialect {
     pub(crate) placeholder: Option<SqlPlaceholder>,
     pub(crate) native_timestamp: bool,
+    is_postgres: bool,
 }
 
 impl SqlDialect {
@@ -36,6 +37,7 @@ impl SqlDialect {
         Self {
             placeholder: cap.sql_placeholder,
             native_timestamp: cap.native_timestamp,
+            is_postgres: matches!(cap.sql, Some(Dialect::Postgresql)),
         }
     }
 }
@@ -264,8 +266,8 @@ impl OutboxEngine {
             &format!(
                 "SELECT id FROM {OUTBOX_TABLE_NAME} \
                  WHERE queue = {{1}} AND (\
-                   (state = {{2}} AND (run_at <= {{3}} OR (deadline_utc IS NOT NULL AND deadline_utc <= {{4}}))) \
-                   OR (state = {{5}} AND lease_until IS NOT NULL AND lease_until <= {{6}})\
+                   (state = {{s2}} AND (run_at <= {{3}} OR (deadline_utc IS NOT NULL AND deadline_utc <= {{4}}))) \
+                   OR (state = {{s5}} AND lease_until IS NOT NULL AND lease_until <= {{6}})\
                  ) \
                  ORDER BY id ASC LIMIT 1{row_lock}"
             ),
@@ -459,7 +461,7 @@ impl OutboxEngine {
             &format!(
                 "UPDATE {OUTBOX_TABLE_NAME} \
                  SET lease_until = {{1}} \
-                 WHERE id = {{2}} AND generation = {{3}} AND state = {{4}} \
+                 WHERE id = {{2}} AND generation = {{3}} AND state = {{s4}} \
                    AND lease_until > {{5}} \
                    AND (deadline_utc IS NULL OR {{6}} < deadline_utc)"
             ),
@@ -500,8 +502,8 @@ impl OutboxEngine {
             &cap,
             &format!(
                 "UPDATE {OUTBOX_TABLE_NAME} \
-                 SET state = {{1}}, lease_until = NULL, last_error = NULL \
-                 WHERE id = {{2}} AND generation = {{3}} AND state = {{4}} AND lease_until > {{5}}"
+                 SET state = {{s1}}, lease_until = NULL, last_error = NULL \
+                 WHERE id = {{2}} AND generation = {{3}} AND state = {{s4}} AND lease_until > {{5}}"
             ),
         )?;
         let affected = toasty::sql::statement(sql)
@@ -609,8 +611,8 @@ impl OutboxEngine {
             &cap,
             &format!(
                 "UPDATE {OUTBOX_TABLE_NAME} \
-                 SET state = {{1}}, lease_until = NULL, last_error = {{2}} \
-                 WHERE id = {{3}} AND generation = {{4}} AND state = {{5}} AND lease_until > {{6}}"
+                 SET state = {{s1}}, lease_until = NULL, last_error = {{2}} \
+                 WHERE id = {{3}} AND generation = {{4}} AND state = {{s5}} AND lease_until > {{6}}"
             ),
         )?;
         let affected = toasty::sql::statement(sql)
@@ -699,8 +701,8 @@ async fn exec_claim_ready(
         cap,
         &format!(
             "UPDATE {OUTBOX_TABLE_NAME} \
-             SET state = {{1}}, generation = generation + 1, lease_until = {{2}} \
-             WHERE id = {{3}} AND state = {{4}} AND generation = {{5}} \
+             SET state = {{s1}}, generation = generation + 1, lease_until = {{2}} \
+             WHERE id = {{3}} AND state = {{s4}} AND generation = {{5}} \
                AND run_at <= {{6}} AND (deadline_utc IS NULL OR {{7}} < deadline_utc)"
         ),
     )?;
@@ -729,8 +731,8 @@ async fn exec_dead_letter_ready_expired(
         cap,
         &format!(
             "UPDATE {OUTBOX_TABLE_NAME} \
-             SET state = {{1}}, generation = generation + 1, lease_until = NULL, last_error = {{2}} \
-             WHERE id = {{3}} AND state = {{4}} AND generation = {{5}} \
+             SET state = {{s1}}, generation = generation + 1, lease_until = NULL, last_error = {{2}} \
+             WHERE id = {{3}} AND state = {{s4}} AND generation = {{5}} \
                AND deadline_utc IS NOT NULL AND {{6}} >= deadline_utc"
         ),
     )?;
@@ -758,8 +760,8 @@ async fn exec_reclaim_expired(
         cap,
         &format!(
             "UPDATE {OUTBOX_TABLE_NAME} \
-             SET state = {{1}}, generation = generation + 1, attempt = attempt + 1, lease_until = {{2}} \
-             WHERE id = {{3}} AND state = {{4}} AND generation = {{5}} \
+             SET state = {{s1}}, generation = generation + 1, attempt = attempt + 1, lease_until = {{2}} \
+             WHERE id = {{3}} AND state = {{s4}} AND generation = {{5}} \
                AND lease_until <= {{6}} AND attempt < max_attempts \
                AND (deadline_utc IS NULL OR {{7}} < deadline_utc)"
         ),
@@ -789,8 +791,8 @@ async fn exec_dead_letter_expired_exhausted(
         cap,
         &format!(
             "UPDATE {OUTBOX_TABLE_NAME} \
-             SET state = {{1}}, generation = generation + 1, lease_until = NULL, last_error = {{2}} \
-             WHERE id = {{3}} AND state = {{4}} AND generation = {{5}} \
+             SET state = {{s1}}, generation = generation + 1, lease_until = NULL, last_error = {{2}} \
+             WHERE id = {{3}} AND state = {{s4}} AND generation = {{5}} \
                AND lease_until <= {{6}} \
                AND (attempt >= max_attempts OR (deadline_utc IS NOT NULL AND {{7}} >= deadline_utc))"
         ),
@@ -821,8 +823,8 @@ async fn exec_retry(
         cap,
         &format!(
             "UPDATE {OUTBOX_TABLE_NAME} \
-             SET state = {{1}}, run_at = {{2}}, attempt = attempt + 1, lease_until = NULL, last_error = {{3}} \
-             WHERE id = {{4}} AND generation = {{5}} AND state = {{6}} \
+             SET state = {{s1}}, run_at = {{2}}, attempt = attempt + 1, lease_until = NULL, last_error = {{3}} \
+             WHERE id = {{4}} AND generation = {{5}} AND state = {{s6}} \
                AND lease_until > {{7}} AND attempt < max_attempts \
                AND (deadline_utc IS NULL OR ({{8}} < deadline_utc AND {{9}} < deadline_utc))"
         ),
@@ -855,8 +857,8 @@ async fn exec_dead_letter_exhausted(
         cap,
         &format!(
             "UPDATE {OUTBOX_TABLE_NAME} \
-             SET state = {{1}}, lease_until = NULL, last_error = {{2}} \
-             WHERE id = {{3}} AND generation = {{4}} AND state = {{5}} \
+             SET state = {{s1}}, lease_until = NULL, last_error = {{2}} \
+             WHERE id = {{3}} AND generation = {{4}} AND state = {{s5}} \
                AND lease_until > {{6}} \
                AND (attempt >= max_attempts OR (deadline_utc IS NOT NULL AND ({{7}} >= deadline_utc OR {{8}} >= deadline_utc)))"
         ),
@@ -875,6 +877,8 @@ async fn exec_dead_letter_exhausted(
     Ok(affected)
 }
 
+/// Renders numbered parameters. On PostgreSQL, `{sN}` casts the bound state label
+/// to the enum so comparisons can use an index on the state column.
 pub(crate) fn render_sql(cap: &SqlDialect, template: &str) -> Result<String> {
     let style = cap.placeholder.ok_or_else(|| {
         Error::msg("cadre-jobs requires a SQL driver with placeholder support (SQLite/PostgreSQL)")
@@ -884,13 +888,18 @@ pub(crate) fn render_sql(cap: &SqlDialect, template: &str) -> Result<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'{' {
-            let start = i + 1;
+            let is_state = bytes.get(i + 1) == Some(&b's');
+            let start = i + 1 + usize::from(is_state);
             let mut end = start;
             while end < bytes.len() && bytes[end].is_ascii_digit() {
                 end += 1;
             }
             if end > start && end < bytes.len() && bytes[end] == b'}' {
                 let num = &template[start..end];
+                let cast_state = is_state && cap.is_postgres;
+                if cast_state {
+                    out.push_str("CAST(");
+                }
                 match style {
                     SqlPlaceholder::NumberedQuestionMark => {
                         out.push('?');
@@ -903,6 +912,9 @@ pub(crate) fn render_sql(cap: &SqlDialect, template: &str) -> Result<String> {
                     SqlPlaceholder::QuestionMark => {
                         out.push('?');
                     }
+                }
+                if cast_state {
+                    out.push_str(" AS outbox_state)");
                 }
                 i = end + 1;
                 continue;
@@ -1360,5 +1372,31 @@ impl WorkerPool {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Capability, SqlDialect, render_sql};
+
+    const STATE_UPDATE: &str =
+        "UPDATE cadre_outbox SET state = {s1} WHERE id = {2} AND state = {s3}";
+
+    #[test]
+    fn renders_postgres_state_parameters_as_enums() {
+        let dialect = SqlDialect::from_capability(&Capability::POSTGRESQL);
+        assert_eq!(
+            render_sql(&dialect, STATE_UPDATE).unwrap(),
+            "UPDATE cadre_outbox SET state = CAST($1 AS outbox_state) WHERE id = $2 AND state = CAST($3 AS outbox_state)"
+        );
+    }
+
+    #[test]
+    fn renders_sqlite_state_parameters_as_numbered_placeholders() {
+        let dialect = SqlDialect::from_capability(&Capability::SQLITE);
+        assert_eq!(
+            render_sql(&dialect, STATE_UPDATE).unwrap(),
+            "UPDATE cadre_outbox SET state = ?1 WHERE id = ?2 AND state = ?3"
+        );
     }
 }
