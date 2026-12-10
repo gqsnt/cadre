@@ -4,7 +4,7 @@
 //!
 //! Eliminates:
 //! - Passing `db`, `profile`, and `clock` 3–4 separate times (preventing silent drift).
-//! - Memorizing Topcoat's LIFO layer ordering (`ErrorLayer` → `Data` → `CookieLayer` → `Auth` → `Flash`).
+//! - Memorizing Topcoat's LIFO layer ordering across request and response policies.
 //! - Forgetting any of the startup checks (`models`, `Production` keys, `mounted endpoints`,
 //!   `route conflicts`, `policies`, `formats`, `flash`).
 //! - Mounting `Flash` without `Auth` (missing `CookieLayer`).
@@ -20,19 +20,23 @@ use std::{
     time::Duration,
 };
 
-use cadre_auth::{Auth, AuthBackend};
-use cadre_core::{Clock, Profile, SystemClock};
+use cadre_auth::{Auth, AuthBackend, PasswordHasher, SignedUrlConfig};
+use cadre_core::{Clock, Profile, PublicOrigin, SystemClock};
 use cadre_forms::{
     ErrorLayer, ErrorMapper, ErrorObserver, Flash, FlashErrorObserver, HtmlErrorRenderer,
+};
+use cadre_http::{
+    HeadersLayer, HstsPolicy, LimitLayer, LocalRateLimiter, PreAuthLimitLayer, RateLimiter,
+    RuntimeUpgradeOriginLayer, finalize_response_with_hsts,
 };
 use cadre_route::{
     Get, Mountable, RouteTree, RouteUrl, RouterBuilderExt, Scope, verify_route_conflicts,
 };
 use jiff::{SignedDuration, Timestamp};
 use topcoat::{
-    context::{ContextMap, Cx},
+    context::{ContextMap, Cx, try_context},
     cookie::CookieLayer,
-    router::{Body, Layer, Next, Path, RouteFuture, Router, RouterBuilder},
+    router::{Body, Layer, Next, Path, RouteFuture, Router, RouterBuilder, TrustedProxies},
 };
 
 use crate::{Data, DataErrorMapper, ToastyFlashStore};
@@ -54,6 +58,7 @@ type ServiceInserter = Box<dyn Fn(&mut ContextMap) + Send + Sync>;
 
 struct AppServicesLayer {
     inserters: Vec<ServiceInserter>,
+    limiter: Arc<dyn RateLimiter>,
 }
 
 impl Layer for AppServicesLayer {
@@ -66,12 +71,47 @@ impl Layer for AppServicesLayer {
         for insert in &self.inserters {
             insert(&mut map);
         }
+        map.insert(self.limiter.clone());
         map
     }
 
     fn handle<'cx>(&'cx self, cx: &'cx Cx, body: Body, next: Next<'cx>) -> RouteFuture<'cx> {
         next.run(cx, body)
     }
+}
+
+struct HstsLayer(HstsPolicy);
+
+impl Layer for HstsLayer {
+    fn path(&self) -> Option<&Path> {
+        None
+    }
+
+    fn handle<'cx>(&'cx self, cx: &'cx Cx, body: Body, next: Next<'cx>) -> RouteFuture<'cx> {
+        Box::pin(async move {
+            let mut response = next.run(cx, body).await?;
+            finalize_response_with_hsts(&mut response, Profile::Production, self.0);
+            Ok(response)
+        })
+    }
+}
+
+/// Borrows the configured public origin, if present in the request context.
+#[must_use]
+pub fn public_origin(cx: &Cx) -> Option<&PublicOrigin> {
+    try_context(cx)
+}
+
+/// Borrows the configured password hasher, if present in the request context.
+#[must_use]
+pub fn password_hasher(cx: &Cx) -> Option<&PasswordHasher> {
+    try_context(cx)
+}
+
+/// Borrows the shared limiter. CadreApp supplies a local limiter by default.
+#[must_use]
+pub fn rate_limiter(cx: &Cx) -> Option<&Arc<dyn RateLimiter>> {
+    try_context(cx)
 }
 
 /// Aggregated startup verification errors returned by [`CadreApp::build`].
@@ -109,7 +149,14 @@ type VerifyStep = Box<dyn FnOnce(&Router, &mut Vec<String>)>;
 
 /// Type-erased auth factory evaluated at [`CadreApp::build`] time so builder call order
 /// (e.g. `.with_clock(...)` before vs. after `.with_auth(...)`) never matters.
-type AuthFactory = Box<dyn FnOnce(toasty::Db, Profile, SharedClock) -> (MountStep, VerifyStep)>;
+type AuthFactory = Box<
+    dyn FnOnce(
+        toasty::Db,
+        Profile,
+        SharedClock,
+        Option<SignedUrlConfig>,
+    ) -> (MountStep, VerifyStep),
+>;
 
 /// Fail-closed application builder sharing one `db`, one `profile`, and one `clock` across
 /// `Data`, `ErrorLayer`, `Flash`, and `Auth`, mounting all layers in canonical order, and
@@ -127,6 +174,12 @@ pub struct CadreApp<C: Clock + Clone = SystemClock> {
     error_layer: ErrorLayer,
     default_data_error_mapper: bool,
     auth: Option<AuthFactory>,
+    public_origin: Option<PublicOrigin>,
+    signed_urls: Option<SignedUrlConfig>,
+    password_hasher: Option<PasswordHasher>,
+    rate_limiter: Option<Arc<dyn RateLimiter>>,
+    hsts_policy: HstsPolicy,
+    trusted_proxies: Option<TrustedProxies>,
     service_types: HashSet<TypeId>,
     duplicate_services: Vec<&'static str>,
     service_inserters: Vec<ServiceInserter>,
@@ -153,6 +206,12 @@ impl CadreApp<SystemClock> {
             error_layer: ErrorLayer::new(profile),
             default_data_error_mapper: true,
             auth: None,
+            public_origin: None,
+            signed_urls: None,
+            password_hasher: None,
+            rate_limiter: None,
+            hsts_policy: HstsPolicy::Disabled,
+            trusted_proxies: None,
             service_types: HashSet::new(),
             duplicate_services: Vec::new(),
             service_inserters: Vec::new(),
@@ -209,7 +268,7 @@ impl<C: Clock + Clone> CadreApp<C> {
         self
     }
 
-    /// Replaces the shared [`Clock`] used consistently across `Data`, `Flash`, and `Auth`
+    /// Replaces the shared [`Clock`] used by Data, Flash, Auth, and the default rate limiter
     /// (may be called in any order relative to [`with_auth`](Self::with_auth)).
     #[must_use]
     pub fn with_clock<C2: Clock + Clone>(self, clock: C2) -> CadreApp<C2> {
@@ -226,12 +285,60 @@ impl<C: Clock + Clone> CadreApp<C> {
             error_layer: self.error_layer,
             default_data_error_mapper: self.default_data_error_mapper,
             auth: self.auth,
+            public_origin: self.public_origin,
+            signed_urls: self.signed_urls,
+            password_hasher: self.password_hasher,
+            rate_limiter: self.rate_limiter,
+            hsts_policy: self.hsts_policy,
+            trusted_proxies: self.trusted_proxies,
             service_types: self.service_types,
             duplicate_services: self.duplicate_services,
             service_inserters: self.service_inserters,
             mount_steps: self.mount_steps,
             verify_steps: self.verify_steps,
         }
+    }
+
+    /// Configures the application's public origin and the runtime upgrade origin check.
+    #[must_use]
+    pub fn with_public_origin(mut self, origin: PublicOrigin) -> Self {
+        self.public_origin = Some(origin);
+        self
+    }
+
+    /// Configures signing and verification for signed routes when auth is enabled.
+    #[must_use]
+    pub fn with_signed_urls(mut self, config: SignedUrlConfig) -> Self {
+        self.signed_urls = Some(config);
+        self
+    }
+
+    /// Makes a password hasher available to request handlers.
+    #[must_use]
+    pub fn with_password_hasher(mut self, hasher: PasswordHasher) -> Self {
+        self.password_hasher = Some(hasher);
+        self
+    }
+
+    /// Replaces the default clock-backed local limiter for both request admission layers.
+    #[must_use]
+    pub fn with_rate_limiter(mut self, limiter: Arc<dyn RateLimiter>) -> Self {
+        self.rate_limiter = Some(limiter);
+        self
+    }
+
+    /// Configures optional HSTS for responses passing through CadreApp's production stack.
+    #[must_use]
+    pub fn with_hsts_policy(mut self, policy: HstsPolicy) -> Self {
+        self.hsts_policy = policy;
+        self
+    }
+
+    /// Configures the proxies Topcoat trusts to report a client's IP address.
+    #[must_use]
+    pub fn with_trusted_proxies(mut self, proxies: TrustedProxies) -> Self {
+        self.trusted_proxies = Some(proxies);
+        self
     }
 
     /// Configures an explicit persistent 32-byte cursor HMAC key (required in `Profile::Production`).
@@ -348,11 +455,14 @@ impl<C: Clock + Clone> CadreApp<C> {
             );
         }
         let cookie_base = cookie_base_name.to_owned();
-        self.auth = Some(Box::new(move |db, profile, shared_clock| {
+        self.auth = Some(Box::new(move |db, profile, shared_clock, signed_urls| {
             let backend = make_backend(db);
             let mut auth = Auth::new(backend, profile, &cookie_base).with_clock(shared_clock);
             if let Some(ttl) = session_ttl {
                 auth = auth.with_session_ttl(ttl);
+            }
+            if let Some(config) = signed_urls {
+                auth = auth.with_signed_urls(config);
             }
             let auth_for_mount = auth.clone();
             let mount: MountStep = Box::new(move |builder| builder.layer(auth_for_mount.layer()));
@@ -419,13 +529,43 @@ impl<C: Clock + Clone> CadreApp<C> {
     /// route policies, route formats, and flash configuration), returning aggregated errors.
     pub fn build(mut self) -> std::result::Result<Router, StartupErrors> {
         let mut errors = Vec::new();
+        if let Some(origin) = &self.public_origin
+            && let Err(err) = origin.validate_for_profile(self.profile)
+        {
+            errors.push(format!("invalid public origin: {err}"));
+        }
+        if self.signed_urls.is_some() {
+            if self.auth.is_none() {
+                errors.push("CadreApp::with_signed_urls requires CadreApp::with_auth".into());
+            }
+            if self.profile == Profile::Production && self.public_origin.is_none() {
+                errors.push("signed URLs in Production require an HTTPS public origin".into());
+            }
+        }
+
+        let limiter = self.rate_limiter.take();
+        let origin = self.public_origin.take();
+        if let Some(ref origin) = origin {
+            self = self.with(origin.clone());
+        }
+        if let Some(hasher) = self.password_hasher.take() {
+            self = self.with(hasher);
+        }
+        let profile = self.profile;
+        let hsts = self.hsts_policy;
+        let mut builder = Router::builder();
+        if let Some(proxies) = self.trusted_proxies.take() {
+            builder = builder.trusted_proxies(proxies);
+        }
+
+        let shared_clock = SharedClock(Arc::new(self.clock));
+        let limiter =
+            limiter.unwrap_or_else(|| Arc::new(LocalRateLimiter::new(shared_clock.0.clone())));
         for dup in self.duplicate_services {
             errors.push(format!(
                 "duplicate application service registered via `CadreApp::with`: `{dup}`"
             ));
         }
-
-        let shared_clock = SharedClock(Arc::new(self.clock));
 
         // 1. Configure Data with shared db + clock + optional explicit cursor key.
         let mut data = Data::new(self.db.clone()).with_clock(shared_clock.clone());
@@ -465,34 +605,42 @@ impl<C: Clock + Clone> CadreApp<C> {
         };
 
         // 4. Mount layers in guaranteed canonical Topcoat LIFO order:
-        //    - Pathless (last registered = outermost): AppServices -> Data -> ErrorLayer
-        //    - Some("/") (last registered = outermost): Flash -> Auth -> CookieLayer
-        let mut builder = Router::builder();
-        if !self.service_inserters.is_empty() {
-            builder = builder.layer(AppServicesLayer {
+        builder = builder
+            .layer(AppServicesLayer {
                 inserters: self.service_inserters,
-            });
+                limiter: limiter.clone(),
+            })
+            .mount(&data)
+            .mount(&error_layer);
+        if profile == Profile::Production && hsts != HstsPolicy::Disabled {
+            // Apply HSTS before HeadersLayer attaches the marker needed by the host.
+            builder = builder.layer(HstsLayer(hsts));
         }
-        builder = builder.mount(&data);
-        builder = builder.mount(&error_layer);
+        builder = builder.layer(HeadersLayer::new());
 
         let needs_cookies = flash.is_some() || self.auth.is_some();
         if let Some(ref flash) = flash {
             builder = builder.mount(flash);
         }
+        builder = builder.layer(LimitLayer::new(limiter.clone()));
         let auth_verifier = if let Some(make_auth) = self.auth.take() {
-            let (mount_auth, verify_auth) = make_auth(self.db.clone(), self.profile, shared_clock);
+            let (mount_auth, verify_auth) =
+                make_auth(self.db.clone(), profile, shared_clock, self.signed_urls);
             builder = mount_auth(builder);
             Some(verify_auth)
         } else {
             None
         };
+        builder = builder.layer(PreAuthLimitLayer::new(limiter));
         if needs_cookies {
             builder = builder.layer(CookieLayer::new());
         }
 
         for step in self.mount_steps {
             builder = step(builder);
+        }
+        if let Some(origin) = origin {
+            builder = builder.layer(RuntimeUpgradeOriginLayer::new(origin));
         }
 
         let router = builder.build();

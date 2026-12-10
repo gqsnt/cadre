@@ -91,6 +91,7 @@ mod supervisor;
 
 pub use app_ext::CadreAppJobsExt;
 pub use cadre_core::{Clock, Secret, SystemClock, TestClock, jiff, redact_diagnostic};
+pub use cadre_http::HstsPolicy;
 pub use cron::{
     CommitPhase, CronConfig, CronPattern, CronSchedule, CronScheduler, CronTickReport,
     MissedTickPolicy, ScheduleExpr, SingleTickOutcome, cron_tick_key, resolve_civil_in_tz,

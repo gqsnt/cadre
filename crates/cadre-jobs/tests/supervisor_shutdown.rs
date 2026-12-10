@@ -575,3 +575,118 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
         "Job A + Job B deduplicated effects"
     );
 }
+
+#[tokio::test]
+async fn supervisor_enforces_signed_response_headers_after_the_custom_hook() {
+    use cadre_core::LeafSecurityClass;
+    use cadre_http::HeadersLayer;
+    use cadre_jobs::{HstsPolicy, default_response_finalizer};
+    use http::{HeaderValue, header};
+    use topcoat::router::{Router, response::response_headers};
+
+    async fn download(cx: &Cx) -> Result<Response> {
+        response_headers(cx).append(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("unsafe-url"),
+        );
+        response_headers(cx).append(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=3600"),
+        );
+        Ok(Response::builder()
+            .header(header::REFERRER_POLICY, "origin")
+            .header(header::CACHE_CONTROL, "public")
+            .body(Body::from("signed download"))?)
+    }
+
+    for (profile, expected_hsts) in [
+        (Profile::Production, Some("max-age=60; includeSubDomains")),
+        (Profile::Test, None),
+    ] {
+        let router = Router::builder()
+            .layer(HeadersLayer::new())
+            .mount(
+                Scope::root()
+                    .lit("download")
+                    .get()
+                    .route(download)
+                    .with(LeafSecurityClass::Signed),
+            )
+            .build();
+
+        let supervisor = Supervisor::new(router)
+            .with_profile(profile)
+            .with_hsts_policy(HstsPolicy::Enabled {
+                max_age_secs: 60,
+                include_subdomains: true,
+            })
+            .with_response_finalizer(Arc::new(|response| {
+                assert_eq!(
+                    response
+                        .headers()
+                        .get_all(header::REFERRER_POLICY)
+                        .iter()
+                        .collect::<Vec<_>>(),
+                    ["no-referrer", "unsafe-url"]
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get_all(header::CACHE_CONTROL)
+                        .iter()
+                        .collect::<Vec<_>>(),
+                    ["private, no-store", "public, max-age=3600"]
+                );
+                // A custom hook can consume the marker or replace all response extensions.
+                default_response_finalizer()(response);
+                response.extensions_mut().clear();
+                let headers = response.headers_mut();
+                headers.append(header::REFERRER_POLICY, HeaderValue::from_static("origin"));
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public"));
+                headers.insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("none"),
+                );
+                headers.insert("x-hook-ran", HeaderValue::from_static("yes"));
+            }));
+
+        let (connections, server) = mpsc::channel(1);
+        let (stop, signal) = oneshot::channel();
+        let serving = tokio::spawn(supervisor.serve_until(DuplexListener(server), async {
+            signal.await.unwrap();
+        }));
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            http_get(connections.clone(), "/download"),
+        )
+        .await
+        .unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(body, "signed download");
+        for (name, expected) in [
+            ("referrer-policy", Some("no-referrer")),
+            ("cache-control", Some("private, no-store")),
+            ("x-content-type-options", Some("nosniff")),
+            ("strict-transport-security", expected_hsts),
+            ("x-hook-ran", Some("yes")),
+        ] {
+            let values: Vec<_> = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim())
+                .collect();
+            assert_eq!(values, expected.into_iter().collect::<Vec<_>>(), "{name}");
+        }
+        stop.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), serving)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .drained_cleanly
+        );
+    }
+}

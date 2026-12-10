@@ -2074,3 +2074,284 @@ async fn deep_audit_commit_coupled_session_tx_bound_proof_flash_purge_sql_guard_
         .await;
     assert_eq!(r_uniq.status(), StatusCode::CONFLICT);
 }
+
+fn boundary_signing_config() -> cadre_data::SignedUrlConfig {
+    use cadre_auth::SignedUrlKeyRing;
+    use cadre_core::Secret;
+
+    cadre_data::SignedUrlConfig::new(
+        "data-tests",
+        SignedUrlKeyRing::new("active", Secret::new([7; 32])).unwrap(),
+        SignedDuration::from_mins(5),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn app_validates_public_origin_and_signed_url_dependencies() {
+    use cadre_data::{CadreApp, HstsPolicy, PublicOrigin};
+
+    let conn = connect_memory().await;
+    let app = || {
+        CadreApp::new(conn.clone(), Profile::Production)
+            .without_flash()
+            .with_cursor_key([1; 32])
+    };
+    let auth = || app().with_auth(|_| FakeAuthBackend, "boundary_session");
+    let signing = boundary_signing_config();
+
+    assert!(auth().build().is_ok());
+    let errors = auth()
+        .with_public_origin(PublicOrigin::parse("http://app.test").unwrap())
+        .with_signed_urls(signing.clone())
+        .build()
+        .err()
+        .expect("production rejects an HTTP origin");
+    assert!(errors.to_string().contains("public origin"));
+    assert!(errors.to_string().contains("HTTPS"));
+
+    assert!(
+        auth()
+            .with_signed_urls(signing.clone())
+            .build()
+            .err()
+            .expect("production signing requires an origin")
+            .to_string()
+            .contains("HTTPS public origin")
+    );
+    let origin = PublicOrigin::parse("https://app.test").unwrap();
+    assert!(
+        app()
+            .with_signed_urls(signing.clone())
+            .with_public_origin(origin.clone())
+            .build()
+            .err()
+            .expect("signing requires auth")
+            .to_string()
+            .contains("with_auth")
+    );
+
+    async fn ok(_: &Cx) -> Result<&'static str> {
+        Ok("ok")
+    }
+
+    let router = auth()
+        .with_public_origin(origin)
+        .with_signed_urls(signing)
+        .with_hsts_policy(HstsPolicy::Enabled {
+            max_age_secs: 86400,
+            include_subdomains: true,
+        })
+        .mount(
+            Scope::root()
+                .lit("public")
+                .get()
+                .route(ok)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Html),
+        )
+        .build_or_panic();
+    let response = router
+        .handle(
+            Request::get("https://app.test/public")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::STRICT_TRANSPORT_SECURITY],
+        "max-age=86400; includeSubDomains"
+    );
+}
+
+#[tokio::test]
+async fn app_applies_signed_headers_to_successes_and_rendered_errors_in_either_builder_order() {
+    use cadre_auth::{PasswordHasherConfig, sign_url};
+    use cadre_data::{
+        CadreApp, LocalRateLimiter, PasswordHasher, PublicOrigin, RateLimiter, password_hasher,
+        public_origin, rate_limiter,
+    };
+    use std::sync::Arc;
+
+    async fn signed(
+        cx: &Cx,
+        (origin, limiter): (PublicOrigin, Arc<dyn RateLimiter>),
+    ) -> Result<Response> {
+        assert_eq!(public_origin(cx), Some(&origin));
+        assert!(Arc::ptr_eq(rate_limiter(cx).unwrap(), &limiter));
+        let hash = password_hasher(cx).unwrap().hash_password("test").await?;
+        assert!(hash.starts_with("$argon2id$"));
+        Ok(Response::builder()
+            .header(header::REFERRER_POLICY, "unsafe-url")
+            .header(header::CACHE_CONTROL, "public")
+            .body(Body::from("signed download"))?)
+    }
+
+    let conn = connect_memory().await;
+    let clock = TestClock::new("2026-01-01T00:00:00Z".parse().unwrap());
+    let signing = boundary_signing_config();
+    let origin = PublicOrigin::parse("https://app.test").unwrap();
+    let limiter: Arc<dyn RateLimiter> = Arc::new(LocalRateLimiter::new(Arc::new(clock.clone())));
+    let hasher = PasswordHasher::new(PasswordHasherConfig::fast_for_test()).unwrap();
+
+    for auth_first in [true, false] {
+        let app = CadreApp::new(conn.clone(), Profile::Test)
+            .without_flash()
+            .with_public_origin(origin.clone())
+            .with_password_hasher(hasher.clone())
+            .with_rate_limiter(limiter.clone());
+        let app = if auth_first {
+            app.with_auth(|_| FakeAuthBackend, "boundary_session")
+                .with_signed_urls(signing.clone())
+        } else {
+            app.with_signed_urls(signing.clone())
+                .with_auth(|_| FakeAuthBackend, "boundary_session")
+        };
+        let router = app
+            .with_clock(clock.clone())
+            .mount(
+                Scope::root()
+                    .lit("download")
+                    .get()
+                    .route_with((origin.clone(), limiter.clone()), signed)
+                    .protected(Guard::None, Access::signed_url("download"))
+                    .format(Format::Json),
+            )
+            .build_or_panic();
+
+        let href = sign_url(
+            &signing,
+            &clock,
+            Method::GET,
+            "download",
+            "/download",
+            SignedDuration::from_secs(30),
+        )
+        .unwrap();
+        for (target, status) in [
+            (href.to_string(), StatusCode::OK),
+            ("/download".into(), StatusCode::FORBIDDEN),
+        ] {
+            let response = router
+                .handle(
+                    Request::get(format!("{origin}{target}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), status);
+            for (name, value) in [
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::REFERRER_POLICY, "no-referrer"),
+                (header::CACHE_CONTROL, "private, no-store"),
+            ] {
+                assert_eq!(
+                    response.headers().get_all(name).iter().collect::<Vec<_>>(),
+                    [value]
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn app_guards_runtime_before_raw_layers_and_limits_on_both_sides_of_auth() {
+    use cadre_data::{CadreApp, LimitKey, PublicOrigin, RateLimit, RouteLimitExt};
+    use std::{
+        num::NonZeroU32,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use topcoat::router::{LayerFn, RemoteAddr, TrustedProxies, request::client_ip};
+
+    async fn limited(cx: &Cx) -> Result<&'static str> {
+        assert_eq!(client_ip(cx).unwrap().to_string(), "198.51.100.9");
+        Ok("admitted")
+    }
+
+    let clock = TestClock::new("2026-01-01T00:00:00Z".parse().unwrap());
+    let raw_calls = Arc::new(AtomicUsize::new(0));
+    let router = CadreApp::new(connect_memory().await, Profile::Test)
+        .without_flash()
+        .with_auth(|_| FakeAuthBackend, "boundary_session")
+        .with_clock(clock.clone())
+        .with_public_origin(PublicOrigin::parse("https://app.test").unwrap())
+        .with_trusted_proxies(TrustedProxies::new().networks(["192.0.2.0/24"]))
+        .mount(
+            Scope::root()
+                .lit("limited")
+                .get()
+                .route(limited)
+                .protected(Guard::Bearer, Access::Authenticated)
+                .format(Format::Json)
+                .pre_auth_rate_limited("boundary", RateLimit::per_min(NonZeroU32::new(2).unwrap()))
+                .rate_limited(
+                    "boundary",
+                    RateLimit::per_min(NonZeroU32::MIN).by(LimitKey::ApiToken),
+                ),
+        )
+        .mount_raw({
+            let raw_calls = raw_calls.clone();
+            move |builder| {
+                builder.layer(
+                    LayerFn::new(None::<&str>, |cx, body, next| {
+                        topcoat::context::context::<Arc<AtomicUsize>>(cx)
+                            .fetch_add(1, Ordering::SeqCst);
+                        next.run(cx, body)
+                    })
+                    .with(raw_calls),
+                )
+            }
+        })
+        .build_or_panic();
+
+    let request = || {
+        Request::get("https://app.test/limited")
+            .extension(RemoteAddr("192.0.2.1:1234".parse().unwrap()))
+            .header("x-forwarded-for", "198.51.100.9")
+    };
+    let denied = router
+        .handle(
+            request()
+                .header(header::SEC_WEBSOCKET_PROTOCOL, "topcoat-runtime")
+                .header(header::ORIGIN, "https://foreign.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(
+        body_string(denied)
+            .await
+            .contains("runtime_upgrade_origin_denied")
+    );
+    assert_eq!(raw_calls.load(Ordering::SeqCst), 0);
+
+    for (advance, token, status, retry_after) in [
+        (0, true, StatusCode::OK, None),
+        (30, true, StatusCode::TOO_MANY_REQUESTS, Some("30")),
+        (0, false, StatusCode::TOO_MANY_REQUESTS, Some("30")),
+        (30, false, StatusCode::UNAUTHORIZED, None),
+        (30, true, StatusCode::OK, None),
+    ] {
+        clock.advance_monotonic(Duration::from_secs(advance));
+        let mut req = request();
+        if token {
+            req = req.header(header::AUTHORIZATION, "Bearer tok");
+        }
+        let response = router.handle(req.body(Body::empty()).unwrap()).await;
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+        if let Some(retry_after) = retry_after {
+            assert_eq!(response.headers()[header::RETRY_AFTER], retry_after);
+        }
+    }
+    assert_eq!(raw_calls.load(Ordering::SeqCst), 5);
+}

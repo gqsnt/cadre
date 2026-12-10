@@ -9,6 +9,7 @@ publish = false
 cadre-auth = { path = "../cadre-auth" }
 cadre-core = { path = "../cadre-core" }
 cadre-data = { path = "../cadre-data" }
+cadre-http = { path = "../cadre-http" }
 cadre-route = { path = "../cadre-route" }
 http = "1"
 http-body-util = "0.1"

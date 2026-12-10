@@ -15,6 +15,8 @@ use std::{
     time::Duration,
 };
 
+use cadre_core::Profile;
+use cadre_http::{HstsPolicy, finalize_response_with_hsts};
 use http::{HeaderValue, StatusCode, header};
 use hyper::{body::Incoming, service::Service};
 use hyper_util::{
@@ -47,15 +49,18 @@ pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(25);
 /// (including early pre-layer error responses).
 pub type ResponseFinalizer = Arc<dyn Fn(&mut Response) + Send + Sync>;
 
-/// Default response finalizer enforcing baseline `X-Content-Type-Options: nosniff` even on
-/// pre-layer responses that never passed through `HeadersLayer`.
+/// Finalizes responses using the production profile with HSTS left to the TLS edge.
 #[must_use]
 pub fn default_response_finalizer() -> ResponseFinalizer {
-    Arc::new(|resp: &mut Response| {
-        resp.headers_mut()
-            .entry(header::X_CONTENT_TYPE_OPTIONS)
-            .or_insert_with(|| HeaderValue::from_static("nosniff"));
-    })
+    Arc::new(|response| finalize_response(response, Profile::Production, HstsPolicy::Disabled))
+}
+
+fn finalize_response(response: &mut Response, profile: Profile, hsts: HstsPolicy) {
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    finalize_response_with_hsts(response, profile, hsts);
 }
 
 /// Tracks active upgraded WebSocket connections so [`Supervisor`] actively closes and joins both
@@ -404,7 +409,9 @@ pub struct ShutdownReport {
 struct SupervisedService {
     router: Arc<Router>,
     handle: SupervisorHandle,
-    finalizer: ResponseFinalizer,
+    custom_finalizer: Option<ResponseFinalizer>,
+    profile: Profile,
+    hsts_policy: HstsPolicy,
     remote_addr: Option<SocketAddr>,
 }
 
@@ -426,14 +433,23 @@ impl Service<Request<Incoming>> for SupervisedService {
     fn call(&self, mut request: Request<Incoming>) -> Self::Future {
         let router = Arc::clone(&self.router);
         let handle = self.handle.clone();
-        let finalizer = Arc::clone(&self.finalizer);
+        let custom_finalizer = self.custom_finalizer.clone();
+        let profile = self.profile;
+        let hsts_policy = self.hsts_policy;
         if let Some(addr) = self.remote_addr {
             request.extensions_mut().insert(RemoteAddr(addr));
         }
         request.extensions_mut().insert(handle);
         Box::pin(async move {
             let mut response = router.handle(request.map(Body::new)).await;
-            (finalizer)(&mut response);
+            if let Some(finalizer) = custom_finalizer {
+                // Preserve the router's security metadata even if the hook replaces the response
+                // or runs its own finalizer before making further changes.
+                let router_extensions = response.extensions().clone();
+                finalizer(&mut response);
+                response.extensions_mut().extend(router_extensions);
+            }
+            finalize_response(&mut response, profile, hsts_policy);
             Ok(response)
         })
     }
@@ -448,7 +464,9 @@ pub struct Supervisor {
     cron: Option<CronScheduler>,
     drain_timeout: Duration,
     readiness_grace: Duration,
-    finalizer: ResponseFinalizer,
+    custom_finalizer: Option<ResponseFinalizer>,
+    profile: Profile,
+    hsts_policy: HstsPolicy,
 }
 
 impl std::fmt::Debug for Supervisor {
@@ -481,7 +499,9 @@ impl Supervisor {
             cron: None,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             readiness_grace: Duration::ZERO,
-            finalizer: default_response_finalizer(),
+            custom_finalizer: None,
+            profile: Profile::Production,
+            hsts_policy: HstsPolicy::Disabled,
         }
     }
 
@@ -495,7 +515,9 @@ impl Supervisor {
             cron: None,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             readiness_grace: Duration::ZERO,
-            finalizer: default_response_finalizer(),
+            custom_finalizer: None,
+            profile: Profile::Production,
+            hsts_policy: HstsPolicy::Disabled,
         }
     }
 
@@ -534,11 +556,31 @@ impl Supervisor {
         self
     }
 
-    /// Installs a custom post-handle [`ResponseFinalizer`] executed on every served HTTP response.
+    /// Sets the profile used for response finalization (default [`Profile::Production`]).
     #[must_use]
-    pub fn response_finalizer(mut self, finalizer: ResponseFinalizer) -> Self {
-        self.finalizer = finalizer;
+    pub fn with_profile(mut self, profile: Profile) -> Self {
+        self.profile = profile;
         self
+    }
+
+    /// Configures optional production HSTS (default [`HstsPolicy::Disabled`]).
+    #[must_use]
+    pub fn with_hsts_policy(mut self, hsts: HstsPolicy) -> Self {
+        self.hsts_policy = hsts;
+        self
+    }
+
+    /// Runs a custom hook before mandatory header finalization on every served response.
+    #[must_use]
+    pub fn with_response_finalizer(mut self, finalizer: ResponseFinalizer) -> Self {
+        self.custom_finalizer = Some(finalizer);
+        self
+    }
+
+    /// Installs a custom hook via [`Self::with_response_finalizer`].
+    #[must_use]
+    pub fn response_finalizer(self, finalizer: ResponseFinalizer) -> Self {
+        self.with_response_finalizer(finalizer)
     }
 
     /// Runs HTTP serving on `listener`, attached workers, and attached cron scheduler until
@@ -565,7 +607,9 @@ impl Supervisor {
         let service = SupervisedService {
             router,
             handle: self.handle.clone(),
-            finalizer: self.finalizer,
+            custom_finalizer: self.custom_finalizer,
+            profile: self.profile,
+            hsts_policy: self.hsts_policy,
             remote_addr: None,
         };
 

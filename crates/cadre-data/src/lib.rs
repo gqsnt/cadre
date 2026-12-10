@@ -88,8 +88,15 @@ mod outbox;
 mod sql;
 mod tx;
 
-pub use app::{CadreApp, StartupErrors};
-pub use cadre_core::{AfterCommit, AfterCommitError, Clock, CommitWitness, SystemClock, TestClock};
+pub use app::{CadreApp, StartupErrors, password_hasher, public_origin, rate_limiter};
+pub use cadre_auth::{PasswordHasher, SignedUrlConfig};
+pub use cadre_core::{
+    AfterCommit, AfterCommitError, Clock, CommitWitness, PublicOrigin, SystemClock, TestClock,
+};
+pub use cadre_http::{
+    BucketCheck, HstsPolicy, LimitDecision, LimitKey, LocalRateLimiter, RateLimit, RateLimiter,
+    RateLimiterError, RouteLimitExt, check_rate_limit,
+};
 pub use cursor::{Paged, PerPage, next_cursor, open_cursor};
 pub use error::{
     ConstraintKind, DataErrorMapper, ToastyErrorExt, classify_constraint, find_toasty_error,
