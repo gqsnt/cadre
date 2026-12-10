@@ -17,7 +17,7 @@ pub use cadre_data::StartupErrors;
 use cadre_data::{
     CadreApp, Database, IdentityLoader, ManagedAuth, PrimaryDb, with_framework_models,
 };
-use cadre_forms::{ErrorMapper, ErrorObserver, FlashErrorObserver, HtmlErrorRenderer};
+use cadre_forms::{ErrorMapper, ErrorObserver, FlashErrorObserver, HtmlErrorRenderer, IntoProblem};
 use cadre_http::{HstsPolicy, RateLimiter};
 use cadre_jobs::{
     CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler, DEFAULT_DRAIN_TIMEOUT,
@@ -310,6 +310,11 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
 
     pub fn error_mapper(self, mapper: impl ErrorMapper) -> Self {
         self.configure_http(move |http| http.with_error_mapper(mapper))
+    }
+
+    /// Registers a domain error type for conversion to a response problem.
+    pub fn error_type<E: IntoProblem>(self) -> Self {
+        self.configure_http(|http| http.with_error_type::<E>())
     }
 
     pub fn without_default_data_error_mapper(self) -> Self {

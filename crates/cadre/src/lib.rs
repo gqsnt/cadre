@@ -3,6 +3,7 @@
 pub mod app;
 pub mod cli;
 pub mod config;
+pub mod cx_ext;
 pub mod database;
 pub mod describe;
 mod managed_auth;
@@ -18,13 +19,15 @@ pub use cadre_jobs as jobs;
 pub use cadre_route as route;
 pub use clap;
 pub use jiff;
+pub use serde;
 pub use toasty;
+pub use toasty::codegen_support::core as toasty_core;
 pub use topcoat;
 
 pub use auth::{
     Access, Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BindingPolicyExt,
     CredentialGrant, Decision, Guard, Identity, PasswordHasher, PolicyGroup, Proof, Read,
-    ReadProof, Resource, SessionCookie, SignedUrlConfig, Write, guest_csrf_token,
+    ReadProof, Resource, SessionCookie, SignedHref, SignedUrlConfig, Write, guest_csrf_token,
     verify_guest_csrf,
 };
 pub use cli::{CadreCommand, Cli, CliCommands, NoCliCommands};
@@ -35,6 +38,7 @@ pub use config::{
 pub use core::{
     AfterCommit, Clock, Format, Profile, PublicOrigin, RequestId, Secret, SystemClock, TestClock,
 };
+pub use cx_ext::CxExt;
 pub use data::{
     AuthUser, CadreApp, ClearStaleDecision, Data, Database, IdempotencyConflictError,
     IdempotencyEntry, IdempotencyKey, IdempotencyScope, IdentityLoader, ManagedAuth, Paged,
@@ -51,8 +55,9 @@ pub use describe::{
     AppDescription, CronDescription, JobDescription, QueueDescription, RouteDescription,
 };
 pub use forms::{
-    BindingFormatExt, ErrorMapper, ErrorObserver, Flash, FlashPayload, HtmlErrorRenderer, Problem,
-    Validated, ValidatedForm, ValidatedJson, ValidatedQuery,
+    BindingFormatExt, ErrorMapper, ErrorObserver, Flash, FlashPayload, FlashView,
+    HtmlErrorRenderer, IntoProblem, Problem, Validated, ValidatedForm, ValidatedJson,
+    ValidatedQuery,
 };
 pub use http::{
     BodyLimit, BodyLimitBytes, CorsPolicy, HstsPolicy, RateLimit, RateLimiter, RouteBodyLimitExt,
@@ -70,7 +75,68 @@ pub use jobs::{
 pub use managed_auth::{IdentityRecentAuth, clear_stale_session_response};
 pub use route::{
     Delete, Endpoint, Get, Head, Mountable, Options, Patch, Post, Put, RouteTree, RouteUrl,
-    RouterBuilderExt, Scope,
+    RouterBuilderExt, SafeRedirect, Scope,
 };
 pub use toasty::Db;
 pub use topcoat::{Error, Result, context::Cx, router::Router};
+
+/// Imports used by the upstream derives in an `id_types!` expansion.
+#[doc(hidden)]
+pub mod __id_types {
+    pub use crate::{serde as __cadre_id_serde, toasty};
+}
+
+/// Defines public, distinct `u64` identifiers for routes, Toasty models, and tenant SQL.
+///
+/// ```
+/// cadre::id_types!(OrgId, OrderId);
+/// let org: OrgId = "42".parse().unwrap();
+/// assert_eq!(org.as_i64().unwrap(), 42);
+/// ```
+#[macro_export]
+macro_rules! id_types {
+    ($($name:ident),+ $(,)?) => {
+        // The Toasty derive looks up `toasty` by name. A glob allows repeated
+        // invocations in the same module and coexists with explicit imports.
+        #[allow(unused_imports)]
+        use $crate::__id_types::*;
+
+        $(
+            #[derive(
+                Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord,
+                $crate::serde::Serialize, $crate::serde::Deserialize, $crate::toasty::Embed,
+            )]
+            #[serde(crate = "__cadre_id_serde")]
+            pub struct $name(pub u64);
+
+            impl $name {
+                /// Converts this ID to the signed integer used by SQL binds.
+                pub fn as_i64(self) -> $crate::Result<i64> {
+                    ::core::primitive::i64::try_from(self.0).map_err(|_| {
+                        $crate::Error::msg(concat!(stringify!($name), " exceeds signed i64 range"))
+                    })
+                }
+            }
+
+            impl ::core::fmt::Display for $name {
+                fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                    ::core::fmt::Display::fmt(&self.0, f)
+                }
+            }
+
+            impl ::core::str::FromStr for $name {
+                type Err = ::core::num::ParseIntError;
+
+                fn from_str(s: &str) -> ::core::result::Result<Self, Self::Err> {
+                    s.parse::<u64>().map(Self)
+                }
+            }
+
+            impl $crate::data::TenantKey for $name {
+                fn to_sql_value(&self) -> $crate::Result<$crate::toasty_core::stmt::Value> {
+                    self.as_i64().map(Into::into)
+                }
+            }
+        )+
+    };
+}
