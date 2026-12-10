@@ -158,10 +158,10 @@ fn configure_app<const OPEN_DATABASES: bool>(
                 .register::<ArchiveOrder>()
         })
         .cron(|cron| {
-            cron.flash_purge(
-                ScheduleExpr::every(SignedDuration::from_mins(15))
-                    .expect("valid flash purge interval"),
-            )
+            let interval =
+                ScheduleExpr::every(SignedDuration::from_mins(15)).expect("valid purge interval");
+            cron.flash_purge(interval.clone())
+                .idempotency_purge(interval)
         })
         .routes(AppRoutes::for_profile(profile))
 }

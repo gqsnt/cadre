@@ -4,11 +4,12 @@ use cadre::{
     Access, Guard, Secret, SignedUrlConfig, SystemClock,
     auth::{SignedUrlKeyRing, sign_url},
     data::garde::{Path, Report, Validate},
-    jiff::SignedDuration,
+    jiff::{SignedDuration, Timestamp},
     prelude::{
         App, BindingFormatExt, BindingPolicyExt, BodyLimit, Clock, CorsPolicy, Cx, Db, Format,
         IdentityLoader, ManagedAuth, Profile, PublicOrigin, Result, RouteBodyLimitExt,
-        RouteCorsExt, Scope, Validated, with_framework_models,
+        RouteCorsExt, RouteWebhookExt, Scope, Validated, WebhookVerifier, verify_webhook_body,
+        with_framework_models,
     },
     toasty::{self, Executor},
     topcoat::router::{
@@ -83,6 +84,64 @@ struct Message {
 
 async fn echo(_: &Cx, Json(message): Json<Message>) -> Result<String> {
     Ok(message.text)
+}
+
+#[tokio::test]
+async fn webhook_authenticates_the_raw_body_from_a_foreign_origin() {
+    const NOW: i64 = 1_700_000_000;
+    const PAYLOAD: &str = r#"{ "kind": "event" }"#;
+    let verifier = WebhookVerifier::new(Secret::new(b"webhook-key".to_vec()));
+    assert_eq!(
+        verifier.sign(NOW, PAYLOAD.as_bytes()),
+        "09391036320797683fb2f7ac72cb44119d1594c3a3414984b0fea06119aa1a10"
+    );
+    let app = App::builder(database().await, Profile::Test)
+        .public_origin(PublicOrigin::parse(APP_ORIGIN).unwrap())
+        .mount(
+            Scope::root()
+                .lit("webhook")
+                .post()
+                .route(async |cx: &Cx, body: Body| -> Result<&'static str> {
+                    let bytes =
+                        verify_webhook_body(cx, body, Timestamp::from_second(NOW).unwrap()).await?;
+                    assert_eq!(bytes.as_ref(), PAYLOAD.as_bytes());
+                    Ok("ok")
+                })
+                .body_limit(PAYLOAD.len())
+                .format(Format::Json)
+                .webhook(verifier.clone()),
+        )
+        .build_or_panic();
+
+    for (timestamp, signed_body, body, status) in [
+        (NOW, Some(PAYLOAD), PAYLOAD, StatusCode::OK),
+        (NOW - 300, Some(PAYLOAD), PAYLOAD, StatusCode::OK),
+        (NOW, None, PAYLOAD, StatusCode::UNAUTHORIZED),
+        (NOW, Some("forged"), PAYLOAD, StatusCode::UNAUTHORIZED),
+        (NOW - 301, Some(PAYLOAD), PAYLOAD, StatusCode::UNAUTHORIZED),
+        (NOW + 301, Some(PAYLOAD), PAYLOAD, StatusCode::UNAUTHORIZED),
+        (
+            NOW,
+            Some("an oversized webhook"),
+            "an oversized webhook",
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let mut request = Request::post(format!("{APP_ORIGIN}/webhook"))
+            .header(header::ORIGIN, WRITER)
+            .header("x-webhook-timestamp", timestamp.to_string());
+        if let Some(signed_body) = signed_body {
+            request = request.header(
+                "x-webhook-signature",
+                format!(
+                    "sha256={}",
+                    verifier.sign(timestamp, signed_body.as_bytes())
+                ),
+            );
+        }
+        let request = request.body(Body::from(body)).unwrap();
+        assert_eq!(app.router().handle(request).await.status(), status);
+    }
 }
 
 async fn cors_app() -> (App, String) {

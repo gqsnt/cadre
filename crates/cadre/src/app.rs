@@ -210,7 +210,8 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
         self
     }
 
-    /// Adds explicit schedules. Scheduling flash purge also registers its job on the default queue.
+    /// Adds explicit schedules. Scheduling flash or idempotency purge registers the
+    /// corresponding job and requires the default queue to be declared.
     pub fn cron(
         mut self,
         configure: impl FnOnce(CronScheduleBuilder) -> CronScheduleBuilder,

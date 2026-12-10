@@ -398,3 +398,26 @@ async fn flash_purge_requires_the_default_queue_and_runs_on_the_shared_clock() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].nonce_hash, "fresh");
 }
+
+#[tokio::test]
+async fn idempotency_purge_requires_the_default_queue_and_registers_its_job() {
+    let db = fixture_db().await;
+    let expr = ScheduleExpr::every(SignedDuration::from_secs(60)).unwrap();
+    let errors = App::builder(db.clone(), Profile::Test)
+        .cron(|cron| cron.idempotency_purge(expr.clone()))
+        .build()
+        .unwrap_err();
+    assert!(errors.errors().iter().any(|e| {
+        e.contains(PurgeExpiredIdempotency::NAME) && e.contains("undeclared queue `default`")
+    }));
+
+    let app = App::builder(db, Profile::Test)
+        .cron(|cron| cron.idempotency_purge(expr))
+        .queue::<DefaultQueue>()
+        .build_or_panic();
+    assert!(app.jobs().is_registered::<PurgeExpiredIdempotency>());
+    assert_eq!(
+        app.cron_scheduler().unwrap().schedules()[0].id(),
+        PurgeExpiredIdempotency::NAME
+    );
+}

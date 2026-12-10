@@ -130,7 +130,7 @@ impl Flashable for RefundFormInput {
     }
 }
 
-#[derive(Deserialize, Validate)]
+#[derive(Deserialize, Serialize, Validate)]
 pub struct ApiRefundInput {
     #[garde(range(min = 1))]
     pub amount_cents: i64,
@@ -544,20 +544,43 @@ pub fn order_receipt(cx: &Cx, (org_id, order_id): (OrgId, OrderId)) -> BoxView<'
     .boxed()
 }
 
-/// Shared atomic refund domain service used by both HTML form and JSON API handlers.
+/// Shared atomic refund transaction used by both HTML form and JSON API handlers.
 async fn refund_order(
     cx: &Cx,
     org_id: OrgId,
     order_id: OrderId,
-    amount_cents: i64,
-    reason: String,
+    input: ApiRefundInput,
+    key: Option<IdempotencyKey>,
 ) -> Result<RefundDto> {
     let mut handle = db(cx)?;
     let mut tx = begin_immediate(cx, &mut handle).await?;
+    let amount_cents = input.amount_cents;
+    let reason = input.reason.as_str();
+    let dto = if let Some(key) = key {
+        let actor_id = AppAuth::user(cx)?.id;
+        let input = (actor_id, org_id, order_id, &input);
+        tx.idempotent(cx, key, &input, async move |tx| {
+            apply_refund(cx, tx, org_id, order_id, amount_cents, reason).await
+        })
+        .await?
+    } else {
+        apply_refund(cx, &mut tx, org_id, order_id, amount_cents, reason).await?
+    };
+    tx.commit().await?;
+    Ok(dto)
+}
 
+async fn apply_refund(
+    cx: &Cx,
+    tx: &mut Tx<'_>,
+    org_id: OrgId,
+    order_id: OrderId,
+    amount_cents: i64,
+    reason: &str,
+) -> Result<RefundDto> {
     let live_order = Order::filter(Order::fields().org_id().eq(org_id))
         .filter(Order::fields().id().eq(order_id))
-        .exec(&mut tx)
+        .exec(tx)
         .await?
         .into_iter()
         .next()
@@ -565,12 +588,12 @@ async fn refund_order(
 
     // Authoritative 1-step in-transaction check of live session/bearer + membership + order.
     let proof = AppAuth::identity(cx)?
-        .authorize_in(&mut tx, RefundOrder, &live_order)
+        .authorize_in(tx, RefundOrder, &live_order)
         .await?;
 
     let prior_refunds = Refund::filter(Refund::fields().org_id().eq(org_id))
         .filter(Refund::fields().order_id().eq(order_id))
-        .exec(&mut tx)
+        .exec(tx)
         .await?;
     let already_refunded: i64 = prior_refunds
         .iter()
@@ -603,7 +626,7 @@ async fn refund_order(
     .bind(order_id.as_i64()?)
     .bind(live_order.status.label())
     .bind(live_order.version)
-    .exec_one_or(&mut tx, || BackroomError::OrderConflict)
+    .exec_one_or(tx, || BackroomError::OrderConflict)
     .await?;
 
     let now = tx.now_utc();
@@ -614,20 +637,18 @@ async fn refund_order(
         .amount_cents(amount_cents)
         .reason(reason)
         .created_at(now)
-        .exec(&mut tx)
+        .exec(tx)
         .await?;
 
     enqueue_in(
         cx,
-        &mut tx,
+        tx,
         NotifyRefund {
             refund_id: refund.id,
         },
         JobEnqueueOptions::default(),
     )
     .await?;
-
-    tx.commit().await?;
 
     Ok(RefundDto {
         refund_id: refund.id,
@@ -643,8 +664,15 @@ pub async fn order_refund_form(
     routes: OrdersRoutes,
     ValidatedForm(input): ValidatedForm<RefundFormInput>,
 ) -> Result<SeeOther> {
-    let input = input.into_inner();
-    refund_order(cx, org_id, order_id, input.amount_cents, input.reason).await?;
+    let RefundFormInput {
+        amount_cents,
+        reason,
+    } = input.into_inner();
+    let input = ApiRefundInput {
+        amount_cents,
+        reason,
+    };
+    refund_order(cx, org_id, order_id, input, None).await?;
     Flash::put_redirect(
         cx,
         routes.show.url((org_id, order_id))?,
@@ -658,7 +686,7 @@ pub async fn api_refund_json(
     (org_id, order_id): (OrgId, OrderId),
     ValidatedJson(input): ValidatedJson<ApiRefundInput>,
 ) -> Result<Json<RefundDto>> {
-    let input = input.into_inner();
-    let dto = refund_order(cx, org_id, order_id, input.amount_cents, input.reason).await?;
+    let key = try_idempotency_key(cx)?;
+    let dto = refund_order(cx, org_id, order_id, input.into_inner(), key).await?;
     Ok(Json(dto))
 }

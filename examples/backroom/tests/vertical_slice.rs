@@ -19,9 +19,10 @@ use backroom::{
 };
 use cadre::{
     Access, ActorId, App, AuthBackend, BindingPolicyExt, CancellationToken, Clock, Config, Cx,
-    Data, Database, DatabaseConfig, DatabaseDriver, DefaultQueue, Guard, Job, JobEnqueueOptions,
-    ManagedAuth, PasswordHasher, Profile, PurgeExpiredFlash, Queue, Result, Router,
-    RouterBuilderExt, Scope, StartupErrors, TestClock, Tx,
+    Data, Database, DatabaseConfig, DatabaseDriver, DefaultQueue, Guard, IdempotencyEntry, Job,
+    JobEnqueueOptions, ManagedAuth, PasswordHasher, Profile, PurgeExpiredFlash,
+    PurgeExpiredIdempotency, Queue, Result, Router, RouterBuilderExt, Scope, StartupErrors,
+    TestClock, Tx,
     auth::{
         NewSession, PasswordHasherConfig, RotateOutcome, TenantScope, VerifyOutcome, token_hash_hex,
     },
@@ -601,6 +602,53 @@ async fn bearer_api_refund_works_and_session_cookie_is_not_bearer_fallback() {
 }
 
 #[tokio::test]
+async fn api_refund_replays_only_the_matching_request() {
+    const INPUT: &str = r#"{"amount_cents":1000,"reason":"full refund"}"#;
+    let mut db = connect_memory().await.unwrap();
+    let s = seed(&mut db).await;
+    let app = build_app(db.clone());
+    let url = AppRoutes::new()
+        .api_refund_json
+        .url((s.org.id, s.order.id))
+        .unwrap();
+    let submit = |body: &'static str| {
+        app.router().handle(
+            url.request(ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::AUTHORIZATION, format!("Bearer {}", s.bearer_raw))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("Idempotency-Key", "refund-retry")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+
+    let first = submit(INPUT).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let dto: RefundDto = serde_json::from_str(&body_string(first).await).unwrap();
+    assert_eq!(dto.status, OrderStatus::Refunded);
+    let retry = submit(INPUT).await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<RefundDto>(&body_string(retry).await).unwrap(),
+        dto
+    );
+
+    let conflict = submit(r#"{"amount_cents":500,"reason":"partial refund"}"#).await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let problem: ProblemBody = serde_json::from_str(&body_string(conflict).await).unwrap();
+    assert_eq!(problem.code, "idempotency_conflict");
+
+    let refunds = Refund::filter(Refund::fields().order_id().eq(s.order.id))
+        .exec(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(refunds.len(), 1);
+    assert_eq!(refunds[0].id, dto.refund_id);
+    assert_eq!(notify_refund_jobs(&mut db).await.len(), 1);
+}
+
+#[tokio::test]
 async fn over_refund_is_409_and_rolls_back_outbox_cleanly() {
     let mut db = connect_memory().await.unwrap();
     let s = seed(&mut db).await;
@@ -616,6 +664,7 @@ async fn over_refund_is_409_and_rolls_back_outbox_cleanly() {
         .header(header::ORIGIN, ORIGIN)
         .header(header::AUTHORIZATION, format!("Bearer {}", s.bearer_raw))
         .header(header::CONTENT_TYPE, "application/json")
+        .header("Idempotency-Key", "over-refund-retry")
         .body(Body::from(r#"{"amount_cents":5000,"reason":"too much"}"#))
         .unwrap();
     let conflict_res = router.handle(api_req).await;
@@ -645,6 +694,35 @@ async fn over_refund_is_409_and_rolls_back_outbox_cleanly() {
         .await
         .unwrap()
         .is_empty()
+    );
+    assert!(
+        IdempotencyEntry::all()
+            .exec(&mut db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let retry = routes
+        .api_refund_json
+        .url((s.org.id, s.order.id))
+        .unwrap()
+        .request(ORIGIN)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {}", s.bearer_raw))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("Idempotency-Key", "over-refund-retry")
+        .body(Body::from(
+            r#"{"amount_cents":1000,"reason":"full refund"}"#,
+        ))
+        .unwrap();
+    let response = router.handle(retry).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let dto: RefundDto = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(dto.amount_cents, 1000);
+    assert_eq!(
+        IdempotencyEntry::all().exec(&mut db).await.unwrap().len(),
+        1
     );
 }
 
@@ -1833,11 +1911,22 @@ async fn m5_cron_purge_expired_flash_sweeps_only_expired_rows() {
     let scheduler = app
         .cron_scheduler()
         .expect("configured flash purge scheduler");
-    let schedules = scheduler.schedules();
+    let schedules: Vec<_> = scheduler
+        .schedules()
+        .iter()
+        .filter(|schedule| schedule.id() == PurgeExpiredFlash::NAME)
+        .collect();
     assert_eq!(schedules.len(), 1);
     let schedule_id = schedules[0].id();
     assert_eq!(schedule_id, PurgeExpiredFlash::NAME);
     scheduler.seed_cursor(schedule_id, t0).await.unwrap();
+    scheduler
+        .seed_cursor(
+            PurgeExpiredIdempotency::NAME,
+            t0 + SignedDuration::from_mins(15),
+        )
+        .await
+        .unwrap();
 
     // Advance one full 15-minute period: the first flash row has expired, the second has not.
     clock.advance(SignedDuration::from_mins(15));

@@ -6,6 +6,7 @@ mod headers;
 mod limit;
 mod runtime_origin;
 mod trace;
+mod webhook;
 
 pub use body_limit::{BodyLimit, RouteBodyLimitExt};
 pub use cors::{CorsLayer, CorsPolicy, RouteCorsExt, verify_and_register_cors};
@@ -17,3 +18,4 @@ pub use limit::{
 };
 pub use runtime_origin::RuntimeUpgradeOriginLayer;
 pub use trace::{TraceLayer, request_id};
+pub use webhook::{RouteWebhookExt, WebhookError, WebhookVerifier, verify_webhook_body};

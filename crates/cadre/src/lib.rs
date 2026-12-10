@@ -32,10 +32,12 @@ pub use core::{
     AfterCommit, Clock, Format, Profile, PublicOrigin, RequestId, Secret, SystemClock, TestClock,
 };
 pub use data::{
-    AuthUser, CadreApp, ClearStaleDecision, Data, Database, IdentityLoader, ManagedAuth, Paged,
+    AuthUser, CadreApp, ClearStaleDecision, Data, Database, IdempotencyConflictError,
+    IdempotencyEntry, IdempotencyKey, IdempotencyScope, IdentityLoader, ManagedAuth, Paged,
     PerPage, PrimaryDb, StartupErrors, Tx, begin, begin_for, begin_immediate, begin_write,
-    begin_write_for, begin_write_raw, db, db_for, framework_models, now_utc, password_hasher,
-    public_origin, rate_limiter, sql, sql_query, with_framework_models,
+    begin_write_for, begin_write_raw, db, db_for, framework_models, idempotency_key, now_utc,
+    password_hasher, public_origin, purge_expired_idempotency, rate_limiter, sql, sql_query,
+    try_idempotency_key, with_framework_models,
 };
 pub use database::{
     MigrationFile, MigrationReport, MigrationSet, connect_database, migrate_database,
@@ -47,14 +49,16 @@ pub use forms::{
 };
 pub use http::{
     BodyLimit, CorsPolicy, HstsPolicy, RateLimit, RateLimiter, RouteBodyLimitExt, RouteCorsExt,
-    RouteLimitExt, TraceLayer, request_id,
+    RouteLimitExt, RouteWebhookExt, TraceLayer, WebhookError, WebhookVerifier, request_id,
+    verify_webhook_body,
 };
 pub use jobs::{
     ActorId, CancellationToken, CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler,
     DefaultQueue, DelegatedAction, DelegatedAuthBackend, Delivery, Job, JobCx, JobEnqueueOptions,
-    JobError, JobId, JobRegistry, JobRegistryBuilder, MissedTickPolicy, PurgeExpiredFlash, Queue,
-    ScheduleExpr, ShutdownReport, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool,
-    enqueue_in, livez, readyz, shutdown_signal, shutdown_token, tracked_upgrade,
+    JobError, JobId, JobRegistry, JobRegistryBuilder, MissedTickPolicy, PurgeExpiredFlash,
+    PurgeExpiredIdempotency, Queue, ScheduleExpr, ShutdownReport, Supervisor, SupervisorHandle,
+    WorkerConfig, WorkerPool, enqueue_in, livez, readyz, shutdown_signal, shutdown_token,
+    tracked_upgrade,
 };
 pub use managed_auth::{IdentityRecentAuth, clear_stale_session_response};
 pub use route::{
