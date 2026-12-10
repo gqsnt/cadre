@@ -431,6 +431,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cadre"
+version = "0.1.0"
+dependencies = [
+ "cadre-auth",
+ "cadre-core",
+ "cadre-data",
+ "cadre-forms",
+ "cadre-http",
+ "cadre-jobs",
+ "cadre-route",
+ "jiff",
+ "serde",
+ "toasty",
+ "tokio",
+ "topcoat",
+]
+
+[[package]]
 name = "cadre-auth"
 version = "0.1.0"
 dependencies = [

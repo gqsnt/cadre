@@ -1,0 +1,23 @@
+[package]
+name = "cadre"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+cadre-auth = { path = "../cadre-auth" }
+cadre-core = { path = "../cadre-core" }
+cadre-data = { path = "../cadre-data" }
+cadre-forms = { path = "../cadre-forms" }
+cadre-http = { path = "../cadre-http" }
+cadre-jobs = { path = "../cadre-jobs" }
+cadre-route = { path = "../cadre-route" }
+jiff = "0.2"
+toasty = { version = "=0.11.0", default-features = false, features = ["jiff"] }
+topcoat = { version = "=0.12.1", default-features = false, features = ["cookie", "router", "websocket"] }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+toasty = { version = "=0.11.0", features = ["sqlite", "jiff"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
