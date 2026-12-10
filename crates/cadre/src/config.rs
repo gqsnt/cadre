@@ -4,18 +4,24 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
     fmt, fs, io,
-    path::Path,
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
 use cadre_auth::SignedUrlKeyRing;
 use cadre_core::{Profile, SECRET_SERDE_NEWTYPE, Secret, with_secret_serde_check};
+use cadre_http::HstsPolicy;
+use cadre_jobs::WorkerConfig;
 use hkdf::Hkdf;
+use jiff::SignedDuration;
 use serde::{
     Deserialize, Deserializer,
     de::{self, DeserializeOwned, IntoDeserializer, Visitor, value},
 };
 use sha2::{Digest, Sha256};
 use toml::{Table, Value};
+
+pub(crate) const DEFAULT_BIND_ADDR: &str = "127.0.0.1:3000";
 
 /// A configuration error with diagnostics that omit input values.
 #[derive(Debug)]
@@ -101,6 +107,10 @@ impl TryFrom<String> for DatabaseDriver {
 pub struct DatabaseConfig {
     pub driver: DatabaseDriver,
     pub url: Option<Secret<String>>,
+    pub path: Option<PathBuf>,
+    pub memory: bool,
+    pub max_pool_size: Option<usize>,
+    pub table_name_prefix: Option<String>,
     pub auto_schema: bool,
 }
 
@@ -124,18 +134,97 @@ impl Default for QueueConfig {
     }
 }
 
+impl QueueConfig {
+    /// Converts the settings for a named queue to runtime worker settings.
+    pub fn to_worker_config(&self, name: impl Into<String>) -> Result<WorkerConfig, ConfigError> {
+        let queue = name.into();
+        let lease_duration = SignedDuration::try_from(Duration::from_secs(
+            self.lease_duration_secs,
+        ))
+        .map_err(|_| {
+            ConfigError::new(
+                child_path(&child_path("jobs.queues", &queue), "lease_duration_secs"),
+                "is out of range",
+            )
+        })?;
+        Ok(WorkerConfig {
+            queue,
+            concurrency: self.concurrency,
+            lease_duration,
+            renew_interval: Duration::from_secs(self.renew_interval_secs),
+            poll_interval: Duration::from_millis(self.poll_interval_ms),
+            ..WorkerConfig::default()
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JobsConfig {
+    pub queues: BTreeMap<String, QueueConfig>,
+}
+
+/// Built-in application settings. Other fields under `app` remain available to typed sections.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_app_profile")]
+    pub profile: Option<Profile>,
+    pub public_origin: Option<String>,
+}
+
+fn deserialize_app_profile<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Profile>, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    parse_profile(&name)
+        .map(Some)
+        .ok_or_else(|| de::Error::custom("must be production, development, or test"))
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            name: "app".to_owned(),
+            profile: None,
+            public_origin: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     pub bind: String,
     pub public_origin: Option<String>,
+    pub drain_timeout_secs: u64,
+    pub readiness_grace_secs: u64,
+    pub hsts_max_age_secs: Option<u64>,
+    pub hsts_include_subdomains: bool,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            bind: "127.0.0.1:3000".to_owned(),
+            bind: DEFAULT_BIND_ADDR.to_owned(),
             public_origin: None,
+            drain_timeout_secs: 25,
+            readiness_grace_secs: 0,
+            hsts_max_age_secs: None,
+            hsts_include_subdomains: false,
+        }
+    }
+}
+
+impl ServerConfig {
+    pub fn hsts_policy(&self) -> HstsPolicy {
+        match self.hsts_max_age_secs {
+            Some(max_age_secs) => HstsPolicy::Enabled {
+                max_age_secs,
+                include_subdomains: self.hsts_include_subdomains,
+            },
+            None => HstsPolicy::Disabled,
         }
     }
 }
@@ -143,6 +232,7 @@ impl Default for ServerConfig {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthConfig {
+    pub cookie_base: Option<String>,
     pub session_ttl_secs: Option<u64>,
     pub signed_url_audience: Option<String>,
     pub signed_url_max_ttl_secs: Option<u64>,
@@ -296,24 +386,30 @@ fn subsystem_key(
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct FileConfig {
-    database: DatabaseConfig,
-    queue: QueueConfig,
+    app: AppConfig,
+    database: Option<DatabaseConfig>,
+    databases: BTreeMap<String, DatabaseConfig>,
+    queue: Option<QueueConfig>,
+    jobs: JobsConfig,
     server: ServerConfig,
     auth: AuthConfig,
     flash: FlashConfig,
     cron: CronSectionConfig,
     secrets: SecretsConfig,
     // Application-defined sections are deserialized on demand from the original tree.
-    #[serde(rename = "app")]
-    _app: Table,
+    #[serde(rename = "services")]
+    _services: Table,
 }
 
 /// Loaded configuration and its derived keys.
 #[derive(Clone)]
 pub struct Config {
     pub profile: Profile,
+    pub app: AppConfig,
     pub database: DatabaseConfig,
+    pub databases: BTreeMap<String, DatabaseConfig>,
     pub queue: QueueConfig,
+    pub jobs: JobsConfig,
     pub server: ServerConfig,
     pub auth: AuthConfig,
     pub flash: FlashConfig,
@@ -358,14 +454,13 @@ impl Config {
         let (profile, suffixes) = select_profile(&values, &env_lookup)?;
         for suffix in suffixes {
             let overlay_path = config_path.with_extension(format!("{suffix}.toml"));
-            if let Some(mut overlay) = read_optional_table(&overlay_path, "profile overlay file")? {
-                if let Some(value) = overlay.remove("profile")
-                    && value.as_str().and_then(parse_profile) != Some(profile)
-                {
-                    return Err(ConfigError::new(
-                        "profile",
-                        "must match the selected overlay",
-                    ));
+            if let Some(overlay) = read_optional_table(&overlay_path, "profile overlay file")? {
+                for path in ["profile", "app.profile"] {
+                    if let Some(value) = find_value(&overlay, path)
+                        && value.as_str().and_then(parse_profile) != Some(profile)
+                    {
+                        return Err(ConfigError::new(path, "must match the selected overlay"));
+                    }
                 }
                 merge(&mut values, overlay);
                 break;
@@ -404,8 +499,40 @@ impl Config {
 
     /// Builds default configuration with a fresh ephemeral master key for tests.
     pub fn test() -> Self {
-        Self::finish(Table::new(), &Table::new(), Profile::Test, |_| None)
-            .expect("test configuration requires system randomness")
+        Self::from_toml_str_with_env(
+            r#"
+[app]
+name = "test"
+profile = "test"
+public_origin = "https://app.test"
+[databases.main]
+memory = true
+[jobs.queues.default]
+"#,
+            None,
+            |_| None,
+        )
+        .expect("test configuration requires system randomness")
+    }
+
+    /// Adds or replaces a named queue in the typed settings.
+    pub fn with_queue(mut self, name: impl Into<String>, config: QueueConfig) -> Self {
+        self.jobs.queues.insert(name.into(), config);
+        self
+    }
+
+    /// Adds or replaces a named database in the typed settings.
+    pub fn with_database(mut self, name: impl Into<String>, config: DatabaseConfig) -> Self {
+        self.databases.insert(name.into(), config);
+        self
+    }
+
+    /// Returns the configured public origin, preferring the application setting.
+    pub fn public_origin(&self) -> Option<&str> {
+        self.app
+            .public_origin
+            .as_deref()
+            .or(self.server.public_origin.as_deref())
     }
 
     /// Loads a required typed section.
@@ -446,24 +573,50 @@ impl Config {
         let mut values = Value::Table(table);
         let mut secret_paths = HashSet::new();
         resolve(&mut values, "", secrets, &env_lookup, &mut secret_paths)?;
-        let config: FileConfig = CheckedValueDeserializer {
+        let mut config: FileConfig = CheckedValueDeserializer {
             value: &values,
             path: String::new(),
             profile,
             secret_paths: &secret_paths,
         }
         .decode()?;
-        if profile == Profile::Production && config.database.auto_schema {
-            return Err(ConfigError::new(
-                "database.auto_schema",
-                "must be false in Production",
-            ));
+        if profile == Profile::Production {
+            if config.database.as_ref().is_some_and(|db| db.auto_schema) {
+                return Err(ConfigError::new(
+                    "database.auto_schema",
+                    "must be false in Production",
+                ));
+            }
+            for (name, db) in &config.databases {
+                if db.auto_schema {
+                    return Err(ConfigError::new(
+                        child_path(&child_path("databases", name), "auto_schema"),
+                        "must be false in Production",
+                    ));
+                }
+            }
+        }
+        if let Some(database) = &config.database {
+            config
+                .databases
+                .entry("main".to_owned())
+                .or_insert_with(|| database.clone());
+        }
+        if let Some(queue) = &config.queue {
+            config
+                .jobs
+                .queues
+                .entry("default".to_owned())
+                .or_insert_with(|| queue.clone());
         }
         let derived_keys = config.secrets.derive(profile)?;
         Ok(Self {
             profile,
-            database: config.database,
-            queue: config.queue,
+            app: config.app,
+            database: config.database.unwrap_or_default(),
+            databases: config.databases,
+            queue: config.queue.unwrap_or_default(),
+            jobs: config.jobs,
             server: config.server,
             auth: config.auth,
             flash: config.flash,
@@ -490,16 +643,22 @@ fn select_profile(
     env_lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<(Profile, [&'static str; 2]), ConfigError> {
     let env = env_lookup("CADRE_PROFILE");
-    let name = match (env.as_deref(), table.get("profile")) {
+    let app_profile = find_value(table, "app.profile");
+    let path = if app_profile.is_some() {
+        "app.profile"
+    } else {
+        "profile"
+    };
+    let name = match (env.as_deref(), app_profile.or_else(|| table.get("profile"))) {
         (Some(name), _) => name,
         (None, Some(value)) => value
             .as_str()
-            .ok_or_else(|| ConfigError::new("profile", "must be a string"))?,
+            .ok_or_else(|| ConfigError::new(path, "must be a string"))?,
         (None, None) => "production",
     };
     let profile = parse_profile(name)
         .or_else(|| env.is_some().then_some(Profile::Production))
-        .ok_or_else(|| ConfigError::new("profile", "must be production, development, or test"))?;
+        .ok_or_else(|| ConfigError::new(path, "must be production, development, or test"))?;
     let suffixes = match (profile, name) {
         (Profile::Production, "prod") => ["prod", "production"],
         (Profile::Production, _) => ["production", "prod"],

@@ -22,8 +22,8 @@ pub use auth::{
     Resource, SessionCookie, SignedUrlConfig, Write,
 };
 pub use config::{
-    AuthConfig, Config, ConfigError, ConfigSection, CronSectionConfig, DatabaseConfig,
-    DatabaseDriver, DerivedKeys, FlashConfig, QueueConfig, SecretsConfig, ServerConfig,
+    AppConfig, AuthConfig, Config, ConfigError, ConfigSection, CronSectionConfig, DatabaseConfig,
+    DatabaseDriver, DerivedKeys, FlashConfig, JobsConfig, QueueConfig, SecretsConfig, ServerConfig,
 };
 pub use core::{AfterCommit, Clock, Format, Profile, PublicOrigin, Secret, SystemClock, TestClock};
 pub use data::{

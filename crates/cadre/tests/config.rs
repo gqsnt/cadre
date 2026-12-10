@@ -1,11 +1,20 @@
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, time::Duration};
 
 use cadre::{
-    Secret, SignedUrlConfig, SystemClock,
-    auth::{sign_url, verify_signed_request},
-    jiff::SignedDuration,
+    Access, App, Auth, AuthBackend, BindingFormatExt, BindingPolicyExt, Cx, DatabaseConfig,
+    DatabaseDriver, Db, DefaultQueue, Format, Get, Guard, HstsPolicy, Queue, QueueConfig, Result,
+    RouteUrl, Scope, Secret, SignedUrlConfig, SystemClock, TestClock, WorkerConfig,
+    auth::{
+        BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, sign_url,
+        verify_signed_request,
+    },
+    jiff::{SignedDuration, Timestamp},
     prelude::{Config, ConfigSection, Profile},
-    topcoat::router::Method,
+    topcoat::{
+        router::{Body, Method, StatusCode, header, request::Request, response::Response},
+        session::TokenHash,
+    },
+    with_framework_models,
 };
 use serde::Deserialize;
 
@@ -281,4 +290,359 @@ fn plain_toml_secret_deserialization_remains_transparent() {
     }
     let plain: Plain = toml::from_str("value = 'plain-value'").unwrap();
     assert_eq!(plain.value.expose(), "plain-value");
+}
+
+#[test]
+fn named_databases_and_queues_load_with_typed_settings() {
+    let base = r#"
+[app]
+name = "reports"
+profile = "development"
+public_origin = "https://reports.test"
+[server]
+public_origin = "https://legacy.test"
+hsts_max_age_secs = 86400
+hsts_include_subdomains = true
+[databases.main]
+memory = true
+[databases.analytics]
+path = "analytics.db"
+max_pool_size = 8
+table_name_prefix = "stats_"
+auto_schema = true
+[jobs.queues.default]
+[jobs.queues.mail]
+concurrency = 2
+lease_duration_secs = 60
+renew_interval_secs = 15
+poll_interval_ms = 80
+"#;
+    let config = load(base, "");
+    assert_eq!(config.app.name, "reports");
+    assert_eq!(config.profile, Profile::Development);
+    assert_eq!(config.public_origin(), Some("https://reports.test"));
+    assert_eq!(config.server.drain_timeout_secs, 25);
+    assert_eq!(config.server.readiness_grace_secs, 0);
+    assert_eq!(
+        config.server.hsts_policy(),
+        HstsPolicy::Enabled {
+            max_age_secs: 86400,
+            include_subdomains: true,
+        }
+    );
+    assert_eq!(config.databases.len(), 2);
+    assert!(config.databases["main"].memory);
+    assert_eq!(config.databases["main"].driver, DatabaseDriver::Sqlite);
+    let analytics = &config.databases["analytics"];
+    assert_eq!(analytics.path, Some(PathBuf::from("analytics.db")));
+    assert_eq!(analytics.max_pool_size, Some(8));
+    assert_eq!(analytics.table_name_prefix.as_deref(), Some("stats_"));
+    assert_eq!(config.jobs.queues.len(), 2);
+    assert_eq!(
+        config.jobs.queues["default"].concurrency,
+        QueueConfig::default().concurrency
+    );
+    let mail = config.jobs.queues["mail"].to_worker_config("mail").unwrap();
+    assert_eq!(mail.queue, "mail");
+    assert_eq!(mail.concurrency, 2);
+    assert_eq!(mail.lease_duration, SignedDuration::from_secs(60));
+    assert_eq!(mail.renew_interval, Duration::from_secs(15));
+    assert_eq!(mail.poll_interval, Duration::from_millis(80));
+
+    let error = Config::from_toml_str_with_env(
+        &format!("{base}\n{PRODUCTION}"),
+        format!("master = '{MASTER}'").as_str(),
+        |name| (name == "CADRE_PROFILE").then(|| "production".into()),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("databases.analytics.auto_schema")
+    );
+
+    let config = Config::from_toml_str_with_env("[app]\nname = 'reports'", None, |name| {
+        (name == "CADRE_PROFILE").then(|| "test".into())
+    })
+    .unwrap();
+    assert_eq!(config.profile, Profile::Test);
+    assert_eq!(config.app.profile, None);
+
+    let config = Config::test().with_database("analytics", DatabaseConfig::default());
+    assert_eq!(config.profile, Profile::Test);
+    assert_eq!(config.app.name, "test");
+    assert_eq!(config.public_origin(), Some("https://app.test"));
+    assert!(config.databases["main"].memory);
+    assert!(config.databases.contains_key("analytics"));
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailService {
+    token: Secret<String>,
+}
+
+impl ConfigSection for MailService {
+    const PATH: &'static str = "services.mail";
+}
+
+#[test]
+fn services_enforce_production_secret_provenance_and_section_schema() {
+    let secrets = format!("master = '{MASTER}'\nmail = 'resolved-token'");
+    let base = format!("{PRODUCTION}\n[services.mail]\ntoken = 'literal-token'");
+    let error = load(&base, &secrets).require::<MailService>().unwrap_err();
+    assert!(error.to_string().contains("services.mail.token"));
+    assert!(!format!("{error} {error:?}").contains("literal-token"));
+
+    let base = base.replace("literal-token", "${secret:mail}");
+    let config = load(&base, &secrets);
+    assert_eq!(
+        config.require::<MailService>().unwrap().token.expose(),
+        "resolved-token"
+    );
+    let error = load(&format!("{base}\ntypo = true"), &secrets)
+        .require::<MailService>()
+        .unwrap_err();
+    assert!(error.to_string().contains("unknown field"));
+}
+
+struct MailQueue;
+
+impl Queue for MailQueue {
+    const NAME: &'static str = "mail";
+}
+
+async fn test_db() -> Db {
+    Db::builder()
+        .models(with_framework_models(cadre::toasty::models!()).unwrap())
+        .connect("sqlite::memory:")
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn queue_mirror_requires_declarations_in_both_config_and_rust() {
+    let db = test_db().await;
+    let config = load(
+        "[app]\nprofile = 'test'\n[jobs.queues.default]\n[jobs.queues.mail]",
+        "",
+    );
+    let error = App::from_config_with_db(config, db.clone())
+        .queue::<DefaultQueue>()
+        .build()
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("queue `mail` in jobs.queues has no matching Rust declaration")
+    );
+
+    let error = App::from_config_with_db(Config::test(), db)
+        .queue::<DefaultQueue>()
+        .queue_with::<MailQueue>(WorkerConfig::default())
+        .build()
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("queue `mail` declared in Rust is missing from jobs.queues")
+    );
+}
+
+#[tokio::test]
+async fn queue_uses_config_unless_overridden_in_rust() {
+    let db = test_db().await;
+    let config = Config::test().with_queue(
+        "mail",
+        QueueConfig {
+            renew_interval_secs: 40,
+            ..QueueConfig::default()
+        },
+    );
+    let error = App::from_config_with_db(config.clone(), db.clone())
+        .queue::<DefaultQueue>()
+        .queue::<MailQueue>()
+        .build()
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("queue `mail`: WorkerConfig::renew_interval")
+    );
+
+    let app = App::from_config_with_db(config, db)
+        .queue::<DefaultQueue>()
+        .queue_with::<MailQueue>(WorkerConfig::default())
+        .build()
+        .unwrap();
+    assert_eq!(app.queue_names(), ["default", "mail"]);
+}
+
+struct TestBackend;
+
+impl AuthBackend for TestBackend {
+    type User = ();
+    type TenantId = ();
+    type Membership = ();
+    type BearerGrant = ();
+    type SessionMeta = ();
+
+    async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<()>>> {
+        Ok(None)
+    }
+
+    async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<(), ()>>> {
+        Ok(None)
+    }
+
+    async fn load_membership(&self, _: &(), _: &()) -> Result<Option<()>> {
+        Ok(None)
+    }
+
+    async fn create_session(&self, session: NewSession<'_, ()>) -> Result<()> {
+        assert_eq!(
+            session.created_at.until(session.expires_at)?.get_seconds(),
+            42
+        );
+        Ok(())
+    }
+
+    async fn rotate_session(
+        &self,
+        _: &TokenHash,
+        _: NewSession<'_, ()>,
+        _: Timestamp,
+    ) -> Result<RotateOutcome> {
+        Ok(RotateOutcome::StaleOrRevoked)
+    }
+
+    async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+async fn mint(cx: &Cx, download: RouteUrl<Get>) -> Result<Response> {
+    Auth::<TestBackend>::login(cx, &()).await?;
+    let href =
+        Auth::<TestBackend>::sign_url(cx, &download, "download", SignedDuration::from_secs(30))?;
+    Ok(Response::builder()
+        .header(header::LOCATION, href.as_ref())
+        .body(Body::empty())?)
+}
+
+async fn download_file(_: &Cx) -> Result<&'static str> {
+    Ok("download")
+}
+
+#[tokio::test]
+async fn config_backed_apps_verify_hkdf_signed_urls_across_key_rotation() {
+    let previous_master = hex::encode([42; 32]);
+    let base = r#"
+[app]
+name = "downloads"
+profile = "test"
+public_origin = "https://app.test"
+[auth]
+session_ttl_secs = 42
+[server]
+bind = "127.0.0.1:8080"
+[flash]
+enabled = false
+"#;
+    let old = load(
+        &format!("{base}\n[secrets]\nkey_id = 'old'\nmaster_key = '{previous_master}'"),
+        "",
+    );
+    let current = load(
+        &format!(
+            "{}\n[secrets]\nkey_id = 'new'\nmaster_key = '{MASTER}'\n\
+             [secrets.previous_keys]\nold = '{previous_master}'",
+            base.replace(
+                "session_ttl_secs = 42",
+                "session_ttl_secs = 42\ncookie_base = 'downloads_auth'"
+            )
+        ),
+        "",
+    );
+    let db = test_db().await;
+    let clock = TestClock::new("2026-01-01T00:00:00Z".parse().unwrap());
+    let build = |config| {
+        let download = Scope::root().lit("download").get();
+        let download_url = download.url_static();
+        App::from_config_with_db(config, db.clone())
+            .clock(clock.clone())
+            .auth_from_config(|_| TestBackend)
+            .mount(
+                download
+                    .route(download_file)
+                    .protected(Guard::None, Access::signed_url("download"))
+                    .format(Format::Html),
+            )
+            .mount(
+                Scope::root()
+                    .lit("mint")
+                    .post()
+                    .route_with(download_url, mint)
+                    .protected(Guard::None, Access::Public)
+                    .format(Format::Html),
+            )
+            .build_or_panic()
+    };
+    let old_app = build(old);
+    let current_app = build(current);
+    assert_eq!(current_app.config().unwrap().app.name, "downloads");
+    assert_eq!(current_app.bind_addr(), "127.0.0.1:8080");
+    assert_eq!(current_app.profile(), Profile::Test);
+    let signing = SignedUrlConfig::new(
+        "downloads",
+        current_app
+            .config()
+            .unwrap()
+            .derived_keys
+            .signed_url_keys
+            .clone(),
+        SignedDuration::from_hours(1),
+    )
+    .unwrap();
+
+    for (app, kid, cookie_base, other, other_status) in [
+        (
+            &old_app,
+            "old",
+            "downloads_session",
+            &current_app,
+            StatusCode::OK,
+        ),
+        (
+            &current_app,
+            "new",
+            "downloads_auth",
+            &old_app,
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let response = app
+            .router()
+            .handle(
+                Request::post("https://app.test/mint")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.starts_with(&format!("__Host-{cookie_base}=")));
+        let href = response.headers()[header::LOCATION].to_str().unwrap();
+        assert!(href.contains(&format!("kid={kid}")));
+        verify_signed_request(&signing, &clock, Method::GET, "download", href).unwrap();
+        let response = other
+            .router()
+            .handle(
+                Request::get(format!("https://app.test{href}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), other_status);
+    }
 }

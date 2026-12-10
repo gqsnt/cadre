@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use cadre_auth::{AuthBackend, PasswordHasher, SignedUrlConfig};
+use cadre_auth::{AuthBackend, PasswordHasher, PasswordHasherConfig, SignedUrlConfig};
 use cadre_core::{Clock, Profile, PublicOrigin, SystemClock};
 use cadre_data::CadreApp;
 pub use cadre_data::StartupErrors;
@@ -25,6 +25,13 @@ use cadre_route::{Get, Mountable, Params, RouteTree, RouteUrl, Scope};
 use jiff::{SignedDuration, Timestamp};
 use toasty::Db;
 use topcoat::router::{Listener, Router, RouterBuilder, TrustedProxies};
+
+use crate::config::{Config, DEFAULT_BIND_ADDR};
+
+fn positive_seconds(seconds: u64) -> Option<SignedDuration> {
+    let seconds = i64::try_from(seconds).ok().filter(|&seconds| seconds > 0)?;
+    Some(SignedDuration::from_secs(seconds))
+}
 
 #[derive(Clone)]
 struct SharedClock(Arc<dyn Clock>);
@@ -43,6 +50,8 @@ impl Clock for SharedClock {
 #[must_use]
 pub struct AppBuilder {
     http: CadreApp<SharedClock>,
+    config: Option<Config>,
+    configured_signed_urls: Option<SignedUrlConfig>,
     jobs: JobRegistryBuilder,
     services: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
     queues: BTreeMap<&'static str, WorkerConfig>,
@@ -84,9 +93,21 @@ impl AppBuilder {
         self
     }
 
-    /// Declares a queue with the default worker settings.
-    pub fn queue<Q: Queue>(self) -> Self {
-        self.queue_with::<Q>(WorkerConfig::default())
+    /// Declares a queue using its configured settings or the worker defaults.
+    pub fn queue<Q: Queue>(mut self) -> Self {
+        let configured = self
+            .config
+            .as_ref()
+            .and_then(|config| config.jobs.queues.get(Q::NAME));
+        let worker = match configured.map(|queue| queue.to_worker_config(Q::NAME)) {
+            Some(Ok(worker)) => worker,
+            Some(Err(error)) => {
+                self.errors.push(error.to_string());
+                WorkerConfig::default()
+            }
+            None => WorkerConfig::default(),
+        };
+        self.queue_with::<Q>(worker)
     }
 
     /// Declares a queue with custom worker settings. The queue type supplies its name.
@@ -156,6 +177,7 @@ impl AppBuilder {
     }
 
     pub fn signed_urls(mut self, config: SignedUrlConfig) -> Self {
+        self.configured_signed_urls = None;
         self.http = self.http.with_signed_urls(config);
         self
     }
@@ -237,13 +259,12 @@ impl AppBuilder {
     }
 
     #[track_caller]
-    pub fn auth<B, F>(mut self, make_backend: F, cookie_base_name: &str) -> Self
+    pub fn auth<B, F>(self, make_backend: F, cookie_base_name: &str) -> Self
     where
         B: AuthBackend,
         F: FnOnce(Db) -> B + 'static,
     {
-        self.http = self.http.with_auth(make_backend, cookie_base_name);
-        self
+        self.auth_ttl(make_backend, cookie_base_name, None)
     }
 
     #[track_caller]
@@ -257,10 +278,55 @@ impl AppBuilder {
         B: AuthBackend,
         F: FnOnce(Db) -> B + 'static,
     {
+        if let Some(config) = self.configured_signed_urls.take() {
+            self.http = self.http.with_signed_urls(config);
+        }
         self.http = self
             .http
             .with_auth_ttl(make_backend, cookie_base_name, session_ttl);
         self
+    }
+
+    /// Registers auth using the cookie base name and session TTL from the loaded configuration.
+    pub fn auth_from_config<B, F>(mut self, make_backend: F) -> Self
+    where
+        B: AuthBackend,
+        F: FnOnce(Db) -> B + 'static,
+    {
+        let Some(config) = &self.config else {
+            self.errors
+                .push("auth_from_config requires App::from_config_with_db".into());
+            return self;
+        };
+        let cookie_base = config
+            .auth
+            .cookie_base
+            .clone()
+            .unwrap_or_else(|| format!("{}_session", config.app.name));
+        if cookie_base.is_empty()
+            || cookie_base.starts_with("__Host-")
+            || cookie_base.starts_with("cadre_dev_")
+            || !cookie_base
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            self.errors.push("auth.cookie_base must be an unprefixed cookie name using ASCII letters, digits, underscores, or hyphens".into());
+            return self;
+        }
+        let session_ttl = match config.auth.session_ttl_secs {
+            Some(seconds) => match positive_seconds(seconds) {
+                Some(ttl) => Some(ttl),
+                None => {
+                    self.errors.push(
+                        "auth.session_ttl_secs must be a positive signed duration in seconds"
+                            .into(),
+                    );
+                    return self;
+                }
+            },
+            None => None,
+        };
+        self.auth_ttl(make_backend, &cookie_base, session_ttl)
     }
 
     pub fn routes(mut self, routes: impl RouteTree + 'static) -> Self {
@@ -298,6 +364,8 @@ impl AppBuilder {
     pub fn build(self) -> Result<App, StartupErrors> {
         let Self {
             mut http,
+            config,
+            configured_signed_urls: _,
             jobs,
             services,
             queues,
@@ -308,6 +376,23 @@ impl AppBuilder {
             readiness_grace,
             hsts_policy,
         } = self;
+        if let Some(config) = &config {
+            for name in config.jobs.queues.keys() {
+                if !queues.contains_key(name.as_str()) {
+                    errors.push(format!(
+                        "queue `{name}` in jobs.queues has no matching Rust declaration via AppBuilder::queue"
+                    ));
+                }
+            }
+            for &name in queues.keys() {
+                if !config.jobs.queues.contains_key(name) {
+                    errors.push(format!(
+                        "queue `{name}` declared in Rust is missing from jobs.queues"
+                    ));
+                }
+            }
+        }
+        let cron_enabled = config.as_ref().is_none_or(|config| config.cron.enabled);
         let db = http.db();
         let profile = http.profile();
         let clock = http.clock().0;
@@ -337,7 +422,7 @@ impl AppBuilder {
                         Err(err) => errors.push(format!("queue `{queue}`: {err}")),
                     }
                 }
-                if !schedules.is_empty() {
+                if cron_enabled && !schedules.is_empty() {
                     match CronScheduler::from_shared_clock(
                         db.clone(),
                         clock.clone(),
@@ -365,6 +450,7 @@ impl AppBuilder {
             .build()?;
         Ok(App {
             router,
+            config,
             db,
             profile,
             clock,
@@ -390,6 +476,7 @@ impl AppBuilder {
 /// Each serving mode consumes the application because supervisor shutdown is one-shot.
 pub struct App {
     router: Router,
+    config: Option<Config>,
     db: Db,
     profile: Profile,
     clock: Arc<dyn Clock>,
@@ -417,6 +504,8 @@ impl App {
     pub fn builder(db: Db, profile: Profile) -> AppBuilder {
         AppBuilder {
             http: CadreApp::new(db, profile).with_clock(SharedClock(Arc::new(SystemClock))),
+            config: None,
+            configured_signed_urls: None,
             jobs: JobRegistry::builder(),
             services: HashMap::new(),
             queues: BTreeMap::new(),
@@ -427,6 +516,103 @@ impl App {
             readiness_grace: Duration::ZERO,
             hsts_policy: HstsPolicy::Disabled,
         }
+    }
+
+    /// Starts an application from typed settings and an already connected database.
+    pub fn from_config_with_db(config: Config, db: Db) -> AppBuilder {
+        let mut builder = Self::builder(db, config.profile)
+            .cursor_key(*config.derived_keys.cursor_key.expose())
+            .flash_key(*config.derived_keys.flash_key.expose())
+            .hsts_policy(config.server.hsts_policy())
+            .drain_timeout(Duration::from_secs(config.server.drain_timeout_secs))
+            .readiness_grace(Duration::from_secs(config.server.readiness_grace_secs));
+
+        if let Some(origin) = config.public_origin() {
+            match PublicOrigin::parse(origin) {
+                Ok(origin) => builder = builder.public_origin(origin),
+                Err(_) => builder.errors.push(
+                    "invalid public origin in app.public_origin or server.public_origin".into(),
+                ),
+            }
+        }
+
+        let audience = config
+            .auth
+            .signed_url_audience
+            .as_deref()
+            .unwrap_or(&config.app.name);
+        let max_ttl = positive_seconds(config.auth.signed_url_max_ttl_secs.unwrap_or(3600));
+        match max_ttl {
+            Some(ttl) => match SignedUrlConfig::new(
+                audience,
+                config.derived_keys.signed_url_keys.clone(),
+                ttl,
+            ) {
+                Ok(signed_urls) => builder.configured_signed_urls = Some(signed_urls),
+                Err(error) => builder
+                    .errors
+                    .push(format!("signed URL configuration: {error}")),
+            },
+            None => builder.errors.push(
+                "auth.signed_url_max_ttl_secs must be a positive signed duration in seconds".into(),
+            ),
+        }
+
+        if config.flash.enabled {
+            match positive_seconds(config.flash.ttl_secs) {
+                Some(ttl) => builder = builder.flash_ttl(ttl),
+                None => builder
+                    .errors
+                    .push("flash.ttl_secs must be a positive signed duration in seconds".into()),
+            }
+            match config.flash.max_payload_bytes {
+                Some(0) => builder
+                    .errors
+                    .push("flash.max_payload_bytes must be positive".into()),
+                Some(bytes) => builder = builder.flash_max_payload_bytes(bytes),
+                None => {}
+            }
+        } else {
+            builder = builder.without_flash();
+        }
+
+        let hasher_config = match config.profile {
+            Profile::Test => PasswordHasherConfig::fast_for_test(),
+            Profile::Development | Profile::Production => PasswordHasherConfig::default(),
+        };
+        match PasswordHasher::new(hasher_config) {
+            Ok(hasher) => builder = builder.password_hasher(hasher),
+            Err(error) => builder
+                .errors
+                .push(format!("password hasher configuration: {error}")),
+        }
+
+        if config.cron.enabled {
+            match positive_seconds(config.cron.lease_duration_secs) {
+                Some(lease_duration) => {
+                    builder.cron_config.lease_duration = lease_duration;
+                    builder.cron_config.poll_interval =
+                        Duration::from_millis(config.cron.poll_interval_ms);
+                }
+                None => builder.errors.push(
+                    "cron.lease_duration_secs must be a positive signed duration in seconds".into(),
+                ),
+            }
+        }
+        builder.config = Some(config);
+        builder
+    }
+
+    /// Returns the loaded settings for applications assembled from configuration.
+    pub fn config(&self) -> Option<&Config> {
+        self.config.as_ref()
+    }
+
+    /// Returns the configured HTTP bind address or the framework default.
+    pub fn bind_addr(&self) -> &str {
+        self.config
+            .as_ref()
+            .map_or(DEFAULT_BIND_ADDR, |config| &config.server.bind)
     }
 
     pub fn router(&self) -> &Router {
