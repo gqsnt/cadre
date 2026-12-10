@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use cadre::{ActorId, DelegatedAuthBackend, JobError, jobs::DelegatedGrant, prelude::*};
+use cadre::{ActorId, DelegatedAuthBackend, JobError, Secret, jobs::DelegatedGrant, prelude::*};
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +13,18 @@ use crate::{
     auth::{ArchiveOrderAction, BackroomAuth},
     models::{Membership, Order, OrderId, OrderStatus, OrgId, Refund, RefundId, User, UserId},
 };
+
+/// Settings for the outbound mail service.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailConfig {
+    pub from: String,
+    pub api_key: Secret<String>,
+}
+
+impl ConfigSection for MailConfig {
+    const PATH: &'static str = "services.mail";
+}
 
 /// Recorded idempotent outbound mail dispatch (deduplicated by `delivery.idempotency_key()`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +38,7 @@ pub struct SentMail {
 /// (`delivery.ensure_before_deadline(cx)?`) at the exact dispatch boundary.
 #[derive(Clone, Default)]
 pub struct MailProvider {
+    config: Option<MailConfig>,
     sent_by_key: Arc<Mutex<HashMap<String, SentMail>>>,
     dispatch_attempts: Arc<Mutex<usize>>,
 }
@@ -34,6 +47,20 @@ impl MailProvider {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn from_config(config: MailConfig) -> Self {
+        Self {
+            config: Some(config),
+            ..Self::default()
+        }
+    }
+
+    /// Returns the settings supplied when the mail adapter was configured.
+    #[must_use]
+    pub fn config(&self) -> Option<&MailConfig> {
+        self.config.as_ref()
     }
 
     /// Dispatches `subject`/`body` idempotently using `delivery.idempotency_key()`.

@@ -181,8 +181,6 @@ version = "0.1.0"
 dependencies = [
  "cadre",
  "garde",
- "getrandom 0.4.4",
- "hex",
  "http",
  "http-body-util",
  "jiff",

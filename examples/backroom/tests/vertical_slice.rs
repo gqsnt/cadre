@@ -1,15 +1,16 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 use backroom::{
-    ArchiveOrder, MailQueue, ProductionKeys,
+    ArchiveOrder, MailConfig, MailProvider, MailQueue,
     auth::{AppAuth, BackroomAuth, RefundOrder, SESSION_COOKIE_BASE},
-    build_app, build_app_with, build_production_app, connect_file, connect_memory,
+    build_app, build_app_from_config, build_app_with, connect_file, connect_file_with_auto_schema,
+    connect_memory,
     handlers::{RefundDto, hash_secret},
-    jobs::MailProvider,
     models::{
         AuditEvent, BearerTokenRow, Membership, Order, OrderStatus, Org, Refund, Role, SessionRow,
         User,
@@ -17,9 +18,10 @@ use backroom::{
     routes::AppRoutes,
 };
 use cadre::{
-    Access, ActorId, App, BindingPolicyExt, CancellationToken, Clock, Cx, Data, DefaultQueue,
-    Guard, Job, JobEnqueueOptions, PasswordHasher, Profile, PublicOrigin, PurgeExpiredFlash, Queue,
-    Result, Router, RouterBuilderExt, Scope, Secret, StartupErrors, TestClock, Tx,
+    Access, ActorId, App, BindingPolicyExt, CancellationToken, Clock, Config, Cx, Data,
+    DatabaseDriver, DefaultQueue, Guard, Job, JobEnqueueOptions, PasswordHasher, Profile,
+    PurgeExpiredFlash, Queue, Result, Router, RouterBuilderExt, Scope, StartupErrors, TestClock,
+    Tx,
     auth::{PasswordHasherConfig, TenantScope, VerifyOutcome},
     begin_immediate,
     data::{FlashEntry, OutboxEntry, OutboxState},
@@ -1831,20 +1833,55 @@ async fn m5_cadre_app_rejects_duplicate_service_registration() {
 }
 
 #[tokio::test]
-async fn m5_production_keys_are_redacted_and_boot_the_app() {
-    let keys = ProductionKeys {
-        cursor_key: Secret::new([42; 32]),
-        flash_key: Secret::new([73; 32]),
-        signed_url_key: Secret::new([94; 32]),
-        public_origin: PublicOrigin::parse(ORIGIN).unwrap(),
+async fn production_config_derives_keys_and_accepts_receipts_across_rotation() {
+    const OLD_MASTER: &str = "0123456789abcdef0123456789abcdef";
+    const NEW_MASTER: &str = "9876543210fedcba9876543210fedcba";
+    const BASE: &str = r#"
+[app]
+name = "backroom"
+profile = "production"
+public_origin = "https://backroom.test"
+[jobs.queues.default]
+[jobs.queues.mail]
+[services.mail]
+from = "receipts@backroom.example"
+api_key = "${secret:mail}"
+[secrets]
+master_key = "${secret:master}"
+"#;
+
+    let load = |kid, master, previous| {
+        let base = format!("{BASE}key_id = '{kid}'\n{previous}");
+        let secrets =
+            format!("master = '{master}'\nold = '{OLD_MASTER}'\nmail = 'resolved-mail-key'");
+        Config::from_toml_str(&base, secrets.as_str()).unwrap()
     };
-    assert_eq!(
-        format!("{keys:?}"),
-        format!(
-            "ProductionKeys {{ cursor_key: [REDACTED], flash_key: [REDACTED], signed_url_key: [REDACTED], public_origin: {:?} }}",
-            keys.public_origin
-        )
+    let old = load("old", OLD_MASTER, "");
+    let rotated = load(
+        "new",
+        NEW_MASTER,
+        "[secrets.previous_keys]\nold = '${secret:old}'",
     );
+    let same_master = load("old", OLD_MASTER, "");
+    let old_keys = &old.derived_keys;
+    assert_eq!(
+        old_keys.cursor_key.expose(),
+        same_master.derived_keys.cursor_key.expose()
+    );
+    assert_eq!(
+        old_keys.flash_key.expose(),
+        same_master.derived_keys.flash_key.expose()
+    );
+    assert_ne!(old_keys.cursor_key.expose(), old_keys.flash_key.expose());
+    assert_ne!(
+        old_keys.cursor_key.expose(),
+        rotated.derived_keys.cursor_key.expose()
+    );
+    assert_ne!(
+        old_keys.flash_key.expose(),
+        rotated.derived_keys.flash_key.expose()
+    );
+    assert!(!format!("{old_keys:?}").contains(OLD_MASTER));
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("backroom.db");
@@ -1852,16 +1889,104 @@ async fn m5_production_keys_are_redacted_and_boot_the_app() {
     let seeded = seed(&mut db).await;
     drop(db);
 
-    let mut db = connect_file(&path).await.unwrap();
+    let mut db = connect_file_with_auto_schema(&path, false).await.unwrap();
     let orders = Order::all().exec(&mut db).await.unwrap();
     assert!(orders.iter().any(|order| order.id == seeded.order.id));
-    let app = build_production_app(db, keys, None, MailProvider::new());
-    let router = app.router();
-    let req = Request::builder()
-        .uri(format!("{ORIGIN}/readyz"))
-        .body(Body::empty())
+
+    let clock = Arc::new(TestClock::new("2026-12-09T12:00:00Z".parse().unwrap()));
+    let build = |config: Config| {
+        let mail = config.require::<MailConfig>().unwrap();
+        assert_eq!(mail.api_key.expose(), "resolved-mail-key");
+        assert!(format!("{mail:?}").contains("[REDACTED]"));
+        assert!(!format!("{mail:?}").contains("resolved-mail-key"));
+        build_app_from_config(
+            db.clone(),
+            config,
+            Some(clock.clone()),
+            MailProvider::from_config(mail),
+        )
+        .unwrap()
+    };
+    let old = build(old);
+    let rotated = build(rotated);
+    assert_eq!(rotated.profile(), Profile::Production);
+    let request = |target: &str| {
+        Request::get(format!("{ORIGIN}{target}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        rotated.router().handle(request("/readyz")).await.status(),
+        StatusCode::OK
+    );
+
+    let routes = AppRoutes::new();
+    let receipt = routes
+        .orders
+        .receipt
+        .url((seeded.org.id, seeded.order.id))
         .unwrap();
-    assert_eq!(router.handle(req).await.status(), StatusCode::OK);
+    for (app, kid, other, expected) in [
+        (&old, "old", &rotated, StatusCode::OK),
+        (&rotated, "new", &old, StatusCode::FORBIDDEN),
+    ] {
+        let config = app.config().unwrap();
+        let signing = cadre::SignedUrlConfig::new(
+            &config.app.name,
+            config.derived_keys.signed_url_keys.clone(),
+            SignedDuration::from_hours(1),
+        )
+        .unwrap();
+        let href = cadre::auth::sign_url(
+            &signing,
+            clock.as_ref(),
+            Method::GET,
+            routes.orders.receipt_leaf_name(),
+            receipt.as_ref(),
+            SignedDuration::from_mins(15),
+        )
+        .unwrap();
+        assert!(href.as_ref().contains(&format!("kid={kid}")));
+        assert_eq!(
+            app.router().handle(request(href.as_ref())).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            other.router().handle(request(href.as_ref())).await.status(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn committed_backroom_config_loads_and_builds_the_app() {
+    let directory = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let config = Config::load_from_dir(directory).unwrap();
+    assert_eq!(config.app.name, "backroom");
+    assert_eq!(config.profile, Profile::Development);
+    assert_eq!(config.public_origin(), Some("http://127.0.0.1:3000"));
+    assert_eq!(config.server.drain_timeout_secs, 25);
+    let database = &config.databases["main"];
+    assert_eq!(database.driver, DatabaseDriver::Sqlite);
+    assert_eq!(database.path.as_deref(), Some(Path::new("backroom.db")));
+    assert!(database.auto_schema);
+    assert_eq!(
+        config.auth.cookie_base.as_deref(),
+        Some(SESSION_COOKIE_BASE)
+    );
+    for (queue, concurrency, lease) in [("default", 4, 30), ("mail", 2, 60)] {
+        assert_eq!(config.jobs.queues[queue].concurrency, concurrency);
+        assert_eq!(config.jobs.queues[queue].lease_duration_secs, lease);
+    }
+
+    let mail = MailProvider::from_config(config.require::<MailConfig>().unwrap());
+    let mail_config = mail.config().unwrap();
+    assert_eq!(mail_config.from, "receipts@backroom.example");
+    assert_eq!(mail_config.api_key.expose(), "dev-local-mail-key");
+    let db = connect_memory().await.unwrap();
+    let app = build_app_from_config(db, config, None, mail).unwrap();
+    assert_eq!(app.bind_addr(), "127.0.0.1:3000");
+    assert_eq!(app.queue_names(), ["default", "mail"]);
 }
 
 #[tokio::test]

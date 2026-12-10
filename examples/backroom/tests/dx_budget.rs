@@ -80,9 +80,7 @@ fn generic_clock_builders(source: &str) -> usize {
 
 #[test]
 fn backroom_dx_budget_does_not_regress() {
-    let backroom = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let backroom = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let mut total = 0;
     let mut routes = 0;
     let mut main = 0;
@@ -116,12 +114,12 @@ fn backroom_dx_budget_does_not_regress() {
         }
     }
 
-    // R0 ceilings. R1–R8 can lower each ceiling as its simplification lands.
+    // R2c ceilings reflect the move to config-driven startup.
     let measurements = [
-        ("total LOC", total, 2091),
-        ("LOC excluding routes.rs", total - routes, 1870),
-        ("main.rs LOC", main, 96),
-        ("lib.rs LOC", lib, 202),
+        ("total LOC", total, 1980),
+        ("LOC excluding routes.rs", total - routes, 1760),
+        ("main.rs LOC", main, 25),
+        ("lib.rs LOC", lib, 170),
         ("auth.rs LOC", auth, 371),
         (
             "Cadre dependencies",

@@ -1,0 +1,38 @@
+# For production, set CADRE_PROFILE=production and add a sibling cadre.production.toml.
+# Example overlay (provision the database schema before starting):
+# app.profile = 'production'
+# app.public_origin = 'https://backroom.example'
+# databases.main.auto_schema = false
+# secrets.master_key = '${secret:backroom_master}'
+# services.mail.api_key = '${secret:mail_api_key}'
+# Put backroom_master (at least 32 bytes) and mail_api_key in cadre.secrets.toml,
+# or set CADRE_SECRET_BACKROOM_MASTER and CADRE_SECRET_MAIL_API_KEY.
+
+[app]
+name = 'backroom'
+profile = 'development'
+public_origin = 'http://127.0.0.1:3000'
+
+[server]
+bind = '127.0.0.1:3000'
+drain_timeout_secs = 25
+
+[databases.main]
+driver = 'sqlite'
+path = 'backroom.db'
+auto_schema = true
+
+[auth]
+cookie_base = 'backroom_session'
+
+[jobs.queues.default]
+concurrency = 4
+lease_duration_secs = 30
+
+[jobs.queues.mail]
+concurrency = 2
+lease_duration_secs = 60
+
+[services.mail]
+from = 'receipts@backroom.example'
+api_key = 'dev-local-mail-key'

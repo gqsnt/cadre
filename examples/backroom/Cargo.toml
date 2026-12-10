@@ -8,8 +8,6 @@ publish = false
 [dependencies]
 cadre = { path = "../../crates/cadre" }
 garde = { version = "0.22", features = ["derive", "email"] }
-getrandom = "0.4"
-hex = "0.4"
 http = "1"
 jiff = "0.2"
 serde = { version = "1", features = ["derive"] }
