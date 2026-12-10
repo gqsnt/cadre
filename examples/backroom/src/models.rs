@@ -7,7 +7,7 @@
 
 use std::{fmt, str::FromStr};
 
-use cadre_data::TenantKey;
+use cadre::data::TenantKey;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use toasty::{Embed, Model};

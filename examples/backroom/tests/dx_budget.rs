@@ -126,10 +126,10 @@ fn backroom_dx_budget_does_not_regress() {
         (
             "Cadre dependencies",
             cadre_dependencies(&backroom.join("Cargo.toml")),
-            7,
+            1,
         ),
         ("authorize_delegated turbofish", turbofish, 1),
-        ("generic Clock builders in lib.rs", clock_builders, 4),
+        ("generic Clock builders in lib.rs", clock_builders, 0),
     ];
     let regressions: Vec<_> = measurements
         .into_iter()

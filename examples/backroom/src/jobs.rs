@@ -1,18 +1,13 @@
-//! Backroom background jobs, idempotent provider boundary, periodic flash-purge cron schedule,
-//! and delegated worker auth backend wired onto `cadre-jobs` (Module #5).
+//! Backroom outbox jobs, idempotent mail delivery, and delegated worker authorization.
 
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
 
-use cadre_jobs::{
-    ActorId, CronSchedule, DefaultQueue, DelegatedAuthBackend, DelegatedGrant, Delivery, Job,
-    JobCx, JobError, JobRegistry, MissedTickPolicy, ScheduleExpr,
-};
+use cadre::{ActorId, DelegatedAuthBackend, JobError, jobs::DelegatedGrant, prelude::*};
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
-use topcoat::Result;
 
 use crate::{
     auth::{ArchiveOrderAction, BackroomAuth},
@@ -84,6 +79,13 @@ impl MailProvider {
     }
 }
 
+/// Outbound email jobs run on their own workers.
+pub struct MailQueue;
+
+impl Queue for MailQueue {
+    const NAME: &'static str = "mail";
+}
+
 /// Typed transactional outbox job enqueued atomically with every committed refund.
 ///
 /// `MAX_AGE = 23h` stays strictly inside a 24-hour provider `Idempotency-Key` retention window.
@@ -93,7 +95,7 @@ pub struct NotifyRefund {
 }
 
 impl Job for NotifyRefund {
-    type Queue = DefaultQueue;
+    type Queue = MailQueue;
     const NAME: &'static str = "backroom.notify_refund";
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 5;
@@ -141,7 +143,7 @@ pub struct SendWelcomeEmail {
 }
 
 impl Job for SendWelcomeEmail {
-    type Queue = DefaultQueue;
+    type Queue = MailQueue;
     const NAME: &'static str = "backroom.send_welcome_email";
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 5;
@@ -229,20 +231,6 @@ impl Job for ArchiveOrder {
     }
 }
 
-/// Periodic maintenance job sweeping expired rows from `cadre_flash` (`ToastyFlashStore::purge_expired`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PurgeExpiredFlash;
-
-impl Job for PurgeExpiredFlash {
-    type Queue = DefaultQueue;
-    const NAME: &'static str = "backroom.purge_expired_flash";
-    const MAX_ATTEMPTS: u32 = 3;
-
-    async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
-        cadre_jobs::PurgeExpiredFlash.run(cx, delivery).await
-    }
-}
-
 /// Toasty-backed [`DelegatedAuthBackend`] reloading fresh user + org membership grants for
 /// `JobAuthKind::Delegated` background jobs in Backroom.
 #[derive(Clone)]
@@ -289,27 +277,4 @@ impl DelegatedAuthBackend<BackroomAuth> for BackroomDelegatedAuth {
             .await?;
         Ok(rows.into_iter().next())
     }
-}
-
-/// Builds the registered [`JobRegistry`] for Backroom.
-pub fn build_job_registry(db: toasty::Db, mail: MailProvider) -> Result<JobRegistry> {
-    JobRegistry::builder()
-        .register::<NotifyRefund>()
-        .register::<SendWelcomeEmail>()
-        .register::<ArchiveOrder>()
-        .register::<PurgeExpiredFlash>()
-        .with_service(mail)
-        .with_delegated_auth::<BackroomAuth, _>(BackroomDelegatedAuth::new(db))
-        .build()
-}
-
-/// Builds Backroom's durable cron schedules (periodic `PurgeExpiredFlash` every 15 minutes UTC).
-pub fn build_cron_schedules() -> Result<Vec<CronSchedule>> {
-    let purge_flash = CronSchedule::new(
-        "backroom.purge_expired_flash",
-        ScheduleExpr::every(SignedDuration::from_mins(15))?,
-        |_scheduled_for| PurgeExpiredFlash,
-    )
-    .missed_policy(MissedTickPolicy::RunLatest);
-    Ok(vec![purge_flash])
 }

@@ -1,18 +1,13 @@
-use std::{env, io, path::PathBuf, time::Duration};
+use std::{env, io, path::PathBuf};
 
 use backroom::{
-    ProductionKeys, build_app_with_runtime, build_production_app_with_runtime, connect_file,
-    jobs::{MailProvider, build_cron_schedules},
+    ProductionKeys, build_app_with, build_production_app, connect_file, jobs::MailProvider,
 };
-use cadre_core::{Profile, PublicOrigin};
-use cadre_jobs::{
-    CronConfig, CronScheduler, Secret, Supervisor, SystemClock, WorkerConfig, WorkerPool,
-    shutdown_signal,
-};
+use cadre::{Profile, PublicOrigin, Result, Secret, shutdown_signal};
 use tokio::net::TcpListener;
 
 #[tokio::main]
-async fn main() -> topcoat::Result<()> {
+async fn main() -> Result<()> {
     let bind_addr = env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".to_owned());
     let database_path =
         env::var_os("DATABASE_PATH").map_or_else(|| PathBuf::from("backroom.db"), PathBuf::from);
@@ -36,30 +31,15 @@ async fn main() -> topcoat::Result<()> {
         .transpose()?;
 
     let db = connect_file(&database_path).await?;
-    let clock = SystemClock;
     let mail = MailProvider::new();
-    let (router, _, handle, jobs) = match keys {
-        Some(keys) => build_production_app_with_runtime(db.clone(), keys, clock, mail),
-        None => build_app_with_runtime(db.clone(), profile, clock, mail),
+    let app = match keys {
+        Some(keys) => build_production_app(db, keys, None, mail),
+        None => build_app_with(db, profile, None, mail),
     };
-    let workers = WorkerPool::new(db.clone(), clock, jobs.clone(), WorkerConfig::default())?;
-    let cron = CronScheduler::new(
-        db,
-        clock,
-        jobs,
-        build_cron_schedules()?,
-        CronConfig::default(),
-    )?;
 
     let listener = TcpListener::bind(&bind_addr).await?;
     eprintln!("Backroom listening on {}", listener.local_addr()?);
-    Supervisor::with_handle(router, handle)
-        .with_profile(profile)
-        .workers(workers)
-        .cron(cron)
-        .drain(Duration::from_secs(25))
-        .serve_until(listener, shutdown_signal())
-        .await?;
+    app.serve_until(listener, shutdown_signal()).await?;
     Ok(())
 }
 

@@ -17,9 +17,9 @@ pub use cadre_data::StartupErrors;
 use cadre_forms::{ErrorMapper, ErrorObserver, FlashErrorObserver, HtmlErrorRenderer};
 use cadre_http::{HstsPolicy, RateLimiter};
 use cadre_jobs::{
-    CadreAppJobsExt, CronConfig, CronScheduleBuilder, CronScheduler, DEFAULT_DRAIN_TIMEOUT,
-    DelegatedAuthBackend, JobRegistry, JobRegistryBuilder, Queue, ShutdownReport, Supervisor,
-    SupervisorHandle, WorkerConfig, WorkerPool,
+    CronConfig, CronScheduleBuilder, CronScheduler, DEFAULT_DRAIN_TIMEOUT, DelegatedAuthBackend,
+    JobRegistry, JobRegistryBuilder, Queue, ShutdownReport, Supervisor, SupervisorHandle,
+    WorkerConfig, WorkerPool,
 };
 use cadre_route::{Get, Mountable, Params, RouteTree, RouteUrl, Scope};
 use jiff::{SignedDuration, Timestamp};
@@ -56,8 +56,13 @@ pub struct AppBuilder {
 
 impl AppBuilder {
     /// Shares a clock across HTTP, the job registry, workers, and cron.
-    pub fn clock(mut self, clock: impl Clock) -> Self {
-        self.http = self.http.with_clock(SharedClock(Arc::new(clock)));
+    pub fn clock(self, clock: impl Clock) -> Self {
+        self.shared_clock(Arc::new(clock))
+    }
+
+    /// Installs an existing shared clock across HTTP, workers, and cron.
+    pub fn shared_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.http = self.http.with_clock(SharedClock(clock));
         self
     }
 
@@ -344,7 +349,7 @@ impl AppBuilder {
                         Err(err) => errors.push(format!("cron configuration: {err}")),
                     }
                 }
-                http = http.with_jobs(registry.clone());
+                http = http.with(registry.clone());
                 Some(registry)
             }
             Err(err) => {
@@ -355,7 +360,7 @@ impl AppBuilder {
         // Feed runtime errors into the existing startup checks so callers receive them together
         // with HTTP errors through the same StartupErrors type.
         let router = http
-            .with_supervisor(handle.clone())
+            .with(handle.clone())
             .with_startup_check(move |_, startup_errors| startup_errors.extend(errors))
             .build()?;
         Ok(App {

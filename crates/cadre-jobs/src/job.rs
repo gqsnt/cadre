@@ -811,7 +811,7 @@ struct JobRegistryInner {
 
 /// Immutable registry of typed [`Job`] handlers and worker services (`K24`).
 ///
-/// Shared between HTTP handlers (installed in Topcoat `Cx` via `CadreAppJobsExt::with_jobs`),
+/// Shared between HTTP handlers (installed in Topcoat `Cx` via `CadreApp::with`),
 /// `WorkerPool`, and `CronScheduler`. Enqueuing any job type not registered here fails inside
 /// the business transaction with zero persisted outbox rows.
 #[derive(Clone)]
@@ -1166,7 +1166,7 @@ pub async fn enqueue_in<J: Job>(
 ) -> Result<JobId> {
     let registry = try_context::<JobRegistry>(cx).ok_or_else(|| {
         Error::msg(
-            "cadre_jobs::JobRegistry is not installed on this Router (call `.with_jobs(registry)` on CadreApp)",
+            "cadre_jobs::JobRegistry is not installed on this Router (call `.with(registry)` on CadreApp)",
         )
     })?;
     registry.enqueue_in(tx, job, options).await

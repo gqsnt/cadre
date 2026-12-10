@@ -1,15 +1,15 @@
 //! Backroom authentication backend, `Resource` impl, and pure domain `Action` rules
 //! wired onto `cadre-auth` (Module #2).
 
-use cadre_auth::{
+use cadre::auth::{
     Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BearerHash, BearerRecord,
     CredentialGrant, Decision, NewSession, Resource, RotateOutcome, SessionRecord, Write,
     token_hash_hex,
 };
+use cadre::{Result, Tx, topcoat::session::TokenHash};
 use jiff::Timestamp;
 use toasty::Executor;
 use toasty_core::driver::operation::TransactionMode;
-use topcoat::{Result, session::TokenHash};
 
 use crate::models::{
     BearerTokenRow, Membership, Order, OrderStatus, OrgId, Role, SessionRow, User,
@@ -314,10 +314,10 @@ impl AuthBackend for BackroomAuth {
     }
 }
 
-impl AuthSessionTx<cadre_data::Tx<'_>> for BackroomAuth {
+impl AuthSessionTx<Tx<'_>> for BackroomAuth {
     async fn create_session_in_tx(
         &self,
-        tx: &mut cadre_data::Tx<'_>,
+        tx: &mut Tx<'_>,
         new_session: NewSession<'_, User, SessionMeta>,
     ) -> Result<()> {
         create_session_exec(tx, new_session).await
@@ -325,7 +325,7 @@ impl AuthSessionTx<cadre_data::Tx<'_>> for BackroomAuth {
 
     async fn rotate_session_in_tx(
         &self,
-        tx: &mut cadre_data::Tx<'_>,
+        tx: &mut Tx<'_>,
         old_hash: &TokenHash,
         replacement: NewSession<'_, User, SessionMeta>,
         now: Timestamp,
@@ -335,7 +335,7 @@ impl AuthSessionTx<cadre_data::Tx<'_>> for BackroomAuth {
 
     async fn revoke_session_in_tx(
         &self,
-        tx: &mut cadre_data::Tx<'_>,
+        tx: &mut Tx<'_>,
         token_hash: &TokenHash,
         now: Timestamp,
     ) -> Result<bool> {
@@ -343,10 +343,10 @@ impl AuthSessionTx<cadre_data::Tx<'_>> for BackroomAuth {
     }
 }
 
-impl AuthRecheck<cadre_data::Tx<'_>> for BackroomAuth {
+impl AuthRecheck<Tx<'_>> for BackroomAuth {
     async fn recheck_session_in_tx(
         &self,
-        tx: &mut cadre_data::Tx<'_>,
+        tx: &mut Tx<'_>,
         token_hash: &TokenHash,
     ) -> Result<Option<SessionRecord<User>>> {
         load_session_exec(tx, token_hash).await
@@ -354,7 +354,7 @@ impl AuthRecheck<cadre_data::Tx<'_>> for BackroomAuth {
 
     async fn recheck_bearer_in_tx(
         &self,
-        tx: &mut cadre_data::Tx<'_>,
+        tx: &mut Tx<'_>,
         token_hash: &BearerHash,
     ) -> Result<Option<BearerRecord<User, BearerScopes>>> {
         load_bearer_exec(tx, token_hash).await
@@ -362,7 +362,7 @@ impl AuthRecheck<cadre_data::Tx<'_>> for BackroomAuth {
 
     async fn load_membership_in_tx(
         &self,
-        tx: &mut cadre_data::Tx<'_>,
+        tx: &mut Tx<'_>,
         tenant_id: &OrgId,
         user: &User,
     ) -> Result<Option<Membership>> {

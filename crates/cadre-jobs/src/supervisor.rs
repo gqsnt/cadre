@@ -489,7 +489,7 @@ impl Supervisor {
     }
 
     /// Creates a [`Supervisor`] managing `router` wired to an existing [`SupervisorHandle`]
-    /// (for example one already installed onto `CadreApp` via `CadreAppJobsExt::with_supervisor`).
+    /// (for example one already installed onto `CadreApp` via `CadreApp::with`).
     #[must_use]
     pub fn with_handle(router: Router, handle: SupervisorHandle) -> Self {
         Self {

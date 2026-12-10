@@ -6,13 +6,7 @@ rust-version = "1.99"
 publish = false
 
 [dependencies]
-cadre-auth = { path = "../../crates/cadre-auth" }
-cadre-core = { path = "../../crates/cadre-core" }
-cadre-data = { path = "../../crates/cadre-data" }
-cadre-forms = { path = "../../crates/cadre-forms" }
-cadre-http = { path = "../../crates/cadre-http" }
-cadre-jobs = { path = "../../crates/cadre-jobs" }
-cadre-route = { path = "../../crates/cadre-route" }
+cadre = { path = "../../crates/cadre" }
 garde = { version = "0.22", features = ["derive", "email"] }
 getrandom = "0.4"
 hex = "0.4"

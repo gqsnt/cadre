@@ -750,6 +750,11 @@ impl CronScheduler {
         })
     }
 
+    /// Returns the schedules configured for this scheduler.
+    pub fn schedules(&self) -> &[CronSchedule] {
+        &self.schedules
+    }
+
     /// Explicitly seeds (or resets) a schedule's persisted cursor row for deterministic fixtures.
     pub async fn seed_cursor(
         &self,

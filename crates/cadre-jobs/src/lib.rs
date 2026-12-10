@@ -84,14 +84,12 @@
 //! }
 //! ```
 
-mod app_ext;
 mod cron;
 mod engine;
 mod flash;
 mod job;
 mod supervisor;
 
-pub use app_ext::CadreAppJobsExt;
 pub use cadre_core::{Clock, Secret, SystemClock, TestClock, jiff, redact_diagnostic};
 pub use cadre_http::HstsPolicy;
 pub use cron::{

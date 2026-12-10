@@ -1,42 +1,37 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
 use backroom::{
-    ArchiveOrder, ProductionKeys,
+    ArchiveOrder, MailQueue, ProductionKeys,
     auth::{AppAuth, BackroomAuth, RefundOrder, SESSION_COOKIE_BASE},
-    build_app, build_app_with, build_app_with_runtime, build_production_app, connect_file,
-    connect_memory,
+    build_app, build_app_with, build_production_app, connect_file, connect_memory,
     handlers::{RefundDto, hash_secret},
-    jobs::{MailProvider, build_cron_schedules},
+    jobs::MailProvider,
     models::{
         AuditEvent, BearerTokenRow, Membership, Order, OrderStatus, Org, Refund, Role, SessionRow,
         User,
     },
     routes::AppRoutes,
 };
-use cadre_auth::{
-    Access, BindingPolicyExt, Clock, Guard, PasswordHasher, PasswordHasherConfig, Profile,
-    TenantScope, TestClock, VerifyOutcome,
+use cadre::{
+    Access, ActorId, App, BindingPolicyExt, CancellationToken, Clock, Cx, Data, DefaultQueue,
+    Guard, Job, JobEnqueueOptions, PasswordHasher, Profile, PublicOrigin, PurgeExpiredFlash, Queue,
+    Result, Router, RouterBuilderExt, Scope, Secret, StartupErrors, TestClock, Tx,
+    auth::{PasswordHasherConfig, TenantScope, VerifyOutcome},
+    begin_immediate,
+    data::{FlashEntry, OutboxEntry, OutboxState},
+    forms::ProblemBody,
+    http::finalize_response,
+    jobs::ProcessOutcome,
 };
-use cadre_core::PublicOrigin;
-use cadre_data::{
-    CadreApp, Data, FlashEntry, OutboxEntry, OutboxState, StartupErrors, Tx, begin_immediate,
-};
-use cadre_forms::ProblemBody;
-use cadre_http::finalize_response;
-use cadre_jobs::{ActorId, CancellationToken, JobEnqueueOptions, ProcessOutcome, Secret};
-use cadre_route::{RouterBuilderExt, Scope};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use jiff::{SignedDuration, Timestamp};
 use toasty_core::driver::operation::TransactionMode;
-use topcoat::{
-    Result,
-    context::Cx,
-    router::{Body, RemoteAddr, Router, response::Response},
-};
+use topcoat::router::{Body, RemoteAddr, response::Response};
 
 const ORIGIN: &str = "https://backroom.test";
 const SESSION_COOKIE: &str = "__Host-backroom_session";
@@ -181,9 +176,11 @@ fn login_request(routes: &AppRoutes, peer: SocketAddr) -> http::request::Builder
 async fn refund_happy_path_redirects_and_enqueues_atomically() {
     let mut db = connect_memory().await.unwrap();
     let s = seed(&mut db).await;
-    let (router, routes) = build_app(db.clone());
+    let app = build_app(db.clone());
+    let router = app.router();
+    let routes = AppRoutes::new();
 
-    let cookie = login_cookie(&router, &routes, &s.admin.email, "correct-horse").await;
+    let cookie = login_cookie(router, &routes, &s.admin.email, "correct-horse").await;
 
     // Index page renders a typed link to the order show page under `/orgs/{org_id}`.
     let index_req = routes
@@ -272,7 +269,9 @@ async fn refund_happy_path_redirects_and_enqueues_atomically() {
 async fn legacy_mount_serves_renders_and_redirects_under_legacy_prefix() {
     let mut db = connect_memory().await.unwrap();
     let s = seed(&mut db).await;
-    let (router, routes) = build_app(db.clone());
+    let app = build_app(db.clone());
+    let router = app.router();
+    let routes = AppRoutes::new();
 
     assert_ne!(routes.orders.index.id(), routes.legacy_orders.index.id());
     assert_ne!(routes.orders.show.id(), routes.legacy_orders.show.id());
@@ -281,7 +280,7 @@ async fn legacy_mount_serves_renders_and_redirects_under_legacy_prefix() {
         routes.legacy_orders.refund_form.id()
     );
 
-    let cookie = login_cookie(&router, &routes, &s.admin.email, "correct-horse").await;
+    let cookie = login_cookie(router, &routes, &s.admin.email, "correct-horse").await;
     let expected_legacy_show = format!("/legacy/orgs/{}/orders/{}", s.org.id, s.order.id);
 
     // Index under `/legacy/orgs/{org_id}/orders` links to `/legacy/...` (never leaks `/orgs/...`).
@@ -359,10 +358,12 @@ async fn legacy_mount_serves_renders_and_redirects_under_legacy_prefix() {
 async fn staff_gets_403_and_cross_tenant_gets_404() {
     let mut db = connect_memory().await.unwrap();
     let s = seed(&mut db).await;
-    let (router, routes) = build_app(db.clone());
+    let app = build_app(db.clone());
+    let router = app.router();
+    let routes = AppRoutes::new();
 
-    let staff_cookie = login_cookie(&router, &routes, &s.staff.email, "correct-horse").await;
-    let admin_cookie = login_cookie(&router, &routes, &s.admin.email, "correct-horse").await;
+    let staff_cookie = login_cookie(router, &routes, &s.staff.email, "correct-horse").await;
+    let admin_cookie = login_cookie(router, &routes, &s.admin.email, "correct-horse").await;
 
     let staff_session = backroom::models::SessionRow::filter(
         backroom::models::SessionRow::fields()
@@ -428,9 +429,11 @@ async fn staff_gets_403_and_cross_tenant_gets_404() {
 async fn missing_csrf_gets_403_and_invalid_form_gets_422() {
     let mut db = connect_memory().await.unwrap();
     let s = seed(&mut db).await;
-    let (router, routes) = build_app(db.clone());
+    let app = build_app(db.clone());
+    let router = app.router();
+    let routes = AppRoutes::new();
 
-    let cookie = login_cookie(&router, &routes, &s.admin.email, "correct-horse").await;
+    let cookie = login_cookie(router, &routes, &s.admin.email, "correct-horse").await;
     let show_req = routes
         .orders
         .show
@@ -511,9 +514,11 @@ async fn missing_csrf_gets_403_and_invalid_form_gets_422() {
 async fn bearer_api_refund_works_and_session_cookie_is_not_bearer_fallback() {
     let mut db = connect_memory().await.unwrap();
     let s = seed(&mut db).await;
-    let (router, routes) = build_app(db.clone());
+    let app = build_app(db.clone());
+    let router = app.router();
+    let routes = AppRoutes::new();
 
-    let cookie = login_cookie(&router, &routes, &s.admin.email, "correct-horse").await;
+    let cookie = login_cookie(router, &routes, &s.admin.email, "correct-horse").await;
     let cookie_to_api = routes
         .api_refund_json
         .url((s.org.id, s.order.id))
@@ -550,7 +555,9 @@ async fn bearer_api_refund_works_and_session_cookie_is_not_bearer_fallback() {
 async fn over_refund_is_409_and_rolls_back_outbox_cleanly() {
     let mut db = connect_memory().await.unwrap();
     let s = seed(&mut db).await;
-    let (router, routes) = build_app(db.clone());
+    let app = build_app(db.clone());
+    let router = app.router();
+    let routes = AppRoutes::new();
 
     let api_req = routes
         .api_refund_json
@@ -596,7 +603,8 @@ async fn over_refund_is_409_and_rolls_back_outbox_cleanly() {
 async fn malformed_captures_return_400_on_pages_and_api() {
     let mut db = connect_memory().await.unwrap();
     let _s = seed(&mut db).await;
-    let (router, _routes) = build_app(db);
+    let app = build_app(db);
+    let router = app.router();
 
     for (method, uri) in [
         (
@@ -671,14 +679,21 @@ async fn logout_stale_cookie_and_test_clock_expiry_fail_closed() {
     let s = seed(&mut db).await;
     let t0 = "2026-06-01T12:00:00Z".parse::<Timestamp>().unwrap();
     let clock = TestClock::new(t0);
-    let (router, routes) = build_app_with(db.clone(), Profile::Test, clock.clone());
+    let app = build_app_with(
+        db.clone(),
+        Profile::Test,
+        Some(Arc::new(clock.clone())),
+        MailProvider::new(),
+    );
+    let router = app.router();
+    let routes = AppRoutes::new();
 
     assert_eq!(
         Profile::Test.cookie_name(SESSION_COOKIE_BASE),
         SESSION_COOKIE
     );
 
-    let cookie = login_cookie(&router, &routes, &s.admin.email, "correct-horse").await;
+    let cookie = login_cookie(router, &routes, &s.admin.email, "correct-horse").await;
 
     // Home page recognizes signed-in user via AppAuth::try_user.
     let home_res = router
@@ -787,7 +802,7 @@ async fn logout_stale_cookie_and_test_clock_expiry_fail_closed() {
     );
 
     // Log in again and advance TestClock by 24h -> expires cleanly at `now >= expires_at`.
-    let cookie2 = login_cookie(&router, &routes, &s.admin.email, "correct-horse").await;
+    let cookie2 = login_cookie(router, &routes, &s.admin.email, "correct-horse").await;
     clock.advance(SignedDuration::from_hours(24));
     let expired_res = router
         .handle(
@@ -1191,8 +1206,15 @@ async fn orders_index_cursor_pagination_and_test_clock_outbox_timestamps() {
         .await
         .unwrap();
 
-    let (router, routes) = build_app_with(db.clone(), Profile::Test, clock.clone());
-    let cookie = login_cookie(&router, &routes, &s.admin.email, "correct-horse").await;
+    let app = build_app_with(
+        db.clone(),
+        Profile::Test,
+        Some(Arc::new(clock.clone())),
+        MailProvider::new(),
+    );
+    let router = app.router();
+    let routes = AppRoutes::new();
+    let cookie = login_cookie(router, &routes, &s.admin.email, "correct-horse").await;
 
     // 1. Page through all 28 orders on BOTH `/orgs/{org_id}/orders` and `/legacy/orgs/{org_id}/orders`.
     let mut captured_org1_cursor = String::new();
@@ -1307,7 +1329,14 @@ async fn orders_index_cursor_pagination_and_test_clock_outbox_timestamps() {
 async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trail() {
     let mut db = connect_memory().await.unwrap();
     let clock = TestClock::new("2026-12-09T10:00:00Z".parse::<Timestamp>().unwrap());
-    let (router, routes) = build_app_with(db.clone(), Profile::Test, clock.clone());
+    let app = build_app_with(
+        db.clone(),
+        Profile::Test,
+        Some(Arc::new(clock.clone())),
+        MailProvider::new(),
+    );
+    let router = app.router();
+    let routes = AppRoutes::new();
 
     // 1. Atomic signup creates User + Org + Membership + custom SessionRow(user_agent) + AuditEvent + welcome Outbox!
     let signup_res = router
@@ -1394,6 +1423,7 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
     .await
     .unwrap();
     assert_eq!(welcome_jobs.len(), 1);
+    assert_eq!(welcome_jobs[0].queue, MailQueue::NAME);
     assert_eq!(welcome_jobs[0].created_at, clock.now_utc());
 
     // 2. Duplicate signup email hits real SQLite UNIQUE(email) -> field-level 422 on "email" with ZERO cookie or side effects!
@@ -1504,20 +1534,6 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
 // Module #5 (`cadre-jobs`) end-to-end vertical slice.
 // ---------------------------------------------------------------------------
 
-fn worker_pool(
-    db: &toasty::Db,
-    clock: &TestClock,
-    jobs: &cadre_jobs::JobRegistry,
-) -> cadre_jobs::WorkerPool {
-    cadre_jobs::WorkerPool::new(
-        db.clone(),
-        clock.clone(),
-        jobs.clone(),
-        cadre_jobs::WorkerConfig::default(),
-    )
-    .expect("valid WorkerConfig")
-}
-
 async fn notify_refund_jobs(db: &mut toasty::Db) -> Vec<OutboxEntry> {
     OutboxEntry::filter(
         OutboxEntry::fields()
@@ -1533,8 +1549,14 @@ async fn notify_refund_jobs(db: &mut toasty::Db) -> Vec<OutboxEntry> {
 async fn m5_livez_and_readyz_flip_on_supervisor_drain() {
     let db = connect_memory().await.unwrap();
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
-    let (router, _routes, supervisor, _jobs) =
-        build_app_with_runtime(db, Profile::Test, clock, MailProvider::new());
+    let app = build_app_with(
+        db,
+        Profile::Test,
+        Some(Arc::new(clock)),
+        MailProvider::new(),
+    );
+    let router = app.router();
+    let supervisor = app.supervisor_handle();
 
     // Independent literal wire paths (not derived from `routes`).
     let get = |path: &str| {
@@ -1564,10 +1586,16 @@ async fn m5_html_refund_enqueues_notify_refund_and_worker_delivers_exactly_once(
     let s = seed(&mut db).await;
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
     let mail = MailProvider::new();
-    let (router, routes, _supervisor, jobs) =
-        build_app_with_runtime(db.clone(), Profile::Test, clock.clone(), mail.clone());
+    let app = build_app_with(
+        db.clone(),
+        Profile::Test,
+        Some(Arc::new(clock.clone())),
+        mail.clone(),
+    );
+    let router = app.router();
+    let routes = AppRoutes::new();
 
-    let cookie = login_cookie(&router, &routes, &s.admin.email, "correct-horse").await;
+    let cookie = login_cookie(router, &routes, &s.admin.email, "correct-horse").await;
     let show_res = router
         .handle(
             routes
@@ -1606,26 +1634,38 @@ async fn m5_html_refund_enqueues_notify_refund_and_worker_delivers_exactly_once(
     let queued = notify_refund_jobs(&mut db).await;
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].state, OutboxState::Ready);
+    assert_eq!(queued[0].queue, MailQueue::NAME);
+    assert_eq!(app.queue_names(), [DefaultQueue::NAME, MailQueue::NAME]);
+
+    let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
+        .await
+        .unwrap();
+    let archive_id = app
+        .jobs()
+        .enqueue_in(
+            &mut tx,
+            ArchiveOrder {
+                org_id: s.org.id,
+                order_id: s.order.id,
+            },
+            JobEnqueueOptions::default().delegated(ActorId::new(s.admin.id.to_string())),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     assert_eq!(mail.dispatch_attempts(), 0);
 
-    let pool = worker_pool(&db, &clock, &jobs);
-    let outcome = pool
-        .process_one(cadre_jobs::CancellationToken::new())
-        .await
-        .unwrap();
+    let pool = app
+        .worker_pool_for::<MailQueue>()
+        .expect("mail worker pool");
+    let outcome = pool.process_one(CancellationToken::new()).await.unwrap();
     assert!(
-        matches!(outcome, cadre_jobs::ProcessOutcome::Acked { .. }),
+        matches!(outcome, ProcessOutcome::Acked { .. }),
         "expected Acked, got {outcome:?}"
     );
-    // Nothing else left to claim; the acked job never re-runs.
-    let idle = pool
-        .process_one(cadre_jobs::CancellationToken::new())
-        .await
-        .unwrap();
-    assert!(
-        matches!(idle, cadre_jobs::ProcessOutcome::Idle),
-        "got {idle:?}"
-    );
+    // The mail queue is empty even with an archive job waiting on the default queue.
+    let idle = pool.process_one(CancellationToken::new()).await.unwrap();
+    assert!(matches!(idle, ProcessOutcome::Idle), "got {idle:?}");
 
     let sent = mail.sent_messages();
     assert_eq!(sent.len(), 1, "exactly one deduplicated receipt");
@@ -1635,6 +1675,13 @@ async fn m5_html_refund_enqueues_notify_refund_and_worker_delivers_exactly_once(
 
     let done = notify_refund_jobs(&mut db).await;
     assert_eq!(done[0].state, OutboxState::Done);
+    let archive = OutboxEntry::filter(OutboxEntry::fields().id().eq(archive_id))
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(archive.queue, DefaultQueue::NAME);
+    assert_eq!(archive.state, OutboxState::Ready);
 }
 
 #[tokio::test]
@@ -1643,8 +1690,14 @@ async fn m5_notify_refund_past_max_age_dead_letters_with_zero_dispatches() {
     let s = seed(&mut db).await;
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
     let mail = MailProvider::new();
-    let (router, routes, _supervisor, jobs) =
-        build_app_with_runtime(db.clone(), Profile::Test, clock.clone(), mail.clone());
+    let app = build_app_with(
+        db.clone(),
+        Profile::Test,
+        Some(Arc::new(clock.clone())),
+        mail.clone(),
+    );
+    let router = app.router();
+    let routes = AppRoutes::new();
 
     let api_res = router
         .handle(
@@ -1677,16 +1730,14 @@ async fn m5_notify_refund_past_max_age_dead_letters_with_zero_dispatches() {
     clock.advance(SignedDuration::from_hours(23) + SignedDuration::from_secs(1));
     assert!(clock.now_utc() > deadline);
 
-    let pool = worker_pool(&db, &clock, &jobs);
-    let outcome = pool
-        .process_one(cadre_jobs::CancellationToken::new())
-        .await
-        .unwrap();
+    let pool = app
+        .worker_pool_for::<MailQueue>()
+        .expect("mail worker pool");
+    let outcome = pool.process_one(CancellationToken::new()).await.unwrap();
     assert!(
         matches!(
             outcome,
-            cadre_jobs::ProcessOutcome::DeadLetteredAtClaim { .. }
-                | cadre_jobs::ProcessOutcome::DeadLettered { .. }
+            ProcessOutcome::DeadLetteredAtClaim { .. } | ProcessOutcome::DeadLettered { .. }
         ),
         "expected dead-letter, got {outcome:?}"
     );
@@ -1702,10 +1753,10 @@ async fn m5_cron_purge_expired_flash_sweeps_only_expired_rows() {
     let mut db = connect_memory().await.unwrap();
     let t0 = "2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap();
     let clock = TestClock::new(t0);
-    let (_router, _routes, _supervisor, jobs) = build_app_with_runtime(
+    let app = build_app_with(
         db.clone(),
         Profile::Test,
-        clock.clone(),
+        Some(Arc::new(clock.clone())),
         MailProvider::new(),
     );
 
@@ -1730,21 +1781,14 @@ async fn m5_cron_purge_expired_flash_sweeps_only_expired_rows() {
         .await
         .unwrap();
 
-    let schedules = build_cron_schedules().unwrap();
+    let scheduler = app
+        .cron_scheduler()
+        .expect("configured flash purge scheduler");
+    let schedules = scheduler.schedules();
     assert_eq!(schedules.len(), 1);
-    let schedule_id = schedules[0].id().to_owned();
-    let scheduler = cadre_jobs::CronScheduler::new(
-        db.clone(),
-        clock.clone(),
-        jobs.clone(),
-        schedules,
-        cadre_jobs::CronConfig {
-            owner_id: "backroom-test-scheduler".to_owned(),
-            ..cadre_jobs::CronConfig::default()
-        },
-    )
-    .unwrap();
-    scheduler.seed_cursor(&schedule_id, t0).await.unwrap();
+    let schedule_id = schedules[0].id();
+    assert_eq!(schedule_id, PurgeExpiredFlash::NAME);
+    scheduler.seed_cursor(schedule_id, t0).await.unwrap();
 
     // Advance one full 15-minute period: the first flash row has expired, the second has not.
     clock.advance(SignedDuration::from_mins(15));
@@ -1752,13 +1796,12 @@ async fn m5_cron_purge_expired_flash_sweeps_only_expired_rows() {
     assert_eq!(report.committed.len(), 1, "report={report:?}");
     assert_eq!(report.committed[0].0, schedule_id);
 
-    let pool = worker_pool(&db, &clock, &jobs);
-    let outcome = pool
-        .process_one(cadre_jobs::CancellationToken::new())
-        .await
-        .unwrap();
+    let pool = app
+        .worker_pool_for::<DefaultQueue>()
+        .expect("default worker pool");
+    let outcome = pool.process_one(CancellationToken::new()).await.unwrap();
     assert!(
-        matches!(outcome, cadre_jobs::ProcessOutcome::Acked { .. }),
+        matches!(outcome, ProcessOutcome::Acked { .. }),
         "expected Acked, got {outcome:?}"
     );
 
@@ -1772,9 +1815,9 @@ async fn m5_cron_purge_expired_flash_sweeps_only_expired_rows() {
 #[tokio::test]
 async fn m5_cadre_app_rejects_duplicate_service_registration() {
     let db = connect_memory().await.unwrap();
-    let result = CadreApp::new(db, Profile::Test)
-        .with(MailProvider::new())
-        .with(MailProvider::new())
+    let result = App::builder(db, Profile::Test)
+        .service(MailProvider::new())
+        .service(MailProvider::new())
         .build();
     let Err(errors) = result else {
         panic!("duplicate service registration must fail startup");
@@ -1812,7 +1855,8 @@ async fn m5_production_keys_are_redacted_and_boot_the_app() {
     let mut db = connect_file(&path).await.unwrap();
     let orders = Order::all().exec(&mut db).await.unwrap();
     assert!(orders.iter().any(|order| order.id == seeded.order.id));
-    let (router, _) = build_production_app(db, keys);
+    let app = build_production_app(db, keys, None, MailProvider::new());
+    let router = app.router();
     let req = Request::builder()
         .uri(format!("{ORIGIN}/readyz"))
         .body(Body::empty())
@@ -1845,10 +1889,10 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
         let mut db = connect_memory().await.unwrap();
         let s = seed(&mut db).await;
         let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
-        let (_, _, _, jobs) = build_app_with_runtime(
+        let app = build_app_with(
             db.clone(),
             Profile::Test,
-            clock.clone(),
+            Some(Arc::new(clock.clone())),
             MailProvider::new(),
         );
         let order = match authority {
@@ -1862,7 +1906,8 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
         let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
             .await
             .unwrap();
-        let id = jobs
+        let id = app
+            .jobs()
             .enqueue_in(
                 &mut tx,
                 ArchiveOrder {
@@ -1887,7 +1932,9 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
             assert_eq!(changed, 1);
         }
 
-        let outcome = worker_pool(&db, &clock, &jobs)
+        let outcome = app
+            .worker_pool_for::<DefaultQueue>()
+            .expect("default worker pool")
             .process_one(CancellationToken::new())
             .await
             .unwrap();
@@ -1938,7 +1985,14 @@ async fn dispatch_at_boundary(router: &Router, req: Request<Body>) -> Response {
 async fn sixth_signup_attempt_is_rate_limited() {
     let db = connect_memory().await.unwrap();
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let (router, routes) = build_app_with(db, Profile::Test, clock);
+    let app = build_app_with(
+        db,
+        Profile::Test,
+        Some(Arc::new(clock)),
+        MailProvider::new(),
+    );
+    let router = app.router();
+    let routes = AppRoutes::new();
 
     for attempt in 1..=6 {
         let form = format!(
@@ -1953,7 +2007,7 @@ async fn sixth_signup_attempt_is_rate_limited() {
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(form))
             .unwrap();
-        let res = dispatch_at_boundary(&router, req).await;
+        let res = dispatch_at_boundary(router, req).await;
         if attempt <= 5 {
             assert_eq!(res.status(), StatusCode::SEE_OTHER);
         } else {
@@ -1987,9 +2041,16 @@ async fn login_upgrades_a_valid_lower_cost_password_hash() {
         .await
         .unwrap();
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let (router, routes) = build_app_with(db.clone(), Profile::Test, clock);
+    let app = build_app_with(
+        db.clone(),
+        Profile::Test,
+        Some(Arc::new(clock)),
+        MailProvider::new(),
+    );
+    let router = app.router();
+    let routes = AppRoutes::new();
 
-    login_cookie(&router, &routes, &user.email, password).await;
+    login_cookie(router, &routes, &user.email, password).await;
 
     let stored = User::filter(User::fields().id().eq(user.id))
         .exec(&mut db)
@@ -2014,7 +2075,14 @@ async fn m5_5_sixth_login_attempt_is_429_with_retry_after_and_peer_isolation() {
     let mut db = connect_memory().await.unwrap();
     let seeded = seed(&mut db).await;
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let (router, routes) = build_app_with(db, Profile::Test, clock.clone());
+    let app = build_app_with(
+        db,
+        Profile::Test,
+        Some(Arc::new(clock.clone())),
+        MailProvider::new(),
+    );
+    let router = app.router();
+    let routes = AppRoutes::new();
     let login = |email, password, peer| {
         let form = serde_urlencoded::to_string([("email", email), ("password", password)]).unwrap();
         login_request(&routes, peer).body(Body::from(form)).unwrap()
@@ -2028,7 +2096,7 @@ async fn m5_5_sixth_login_attempt_is_429_with_retry_after_and_peer_isolation() {
         "unknown@acme.test",
         seeded.admin.email.as_str(),
     ] {
-        let res = dispatch_at_boundary(&router, login(email, "wrong-password", PEER)).await;
+        let res = dispatch_at_boundary(router, login(email, "wrong-password", PEER)).await;
         assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             res.headers()[header::CONTENT_TYPE],
@@ -2046,26 +2114,26 @@ async fn m5_5_sixth_login_attempt_is_429_with_retry_after_and_peer_isolation() {
     // Even correct credentials are blocked after five attempts from this IP.
     let limited = |peer| login(&seeded.admin.email, "correct-horse", peer);
     let same_ip_new_port = SocketAddr::new(PEER.ip(), 40001);
-    let res = dispatch_at_boundary(&router, limited(same_ip_new_port)).await;
+    let res = dispatch_at_boundary(router, limited(same_ip_new_port)).await;
     assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(res.headers()[header::RETRY_AFTER], "12");
     assert!(!res.headers().contains_key(header::SET_COOKIE));
 
     clock.set(clock.now_utc() + SignedDuration::from_hours(1));
-    let res = dispatch_at_boundary(&router, limited(PEER)).await;
+    let res = dispatch_at_boundary(router, limited(PEER)).await;
     assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(res.headers()[header::RETRY_AFTER], "12");
 
     clock.advance_monotonic(Duration::from_secs(12));
-    let res = dispatch_at_boundary(&router, limited(PEER)).await;
+    let res = dispatch_at_boundary(router, limited(PEER)).await;
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     assert!(extract_cookie_pair(&res, SESSION_COOKIE).is_some());
-    let res = dispatch_at_boundary(&router, limited(PEER)).await;
+    let res = dispatch_at_boundary(router, limited(PEER)).await;
     assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(res.headers()[header::RETRY_AFTER], "12");
 
     let second_peer = SocketAddr::from(([127, 0, 0, 2], 40000));
-    let res = dispatch_at_boundary(&router, limited(second_peer)).await;
+    let res = dispatch_at_boundary(router, limited(second_peer)).await;
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     assert!(extract_cookie_pair(&res, SESSION_COOKIE).is_some());
 }
@@ -2075,7 +2143,14 @@ async fn m5_5_login_next_redirect_enforces_k14_safe_local_targets() {
     let mut db = connect_memory().await.unwrap();
     let seeded = seed(&mut db).await;
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let (router, routes) = build_app_with(db, Profile::Test, clock.clone());
+    let app = build_app_with(
+        db,
+        Profile::Test,
+        Some(Arc::new(clock.clone())),
+        MailProvider::new(),
+    );
+    let router = app.router();
+    let routes = AppRoutes::new();
 
     for (target, expected) in [
         ("/orgs/1/orders", "/orgs/1/orders"),
@@ -2092,7 +2167,7 @@ async fn m5_5_login_next_redirect_enforces_k14_safe_local_targets() {
         ])
         .unwrap();
         let req = login_request(&routes, PEER).body(Body::from(form)).unwrap();
-        let res = dispatch_at_boundary(&router, req).await;
+        let res = dispatch_at_boundary(router, req).await;
         assert_eq!(res.status(), StatusCode::SEE_OTHER, "next={target}");
         assert_eq!(res.headers()[header::LOCATION], expected, "next={target}");
         assert!(extract_cookie_pair(&res, SESSION_COOKIE).is_some());
@@ -2105,8 +2180,15 @@ async fn m5_5_signed_order_receipt_and_headers_boundary() {
     let mut db = connect_memory().await.unwrap();
     let seeded = seed(&mut db).await;
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let (router, routes) = build_app_with(db.clone(), Profile::Test, clock.clone());
-    let cookie = login_cookie(&router, &routes, &seeded.admin.email, "correct-horse").await;
+    let app = build_app_with(
+        db.clone(),
+        Profile::Test,
+        Some(Arc::new(clock.clone())),
+        MailProvider::new(),
+    );
+    let router = app.router();
+    let routes = AppRoutes::new();
+    let cookie = login_cookie(router, &routes, &seeded.admin.email, "correct-horse").await;
     let receipt_request = |method, target: &str| {
         Request::builder()
             .method(method)
@@ -2135,7 +2217,7 @@ async fn m5_5_signed_order_receipt_and_headers_boundary() {
             .header(header::COOKIE, &cookie)
             .body(Body::empty())
             .unwrap();
-        let res = dispatch_at_boundary(&router, show).await;
+        let res = dispatch_at_boundary(router, show).await;
         assert_eq!(res.status(), StatusCode::OK);
         let html = body_string(res).await;
         let path = format!(
@@ -2149,7 +2231,7 @@ async fn m5_5_signed_order_receipt_and_headers_boundary() {
         let href = format!("{path}?{}", query.replace("&amp;", "&"));
         assert!(href.contains("&sig="));
 
-        let res = dispatch_at_boundary(&router, receipt_request(Method::GET, &href)).await;
+        let res = dispatch_at_boundary(router, receipt_request(Method::GET, &href)).await;
         assert_eq!(res.status(), StatusCode::OK);
         for (name, value) in [
             (header::REFERRER_POLICY, "no-referrer"),
@@ -2181,7 +2263,7 @@ async fn m5_5_signed_order_receipt_and_headers_boundary() {
         (Method::HEAD, href.as_str()),
         (Method::GET, replayed.as_str()),
     ] {
-        let res = dispatch_at_boundary(&router, receipt_request(method.clone(), target)).await;
+        let res = dispatch_at_boundary(router, receipt_request(method.clone(), target)).await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN, "{method} {target}");
     }
 
@@ -2193,11 +2275,11 @@ async fn m5_5_signed_order_receipt_and_headers_boundary() {
         .await
         .unwrap();
     assert_eq!(changed, 1);
-    let res = dispatch_at_boundary(&router, receipt_request(Method::GET, href)).await;
+    let res = dispatch_at_boundary(router, receipt_request(Method::GET, href)).await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
     clock.advance(SignedDuration::from_mins(15) + SignedDuration::from_secs(1));
-    let res = dispatch_at_boundary(&router, receipt_request(Method::GET, href)).await;
+    let res = dispatch_at_boundary(router, receipt_request(Method::GET, href)).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
 
@@ -2205,7 +2287,14 @@ async fn m5_5_signed_order_receipt_and_headers_boundary() {
 async fn m5_5_runtime_upgrade_origin_rejects_foreign_origin() {
     let db = connect_memory().await.unwrap();
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let (router, routes) = build_app_with(db, Profile::Test, clock);
+    let app = build_app_with(
+        db,
+        Profile::Test,
+        Some(Arc::new(clock)),
+        MailProvider::new(),
+    );
+    let router = app.router();
+    let routes = AppRoutes::new();
     let req = routes
         .home
         .url_static()
@@ -2216,7 +2305,7 @@ async fn m5_5_runtime_upgrade_origin_rejects_foreign_origin() {
         .body(Body::empty())
         .unwrap();
 
-    let res = dispatch_at_boundary(&router, req).await;
+    let res = dispatch_at_boundary(router, req).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         res.headers()[header::CONTENT_TYPE],

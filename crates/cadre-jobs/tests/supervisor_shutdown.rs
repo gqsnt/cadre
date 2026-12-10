@@ -15,9 +15,8 @@ use std::{
 use cadre_core::{Profile, SystemClock};
 use cadre_data::{CadreApp, OutboxEntry, OutboxState, Tx, with_framework_models};
 use cadre_jobs::{
-    CadreAppJobsExt, CronConfig, CronScheduler, DefaultQueue, Delivery, Job, JobCx,
-    JobEnqueueOptions, JobRegistry, Queue, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool,
-    livez, readyz, tracked_upgrade,
+    CronConfig, CronScheduler, DefaultQueue, Delivery, Job, JobCx, JobEnqueueOptions, JobRegistry,
+    Queue, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool, livez, readyz, tracked_upgrade,
 };
 use cadre_route::{Mountable, RouteTree, RouterBuilderExt, Scope};
 use futures_util::StreamExt;
@@ -236,7 +235,7 @@ async fn serving_supervisor_overrides_app_handle_and_joins_cron_before_worker_cu
     app_handle.mark_draining();
     let router = CadreApp::new(db.clone(), Profile::Test)
         .without_flash()
-        .with_supervisor(app_handle)
+        .with(app_handle)
         .routes(AppTestRoutes::new(
             Arc::default(),
             Arc::default(),
@@ -350,8 +349,8 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
     );
     let router = CadreApp::new(db.clone(), Profile::Test)
         .without_flash()
-        .with_jobs(registry.clone())
-        .with_supervisor(handle.clone())
+        .with(registry.clone())
+        .with(handle.clone())
         .routes(routes)
         .build_or_panic();
 

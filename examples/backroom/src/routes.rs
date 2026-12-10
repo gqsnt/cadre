@@ -7,11 +7,14 @@
 
 use std::num::NonZeroU32;
 
-use cadre_auth::{Access, BindingPolicyExt, Format, Guard, PolicyGroup, TenantScope};
-use cadre_forms::BindingFormatExt;
-use cadre_http::{LimitKey, RateLimit, RouteLimitExt};
-use cadre_route::{
-    Endpoint, Get, Mountable, Post, RouteTree, RouterBuilderExt, Scope, UnmountedEndpoints,
+use cadre::{
+    Guard, PolicyGroup, RateLimit,
+    auth::{Access, TenantScope},
+    http::LimitKey,
+    livez,
+    prelude::*,
+    readyz,
+    route::UnmountedEndpoints,
 };
 use topcoat::router::{Router, RouterBuilder};
 
@@ -169,13 +172,13 @@ impl Mountable for &AppRoutes {
             )
             .mount(
                 self.livez
-                    .route(cadre_jobs::livez)
+                    .route(livez)
                     .protected(Guard::None, Access::Public)
                     .format(Format::Json),
             )
             .mount(
                 self.readyz
-                    .route(cadre_jobs::readyz)
+                    .route(readyz)
                     .protected(Guard::None, Access::Public)
                     .format(Format::Json),
             )

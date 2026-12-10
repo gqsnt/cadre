@@ -1,4 +1,4 @@
-//! Backroom reference app adopting Cadre modules one at a time.
+//! Backroom reference app built on the Cadre facade.
 //!
 //! Currently on **Module #1 (`cadre-route`), Module #2 (`cadre-auth`), Module #3 (`cadre-forms`),
 //! Module #4 (`cadre-data`), and Module #5 (`cadre-jobs`)**: typed path scopes, compile-time checked URLs/links/forms/redirects, reusable
@@ -19,22 +19,21 @@ pub mod routes;
 
 pub use auth::ArchiveOrderAction;
 pub use handlers::order_receipt;
-pub use jobs::ArchiveOrder;
+pub use jobs::{ArchiveOrder, MailQueue};
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
-use cadre_auth::{PasswordHasher, PasswordHasherConfig, SignedUrlConfig, SignedUrlKeyRing};
-use cadre_core::{Clock, Profile, PublicOrigin, Secret, SystemClock};
-use cadre_data::{CadreApp, with_framework_models};
-use cadre_forms::{ErrorMapper, Problem};
-use cadre_jobs::{CadreAppJobsExt, JobRegistry, SupervisorHandle};
+use cadre::{
+    ErrorMapper, PasswordHasher, ScheduleExpr, Secret, SignedUrlConfig,
+    auth::{PasswordHasherConfig, SignedUrlKeyRing},
+    prelude::*,
+};
 use jiff::SignedDuration;
-use topcoat::{Error, context::Cx, router::Router};
 
 use crate::{
     auth::{BackroomAuth, SESSION_COOKIE_BASE},
     handlers::BackroomError,
-    jobs::{MailProvider, build_job_registry},
+    jobs::{BackroomDelegatedAuth, MailProvider, NotifyRefund, SendWelcomeEmail},
     routes::AppRoutes,
 };
 
@@ -90,50 +89,28 @@ pub async fn connect_file(path: &Path) -> toasty::Result<toasty::Db> {
     Ok(db)
 }
 
-/// Builds Backroom in `Profile::Test` using [`CadreApp`] (ephemeral signing keys allowed in
-/// Test/Development; all 6 startup checks run automatically inside `build_or_panic`).
-pub fn build_app(db: toasty::Db) -> (Router, AppRoutes) {
-    build_app_with(db, Profile::Test, SystemClock)
+/// Builds Backroom in the test profile with the system clock and a fresh mail provider.
+pub fn build_app(db: Db) -> App {
+    build_app_with(db, Profile::Test, None, MailProvider::new())
 }
 
-/// Builds Backroom with explicit `profile` and `clock`.
-///
-/// Note: in `Profile::Production`, `CadreApp` refuses to boot with ephemeral random keys —
-/// use [`build_production_app`] with persistent secret keys loaded from your environment.
-pub fn build_app_with<C: Clock + Clone>(
-    db: toasty::Db,
+/// Builds Backroom for tests or development with an optional clock override.
+pub fn build_app_with(
+    db: Db,
     profile: Profile,
-    clock: C,
-) -> (Router, AppRoutes) {
-    let (router, routes, _supervisor, _jobs) =
-        build_app_with_runtime(db, profile, clock, MailProvider::new());
-    (router, routes)
-}
-
-/// Builds Backroom returning the full runtime bundle (`Router`, `AppRoutes`, `SupervisorHandle`,
-/// and registered `JobRegistry`) wired with `MailProvider` and explicit `/livez` + `/readyz`.
-pub fn build_app_with_runtime<C: Clock + Clone>(
-    db: toasty::Db,
-    profile: Profile,
-    clock: C,
+    clock: Option<Arc<dyn Clock>>,
     mail: MailProvider,
-) -> (Router, AppRoutes, SupervisorHandle, JobRegistry) {
+) -> App {
     let origin = match profile {
         Profile::Test => "https://backroom.test",
         Profile::Development => "http://127.0.0.1:3000",
-        Profile::Production => panic!("use build_production_app_with_runtime for production"),
+        Profile::Production => panic!("use build_production_app for production"),
     };
-    let public_origin = PublicOrigin::parse(origin).expect("valid Backroom public origin");
+    let origin = PublicOrigin::parse(origin).expect("valid Backroom public origin");
     let mut key = [0; 32];
     getrandom::fill(&mut key).expect("generate Backroom's ephemeral signed URL key");
 
-    build_runtime(
-        CadreApp::new(db.clone(), profile).with_clock(clock),
-        db,
-        mail,
-        public_origin,
-        Secret::new(key),
-    )
+    configure_app(db, profile, clock, mail, origin, Secret::new(key)).build_or_panic()
 }
 
 /// Production signing keys and public origin. Secret values are redacted in Debug output.
@@ -145,35 +122,35 @@ pub struct ProductionKeys {
     pub public_origin: PublicOrigin,
 }
 
-/// Builds Backroom for `Profile::Production` with persistent signing keys.
-pub fn build_production_app(db: toasty::Db, keys: ProductionKeys) -> (Router, AppRoutes) {
-    let (router, routes, _, _) =
-        build_production_app_with_runtime(db, keys, SystemClock, MailProvider::new());
-    (router, routes)
-}
-
-/// Builds Backroom's production router, routes, supervisor handle, and job registry.
-pub fn build_production_app_with_runtime<C: Clock + Clone>(
-    db: toasty::Db,
+/// Builds Backroom for production with persistent signing keys.
+pub fn build_production_app(
+    db: Db,
     keys: ProductionKeys,
-    clock: C,
+    clock: Option<Arc<dyn Clock>>,
     mail: MailProvider,
-) -> (Router, AppRoutes, SupervisorHandle, JobRegistry) {
-    let app = CadreApp::new(db.clone(), Profile::Production)
-        .with_clock(clock)
-        .with_cursor_key(*keys.cursor_key.expose())
-        .with_flash_key(*keys.flash_key.expose());
-    build_runtime(app, db, mail, keys.public_origin, keys.signed_url_key)
+) -> App {
+    configure_app(
+        db,
+        Profile::Production,
+        clock,
+        mail,
+        keys.public_origin,
+        keys.signed_url_key,
+    )
+    .cursor_key(*keys.cursor_key.expose())
+    .flash_key(*keys.flash_key.expose())
+    .build_or_panic()
 }
 
-fn build_runtime<C: Clock + Clone>(
-    app: CadreApp<C>,
-    db: toasty::Db,
+fn configure_app(
+    db: Db,
+    profile: Profile,
+    clock: Option<Arc<dyn Clock>>,
     mail: MailProvider,
     public_origin: PublicOrigin,
     signed_url_key: Secret<[u8; 32]>,
-) -> (Router, AppRoutes, SupervisorHandle, JobRegistry) {
-    let password_config = match app.profile() {
+) -> AppBuilder {
+    let password_config = match profile {
         Profile::Test => PasswordHasherConfig::fast_for_test(),
         Profile::Development | Profile::Production => PasswordHasherConfig::default(),
     };
@@ -184,19 +161,31 @@ fn build_runtime<C: Clock + Clone>(
     let signed_urls =
         SignedUrlConfig::new("backroom", signed_url_keys, SignedDuration::from_hours(1))
             .expect("valid Backroom signed URL configuration");
-    let routes = AppRoutes::new();
-    let supervisor = SupervisorHandle::new();
-    let jobs =
-        build_job_registry(db.clone(), mail).expect("Backroom JobRegistry must configure cleanly");
-    let router = app
-        .with_public_origin(public_origin)
-        .with_signed_urls(signed_urls)
-        .with_password_hasher(password_hasher)
-        .with_auth(BackroomAuth::new, SESSION_COOKIE_BASE)
-        .with_error_mapper(BackroomErrorMapper)
-        .with_jobs(jobs.clone())
-        .with_supervisor(supervisor.clone())
-        .routes(routes.clone())
-        .build_or_panic();
-    (router, routes, supervisor, jobs)
+    let delegated_auth = BackroomDelegatedAuth::new(db.clone());
+    let app = App::builder(db, profile);
+    let app = match clock {
+        Some(clock) => app.shared_clock(clock),
+        None => app,
+    };
+    app.public_origin(public_origin)
+        .signed_urls(signed_urls)
+        .password_hasher(password_hasher)
+        .auth(BackroomAuth::new, SESSION_COOKIE_BASE)
+        .error_mapper(BackroomErrorMapper)
+        .service(mail)
+        .queue::<DefaultQueue>()
+        .queue::<MailQueue>()
+        .jobs(|jobs| {
+            jobs.register::<NotifyRefund>()
+                .register::<SendWelcomeEmail>()
+                .register::<ArchiveOrder>()
+        })
+        .delegated_auth::<BackroomAuth, _>(delegated_auth)
+        .cron(|cron| {
+            cron.flash_purge(
+                ScheduleExpr::every(SignedDuration::from_mins(15))
+                    .expect("valid flash purge interval"),
+            )
+        })
+        .routes(AppRoutes::new())
 }
