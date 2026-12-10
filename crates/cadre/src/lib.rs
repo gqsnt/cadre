@@ -1,8 +1,10 @@
 //! Cadre's application runtime and public framework surface.
 
 pub mod app;
+pub mod cli;
 pub mod config;
 pub mod database;
+pub mod describe;
 mod managed_auth;
 pub mod prelude;
 
@@ -14,6 +16,7 @@ pub use cadre_forms as forms;
 pub use cadre_http as http;
 pub use cadre_jobs as jobs;
 pub use cadre_route as route;
+pub use clap;
 pub use jiff;
 pub use toasty;
 pub use topcoat;
@@ -24,6 +27,7 @@ pub use auth::{
     ReadProof, Resource, SessionCookie, SignedUrlConfig, Write, guest_csrf_token,
     verify_guest_csrf,
 };
+pub use cli::{CadreCommand, Cli, CliCommands, NoCliCommands};
 pub use config::{
     AppConfig, AuthConfig, Config, ConfigError, ConfigSection, CronSectionConfig, DatabaseConfig,
     DatabaseDriver, DerivedKeys, FlashConfig, JobsConfig, QueueConfig, SecretsConfig, ServerConfig,
@@ -43,14 +47,17 @@ pub use database::{
     MigrationFile, MigrationReport, MigrationSet, connect_database, migrate_database,
     migrate_database_locked, prepare_database_schema, verify_migrations_applied,
 };
+pub use describe::{
+    AppDescription, CronDescription, JobDescription, QueueDescription, RouteDescription,
+};
 pub use forms::{
     BindingFormatExt, ErrorMapper, ErrorObserver, Flash, FlashPayload, HtmlErrorRenderer, Problem,
     Validated, ValidatedForm, ValidatedJson, ValidatedQuery,
 };
 pub use http::{
-    BodyLimit, CorsPolicy, HstsPolicy, RateLimit, RateLimiter, RouteBodyLimitExt, RouteCorsExt,
-    RouteLimitExt, RouteWebhookExt, TraceLayer, WebhookError, WebhookVerifier, request_id,
-    verify_webhook_body,
+    BodyLimit, BodyLimitBytes, CorsPolicy, HstsPolicy, RateLimit, RateLimiter, RouteBodyLimitExt,
+    RouteCorsExt, RouteLimitExt, RouteWebhookExt, TraceLayer, WebhookError, WebhookVerifier,
+    request_id, verify_webhook_body,
 };
 pub use jobs::{
     ActorId, CancellationToken, CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler,

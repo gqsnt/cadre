@@ -71,6 +71,22 @@ impl RateLimit {
         first.0.extend(second.0);
         first
     }
+
+    /// Describes the rate, burst and subject of each quota in declaration order.
+    pub fn summary(&self) -> String {
+        self.0
+            .iter()
+            .map(|quota| {
+                let key = match quota.key {
+                    LimitKey::Ip => "IP",
+                    LimitKey::UserOrIp => "user or IP",
+                    LimitKey::ApiToken => "API token",
+                };
+                format!("{}/min by {key} (burst {})", quota.per_min, quota.burst)
+            })
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
 }
 
 /// A resolved quota submitted to a limiter backend.

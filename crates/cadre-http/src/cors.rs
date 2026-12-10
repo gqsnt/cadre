@@ -20,7 +20,7 @@ use topcoat::{
 /// Allowed origins and preflight settings for a bearer route.
 #[derive(Clone, Debug)]
 pub struct CorsPolicy {
-    origins: Vec<PublicOrigin>,
+    origins: Vec<String>,
     allowed_headers: Vec<HeaderName>,
     max_age: Option<Duration>,
 }
@@ -37,11 +37,20 @@ impl CorsPolicy {
         Self {
             origins: origins
                 .into_iter()
-                .map(|origin| PublicOrigin::parse(origin.as_ref()).expect("invalid CORS origin"))
+                .map(|origin| {
+                    PublicOrigin::parse(origin.as_ref())
+                        .expect("invalid CORS origin")
+                        .to_string()
+                })
                 .collect(),
             allowed_headers: vec![header::AUTHORIZATION, header::CONTENT_TYPE],
             max_age: None,
         }
+    }
+
+    /// Returns the canonical origins allowed by this policy.
+    pub fn allowed_origins(&self) -> &[String] {
+        &self.origins
     }
 
     /// Replaces the list of allowed request headers.
@@ -73,7 +82,7 @@ impl CorsPolicy {
         let origin = value.to_str().ok()?;
         self.origins
             .iter()
-            .any(|allowed| allowed.as_str().eq_ignore_ascii_case(origin))
+            .any(|allowed| allowed.eq_ignore_ascii_case(origin))
             .then_some(value)
     }
 
@@ -104,7 +113,7 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteCorsExt
 {
     fn cors(self, policy: CorsPolicy) -> Self {
         let origin_policy =
-            OriginPolicy::trust_origins(policy.origins.iter().map(PublicOrigin::as_str));
+            OriginPolicy::trust_origins(policy.allowed_origins().iter().map(String::as_str));
         self.with(origin_policy).with(policy)
     }
 }

@@ -8,7 +8,7 @@ mod runtime_origin;
 mod trace;
 mod webhook;
 
-pub use body_limit::{BodyLimit, RouteBodyLimitExt};
+pub use body_limit::{BodyLimit, BodyLimitBytes, RouteBodyLimitExt};
 pub use cors::{CorsLayer, CorsPolicy, RouteCorsExt, verify_and_register_cors};
 pub use headers::{HeadersLayer, HstsPolicy, finalize_response, finalize_response_with_hsts};
 pub use limit::{

@@ -6,6 +6,7 @@ use std::{
     fmt,
     future::Future,
     io,
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -19,9 +20,9 @@ use cadre_data::{
 use cadre_forms::{ErrorMapper, ErrorObserver, FlashErrorObserver, HtmlErrorRenderer};
 use cadre_http::{HstsPolicy, RateLimiter};
 use cadre_jobs::{
-    CronConfig, CronScheduleBuilder, CronScheduler, DEFAULT_DRAIN_TIMEOUT, DelegatedAuthBackend,
-    JobRegistry, JobRegistryBuilder, Queue, ShutdownReport, Supervisor, SupervisorHandle,
-    WorkerConfig, WorkerPool,
+    CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler, DEFAULT_DRAIN_TIMEOUT,
+    DelegatedAuthBackend, JobRegistry, JobRegistryBuilder, Queue, ShutdownReport, Supervisor,
+    SupervisorHandle, WorkerConfig, WorkerPool,
 };
 use cadre_route::{Get, Mountable, Params, RouteTree, RouteUrl, Scope};
 use jiff::{SignedDuration, Timestamp};
@@ -30,11 +31,13 @@ use topcoat::router::{Listener, Router, RouterBuilder, TrustedProxies};
 
 use crate::{
     Error,
+    cli::{CadreCommand, Cli, CliCommands},
     config::{Config, DEFAULT_BIND_ADDR, DatabaseConfig},
     database::{
         MigrationReport, MigrationSet, connect_database, migrate_database_locked,
         prepare_database_schema,
     },
+    describe::QueueDescription,
 };
 
 fn positive_seconds(seconds: u64) -> Option<SignedDuration> {
@@ -58,6 +61,8 @@ impl Clock for SharedClock {
 type HttpApp = CadreApp<SharedClock>;
 type HttpStep = Box<dyn FnOnce(HttpApp) -> HttpApp>;
 type DbJobStep = Box<dyn FnOnce(JobRegistryBuilder, Db) -> JobRegistryBuilder>;
+type Seeder =
+    Box<dyn Fn(&App) -> Pin<Box<dyn Future<Output = crate::Result<()>> + Send>> + Send + Sync>;
 
 enum HttpAssembly {
     Ready(Box<HttpApp>),
@@ -93,6 +98,7 @@ pub struct AppBuilder<const OPEN_DATABASES: bool = false> {
     errors: Vec<String>,
     cron: CronScheduleBuilder,
     cron_config: CronConfig,
+    seeder: Option<Seeder>,
     drain_timeout: Duration,
     readiness_grace: Duration,
     hsts_policy: HstsPolicy,
@@ -115,6 +121,7 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
             errors: Vec::new(),
             cron: CronScheduleBuilder::new(),
             cron_config: CronConfig::default(),
+            seeder: None,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             readiness_grace: Duration::ZERO,
             hsts_policy: HstsPolicy::Disabled,
@@ -223,6 +230,18 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
     /// Sets scheduler configuration for the explicit schedules.
     pub fn cron_config(mut self, config: CronConfig) -> Self {
         self.cron_config = config;
+        self
+    }
+
+    /// Registers the callback for the `seed` command.
+    ///
+    /// Obtain owned service or database handles from the app before returning the future.
+    pub fn seeder<F, Fut>(mut self, seed: F) -> Self
+    where
+        F: Fn(&App) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = crate::Result<()>> + Send + 'static,
+    {
+        self.seeder = Some(Box::new(move |app| Box::pin(seed(app))));
         self
     }
 
@@ -525,6 +544,7 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
             mut errors,
             cron,
             cron_config,
+            seeder,
             drain_timeout,
             readiness_grace,
             hsts_policy,
@@ -555,6 +575,8 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
         let handle = SupervisorHandle::new();
         let mut pools = BTreeMap::new();
         let mut scheduler = None;
+        let mut cron_schedules = Vec::new();
+        let mut queue_descriptions = Vec::new();
         let registry = match cron.build_with_registry(jobs.with_shared_services(Arc::new(services)))
         {
             Ok((schedules, registry)) => {
@@ -566,6 +588,10 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
                     }
                 }
                 for (queue, config) in queues {
+                    queue_descriptions.push(QueueDescription {
+                        name: queue.to_owned(),
+                        concurrency: config.concurrency,
+                    });
                     match WorkerPool::from_shared_clock(
                         db.clone(),
                         clock.clone(),
@@ -583,13 +609,14 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
                         db.clone(),
                         clock.clone(),
                         registry.clone(),
-                        schedules,
+                        schedules.clone(),
                         cron_config,
                     ) {
                         Ok(cron) => scheduler = Some(cron),
                         Err(err) => errors.push(format!("cron configuration: {err}")),
                     }
                 }
+                cron_schedules = schedules;
                 http = http.with(registry.clone());
                 Some(registry)
             }
@@ -613,7 +640,10 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
             clock,
             handle,
             pools,
+            queue_descriptions,
             scheduler,
+            cron_schedules,
+            seeder,
             drain_timeout,
             readiness_grace,
             hsts_policy,
@@ -667,7 +697,23 @@ impl ConfigAppBuilder {
     }
 
     /// Opens the declared databases and builds the application.
-    pub async fn build(mut self) -> Result<App, StartupErrors> {
+    pub async fn build(self) -> Result<App, StartupErrors> {
+        self.build_with_schema_check(true).await
+    }
+
+    /// Builds the application and dispatches a CLI command.
+    ///
+    /// Use this entry point for `migrate` so it can apply migrations to a database
+    /// that would fail the regular startup schema check.
+    pub async fn run<C: CliCommands>(self, cli: Cli<C>) -> crate::Result<()> {
+        let check_schema = !matches!(&cli.command, CadreCommand::Migrate);
+        self.build_with_schema_check(check_schema)
+            .await?
+            .run(cli)
+            .await
+    }
+
+    async fn build_with_schema_check(mut self, check_schema: bool) -> Result<App, StartupErrors> {
         let config = self
             .config
             .as_ref()
@@ -719,11 +765,13 @@ impl ConfigAppBuilder {
                 StartupErrors::from(vec![format!("database `{name}`: {error}")])
             })?;
             let migrations = (declaration.migrations)();
-            prepare_database_schema(&db, db_config, config.profile, &migrations)
-                .await
-                .map_err(|error| {
-                    StartupErrors::from(vec![format!("database `{name}`: {error}")])
-                })?;
+            if check_schema {
+                prepare_database_schema(&db, db_config, config.profile, &migrations)
+                    .await
+                    .map_err(|error| {
+                        StartupErrors::from(vec![format!("database `{name}`: {error}")])
+                    })?;
+            }
             let http_app = http.take().unwrap_or_else(|| {
                 CadreApp::new(db.clone(), config.profile)
                     .with_clock(SharedClock(Arc::new(SystemClock)))
@@ -772,7 +820,10 @@ pub struct App {
     jobs: JobRegistry,
     handle: SupervisorHandle,
     pools: BTreeMap<&'static str, WorkerPool>,
+    pub(crate) queue_descriptions: Vec<QueueDescription>,
     scheduler: Option<CronScheduler>,
+    pub(crate) cron_schedules: Vec<CronSchedule>,
+    pub(crate) seeder: Option<Seeder>,
     drain_timeout: Duration,
     readiness_grace: Duration,
     hsts_policy: HstsPolicy,
@@ -867,6 +918,24 @@ impl App {
         Ok(reports)
     }
 
+    pub(crate) async fn check_databases(&self) -> crate::Result<()> {
+        async fn probe(name: &str, mut db: Db) -> crate::Result<()> {
+            toasty::sql::query("SELECT 1")
+                .exec(&mut db)
+                .await
+                .map_err(|error| Error::from(error).context(format!("database `{name}`")))?;
+            Ok(())
+        }
+
+        if self.databases.is_empty() {
+            return probe(PrimaryDb::NAME, self.db()).await;
+        }
+        for (&name, database) in &self.databases {
+            probe(name, database.db.clone()).await?;
+        }
+        Ok(())
+    }
+
     pub fn profile(&self) -> Profile {
         self.profile
     }
@@ -906,14 +975,22 @@ impl App {
         listener: impl Listener,
         signal: impl Future<Output = ()>,
     ) -> io::Result<ShutdownReport> {
+        self.serve_until_ref(listener, signal).await
+    }
+
+    pub(crate) async fn serve_until_ref(
+        &self,
+        listener: impl Listener,
+        signal: impl Future<Output = ()>,
+    ) -> io::Result<ShutdownReport> {
         let supervisor = self
             .configure_supervisor(Supervisor::with_handle(
                 self.router.clone(),
                 self.handle.clone(),
             ))
-            .worker_pools(self.pools.into_values());
-        let supervisor = match self.scheduler {
-            Some(cron) => supervisor.cron(cron),
+            .worker_pools(self.pools.values().cloned());
+        let supervisor = match &self.scheduler {
+            Some(cron) => supervisor.cron(cron.clone()),
             None => supervisor,
         };
         supervisor.serve_until(listener, signal).await
@@ -922,6 +999,14 @@ impl App {
     /// Serves HTTP without starting any background work.
     pub async fn serve_http_until(
         self,
+        listener: impl Listener,
+        signal: impl Future<Output = ()>,
+    ) -> io::Result<ShutdownReport> {
+        self.serve_http_until_ref(listener, signal).await
+    }
+
+    pub(crate) async fn serve_http_until_ref(
+        &self,
         listener: impl Listener,
         signal: impl Future<Output = ()>,
     ) -> io::Result<ShutdownReport> {
@@ -941,6 +1026,14 @@ impl App {
         queues_filter: Option<&[&str]>,
         signal: impl Future<Output = ()>,
     ) -> io::Result<ShutdownReport> {
+        self.run_workers_until_ref(queues_filter, signal).await
+    }
+
+    pub(crate) async fn run_workers_until_ref(
+        &self,
+        queues_filter: Option<&[&str]>,
+        signal: impl Future<Output = ()>,
+    ) -> io::Result<ShutdownReport> {
         if let Some(names) = queues_filter {
             for name in names {
                 if !self.pools.contains_key(name) {
@@ -955,9 +1048,9 @@ impl App {
             self.configure_supervisor(Supervisor::background_only(self.handle.clone()));
         let pools = self
             .pools
-            .into_iter()
+            .iter()
             .filter(|(name, _)| queues_filter.is_none_or(|names| names.contains(name)))
-            .map(|(_, pool)| pool);
+            .map(|(_, pool)| pool.clone());
         Ok(supervisor.worker_pools(pools).run_until(signal).await)
     }
 
@@ -974,9 +1067,16 @@ impl App {
         self,
         signal: impl Future<Output = ()>,
     ) -> io::Result<ShutdownReport> {
+        self.run_cron_until_ref(signal).await
+    }
+
+    pub(crate) async fn run_cron_until_ref(
+        &self,
+        signal: impl Future<Output = ()>,
+    ) -> io::Result<ShutdownReport> {
         let supervisor =
             self.configure_supervisor(Supervisor::background_only(self.handle.clone()));
-        let cron = self.scheduler.ok_or_else(|| {
+        let cron = self.scheduler.clone().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "no cron schedules configured")
         })?;
         Ok(supervisor.cron(cron).run_until(signal).await)
