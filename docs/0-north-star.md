@@ -133,3 +133,18 @@ Every abstraction is validated against the **raw hand-written Topcoat + Toasty b
 - **Scale & IDE (100+ routes):** Warm handler edit p95 `≤ 2 s`; clean check `≤ 1.25×` equivalent hand-written Topcoat/Toasty app; `rust-analyzer` jump-to-definition, completion, and hover work cleanly (`≤ 300 ms` warm), including on half-typed files.
 - **Diagnostics:** `20/20` representative single-error fixtures identify the authored declaration with `≥ 18/20` primary spans on the offending user token (including non-`Send` futures and renamed dependencies).
 - **Signature hygiene:** `0` caller-written boxes, lifetime casts, framework-only clones, or turbofish on ordinary handlers; `≤ 1` visible transaction lifetime where a helper takes `tx`.
+
+### Backroom DX Budget
+
+| Metric | R0 baseline ceiling | R8 target |
+|---|---:|---:|
+| Total Rust source LOC | 2091 | ≤ 1220 |
+| Rust source LOC excluding `routes.rs` | 1870 | ≤ 1000 |
+| `main.rs` LOC | 96 | ≤ 20 |
+| `lib.rs` LOC | 202 | ≤ 45 |
+| `auth.rs` LOC | 371 | ≤ 110 |
+| Direct Cadre dependencies | 7 | = 1 |
+| `authorize_delegated` turbofish | 1 | = 0 |
+| Generic `Clock` builders in `lib.rs` | 4 | = 0 |
+
+The [budget test](../examples/backroom/tests/dx_budget.rs) counts physical lines, including blank lines and comments, in `examples/backroom/src/*.rs`. It counts direct dependency declarations for the `cadre-*` packages and the planned `cadre` facade in Backroom's manifest. R0 gates on the measured baseline. R1–R8 tighten the ceilings as each refinement lands. The [raw Backroom](../examples/backroom-raw) remains the behavioral comparison baseline.

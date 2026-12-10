@@ -2,9 +2,23 @@
 
 *Cadre design · chapter 7 · [index](../README.md) · prev: [6. Contracts](6-contracts.md) · next: [8. Reference App](8-reference-app.md)*
 
-Each Laravel capability has a primary owner in the Cadre + Topcoat `0.12.1` + Toasty `0.11.0` + Rust stack. Topcoat and Toasty behavior comes from the pinned registry sources cited in [seams.md](seams.md). Cadre rows specify acceptance conditions. The Governor and Moka clock adapters are qualification gates in M2 and M3, respectively.
+Each Laravel capability has a primary owner in the Cadre + Topcoat `0.12.1` + Toasty `0.11.0` + Rust stack. Topcoat and Toasty behavior comes from the pinned registry sources cited in [seams.md](seams.md). Cadre rows specify acceptance conditions. The supported Rust target is stable **1.100**, Edition **2024**. Governor and Moka clock adapters remain qualification gates.
 
 ---
+
+## Workspace crate ownership
+
+| Crate | Boundary |
+|---|---|
+| `cadre-core` | Shared clock, profile, origin, secrets and request/transaction primitives |
+| `cadre-auth` | Guards, route admission, session lifecycle, CSRF, action proofs, passwords and signed URLs |
+| `cadre-route` | Typed scopes, capture extraction, route bindings and URL handles |
+| `cadre-forms` | Validated input, flash interfaces and error rendering |
+| `cadre-http` | Response headers, runtime upgrade origin checks and rate limiting |
+| `cadre-data` | `CadreApp` assembly, Toasty transactions, cursor transport, SQLite flash and outbox persistence |
+| `cadre-jobs` | Job authority and workers, cron and serving supervision |
+
+The `cadre` facade is planned for R1, `cadre-testkit` for M6, and `cadre-macros` is deferred to M7. See the [workspace crate map](6-contracts.md#63-workspace-crate-map-and-document-map).
 
 ## Ownership tags
 
@@ -22,7 +36,7 @@ Each Laravel capability has a primary owner in the Cadre + Topcoat `0.12.1` + To
 
 ## 7.1 Request lifecycle facts
 
-**Build.** One rooted `router!` tree owns registration. Fragments enter through `subrouter!` / `mount`, including across crates. The root const runs C1/C2/C6/C7 checks before a router exists. `App::router_builder()?` runs C5 across mount occurrences and materialized native markers. `App::build(services)?` installs the managed stack. Integrators can add raw routes to that builder and use `cadre::app::build_from(routes, services)`.
+**Planned DSL build (M7).** One rooted `router!` tree owns registration. Fragments enter through `subrouter!` / `mount`, including across crates. The root const runs C1/C2/C6/C7 checks before a router exists. `App::router_builder()?` runs C5 across mount occurrences and materialized native markers. `App::build(services)?` installs the managed stack. Integrators can add raw routes to that builder and use `cadre::app::build_from(routes, services)`.
 
 **Managed registration order, first to last.**
 
@@ -43,7 +57,7 @@ request identity initialization and endpoint/method matching
 - **Headers and errors.** `HeadersLayer` applies `nosniff`, the referrer policy, HTML frame denial and `private, no-store` on authenticated leaves. On signed leaves it replaces (`HeaderMap::insert`) `Referrer-Policy: no-referrer` and `Cache-Control: private, no-store` and attaches a private `SignedLeafHeaders` marker so `cadre::http::finalize_response` (at the host boundary and `TestApp`, right after `Router::handle` applies pending `ResponseHeaders` at `router.rs:202`) re-enforces both singleton headers even against `response_headers(cx)` / `try_response_headers(cx)`, while `clippy.toml` also disallows both accessors in app code. The TLS edge sets production HSTS. Early identity and origin errors and router panic fallback bypass `ErrorLayer`; `finalize_response` / the host boundary supplies baseline headers there. Full runtime scripting involves inline swaps and dynamic expressions, so the baseline CSP policy is `frame-ancestors 'none'`.
 - **Matching and response conversion.** Pathless layers wrap path-bound layers. Prefix specificity orders path-bound layers, and equal prefixes run last-registered first. On 404/405, only pathless layers run after origin verification, without a cookie jar. A rewrite redispatches with fresh origin and admission state. Matched errors use the leaf format; unmatched errors negotiate from `Accept` with HTML fallback. The committed response cannot gain a new status or cookie.
 - **Credentials and proof.** Topcoat carries cookies and parses the native POST. Cadre selects the guard, resolves a credential, checks CSRF and quota, then applies effective admission. Inline shards share the enclosing page's `Cx`; the native POST is independently dispatched under its baked URL with virtual group prefixes. Sensitive code authorizes on both paths. Successful native POSTs need a minted proof or explicit `global_only(cx)`; missing proof yields 500.
-- **Sessions and IPs.** `AuthLayer` inspects raw `Cookie` headers before Topcoat's jar drops parse errors: a malformed or invalid/revoked session cookie fails closed with `401` (never degrading to guest) and emits no `Set-Cookie` removal so a late stale `401` can never clear a concurrent rotation's replacement cookie. Rotation atomically links `old.replaced_by = Some(new_id)`. User-initiated `cadre::auth::session::clear_stale` (e.g. `POST /session/reset`) enforces canonical `Origin`, refuses (`409`, no `Set-Cookie`) to touch any active session **or** any rotated session with an active `replaced_by` successor, and adds an explicit expired cookie (`Max-Age=0`) only for malformed/unknown/expired/terminally-revoked cookies so browsers recover to `GET /login` without racing rotations. Cadre commits the new session, old-hash revocation and `reauth_at` before staging a rotation cookie. Bodyless logout can consume a bounded URL-encoded `_csrf` field. `Profile::Production` requires HTTPS and secure `__Host-` cookies. `Profile::Test` uses production names over HTTPS. `Development(LoopbackOrigin)` accepts local HTTPS or disjoint HTTP dev cookies via a custom `TokenStore`. Topcoat `TrustedProxies` derives client IP for quotas from the TCP peer and the explicitly trusted forwarding chain.
+- **Sessions and IPs (Choice B).** `AuthLayer` inspects raw `Cookie` headers before Topcoat's jar drops parse errors. On safe GET/HEAD `Access::Public` pages, expired or terminally revoked session cookies degrade to `Guest` with zero `Set-Cookie` removal. Malformed or tampered session cookies fail closed with 401 and zero `Set-Cookie` headers. Protected routes and unsafe session-authenticated requests give the same response for stale cookies. This preserves a replacement cookie when an earlier request finishes after rotation. The explicit recovery contract for `POST /session/reset` requires the canonical origin. It refuses to clear an active session or a rotated session with an active `replaced_by` successor, returning 409 with zero `Set-Cookie` headers. For a malformed, unknown, expired or terminally revoked cookie eligible for reset, it stages an explicit expired cookie (`Max-Age=0`). Cadre commits the new session, old-hash revocation and `reauth_at` before staging a rotation cookie. Bodyless logout can consume a bounded URL-encoded `_csrf` field. `Profile::Production` requires HTTPS and secure `__Host-` cookies. `Profile::Test` uses production names over HTTPS. `Development(LoopbackOrigin)` accepts local HTTPS or disjoint HTTP dev cookies via a custom `TokenStore`. Topcoat `TrustedProxies` derives client IP for quotas from the TCP peer and the explicitly trusted forwarding chain.
 - **Serving & drain.** `Supervisor` is Cadre's managed production serving adapter: it runs the HTTP accept/drain loop over `Router::handle` + `cadre::http::finalize_response` (applying pre-layer baseline headers and post-`ResponseHeaders::apply` signed-header replacement, unlike raw `topcoat::serve_until` / `RouterService`), marks readiness false, stops acceptance, job claims and cron ticks, tracks and closes upgraded sockets or delegates socket cutoff to the proxy, and keeps in-flight lease renewals alive until the cutoff. The cancellation token ends remaining work at the cutoff and persisted fences permit recovery. See [seams.md](seams.md#9-runtimelayer-and-the-rewrite-loop).
 
 ## 7.2 Toasty facts
@@ -60,7 +74,7 @@ request identity initialization and endpoint/method matching
 
 | Component | Rule |
 |---|---|
-| `cadre-auth`, signed URLs, flash, scheduler | Read `cadre::core::Clock` (`now_utc` for stored deadlines, `monotonic` for elapsed time). Expiry at `now >= expires_at`. |
+| `cadre-auth`, signed URLs, flash, scheduler | Read `cadre_core::Clock` (`now_utc` for stored deadlines, `monotonic` for elapsed time). Expiry at `now >= expires_at`. |
 | `topcoat-session`, Jiff `Timestamp::now()` | Read system time natively. Cadre compares *its own* persisted deadlines through `Clock`. |
 | `topcoat-mail` | Message date defaults to system time; pass `.date(SystemTime)` for determinism. |
 | Moka | Private native clock; `TestApp` uses a Cadre fake for deterministic cache expiry. |
@@ -101,7 +115,7 @@ request identity initialization and endpoint/method matching
 | 16 | Active links | `Full Cadre` | `is_current(cx)` O(1) `RouteId` (K08) with `runtime::link` |
 | 17 | Session transport | `Topcoat` | Session tokens and `TokenStore`. Cadre owns commit-before-stage `start`, `rotate`, `stop` and `reauthenticated` |
 | 18 | Cookies | `Topcoat` | Native `CookieLayer`, signed/private stores. Cadre selects production/test or loopback development policy by `Profile` |
-| 19 | Flash / old input | `Full Cadre` | `FlashLayer` in `cadre-web`. Allowlisted, sensitive-stripped, recipient-bound and consumed once (K18/K19) |
+| 19 | Flash / old input | `Full Cadre` | `FlashLayer` in `cadre-forms`. Allowlisted, sensitive-stripped, recipient-bound and consumed once (K18/K19) |
 | 20 | Validation | `Cadre wrapper` | Garde-backed `query`, `body form` and `body json` yield `Validated<T>`. Services enforce async domain invariants |
 | 21 | Error handling | `Full Cadre` | `ErrorLayer`: HTML or RFC 9457; redacted 500 (K20); upstream boundary for origin/panic |
 | 22 | Logging & tracing | `Cadre wrapper` (`tracing`) | `TraceLayer`, `RequestId`, route name from `RouteDescriptor` |
