@@ -24,6 +24,7 @@ use cadre_auth::{Auth, AuthBackend, Guard, PasswordHasher, RoutePolicy, SignedUr
 use cadre_core::{Clock, Profile, PublicOrigin, SystemClock};
 use cadre_forms::{
     ErrorLayer, ErrorMapper, ErrorObserver, Flash, FlashErrorObserver, HtmlErrorRenderer,
+    IntoProblem,
 };
 use cadre_http::{
     CorsLayer, HeadersLayer, HstsPolicy, LimitLayer, LocalRateLimiter, PreAuthLimitLayer,
@@ -408,6 +409,13 @@ impl<C: Clock + Clone> CadreApp<C> {
     #[must_use]
     pub fn with_error_mapper<M: ErrorMapper>(mut self, mapper: M) -> Self {
         self.error_layer = self.error_layer.with_mapper(mapper);
+        self
+    }
+
+    /// Appends a mapper for the application error type `E`.
+    #[must_use]
+    pub fn with_error_type<E: IntoProblem>(mut self) -> Self {
+        self.error_layer = self.error_layer.with_problem_type::<E>();
         self
     }
 

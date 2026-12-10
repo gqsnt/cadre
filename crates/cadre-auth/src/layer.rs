@@ -24,7 +24,7 @@ use topcoat::{
         Body, Layer, LayerFuture, Next, Path, Router, RouterBuilder,
         error::{forbidden, not_found, unauthorized},
         request::{Bytes, FromRequest, content_type, headers, method, uri},
-        try_route,
+        try_route, try_router,
     },
     session::{Token, TokenHash},
     view::{BoxView, ViewExt, view},
@@ -52,10 +52,98 @@ struct AuthInner<B: AuthBackend> {
     profile: Profile,
     cookie_name: String,
     session_ttl: SignedDuration,
-    signed_urls: Option<SignedUrlConfig>,
+    signed_urls: Option<Arc<SignedUrlConfig>>,
+}
+
+// Request-scoped signing state independent of the application's auth backend.
+struct SignUrlService {
+    config: Option<Arc<SignedUrlConfig>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl SignUrlService {
+    fn sign<M: MethodMarker>(
+        &self,
+        url: &RouteUrl<M>,
+        leaf_name: &str,
+        ttl: SignedDuration,
+    ) -> Result<SignedHref> {
+        let config = self
+            .config
+            .as_deref()
+            .ok_or_else(|| Error::msg("signed URLs require `Auth::with_signed_urls`"))?;
+        Ok(sign_url(
+            config,
+            self.clock.as_ref(),
+            M::METHOD,
+            leaf_name,
+            url.as_str(),
+            ttl,
+        )?)
+    }
+
+    fn sign_auto<M: MethodMarker>(
+        cx: &Cx,
+        url: &RouteUrl<M>,
+        ttl: SignedDuration,
+    ) -> Result<SignedHref> {
+        let route_id = url.route_id().ok_or_else(|| {
+            Error::msg("automatic signing requires a URL with an endpoint RouteId")
+        })?;
+        let service = try_context::<Self>(cx)
+            .ok_or_else(|| Error::msg("signed URL service missing from request context"))?;
+        let router = try_router(cx)
+            .ok_or_else(|| Error::msg("automatic signing requires a router request context"))?;
+        let route = router
+            .routes()
+            .find(|route| route.id() == route_id)
+            .ok_or_else(|| {
+                Error::msg(format!("signed URL target {route_id:?} is not registered"))
+            })?;
+        let policy = route
+            .context()
+            .get::<RoutePolicy>()
+            .filter(|policy| policy.route_id() == route_id)
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "missing or mismatched RoutePolicy for {route_id:?}"
+                ))
+            })?;
+        let Access::SignedUrl { leaf_name } = policy.access() else {
+            return Err(Error::msg(format!(
+                "URL target {route_id:?} does not use signed URL access"
+            )));
+        };
+        service.sign(url, leaf_name, ttl)
+    }
+}
+
+/// Signs a GET URL using the target endpoint's signed URL policy.
+pub fn sign_route_url_from_cx(
+    cx: &Cx,
+    url: &RouteUrl<Get>,
+    ttl: SignedDuration,
+) -> Result<SignedHref> {
+    SignUrlService::sign_auto(cx, url, ttl)
+}
+
+/// Signs a HEAD URL using the target endpoint's signed URL policy.
+pub fn sign_head_route_url_from_cx(
+    cx: &Cx,
+    url: &RouteUrl<Head>,
+    ttl: SignedDuration,
+) -> Result<SignedHref> {
+    SignUrlService::sign_auto(cx, url, ttl)
 }
 
 impl<B: AuthBackend> AuthInner<B> {
+    fn sign_url_service(&self) -> SignUrlService {
+        SignUrlService {
+            config: self.signed_urls.clone(),
+            clock: Arc::clone(&self.clock),
+        }
+    }
+
     fn build_session_cookie(&self, raw_token: String, ttl: SignedDuration) -> Cookie<'static> {
         Cookie::build((self.cookie_name.clone(), raw_token))
             .path("/")
@@ -336,7 +424,7 @@ impl<B: AuthBackend> Auth<B> {
     pub fn with_signed_urls(mut self, config: SignedUrlConfig) -> Self {
         let inner = Arc::get_mut(&mut self.inner)
             .expect("with_signed_urls must be called before cloning or mounting Auth");
-        inner.signed_urls = Some(config);
+        inner.signed_urls = Some(Arc::new(config));
         self
     }
 
@@ -360,25 +448,36 @@ impl<B: AuthBackend> Auth<B> {
         Self::sign_route_url(cx, url, leaf_name, ttl)
     }
 
+    /// Signs a GET URL using the target endpoint's signed URL policy.
+    pub fn sign_route_auto(
+        cx: &Cx,
+        url: &RouteUrl<Get>,
+        ttl: SignedDuration,
+    ) -> Result<SignedHref> {
+        Self::frame(cx)?;
+        sign_route_url_from_cx(cx, url, ttl)
+    }
+
+    /// Signs a HEAD URL using the target endpoint's signed URL policy.
+    pub fn sign_head_route_auto(
+        cx: &Cx,
+        url: &RouteUrl<Head>,
+        ttl: SignedDuration,
+    ) -> Result<SignedHref> {
+        Self::frame(cx)?;
+        sign_head_route_url_from_cx(cx, url, ttl)
+    }
+
     fn sign_route_url<M: MethodMarker>(
         cx: &Cx,
         url: &RouteUrl<M>,
         leaf_name: &'static str,
         ttl: SignedDuration,
     ) -> Result<SignedHref> {
-        let inner = &Self::frame(cx)?.inner;
-        let config = inner
-            .signed_urls
-            .as_ref()
-            .ok_or_else(|| Error::msg("signed URLs require `Auth::with_signed_urls`"))?;
-        Ok(sign_url(
-            config,
-            inner.clock.as_ref(),
-            M::METHOD,
-            leaf_name,
-            url.as_str(),
-            ttl,
-        )?)
+        Self::frame(cx)?
+            .inner
+            .sign_url_service()
+            .sign(url, leaf_name, ttl)
     }
 
     /// The resolved cookie name for the active [`Profile`] (e.g. `"__Host-backroom_session"`).
@@ -1791,6 +1890,7 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
                 membership,
             };
             context.insert(frame);
+            context.insert(self.inner.sign_url_service());
             context.insert(recipient);
             context.insert(AuthAdmitted(matched.id()));
             let child = cx.with_many(context);

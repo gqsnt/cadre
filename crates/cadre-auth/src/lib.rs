@@ -359,7 +359,10 @@ pub use cadre_core::{
     AfterCommit, Clock, CommitWitness, Format, Profile, SystemClock, TestClock, VerifiedSignedQuery,
 };
 pub use guest_csrf::{guest_csrf_token, verify_guest_csrf};
-pub use layer::{Auth, AuthLayer, Identity, LoginOptions, SessionCookie};
+pub use layer::{
+    Auth, AuthLayer, Identity, LoginOptions, SessionCookie, sign_head_route_url_from_cx,
+    sign_route_url_from_cx,
+};
 pub use password::{PasswordHashError, PasswordHasher, PasswordHasherConfig, VerifyOutcome};
 pub use policy::{
     Access, BindingPolicyExt, Guard, PolicyError, PolicyErrors, PolicyGroup, RoutePolicy,

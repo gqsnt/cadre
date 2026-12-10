@@ -102,11 +102,11 @@ mod problem;
 mod validated;
 
 pub use cadre_core::{Format, Profile};
-pub use error_layer::{ErrorLayer, ErrorMapper, ErrorObserver, HtmlErrorRenderer};
+pub use error_layer::{ErrorLayer, ErrorMapper, ErrorObserver, HtmlErrorRenderer, IntoProblem};
 pub use flash::{
     Flash, FlashConfigError, FlashErrorObserver, FlashForm, FlashOldInput, FlashPayload,
-    FlashStore, Flashable, InvalidForm, NewFlashEntry, flash_field_errors, flash_message,
-    flash_old, flash_payload,
+    FlashStore, FlashView, Flashable, InvalidForm, NewFlashEntry, flash_field_errors,
+    flash_message, flash_old, flash_payload,
 };
 pub use format::{BindingFormatExt, FormatErrors, MissingFormatError, resolve_format};
 pub use problem::{FieldError, Problem, ProblemBody, escape_html};

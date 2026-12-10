@@ -16,6 +16,26 @@ use topcoat::{
     view::{BoxView, Child, ViewExt, view},
 };
 
+#[test]
+fn route_url_keeps_endpoint_id_and_path_equality() {
+    let root = Scope::root();
+    let index = root.get();
+    assert_eq!(index.url(()).unwrap().route_id(), Some(index.id()));
+    assert_eq!(index.url_static().route_id(), Some(index.id()));
+
+    let item = root.lit("items").param::<u64>("id").get();
+    let url = item.url(42).unwrap();
+    let other = Scope::root().lit("items").lit("42").get().url_static();
+    assert_ne!(url.route_id(), other.route_id());
+    assert_eq!(url, other);
+    assert_eq!(url.to_string(), "/items/42");
+    assert_eq!(url.clone().route_id(), Some(item.id()));
+    assert_eq!(
+        url.with_query(&[("filter", "open")]).unwrap().route_id(),
+        Some(item.id())
+    );
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OrgId(u64);
 

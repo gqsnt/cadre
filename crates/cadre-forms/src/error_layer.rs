@@ -51,6 +51,24 @@ pub trait ErrorMapper: Send + Sync + 'static {
     fn map(&self, cx: &Cx, error: &Error) -> Option<Problem>;
 }
 
+/// An application error with a structured HTTP representation.
+pub trait IntoProblem: std::error::Error + Send + Sync + 'static {
+    /// Builds the problem to render for this error.
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "Error mappers borrow the error"
+    )]
+    fn into_problem(&self) -> Problem;
+}
+
+struct ProblemTypeMapper<E>(std::marker::PhantomData<E>);
+
+impl<E: IntoProblem> ErrorMapper for ProblemTypeMapper<E> {
+    fn map(&self, _cx: &Cx, error: &Error) -> Option<Problem> {
+        error.downcast_ref::<E>().map(E::into_problem)
+    }
+}
+
 /// Optional custom HTML error renderer for [`ErrorLayer`] when rendering [`Format::Html`] errors.
 ///
 /// **Security note:** `problem.detail()`, `problem.errors()`, and `problem.title()` may contain
@@ -138,6 +156,12 @@ impl ErrorLayer {
             .mappers
             .push(Arc::new(mapper));
         self
+    }
+
+    /// Appends a mapper that renders errors of type `E` through [`IntoProblem`].
+    #[must_use]
+    pub fn with_problem_type<E: IntoProblem>(self) -> Self {
+        self.with_mapper(ProblemTypeMapper::<E>(std::marker::PhantomData))
     }
 
     /// Redirects unauthenticated HTML `GET`/`HEAD` requests (`401 Unauthorized`) to a typed

@@ -461,7 +461,7 @@ impl<M: MethodMarker> Endpoint<M, ()> {
     /// Builds the URL for a parameterless endpoint (infallible because there are no captures).
     #[must_use]
     pub fn url_static(&self) -> RouteUrl<M> {
-        RouteUrl::new(self.inner.display_path().to_owned())
+        self.url_from_path(self.inner.display_path().to_owned())
     }
 }
 
@@ -501,7 +501,7 @@ impl<M: MethodMarker, P: Params> Endpoint<M, P> {
     /// Binds typed parameters into a percent-encoded, round-trip-checked [`RouteUrl<M>`].
     pub fn url(&self, params: P::Value) -> std::result::Result<RouteUrl<M>, UrlError> {
         if self.inner.scope.segments.is_empty() {
-            return Ok(RouteUrl::new("/".to_owned()));
+            return Ok(self.url_from_path("/".to_owned()));
         }
         let mut encoded = Vec::with_capacity(P::ARITY);
         P::encode(&params, &self.inner.scope.param_names, &mut encoded)?;
@@ -520,7 +520,11 @@ impl<M: MethodMarker, P: Params> Endpoint<M, P> {
                 }
             }
         }
-        Ok(RouteUrl::new(out))
+        Ok(self.url_from_path(out))
+    }
+
+    fn url_from_path(&self, path: String) -> RouteUrl<M> {
+        RouteUrl::new(path).with_route_id(self.id())
     }
 
     /// Extracts and strictly validates this endpoint's typed captures from `cx`.

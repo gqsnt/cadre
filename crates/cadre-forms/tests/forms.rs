@@ -9,8 +9,9 @@ use cadre_auth::{
 };
 use cadre_core::{Format, VerifiedSignedQuery};
 use cadre_forms::{
-    BindingFormatExt, ErrorLayer, ErrorMapper, HtmlErrorRenderer, Problem, ProblemBody, Profile,
-    Validated, ValidatedForm, ValidatedJson, ValidatedQuery, ValidationError, escape_html,
+    BindingFormatExt, ErrorLayer, ErrorMapper, FlashView, HtmlErrorRenderer, IntoProblem, Problem,
+    ProblemBody, Profile, Validated, ValidatedForm, ValidatedJson, ValidatedQuery, ValidationError,
+    escape_html,
 };
 use cadre_route::{RouterBuilderExt, Scope};
 use garde::Validate;
@@ -100,6 +101,37 @@ impl fmt::Display for BillingOverRefund {
 }
 
 impl std::error::Error for BillingOverRefund {}
+
+impl IntoProblem for BillingOverRefund {
+    fn into_problem(&self) -> Problem {
+        Problem::new(StatusCode::CONFLICT, "over_refund", "Over-refund")
+    }
+}
+
+#[tokio::test]
+async fn error_layer_renders_registered_problem_type() {
+    async fn refund(_: &Cx) -> Result<&'static str> {
+        Err(BillingOverRefund.into())
+    }
+
+    let endpoint = Scope::root().lit("refund").get();
+    let router = Router::builder()
+        .mount(ErrorLayer::new(Profile::Test).with_problem_type::<BillingOverRefund>())
+        .mount(endpoint.route(refund).format(Format::Json))
+        .build();
+    let response = router
+        .handle(
+            endpoint
+                .url_static()
+                .request("https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let problem: ProblemBody = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(problem.code, "over_refund");
+}
 
 #[derive(Debug)]
 struct SecretDbCrash;
@@ -1181,6 +1213,15 @@ async fn flash_hardening_max_age_zero_db_prefilter_fail_open_standalone_flash_fo
     let ep_submit = root.lit("pay").post();
 
     async fn handle_dest(cx: &Cx) -> Result<String> {
+        let flash = FlashView::from_cx(cx);
+        assert_eq!(flash.message(), flash_message(cx));
+        assert_eq!(
+            flash.old("reason").unwrap_or_default(),
+            flash_old(cx, "reason")
+        );
+        assert_eq!(flash.old("otp"), None);
+        assert_eq!(flash.errors("_form"), flash_field_errors(cx, "_form"));
+        assert_eq!(flash.has_errors(), !flash.errors("_form").is_empty());
         Ok(format!(
             "msg={:?};amt={};reason={};otp={};errs={}",
             flash_message(cx),
@@ -1192,6 +1233,11 @@ async fn flash_hardening_max_age_zero_db_prefilter_fail_open_standalone_flash_fo
     }
 
     async fn handle_other(cx: &Cx) -> Result<String> {
+        let flash = FlashView::from_cx(cx);
+        assert_eq!(flash.message(), None);
+        assert_eq!(flash.old("reason"), None);
+        assert!(flash.errors("_form").is_empty());
+        assert!(!flash.has_errors());
         Ok(format!("other={:?}", flash_message(cx)))
     }
 

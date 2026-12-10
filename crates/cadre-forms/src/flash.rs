@@ -945,33 +945,69 @@ pub fn flash_payload(cx: &Cx) -> Option<&FlashPayload> {
     try_context::<FlashFrame>(cx).and_then(|f| f.consumed.as_ref())
 }
 
+/// Borrows the consumed flash payload for display in the current request.
+#[derive(Debug, Clone, Copy)]
+pub struct FlashView<'a> {
+    payload: Option<&'a FlashPayload>,
+}
+
+impl<'a> FlashView<'a> {
+    /// Reads the flash payload already delivered to this request.
+    #[must_use]
+    pub fn from_cx(cx: &'a Cx) -> Self {
+        Self {
+            payload: flash_payload(cx),
+        }
+    }
+
+    /// Returns the flashed banner message, if present.
+    #[must_use]
+    pub fn message(&self) -> Option<&'a str> {
+        self.payload.and_then(|payload| payload.message.as_deref())
+    }
+
+    /// Returns the allowlisted old value for a field, if present.
+    #[must_use]
+    pub fn old(&self, field: &str) -> Option<&'a str> {
+        self.payload?.old.get(field).map(String::as_str)
+    }
+
+    /// Returns all flashed messages for a field in payload order.
+    #[must_use]
+    pub fn errors(&self, field: &str) -> Vec<&'a str> {
+        self.payload
+            .into_iter()
+            .flat_map(|payload| &payload.errors)
+            .filter(|error| error.field == field)
+            .map(|error| error.message.as_str())
+            .collect()
+    }
+
+    /// Returns whether any errors were flashed.
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        self.payload
+            .is_some_and(|payload| !payload.errors.is_empty())
+    }
+}
+
 /// Reads the consumed flash banner message for the current `GET` request, if any.
 #[must_use]
 pub fn flash_message(cx: &Cx) -> Option<&str> {
-    flash_payload(cx).and_then(|p| p.message.as_deref())
+    FlashView::from_cx(cx).message()
 }
 
 /// Reads the allowlisted flashed old value for `field`, returning `""` when absent
 /// (convenient directly inside `<input value=(flash_old(cx, "reason"))>`).
 #[must_use]
 pub fn flash_old<'cx>(cx: &'cx Cx, field: &str) -> &'cx str {
-    flash_payload(cx)
-        .and_then(|p| p.old.get(field))
-        .map_or("", String::as_str)
+    FlashView::from_cx(cx).old(field).unwrap_or_default()
 }
 
 /// Reads all flashed validation/domain error messages for `field` on the current `GET` request.
 #[must_use]
 pub fn flash_field_errors<'cx>(cx: &'cx Cx, field: &str) -> Vec<&'cx str> {
-    flash_payload(cx)
-        .map(|p| {
-            p.errors
-                .iter()
-                .filter(|e| e.field == field)
-                .map(|e| e.message.as_str())
-                .collect()
-        })
-        .unwrap_or_default()
+    FlashView::from_cx(cx).errors(field)
 }
 
 fn normalize_destination(path: &str) -> String {

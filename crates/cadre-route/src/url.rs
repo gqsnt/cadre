@@ -1,12 +1,16 @@
 //! A bound, origin-relative URL that remembers its HTTP method at compile time.
 
-use std::{fmt, marker::PhantomData};
+use std::{
+    fmt,
+    hash::{Hash, Hasher},
+    marker::PhantomData,
+};
 
 use http::header;
 use topcoat::{
     context::Cx,
     router::{
-        Method,
+        Method, RouteId,
         error::{SeeOther, see_other},
     },
     view::{
@@ -27,16 +31,32 @@ use crate::method::{Get, MethodMarker, Post};
 /// For HTML forms, use [`form_attrs`](RouteUrl::form_attrs) (`<form (url.form_attrs())>`)
 /// to emit both `method` and `action` atomically, or [`action`](RouteUrl::action)
 /// (`<form method="post" action=(url.action())>`).
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 pub struct RouteUrl<M: MethodMarker> {
     path: String,
+    route_id: Option<RouteId>,
     _method: PhantomData<fn() -> M>,
+}
+
+impl<M: MethodMarker + PartialEq> PartialEq for RouteUrl<M> {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl<M: MethodMarker + Eq> Eq for RouteUrl<M> {}
+
+impl<M: MethodMarker + Hash> Hash for RouteUrl<M> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.path.hash(state);
+    }
 }
 
 impl<M: MethodMarker> Clone for RouteUrl<M> {
     fn clone(&self) -> Self {
         Self {
             path: self.path.clone(),
+            route_id: self.route_id,
             _method: PhantomData,
         }
     }
@@ -46,8 +66,20 @@ impl<M: MethodMarker> RouteUrl<M> {
     pub(crate) fn new(path: String) -> Self {
         Self {
             path,
+            route_id: None,
             _method: PhantomData,
         }
+    }
+
+    pub(crate) fn with_route_id(mut self, route_id: RouteId) -> Self {
+        self.route_id = Some(route_id);
+        self
+    }
+
+    /// The endpoint that produced this URL, when known.
+    #[must_use]
+    pub fn route_id(&self) -> Option<RouteId> {
+        self.route_id
     }
 
     /// The percent-encoded origin-relative path (always starts with `/`).
@@ -193,7 +225,11 @@ impl RouteUrl<Get> {
             return Ok(self.clone());
         }
         let sep = if self.path.contains('?') { '&' } else { '?' };
-        Ok(Self::new(format!("{}{sep}{encoded}", self.path)))
+        Ok(Self {
+            path: format!("{}{sep}{encoded}", self.path),
+            route_id: self.route_id,
+            _method: PhantomData,
+        })
     }
 
     /// Builds a `303 See Other` redirect to this GET endpoint.

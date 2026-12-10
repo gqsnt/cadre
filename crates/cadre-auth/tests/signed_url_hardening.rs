@@ -2,7 +2,8 @@ use cadre_auth::{
     Access, Action, Auth, AuthBackend, BearerHash, BearerRecord, BindingPolicyExt, CredentialGrant,
     Decision, Guard, NewSession, PolicyError, PolicyGroup, Profile, Read, Resource, RotateOutcome,
     SessionRecord, SignedHref, SignedUrlConfig, SignedUrlError, SignedUrlKeyRing, TestClock,
-    VerifiedSignedQuery, sign_url, token_hash_hex, verify_signed_request,
+    VerifiedSignedQuery, sign_head_route_url_from_cx, sign_route_url_from_cx, sign_url,
+    token_hash_hex, verify_signed_request,
 };
 use cadre_core::{LeafSecurityClass, RateLimitSubject, Secret};
 use cadre_route::{Get, Head, RouteUrl, RouterBuilderExt, Scope};
@@ -551,10 +552,19 @@ async fn signed_download(cx: &Cx) -> Result<String> {
     Ok(format!("{}:{}", dto.count, dto.name))
 }
 
-async fn mint(cx: &Cx, (get, head): (RouteUrl<Get>, RouteUrl<Head>)) -> Result<String> {
+async fn mint(
+    cx: &Cx,
+    (get, head, public): (RouteUrl<Get>, RouteUrl<Head>, RouteUrl<Get>),
+) -> Result<String> {
     let get = get.with_query(&[("name", "café au lait"), ("count", "2")])?;
-    let get_href = TestAuth::sign_url(cx, &get, LEAF, TTL)?;
-    let head_href = TestAuth::sign_head_url(cx, &head, "head", TTL)?;
+    let get_href = sign_route_url_from_cx(cx, &get, TTL)?;
+    let head_href = sign_head_route_url_from_cx(cx, &head, TTL)?;
+    assert_eq!(get_href, TestAuth::sign_url(cx, &get, LEAF, TTL)?);
+    assert_eq!(head_href, TestAuth::sign_head_url(cx, &head, "head", TTL)?);
+    assert_eq!(get_href, TestAuth::sign_route_auto(cx, &get, TTL)?);
+    assert_eq!(head_href, TestAuth::sign_head_route_auto(cx, &head, TTL)?);
+    let error = sign_route_url_from_cx(cx, &public, TTL).unwrap_err();
+    assert!(error.to_string().contains("does not use signed URL access"));
     Ok(format!("{get_href}\n{head_href}"))
 }
 
@@ -566,6 +576,7 @@ async fn router_admits_only_verified_requests_and_exposes_stripped_query() {
         .with_signed_urls(config());
     let download = Scope::root().lit("download").get();
     let head = Scope::root().lit("head").head();
+    let mint_endpoint = Scope::root().lit("mint").get();
     let router = Router::builder()
         .mount(&auth)
         .mount(
@@ -577,10 +588,15 @@ async fn router_admits_only_verified_requests_and_exposes_stripped_query() {
                 .protected(Guard::None, Access::signed_url("head")),
         )
         .mount(
-            Scope::root()
-                .lit("mint")
-                .get()
-                .route_with((download.url_static(), head.url_static()), mint)
+            mint_endpoint
+                .route_with(
+                    (
+                        download.url_static(),
+                        head.url_static(),
+                        mint_endpoint.url_static(),
+                    ),
+                    mint,
+                )
                 .protected(Guard::None, Access::Public),
         )
         .build();
