@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toasty::{Embed, Model};
 use topcoat::{Error, Result};
 
-use crate::tx::Tx;
+use crate::{Database, Tx};
 
 /// Typed identifier for rows in the `cadre_outbox` table.
 #[derive(
@@ -250,7 +250,7 @@ pub struct NewOutboxEntry {
 
 impl NewOutboxEntry {
     /// Writes the initial ready row inside the caller's guarded transaction.
-    pub async fn insert(self, tx: &mut Tx<'_>) -> Result<OutboxId> {
+    pub async fn insert(self, tx: &mut Tx<'_, impl Database>) -> Result<OutboxId> {
         let auth_kind = if self.delegated_actor_json.is_some() {
             AUTH_KIND_DELEGATED
         } else {

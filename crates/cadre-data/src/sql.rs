@@ -15,7 +15,7 @@ use toasty_core::{
 };
 use topcoat::{Error, Result};
 
-use crate::tx::Tx;
+use crate::{Database, Tx};
 
 /// Converts a tenant identifier into a [`toasty_core::stmt::Value`] for binding `{tenant}` in
 /// proof-bound SQL templates.
@@ -252,7 +252,7 @@ impl TenantStatement {
     /// Executes the statement inside `tx` and returns the affected-row count.
     ///
     /// Fails closed if `proof` was minted in a different or already-ended transaction.
-    pub async fn exec(self, tx: &mut Tx<'_>) -> Result<u64> {
+    pub async fn exec(self, tx: &mut Tx<'_, impl Database>) -> Result<u64> {
         if self.proof_tx_id != tx.tx_id() {
             return Err(Error::msg(format!(
                 "write proof was minted in transaction {:?} and cannot execute on transaction {:?}; re-authorize inside the active `Tx`",
@@ -282,7 +282,11 @@ impl TenantStatement {
     /// - `1` → `Ok(())`
     /// - `0` → `Err(on_miss().into())` (typically a domain conflict error like `OrderConflict`)
     /// - `> 1` → `500` internal error (invariant violation; `tx` will roll back on drop)
-    pub async fn exec_one_or<E>(self, tx: &mut Tx<'_>, on_miss: impl FnOnce() -> E) -> Result<()>
+    pub async fn exec_one_or<E>(
+        self,
+        tx: &mut Tx<'_, impl Database>,
+        on_miss: impl FnOnce() -> E,
+    ) -> Result<()>
     where
         E: std::error::Error + Send + Sync + 'static,
     {

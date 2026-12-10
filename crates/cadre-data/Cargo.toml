@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["sqlite"]
-sqlite = ["toasty/sqlite", "dep:rusqlite"]
+sqlite = ["dep:rusqlite"]
 
 [dependencies]
 async-trait = "0.1"
@@ -27,7 +27,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 subtle = "2.6"
-toasty = { version = "=0.11.0", default-features = false, features = ["jiff"] }
+toasty = { version = "=0.11.0", default-features = false, features = ["sqlite", "postgresql", "jiff", "migration"] }
 toasty-core = { version = "=0.11.0", default-features = false, features = ["jiff"] }
 topcoat = { version = "=0.12.1", default-features = false, features = ["cookie", "router"] }
 uuid = "1"

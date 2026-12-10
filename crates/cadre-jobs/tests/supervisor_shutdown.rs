@@ -694,6 +694,8 @@ async fn supervisor_enforces_signed_response_headers_after_the_custom_hook() {
 struct BulkQueue;
 
 impl Queue for BulkQueue {
+    type Db = cadre_data::PrimaryDb;
+
     const NAME: &'static str = "bulk";
 }
 

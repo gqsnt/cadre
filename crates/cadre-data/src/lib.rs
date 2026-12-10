@@ -84,6 +84,7 @@
 
 mod app;
 mod cursor;
+mod database;
 mod error;
 mod flash_store;
 mod models;
@@ -101,6 +102,7 @@ pub use cadre_http::{
     RateLimiterError, RouteLimitExt, check_rate_limit,
 };
 pub use cursor::{Paged, PerPage, next_cursor, open_cursor};
+pub use database::{Database, PrimaryDb};
 pub use error::{
     ConstraintKind, DataErrorMapper, ToastyErrorExt, classify_constraint, find_toasty_error,
     is_busy_or_locked, is_condition_failed, is_foreign_key_violation, is_record_not_found,
@@ -119,7 +121,10 @@ pub use outbox::{
 pub use sql::{
     TenantAuthority, TenantKey, TenantQuery, TenantStatement, WriteAuthority, sql, sql_query,
 };
-pub use tx::{Data, Tx, begin, begin_immediate, db, now_utc};
+pub use tx::{
+    Data, Tx, begin, begin_for, begin_immediate, begin_write, begin_write_for, begin_write_raw, db,
+    db_for, now_utc,
+};
 
 /// Internal transactional outbox support for Cadre crates.
 #[doc(hidden)]

@@ -1,4 +1,4 @@
-//! Plain-Rust background jobs, fenced SQLite claim engine (`K24`), durable cron leases with
+//! Plain-Rust background jobs, fenced outbox claim engine (`K24`), durable cron leases with
 //! persisted cursors (`K25`), and coordinated graceful shutdown [`Supervisor`] (`docs/5-system.md`
 //! §5.4–§5.5) — zero proc macros.
 //!
@@ -81,6 +81,30 @@
 //!
 //! async fn bad(cx: &Cx, db: &mut toasty::Db) {
 //!     let _ = enqueue_in(cx, db, Ping, JobEnqueueOptions::default()).await;
+//! }
+//! ```
+//!
+//! 6. [`enqueue_in`] requires the database marker declared by the job's [`Queue`].
+//!
+//! ```compile_fail,E0271
+//! use cadre_data::{Database, Tx};
+//! use cadre_jobs::{DefaultQueue, Job, JobEnqueueOptions, enqueue_in};
+//! use topcoat::context::Cx;
+//!
+//! struct AnalyticsDb;
+//! impl Database for AnalyticsDb {
+//!     const NAME: &'static str = "analytics";
+//!     fn models() -> toasty::ModelSet {
+//!         toasty::ModelSet::new()
+//!     }
+//! }
+//!
+//! async fn wrong_database<J: Job<Queue = DefaultQueue>>(
+//!     cx: &Cx,
+//!     tx: &mut Tx<'_, AnalyticsDb>,
+//!     job: J,
+//! ) {
+//!     let _ = enqueue_in(cx, tx, job, JobEnqueueOptions::default()).await;
 //! }
 //! ```
 

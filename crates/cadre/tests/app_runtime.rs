@@ -41,6 +41,8 @@ async fn fixture_db() -> Db {
 struct MailQueue;
 
 impl Queue for MailQueue {
+    type Db = PrimaryDb;
+
     const NAME: &'static str = "mail";
 }
 
@@ -152,6 +154,8 @@ async fn http_and_jobs_share_the_service_and_registry() {
 async fn duplicate_services_and_queue_names_fail_startup() {
     struct AlsoMail;
     impl Queue for AlsoMail {
+        type Db = PrimaryDb;
+
         const NAME: &'static str = MailQueue::NAME;
     }
 
@@ -202,7 +206,7 @@ fn with_two_queues(db: Db, activity: Arc<Activity>) -> AppBuilder {
         .jobs(|jobs| jobs.register::<RecordDefault>().register::<RecordMail>())
 }
 
-async fn enqueue<J: Job>(app: &App, job: J) -> cadre::JobId {
+async fn enqueue<J: Job<Queue: Queue<Db = PrimaryDb>>>(app: &App, job: J) -> cadre::JobId {
     let mut db = app.db();
     let mut tx = Tx::begin_immediate_detached(&mut db, TestClock::new(app.clock().now_utc()))
         .await

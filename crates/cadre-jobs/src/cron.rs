@@ -8,8 +8,8 @@ use std::{
 
 use cadre_core::Clock;
 use cadre_data::{
-    CRON_CURSORS_TABLE_NAME, CronCursor, CronTick, Tx, find_toasty_error, is_busy_or_locked,
-    is_unique_violation, timestamp_bind_value,
+    CRON_CURSORS_TABLE_NAME, CronCursor, CronTick, PrimaryDb, Tx, find_toasty_error,
+    is_busy_or_locked, is_unique_violation, timestamp_bind_value,
 };
 use jiff::{
     SignedDuration, Timestamp,
@@ -17,7 +17,6 @@ use jiff::{
     tz::{AmbiguousOffset, TimeZone},
 };
 use toasty::Executor;
-use toasty_core::driver::operation::TransactionMode;
 use tokio_util::sync::CancellationToken;
 use topcoat::{Error, Result};
 use tracing::{debug, info, warn};
@@ -26,7 +25,7 @@ use crate::{
     engine::{SqlDialect, render_sql},
     flash::PurgeExpiredFlash,
     job::{
-        ArcClock, Job, JobEnqueueOptions, JobId, JobRegistry, JobRegistryBuilder,
+        ArcClock, Job, JobEnqueueOptions, JobId, JobRegistry, JobRegistryBuilder, Queue,
         redacted_error_string,
     },
 };
@@ -490,7 +489,7 @@ impl std::fmt::Debug for CronSchedule {
 }
 
 impl CronSchedule {
-    /// Creates a new durable cron schedule that enqueues `make_job(scheduled_for_utc)` on each
+    /// Creates a new durable cron schedule on the primary database that enqueues `make_job(scheduled_for_utc)` on each
     /// committed tick (default policy: [`MissedTickPolicy::RunLatest`], misfire grace: `1s`).
     ///
     /// # Panics
@@ -499,7 +498,7 @@ impl CronSchedule {
     #[must_use]
     pub fn new<J, F>(id: impl Into<String>, expr: ScheduleExpr, make_job: F) -> Self
     where
-        J: Job,
+        J: Job<Queue: Queue<Db = PrimaryDb>>,
         F: Fn(Timestamp) -> J + Send + Sync + 'static,
     {
         Self::new_with_options(id, expr, move |ts| {
@@ -507,7 +506,7 @@ impl CronSchedule {
         })
     }
 
-    /// Creates a new durable cron schedule with per-tick [`JobEnqueueOptions`].
+    /// Creates a new durable cron schedule on the primary database with per-tick [`JobEnqueueOptions`].
     ///
     /// # Panics
     ///
@@ -515,7 +514,7 @@ impl CronSchedule {
     #[must_use]
     pub fn new_with_options<J, F>(id: impl Into<String>, expr: ScheduleExpr, make_job: F) -> Self
     where
-        J: Job,
+        J: Job<Queue: Queue<Db = PrimaryDb>>,
         F: Fn(Timestamp) -> (J, JobEnqueueOptions) + Send + Sync + 'static,
     {
         let id = id.into();
@@ -653,7 +652,7 @@ pub enum SingleTickOutcome {
 /// (`K25`, `docs/5-system.md` §5.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitPhase {
-    /// Fired after all 3 writes (outbox + tick + cursor) succeeded inside `IMMEDIATE` tx,
+    /// Fired after all 3 writes (outbox + tick + cursor) succeeded inside the write transaction,
     /// immediately **before** `tx.commit()` is invoked.
     BeforeCommitDispatch,
 }
@@ -693,7 +692,7 @@ fn default_owner_id() -> String {
 }
 
 /// Durable cron scheduler persisting unique `(schedule_id, scheduled_for_utc)` ticks, outbox job
-/// enqueues, and cursor advances atomically in one `IMMEDIATE` transaction (`K25`).
+/// enqueues, and cursor advances atomically in one write transaction (`K25`).
 #[derive(Clone)]
 pub struct CronScheduler {
     db: toasty::Db,
@@ -762,11 +761,7 @@ impl CronScheduler {
         last_scheduled_for_utc: Timestamp,
     ) -> Result<()> {
         let mut db = self.db.clone();
-        let mut tx = db
-            .transaction_builder()
-            .mode(TransactionMode::Immediate)
-            .begin()
-            .await?;
+        let mut tx = cadre_data::begin_write_raw(&mut db).await?;
         let now = self.clock.now_utc();
         upsert_cursor(
             &mut tx,
@@ -1001,11 +996,7 @@ impl CronScheduler {
         now: Timestamp,
     ) -> Result<()> {
         let mut db = self.db.clone();
-        let mut tx = db
-            .transaction_builder()
-            .mode(TransactionMode::Immediate)
-            .begin()
-            .await?;
+        let mut tx = cadre_data::begin_write_raw(&mut db).await?;
         upsert_cursor(
             &mut tx,
             schedule_id,
@@ -1034,7 +1025,7 @@ impl CronScheduler {
     }
 
     /// Like [`commit_single_tick`](Self::commit_single_tick), invoking `before_commit` after all
-    /// 3 writes succeed inside the open `IMMEDIATE` transaction and immediately before `tx.commit()`.
+    /// 3 writes succeed inside the open write transaction and immediately before `tx.commit()`.
     ///
     /// Allows tests to deterministically cancel/abort before `COMMIT` dispatch vs. after `COMMIT`
     /// dispatch onto Toasty's connection task (K25).
@@ -1051,9 +1042,9 @@ impl CronScheduler {
     {
         let mut db = self.db.clone();
         let clock = ArcClock(Arc::clone(&self.clock));
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock).await?;
+        let mut tx = Tx::<PrimaryDb>::begin_write_detached(&mut db, clock).await?;
 
-        // 0. Under the IMMEDIATE write lock, re-read the cursor: a stale/delayed scheduler must
+        // 0. Inside the write transaction, re-read the cursor: a stale/delayed scheduler must
         //    not insert a tick at or below an already-advanced cursor, nor clobber the newer
         //    peer's lease.
         let current =
@@ -1067,7 +1058,7 @@ impl CronScheduler {
             return Ok(SingleTickOutcome::AlreadyCommitted);
         }
 
-        // 1. Enqueue the scheduled job inside the same IMMEDIATE transaction.
+        // 1. Enqueue the scheduled job inside the same write transaction.
         let outbox_id = (schedule.enqueue_job)(&self.registry, &mut tx, scheduled_for_utc).await?;
 
         // 2. Insert the unique `(schedule_id, scheduled_for_utc)` tick row.

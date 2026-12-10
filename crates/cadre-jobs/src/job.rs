@@ -19,7 +19,8 @@ use std::{
 use cadre_auth::{Action, AuthBackend, CredentialGrant, Decision, Resource};
 use cadre_core::{Clock, redact_diagnostic};
 use cadre_data::{
-    __internal_outbox::NewOutboxEntry, AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, OutboxId, Tx,
+    __internal_outbox::NewOutboxEntry, AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, Database, OutboxId,
+    PrimaryDb, Tx,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -501,6 +502,9 @@ impl Delivery {
 
 /// Logical outbox queue identified by its stable persisted name.
 pub trait Queue: Send + Sync + 'static {
+    /// Database that stores this queue's outbox.
+    type Db: Database;
+
     const NAME: &'static str;
 }
 
@@ -508,6 +512,8 @@ pub trait Queue: Send + Sync + 'static {
 pub struct DefaultQueue;
 
 impl Queue for DefaultQueue {
+    type Db = PrimaryDb;
+
     const NAME: &'static str = cadre_data::DEFAULT_QUEUE;
 }
 
@@ -690,16 +696,29 @@ impl JobCx {
             .and_then(|arc| arc.downcast_ref::<T>())
     }
 
-    /// Begins a detached `IMMEDIATE` write transaction backed by the worker's injected [`Clock`].
+    /// Begins a primary database write transaction backed by the worker's injected [`Clock`].
     pub async fn begin_immediate<'a>(&self, db: &'a mut toasty::Db) -> Result<Tx<'a>> {
+        self.begin_write(db).await
+    }
+
+    /// Begins a primary database write transaction backed by the worker's injected [`Clock`].
+    pub async fn begin_write<'a>(&self, db: &'a mut toasty::Db) -> Result<Tx<'a, PrimaryDb>> {
+        self.begin_write_for::<PrimaryDb>(db).await
+    }
+
+    /// Begins a write transaction on the supplied handle for `D` using the worker's [`Clock`].
+    pub async fn begin_write_for<'a, D: Database>(
+        &self,
+        db: &'a mut toasty::Db,
+    ) -> Result<Tx<'a, D>> {
         let clock = ArcClock(Arc::clone(&self.clock));
-        Ok(Tx::begin_immediate_detached(db, clock).await?)
+        Ok(Tx::begin_write_detached(db, clock).await?)
     }
 
     /// Enqueues a follow-up registered [`Job`] atomically inside the caller's open transaction `tx`.
     pub async fn enqueue_in<J: Job>(
         &self,
-        tx: &mut Tx<'_>,
+        tx: &mut Tx<'_, <J::Queue as Queue>::Db>,
         job: J,
         options: JobEnqueueOptions,
     ) -> Result<JobId> {
@@ -898,7 +917,7 @@ impl JobRegistry {
     /// `J::MAX_PAYLOAD_BYTES`. An explicit queue must match `J::Queue::NAME`.
     pub async fn enqueue_in<J: Job>(
         &self,
-        tx: &mut Tx<'_>,
+        tx: &mut Tx<'_, <J::Queue as Queue>::Db>,
         job: J,
         options: JobEnqueueOptions,
     ) -> Result<JobId> {
@@ -1160,7 +1179,7 @@ impl JobRegistryBuilder {
 /// - `options` violates `J::MAX_AGE` / `run_at < deadline_utc`.
 pub async fn enqueue_in<J: Job>(
     cx: &Cx,
-    tx: &mut Tx<'_>,
+    tx: &mut Tx<'_, <J::Queue as Queue>::Db>,
     job: J,
     options: JobEnqueueOptions,
 ) -> Result<JobId> {

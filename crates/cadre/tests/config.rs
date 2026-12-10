@@ -409,6 +409,8 @@ fn services_enforce_production_secret_provenance_and_section_schema() {
 struct MailQueue;
 
 impl Queue for MailQueue {
+    type Db = cadre::PrimaryDb;
+
     const NAME: &'static str = "mail";
 }
 

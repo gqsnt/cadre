@@ -110,6 +110,8 @@ impl MailProvider {
 pub struct MailQueue;
 
 impl Queue for MailQueue {
+    type Db = PrimaryDb;
+
     const NAME: &'static str = "mail";
 }
 

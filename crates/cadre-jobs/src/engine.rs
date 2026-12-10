@@ -1,4 +1,4 @@
-//! Fenced SQLite claim engine implementing all 9 conditional transitions of K24
+//! Fenced outbox claim engine implementing all 9 conditional transitions of K24
 //! (`docs/5-system.md` §5.4), plus [`WorkerPool`] with continuous lease renewal during
 //! graceful shutdown drain.
 
@@ -12,7 +12,7 @@ use cadre_data::{
 use jiff::{SignedDuration, Timestamp};
 use toasty::Executor;
 use toasty_core::{
-    driver::{Capability, SqlPlaceholder, operation::TransactionMode},
+    driver::{Capability, SqlPlaceholder},
     stmt::Value,
 };
 use tokio::task::{JoinHandle, JoinSet};
@@ -190,7 +190,7 @@ impl BackoffPolicy {
 }
 
 /// Low-level fenced SQLite/SQL claim engine over `cadre_outbox` implementing all 9 conditional
-/// transitions of `docs/5-system.md` §5.4 inside short `IMMEDIATE` writer transactions.
+/// transitions of `docs/5-system.md` §5.4 inside short write transactions.
 #[derive(Clone)]
 pub struct OutboxEngine {
     db: toasty::Db,
@@ -231,7 +231,7 @@ impl OutboxEngine {
         self.db.clone()
     }
 
-    /// Claims the next eligible ready or expired-lease row from `queue` in one short `IMMEDIATE`
+    /// Claims the next eligible ready or expired-lease row from `queue` in one short write
     /// transaction, enforcing Transitions 1–4 of K24.
     pub async fn claim_next(
         &self,
@@ -243,13 +243,15 @@ impl OutboxEngine {
         }
 
         let mut db = self.db.clone();
-        let mut tx = db
-            .transaction_builder()
-            .mode(TransactionMode::Immediate)
-            .begin()
-            .await?;
+        let mut tx = cadre_data::begin_write_raw(&mut db).await?;
 
-        let cap = SqlDialect::from_capability(tx.capability());
+        let capability = tx.capability();
+        let cap = SqlDialect::from_capability(capability);
+        let row_lock = if capability.select_for_update {
+            " FOR UPDATE SKIP LOCKED"
+        } else {
+            ""
+        };
         let now = self.clock.now_utc();
         let claimed_monotonic = self.clock.monotonic();
         let now_val = timestamp_bind_value(cap.native_timestamp, now);
@@ -265,7 +267,7 @@ impl OutboxEngine {
                    (state = {{2}} AND (run_at <= {{3}} OR (deadline_utc IS NOT NULL AND deadline_utc <= {{4}}))) \
                    OR (state = {{5}} AND lease_until IS NOT NULL AND lease_until <= {{6}})\
                  ) \
-                 ORDER BY id ASC LIMIT 1"
+                 ORDER BY id ASC LIMIT 1{row_lock}"
             ),
         )?;
 
@@ -444,11 +446,7 @@ impl OutboxEngine {
             return Err(Error::msg("lease_duration must be strictly positive"));
         }
         let mut db = self.db.clone();
-        let mut tx = db
-            .transaction_builder()
-            .mode(TransactionMode::Immediate)
-            .begin()
-            .await?;
+        let mut tx = cadre_data::begin_write_raw(&mut db).await?;
         let cap = SqlDialect::from_capability(tx.capability());
         let now = self.clock.now_utc();
         let sampled_monotonic = self.clock.monotonic();
@@ -494,11 +492,7 @@ impl OutboxEngine {
     /// lease remains valid.
     pub async fn ack(&self, id: JobId, generation: i64) -> Result<FencedOutcome> {
         let mut db = self.db.clone();
-        let mut tx = db
-            .transaction_builder()
-            .mode(TransactionMode::Immediate)
-            .begin()
-            .await?;
+        let mut tx = cadre_data::begin_write_raw(&mut db).await?;
         let cap = SqlDialect::from_capability(tx.capability());
         let now = self.clock.now_utc();
 
@@ -539,11 +533,7 @@ impl OutboxEngine {
         redacted_error: &str,
     ) -> Result<FencedOutcome> {
         let mut db = self.db.clone();
-        let mut tx = db
-            .transaction_builder()
-            .mode(TransactionMode::Immediate)
-            .begin()
-            .await?;
+        let mut tx = cadre_data::begin_write_raw(&mut db).await?;
         let cap = SqlDialect::from_capability(tx.capability());
         let now = self.clock.now_utc();
         let affected = exec_retry(
@@ -577,11 +567,7 @@ impl OutboxEngine {
         redacted_error: &str,
     ) -> Result<FencedOutcome> {
         let mut db = self.db.clone();
-        let mut tx = db
-            .transaction_builder()
-            .mode(TransactionMode::Immediate)
-            .begin()
-            .await?;
+        let mut tx = cadre_data::begin_write_raw(&mut db).await?;
         let cap = SqlDialect::from_capability(tx.capability());
         let now = self.clock.now_utc();
         let affected = exec_dead_letter_exhausted(
@@ -615,11 +601,7 @@ impl OutboxEngine {
         redacted_error: &str,
     ) -> Result<FencedOutcome> {
         let mut db = self.db.clone();
-        let mut tx = db
-            .transaction_builder()
-            .mode(TransactionMode::Immediate)
-            .begin()
-            .await?;
+        let mut tx = cadre_data::begin_write_raw(&mut db).await?;
         let cap = SqlDialect::from_capability(tx.capability());
         let now = self.clock.now_utc();
 
@@ -651,7 +633,7 @@ impl OutboxEngine {
     }
 
     /// Atomically applies Transition 7 (`retry`) or its exact complement Transition 8 (`dead`)
-    /// inside ONE `IMMEDIATE` transaction using one consistent `now` sample.
+    /// inside one write transaction using one consistent `now` sample.
     pub async fn fail_retryable(
         &self,
         id: JobId,
@@ -660,11 +642,7 @@ impl OutboxEngine {
         redacted_error: &str,
     ) -> Result<FailOutcome> {
         let mut db = self.db.clone();
-        let mut tx = db
-            .transaction_builder()
-            .mode(TransactionMode::Immediate)
-            .begin()
-            .await?;
+        let mut tx = cadre_data::begin_write_raw(&mut db).await?;
         let cap = SqlDialect::from_capability(tx.capability());
         let now = self.clock.now_utc();
         let next_run_at = now

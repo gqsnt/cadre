@@ -8,10 +8,11 @@ use cadre_auth::{
 use cadre_core::{Clock, Format, TestClock};
 use cadre_data::__internal_outbox::{enqueue, enqueue_with};
 use cadre_data::{
-    Data, EnqueueOptions, ModelMergeError, OutboxEntry, OutboxId, OutboxJob, OutboxState, Paged,
-    PerPage, TenantKey, ToastyErrorExt, ToastyFlashStore, Tx, begin, begin_immediate, db,
-    is_busy_or_locked, is_foreign_key_violation, is_unique_violation, next_cursor, now_utc,
-    open_cursor, sql, sql_query, with_framework_models,
+    Data, Database, EnqueueOptions, ModelMergeError, OutboxEntry, OutboxId, OutboxJob, OutboxState,
+    Paged, PerPage, PrimaryDb, TenantKey, ToastyErrorExt, ToastyFlashStore, Tx, begin, begin_for,
+    begin_immediate, begin_write, begin_write_for, db, db_for, is_busy_or_locked,
+    is_foreign_key_violation, is_unique_violation, next_cursor, now_utc, open_cursor, sql,
+    sql_query, with_framework_models,
 };
 use cadre_forms::{
     BindingFormatExt, ErrorLayer, Flash, FlashForm, FlashOldInput, FlashPayload, Flashable,
@@ -298,6 +299,162 @@ async fn connect_temp_file(label: &str) -> (toasty::Db, std::path::PathBuf) {
         .expect("connect sqlite file");
     db.push_schema().await.expect("push schema");
     (db, path)
+}
+
+struct AnalyticsDb;
+
+impl Database for AnalyticsDb {
+    const NAME: &'static str = "analytics";
+
+    fn models() -> toasty::ModelSet {
+        toasty::models!(Item)
+    }
+}
+
+struct UnregisteredDb;
+
+impl Database for UnregisteredDb {
+    const NAME: &'static str = "unregistered";
+
+    fn models() -> toasty::ModelSet {
+        toasty::ModelSet::new()
+    }
+}
+
+#[tokio::test]
+async fn database_markers_select_registered_handles() {
+    async fn handler(cx: &Cx) -> Result<&'static str> {
+        let missing = db_for::<UnregisteredDb>(cx).expect_err("unregistered database must fail");
+        assert!(missing.to_string().contains(UnregisteredDb::NAME));
+
+        let mut analytics = db_for::<AnalyticsDb>(cx)?;
+        let mut tx: Tx<'_, AnalyticsDb> =
+            begin_write_for::<AnalyticsDb>(cx, &mut analytics).await?;
+        assert!(db_for::<PrimaryDb>(cx).is_err());
+        let mut savepoint: Tx<'_, AnalyticsDb> = tx.savepoint().await?;
+        Item::create()
+            .tenant_id(TenantId(1))
+            .sku("ANALYTICS".to_owned())
+            .version(1)
+            .label("secondary database".to_owned())
+            .exec(&mut savepoint)
+            .await?;
+        savepoint.commit().await?;
+        tx.commit().await?;
+
+        let mut analytics = db_for::<AnalyticsDb>(cx)?;
+        let mut tx: Tx<'_, AnalyticsDb> = begin_for::<AnalyticsDb>(cx, &mut analytics).await?;
+        let items = Item::filter(Item::fields().sku().eq("ANALYTICS".to_owned()));
+        assert_eq!(items.clone().exec(&mut tx).await?.len(), 1);
+        tx.rollback().await?;
+
+        assert!(
+            items
+                .clone()
+                .exec(&mut db_for::<PrimaryDb>(cx)?)
+                .await?
+                .is_empty()
+        );
+        assert!(items.exec(&mut db(cx)?).await?.is_empty());
+        Ok("ok")
+    }
+
+    let data =
+        Data::new(connect_memory().await).with_database::<AnalyticsDb>(connect_memory().await);
+    let endpoint = Scope::root().lit("databases").get();
+    let router = Router::builder()
+        .mount(&data)
+        .mount(endpoint.route(handler))
+        .build();
+    let response = router
+        .handle(
+            endpoint
+                .url_static()
+                .request("https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_string(response).await, "ok");
+}
+
+#[tokio::test]
+async fn begin_write_acquires_sqlite_write_lock_before_any_statements() {
+    async fn handler(cx: &Cx) -> Result<&'static str> {
+        let mut db = db(cx)?;
+        let mut contender = db.connection().await?;
+        toasty::sql::query("PRAGMA busy_timeout = 0")
+            .exec(&mut contender)
+            .await
+            .expect("disable the competing connection's busy timeout");
+
+        let tx = begin_write(cx, &mut db).await?;
+        let err = contender
+            .transaction_builder()
+            .mode(toasty_core::driver::operation::TransactionMode::Immediate)
+            .begin()
+            .await
+            .err()
+            .expect("begin_write must acquire the SQLite write lock before any statements run");
+        assert!(is_busy_or_locked(&err), "unexpected error: {err:?}");
+        tx.rollback().await?;
+        Ok("ok")
+    }
+
+    let (db, path) = connect_temp_file("begin_write").await;
+    let endpoint = Scope::root().lit("begin-write").get();
+    let router = Router::builder()
+        .mount(Data::new(db))
+        .mount(endpoint.route(handler))
+        .build();
+    let response = router
+        .handle(
+            endpoint
+                .url_static()
+                .request("https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    drop(router);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore = "requires a PostgreSQL connection via CADRE_TEST_POSTGRES_URL"]
+async fn begin_write_uses_a_standard_postgresql_transaction() {
+    async fn handler(cx: &Cx) -> Result<&'static str> {
+        let mut db = db(cx)?;
+        let mut tx = begin_write(cx, &mut db).await?;
+        let rows = toasty::sql::query("SELECT 1").exec(&mut tx).await?;
+        assert_eq!(rows.len(), 1);
+        tx.commit().await?;
+        Ok("ok")
+    }
+
+    let url = std::env::var("CADRE_TEST_POSTGRES_URL").unwrap();
+    let db = toasty::Db::builder().connect(&url).await.unwrap();
+    assert_eq!(
+        db.capability().sql,
+        Some(toasty_core::driver::Dialect::Postgresql)
+    );
+    let endpoint = Scope::root().lit("begin-write").get();
+    let router = Router::builder()
+        .mount(Data::new(db))
+        .mount(endpoint.route(handler))
+        .build();
+    let response = router
+        .handle(
+            endpoint
+                .url_static()
+                .request("https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
