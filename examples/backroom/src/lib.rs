@@ -105,15 +105,24 @@ pub fn build_app_with(
         .build_or_panic()
 }
 
+/// Configures Backroom for startup or CLI dispatch with an optional clock override.
+pub fn app_builder_from_config(
+    config: Config,
+    clock: Option<Arc<dyn Clock>>,
+    mail: MailProvider,
+) -> ConfigAppBuilder {
+    let profile = config.profile;
+    configure_app(App::from_config(config).database::<MainDb>(), profile, mail)
+        .shared_clock(clock.unwrap_or_else(|| Arc::new(SystemClock)))
+}
+
 /// Builds Backroom with loaded settings and an optional clock override.
 pub async fn build_app_from_config(
     config: Config,
     clock: Option<Arc<dyn Clock>>,
     mail: MailProvider,
 ) -> Result<App> {
-    let profile = config.profile;
-    configure_app(App::from_config(config).database::<MainDb>(), profile, mail)
-        .shared_clock(clock.unwrap_or_else(|| Arc::new(SystemClock)))
+    app_builder_from_config(config, clock, mail)
         .build()
         .await
         .map_err(Into::into)

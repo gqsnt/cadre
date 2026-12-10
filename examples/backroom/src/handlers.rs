@@ -25,7 +25,7 @@ use topcoat::{
 };
 
 use crate::{
-    auth::{AppAuth, BackroomIdentity, RefundOrder, SessionMeta},
+    auth::{AppAuth, BackroomIdentity, RefundAccess, RefundOrder, SessionMeta},
     jobs::{NotifyRefund, SendWelcomeEmail},
     models::{
         AuditEvent, Membership, Order, OrderId, OrderStatus, Org, OrgId, Refund, RefundId, Role,
@@ -536,17 +536,28 @@ async fn refund_order(
 ) -> Result<RefundDto> {
     let mut db = cx.db()?;
     let mut tx = begin_immediate(cx, &mut db).await?;
+    let live_order = Order::filter(Order::fields().org_id().eq(org_id))
+        .filter(Order::fields().id().eq(order_id))
+        .first()
+        .exec(&mut tx)
+        .await?
+        .ok_or_else(not_found)?;
     let amount_cents = input.amount_cents;
     let reason = input.reason.as_str();
     let dto = if let Some(key) = key {
-        let actor_id = cx.identity::<BackroomIdentity>()?.user().id;
+        // A replay still requires live authority. Only a new refund requires a paid order.
+        let access = cx
+            .identity::<BackroomIdentity>()?
+            .authorize_in(&mut tx, RefundAccess, &live_order)
+            .await?;
+        let actor_id = access.user().id;
         let input = (actor_id, org_id, order_id, &input);
         tx.idempotent(cx, key, &input, async move |tx| {
-            apply_refund(cx, tx, org_id, order_id, amount_cents, reason).await
+            apply_refund(cx, tx, &live_order, amount_cents, reason).await
         })
         .await?
     } else {
-        apply_refund(cx, &mut tx, org_id, order_id, amount_cents, reason).await?
+        apply_refund(cx, &mut tx, &live_order, amount_cents, reason).await?
     };
     tx.commit().await?;
     Ok(dto)
@@ -555,22 +566,17 @@ async fn refund_order(
 async fn apply_refund(
     cx: &Cx,
     tx: &mut Tx<'_>,
-    org_id: OrgId,
-    order_id: OrderId,
+    live_order: &Order,
     amount_cents: i64,
     reason: &str,
 ) -> Result<RefundDto> {
-    let live_order = Order::filter(Order::fields().org_id().eq(org_id))
-        .filter(Order::fields().id().eq(order_id))
-        .first()
-        .exec(tx)
-        .await?
-        .ok_or_else(not_found)?;
+    let org_id = live_order.org_id;
+    let order_id = live_order.id;
 
     // Authoritative 1-step in-transaction check of live session/bearer + membership + order.
     let proof = cx
         .identity::<BackroomIdentity>()?
-        .authorize_in(tx, RefundOrder, &live_order)
+        .authorize_in(tx, RefundOrder, live_order)
         .await?;
 
     let prior_refunds = Refund::filter(Refund::fields().org_id().eq(org_id))

@@ -60,9 +60,9 @@ impl Resource for Order {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct RefundOrder;
+pub(crate) struct RefundAccess;
 
-impl Action<BackroomAuth, Order> for RefundOrder {
+impl Action<BackroomAuth, Order> for RefundAccess {
     type Kind = Write;
 
     fn decide(
@@ -70,15 +70,35 @@ impl Action<BackroomAuth, Order> for RefundOrder {
         _user: &User,
         membership: Option<&Membership>,
         grant: CredentialGrant<'_, BearerScopes>,
-        order: &Order,
+        _order: &Order,
     ) -> Decision {
         if matches!(grant, CredentialGrant::Bearer(scopes) if !scopes.can_refund) {
             return Decision::Deny;
         }
-        match (membership.map(|member| member.role), order.status) {
-            (None, _) => Decision::Hide,
-            (Some(Role::Admin), OrderStatus::Paid) => Decision::Allow,
-            (Some(_), _) => Decision::Deny,
+        match membership.map(|member| member.role) {
+            None => Decision::Hide,
+            Some(Role::Admin) => Decision::Allow,
+            Some(_) => Decision::Deny,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RefundOrder;
+
+impl Action<BackroomAuth, Order> for RefundOrder {
+    type Kind = Write;
+
+    fn decide(
+        self,
+        user: &User,
+        membership: Option<&Membership>,
+        grant: CredentialGrant<'_, BearerScopes>,
+        order: &Order,
+    ) -> Decision {
+        match RefundAccess.decide(user, membership, grant, order) {
+            Decision::Allow if order.status != OrderStatus::Paid => Decision::Deny,
+            decision => decision,
         }
     }
 }

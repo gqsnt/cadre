@@ -25,12 +25,19 @@ impl CliCommands for BackroomCli {
 
         let mut db = app.db();
         let mut tx = begin_write_raw(&mut db).await?;
-        let rows = OutboxEntry::filter(OutboxEntry::fields().state().eq(OutboxState::Dead))
-            .order_by(OutboxEntry::fields().id().asc())
+        let now = app.clock().now_utc();
+        let fields = OutboxEntry::fields();
+        let rows = OutboxEntry::filter(fields.state().eq(OutboxState::Dead))
+            .filter(
+                fields
+                    .deadline_utc()
+                    .is_none()
+                    .or(fields.deadline_utc().gt(Some(now))),
+            )
+            .order_by(fields.id().asc())
             .limit(limit.min(i64::MAX as usize))
             .exec(&mut tx)
             .await?;
-        let now = app.clock().now_utc();
 
         for mut row in rows {
             row.update()

@@ -8,6 +8,7 @@ use std::{
 
 use backroom::{
     ArchiveOrder, BackroomCli, MailConfig, MailProvider, MailQueue, MainDb,
+    app_builder_from_config,
     auth::{
         AppAuth, BackroomAuth, BackroomIdentity, BearerScopes, RefundOrder, SESSION_COOKIE_BASE,
         SessionMeta,
@@ -118,13 +119,65 @@ async fn cli_checks_describes_and_seeds_backroom() {
 }
 
 #[tokio::test]
+async fn cli_migrates_a_fresh_production_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("backroom.db");
+    let config = Config::from_toml_str_with_env(
+        r#"
+[app]
+name = "backroom"
+profile = "production"
+public_origin = "https://backroom.test"
+[databases.main]
+driver = "sqlite"
+path = "backroom.db"
+auto_schema = false
+[jobs.queues.default]
+[jobs.queues.mail]
+[secrets]
+master_key = "${secret:master}"
+"#,
+        r#"master = "production-test-key-at-least-32-bytes""#,
+        |_| None,
+    )
+    .unwrap()
+    .with_database(
+        MainDb::NAME,
+        DatabaseConfig {
+            path: Some(path.clone()),
+            auto_schema: false,
+            ..DatabaseConfig::default()
+        },
+    );
+    assert_eq!(config.profile, Profile::Production);
+    assert!(!path.exists());
+
+    let cli = Cli::<BackroomCli>::try_parse_from(["backroom", "migrate"]).unwrap();
+    let mail = MailProvider::new();
+    app_builder_from_config(config.clone(), None, mail.clone())
+        .run(cli)
+        .await
+        .unwrap();
+
+    let app = build_app_from_config(config, None, mail).await.unwrap();
+    assert!(Order::all().exec(&mut app.db()).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn cli_reconcile_dead_requeues_only_the_requested_batch() {
     let mut db = connect_memory().await.unwrap();
     let now: Timestamp = "2026-12-09T12:00:00Z".parse().unwrap();
     let later = now.checked_add(SignedDuration::from_secs(60)).unwrap();
-    for state in [OutboxState::Done]
+    let earlier = now.checked_sub(SignedDuration::from_secs(60)).unwrap();
+    let candidates = [
+        (OutboxState::Done, Some(later)),
+        (OutboxState::Dead, Some(earlier)),
+        (OutboxState::Dead, Some(now)),
+        (OutboxState::Dead, None),
+    ];
+    for (state, deadline) in candidates
         .into_iter()
-        .chain([OutboxState::Dead; 11])
+        .chain([(OutboxState::Dead, Some(later)); 11])
     {
         OutboxEntry::create()
             .queue(DefaultQueue::NAME)
@@ -139,7 +192,7 @@ async fn cli_reconcile_dead_requeues_only_the_requested_batch() {
             .run_at(later)
             .lease_until(Some(later))
             .last_error(Some("previous failure".to_owned()))
-            .deadline_utc(Some(later))
+            .deadline_utc(deadline)
             .created_at(now)
             .exec(&mut db)
             .await
@@ -161,17 +214,31 @@ async fn cli_reconcile_dead_requeues_only_the_requested_batch() {
         .exec(&mut db)
         .await
         .unwrap();
-    assert_eq!(rows.len(), 12);
+    assert_eq!(rows.len(), 15);
     assert_eq!(rows[0].state, OutboxState::Done);
-    for row in &rows[1..11] {
+    for (row, (_, deadline)) in rows[1..3].iter().zip(&candidates[1..3]) {
+        assert_eq!(
+            row.state,
+            OutboxState::Dead,
+            "expired deadline {deadline:?}"
+        );
+        assert_eq!(row.deadline_utc, *deadline);
+        assert_eq!(row.last_error.as_deref(), Some("previous failure"));
+    }
+    for (row, deadline) in rows[3..13]
+        .iter()
+        .zip([None].into_iter().chain([Some(later); 9]))
+    {
         assert_eq!(row.state, OutboxState::Ready);
         assert_eq!(row.attempt, 1);
         assert_eq!(row.run_at, now);
-        assert_eq!(row.deadline_utc, Some(later));
+        assert_eq!(row.deadline_utc, deadline);
         assert!(row.lease_until.is_none());
         assert!(row.last_error.is_none());
     }
-    assert_eq!(rows[11].state, OutboxState::Dead);
+    for row in &rows[13..] {
+        assert_eq!(row.state, OutboxState::Dead);
+    }
 }
 
 async fn body_string(res: topcoat::router::response::Response) -> String {
@@ -769,6 +836,50 @@ async fn api_refund_replays_only_the_matching_request() {
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
     let problem: ProblemBody = serde_json::from_str(&body_string(conflict).await).unwrap();
     assert_eq!(problem.code, "idempotency_conflict");
+
+    let mut membership = Membership::filter(Membership::fields().org_id().eq(s.org.id))
+        .filter(Membership::fields().user_id().eq(s.admin.id))
+        .first()
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .unwrap();
+    membership
+        .update()
+        .role(Role::Staff)
+        .exec(&mut db)
+        .await
+        .unwrap();
+    let demoted = submit(INPUT).await;
+    membership
+        .update()
+        .role(Role::Admin)
+        .exec(&mut db)
+        .await
+        .unwrap();
+
+    let mut bearer = CadreBearerToken::filter(
+        CadreBearerToken::fields()
+            .token_hash()
+            .eq(hash_secret(&s.bearer_raw)),
+    )
+    .first()
+    .exec(&mut db)
+    .await
+    .unwrap()
+    .unwrap();
+    bearer
+        .update()
+        .grant_json(serde_json::to_string(&BearerScopes { can_refund: false }).unwrap())
+        .exec(&mut db)
+        .await
+        .unwrap();
+    let narrowed = submit(INPUT).await;
+    assert_eq!(
+        (demoted.status(), narrowed.status()),
+        (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
+        "demoted membership and narrowed bearer scope must both deny replay"
+    );
 
     let refunds = Refund::filter(Refund::fields().order_id().eq(s.order.id))
         .exec(&mut db)

@@ -14,8 +14,7 @@ async fn main() -> Result<()> {
     };
     let config = cli.load_config_from(default_dir)?;
     let mail = MailProvider::from_config(config.require::<MailConfig>()?);
-    backroom::build_app_from_config(config, None, mail)
-        .await?
+    backroom::app_builder_from_config(config, None, mail)
         .run(cli)
         .await
 }
