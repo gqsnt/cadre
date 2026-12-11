@@ -2,12 +2,13 @@ use std::{
     borrow::Borrow,
     collections::{BTreeSet, HashMap},
     fmt,
+    future::Future,
     net::{IpAddr, Ipv6Addr},
     num::{NonZeroU32, NonZeroU64},
+    pin::Pin,
     sync::{Arc, Mutex},
 };
 
-use async_trait::async_trait;
 use cadre_core::{Clock, RateLimitSubject};
 use cadre_route::{MethodMarker, PageBinding, Params, RouteBinding};
 use topcoat::{
@@ -118,13 +119,13 @@ impl fmt::Display for RateLimiterError {
 
 impl std::error::Error for RateLimiterError {}
 
+/// The asynchronous admission decision for a group of buckets.
+pub type LimitFuture<'a> =
+    Pin<Box<dyn Future<Output = std::result::Result<LimitDecision, RateLimiterError>> + Send + 'a>>;
+
 /// Checks a group of buckets atomically. A denial must leave all buckets undebited.
-#[async_trait]
 pub trait RateLimiter: Send + Sync {
-    async fn check_many(
-        &self,
-        checks: &[BucketCheck],
-    ) -> std::result::Result<LimitDecision, RateLimiterError>;
+    fn check_many(&self, checks: &[BucketCheck]) -> LimitFuture<'_>;
 }
 
 /// In-memory GCRA limiter. Clones share a bounded bucket table.
@@ -186,61 +187,60 @@ impl LocalRateLimiter {
     }
 }
 
-#[async_trait]
 impl RateLimiter for LocalRateLimiter {
-    async fn check_many(
-        &self,
-        checks: &[BucketCheck],
-    ) -> std::result::Result<LimitDecision, RateLimiterError> {
-        let mut table = self.buckets.lock().map_err(|_| {
-            RateLimiterError::BackendUnavailable("local bucket table lock poisoned".into())
-        })?;
-        let now = self.clock.monotonic().as_nanos();
-        let mut pending = HashMap::with_capacity(checks.len());
-        let mut max_wait = 0;
+    fn check_many(&self, checks: &[BucketCheck]) -> LimitFuture<'_> {
+        let checks = checks.to_vec();
+        Box::pin(async move {
+            let mut table = self.buckets.lock().map_err(|_| {
+                RateLimiterError::BackendUnavailable("local bucket table lock poisoned".into())
+            })?;
+            let now = self.clock.monotonic().as_nanos();
+            let mut pending = HashMap::with_capacity(checks.len());
+            let mut max_wait = 0;
 
-        for check in checks {
-            let key = check.bucket_key.as_str();
-            let tat = pending
-                .get(key)
-                .or_else(|| table.tat_by_key.get(key))
-                .copied()
-                .unwrap_or(now);
-            let interval = NANOS_PER_MIN / u128::from(check.per_min.get());
-            let tolerance = u128::from(check.burst.get() - 1) * interval;
-            let allow_at = tat.saturating_sub(tolerance);
-            if now < allow_at {
-                max_wait = max_wait.max(allow_at - now);
-            } else {
-                pending.insert(key, tat.max(now) + interval);
+            for check in &checks {
+                let key = check.bucket_key.as_str();
+                let tat = pending
+                    .get(key)
+                    .or_else(|| table.tat_by_key.get(key))
+                    .copied()
+                    .unwrap_or(now);
+                let interval = NANOS_PER_MIN / u128::from(check.per_min.get());
+                let tolerance = u128::from(check.burst.get() - 1) * interval;
+                let allow_at = tat.saturating_sub(tolerance);
+                if now < allow_at {
+                    max_wait = max_wait.max(allow_at - now);
+                } else {
+                    pending.insert(key, tat.max(now) + interval);
+                }
             }
-        }
 
-        if max_wait > 0 {
-            return Ok(deny_for(max_wait));
-        }
+            if max_wait > 0 {
+                return Ok(deny_for(max_wait));
+            }
 
-        let exceeds_capacity = |table: &BucketTable| {
-            let available = self.max_buckets - table.tat_by_key.len();
-            pending
-                .keys()
-                .filter(|&&key| !table.tat_by_key.contains_key(key))
-                .count()
-                > available
-        };
-        if exceeds_capacity(&table) {
-            table.sweep_expired(now);
+            let exceeds_capacity = |table: &BucketTable| {
+                let available = self.max_buckets - table.tat_by_key.len();
+                pending
+                    .keys()
+                    .filter(|&&key| !table.tat_by_key.contains_key(key))
+                    .count()
+                    > available
+            };
             if exceeds_capacity(&table) {
-                // An oversized batch can exceed capacity even with an empty table.
-                let wait = table.by_tat.first().map_or(1, |(tat, _)| tat - now);
-                return Ok(deny_for(wait));
+                table.sweep_expired(now);
+                if exceeds_capacity(&table) {
+                    // An oversized batch can exceed capacity even with an empty table.
+                    let wait = table.by_tat.first().map_or(1, |(tat, _)| tat - now);
+                    return Ok(deny_for(wait));
+                }
             }
-        }
 
-        for (key, tat) in pending {
-            table.set(key, tat);
-        }
-        Ok(LimitDecision::Allowed)
+            for (key, tat) in pending {
+                table.set(key, tat);
+            }
+            Ok(LimitDecision::Allowed)
+        })
     }
 }
 

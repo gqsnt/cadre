@@ -3,6 +3,8 @@ CREATE TABLE IF NOT EXISTS "cadre_bearer_tokens" (
     "token_hash" TEXT NOT NULL,
     "user_id" TEXT NOT NULL,
     "grant_json" TEXT NOT NULL,
+    "label" TEXT,
+    "tenant_id" TEXT,
     "expires_at" TEXT,
     "revoked_at" TEXT,
     "created_at" TEXT NOT NULL

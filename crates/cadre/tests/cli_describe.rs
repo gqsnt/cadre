@@ -127,6 +127,17 @@ async fn describe_reads_materialized_route_and_service_metadata() {
                     b"private-hook-key".to_vec(),
                 ))),
         )
+        .mount(
+            Scope::root()
+                .lit("lazy-hook")
+                .post()
+                .route(ok)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json)
+                .webhook_from::<Secret<Vec<u8>>>(|_| {
+                    panic!("verifier resolves only at request time")
+                }),
+        )
         .build_or_panic();
 
     let description = app.describe();
@@ -149,6 +160,12 @@ async fn describe_reads_materialized_route_and_service_metadata() {
             .routes
             .iter()
             .any(|route| route.path == "/hook" && route.webhook)
+    );
+    assert!(
+        description
+            .routes
+            .iter()
+            .any(|route| route.path == "/lazy-hook" && route.webhook)
     );
     assert_eq!(description.databases, [PrimaryDb::NAME]);
     assert_eq!(description.queues[0].name, DefaultQueue::NAME);

@@ -1,7 +1,7 @@
 use cadre::{
-    Db, Result,
+    BearerTokenMetadata, Db, Result,
     auth::{AuthBackend, BearerHash, NewSession, generate_token},
-    data::{AuthUser, IdentityLoader, ManagedAuth},
+    data::{AuthUser, CadreBearerToken, IdentityLoader, ManagedAuth},
     jiff::Timestamp,
     toasty::{Executor, sql},
 };
@@ -76,5 +76,57 @@ pub(super) async fn managed_auth(mut db: Db, now: Timestamp, expiry: Timestamp) 
         .await?
         .unwrap();
     assert_eq!((bearer.user.id(), bearer.expires_at), (7, Some(expiry)));
+    let issue = |tenant_id| BearerTokenMetadata {
+        tenant_id,
+        label: Some("deploy"),
+    };
+    let mut hashes = Vec::new();
+    for tenant in [Some("tenant-a"), Some("tenant-a"), Some("tenant-b"), None] {
+        let raw = auth
+            .issue_bearer_with_metadata(&mut db, &user, &(), None, now, issue(tenant))
+            .await?;
+        hashes.push(BearerHash::from_raw(&raw));
+    }
+    let tokens = CadreBearerToken::all().exec(&mut db).await?;
+    let token_with_hash = |hash: &BearerHash| {
+        tokens
+            .iter()
+            .find(|row| row.token_hash == hash.to_hex())
+            .unwrap()
+    };
+    let original = token_with_hash(&BearerHash::from_raw(&raw));
+    assert_eq!(
+        (original.tenant_id.as_deref(), original.label.as_deref()),
+        (None, None)
+    );
+    let labeled = token_with_hash(&hashes[0]);
+    assert_eq!(
+        (labeled.tenant_id.as_deref(), labeled.label.as_deref()),
+        (Some("tenant-a"), Some("deploy"))
+    );
+
+    assert_eq!(
+        auth.revoke_bearer_by_label(&mut db, Some("tenant-a"), "deploy", now)
+            .await?,
+        2
+    );
+    assert_eq!(
+        auth.revoke_bearer_by_label(&mut db, Some("tenant-a"), "deploy", expiry)
+            .await?,
+        0
+    );
+    for (hash, revoked_at) in hashes.iter().zip([Some(now), Some(now), None, None]) {
+        assert_eq!(
+            auth.load_bearer(hash).await?.unwrap().revoked_at,
+            revoked_at
+        );
+    }
+    assert_eq!(
+        auth.revoke_bearer_by_label(&mut db, None, "deploy", now)
+            .await?,
+        1
+    );
+    assert!(auth.revoke_bearer(&mut db, &hashes[2], now).await?);
+    assert!(!auth.revoke_bearer(&mut db, &hashes[2], expiry).await?);
     Ok(())
 }

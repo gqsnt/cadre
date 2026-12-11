@@ -21,16 +21,27 @@ use crate::{
 };
 
 const FRAMEWORK_V1_NAME: &str = "initial";
-const FRAMEWORK_SQLITE: MigrationSet = MigrationSet::new(&[MigrationFile::new(
-    1,
-    FRAMEWORK_V1_NAME,
-    include_str!("migrations/sqlite/0001_initial.sql"),
-)]);
-const FRAMEWORK_POSTGRES: MigrationSet = MigrationSet::new(&[MigrationFile::new(
-    1,
-    FRAMEWORK_V1_NAME,
-    include_str!("migrations/postgres/0001_initial.sql"),
-)]);
+const BEARER_METADATA_MIGRATION: MigrationFile = MigrationFile::new(
+    2,
+    "bearer_metadata",
+    include_str!("migrations/0002_bearer_metadata.sql"),
+);
+const FRAMEWORK_SQLITE: MigrationSet = MigrationSet::new(&[
+    MigrationFile::new(
+        1,
+        FRAMEWORK_V1_NAME,
+        include_str!("migrations/sqlite/0001_initial.sql"),
+    ),
+    BEARER_METADATA_MIGRATION,
+]);
+const FRAMEWORK_POSTGRES: MigrationSet = MigrationSet::new(&[
+    MigrationFile::new(
+        1,
+        FRAMEWORK_V1_NAME,
+        include_str!("migrations/postgres/0001_initial.sql"),
+    ),
+    BEARER_METADATA_MIGRATION,
+]);
 const FRAMEWORK_HISTORY: &str = "SELECT id, name FROM __cadre_migrations";
 const APP_HISTORY: &str = "SELECT id, name FROM __toasty_migrations";
 
@@ -149,6 +160,9 @@ pub async fn migrate_framework_migrations(db: &Db, driver: DatabaseDriver) -> to
             }
             continue;
         }
+        if migration.id() == BEARER_METADATA_MIGRATION.id() {
+            add_missing_bearer_columns(&mut tx, driver).await?;
+        }
         let ddl = Migration::new_sql(migration.sql().to_owned());
         for statement in ddl.statements() {
             sql::statement(statement).exec(&mut tx).await?;
@@ -164,6 +178,41 @@ pub async fn migrate_framework_migrations(db: &Db, driver: DatabaseDriver) -> to
             .await?;
     }
     tx.commit().await
+}
+
+// Fresh v1 schemas already include these columns. Upgrade existing v1 schemas under
+// the same lock as the migration history, including on SQLite where ADD COLUMN
+// has no IF NOT EXISTS clause.
+async fn add_missing_bearer_columns(
+    exec: &mut dyn toasty::Executor,
+    driver: DatabaseDriver,
+) -> toasty::Result<()> {
+    let query = match driver {
+        DatabaseDriver::Postgres => {
+            "SELECT attname::text FROM pg_attribute
+             WHERE attrelid = 'cadre_bearer_tokens'::regclass AND attnum > 0 AND NOT attisdropped"
+        }
+        _ => "SELECT name FROM pragma_table_info('cadre_bearer_tokens')",
+    };
+    let columns = sql::query(query).exec(exec).await?;
+    for (column, alter) in [
+        (
+            "label",
+            "ALTER TABLE cadre_bearer_tokens ADD COLUMN label TEXT",
+        ),
+        (
+            "tenant_id",
+            "ALTER TABLE cadre_bearer_tokens ADD COLUMN tenant_id TEXT",
+        ),
+    ] {
+        if !columns.iter().any(|row| {
+            matches!(row, Value::Record(fields)
+                if matches!(&fields[..], [Value::String(name)] if name == column))
+        }) {
+            sql::statement(alter).exec(exec).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Verifies that every embedded framework migration is recorded in `__cadre_migrations`.

@@ -11,10 +11,9 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use toasty::{Embed, Executor, Model};
-use toasty_core::driver::SqlPlaceholder;
 use topcoat::{Error, Result, session::TokenHash};
 
-use crate::{PrimaryDb, Tx, begin_write_raw, timestamp_bind_value};
+use crate::{PrimaryDb, Tx, begin_write_raw, exec_sql_with_placeholders, timestamp_bind_value};
 
 pub(crate) const SESSIONS_TABLE_NAME: &str = "cadre_sessions";
 pub(crate) const BEARER_TOKENS_TABLE_NAME: &str = "cadre_bearer_tokens";
@@ -53,6 +52,7 @@ pub struct CadreSession {
 /// Framework bearer row keyed by the SHA-256 digest of the presented token.
 #[derive(Clone, Model)]
 #[table = "cadre_bearer_tokens"]
+#[index(tenant_id, label)]
 pub struct CadreBearerToken {
     #[key]
     #[auto]
@@ -62,9 +62,18 @@ pub struct CadreBearerToken {
     #[index]
     pub user_id: String,
     pub grant_json: String,
+    pub label: Option<String>,
+    pub tenant_id: Option<String>,
     pub expires_at: Option<Timestamp>,
     pub revoked_at: Option<Timestamp>,
     pub created_at: Timestamp,
+}
+
+/// Optional identifiers for looking up and revoking a bearer token by tenant and label.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BearerTokenMetadata<'a> {
+    pub label: Option<&'a str>,
+    pub tenant_id: Option<&'a str>,
 }
 
 /// Application identity with a stable ID that round-trips through its text representation.
@@ -143,16 +152,89 @@ impl<L: IdentityLoader> ManagedAuth<L> {
         expires_at: Option<Timestamp>,
         now: Timestamp,
     ) -> Result<String> {
+        self.issue_bearer(exec, user, grant, expires_at, now).await
+    }
+
+    /// Issues an unlabeled bearer token and returns its raw value for delivery.
+    pub async fn issue_bearer(
+        &self,
+        exec: &mut dyn Executor,
+        user: &L::User,
+        grant: &L::BearerGrant,
+        expires_at: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<String> {
+        self.issue_bearer_with_metadata(
+            exec,
+            user,
+            grant,
+            expires_at,
+            now,
+            BearerTokenMetadata::default(),
+        )
+        .await
+    }
+
+    /// Issues a bearer token with optional label and tenant identifiers for revocation.
+    pub async fn issue_bearer_with_metadata(
+        &self,
+        exec: &mut dyn Executor,
+        user: &L::User,
+        grant: &L::BearerGrant,
+        expires_at: Option<Timestamp>,
+        now: Timestamp,
+        metadata: BearerTokenMetadata<'_>,
+    ) -> Result<String> {
         let raw_token = generate_token()?.encode();
         CadreBearerToken::create()
             .token_hash(BearerHash::from_raw(&raw_token).to_hex())
             .user_id(user.id().to_string())
             .grant_json(serde_json::to_string(grant)?)
+            .label(metadata.label.map(str::to_owned))
+            .tenant_id(metadata.tenant_id.map(str::to_owned))
             .expires_at(expires_at)
             .created_at(now)
             .exec(exec)
             .await?;
         Ok(raw_token)
+    }
+
+    /// Revokes an unrevoked bearer token by hash.
+    pub async fn revoke_bearer(
+        &self,
+        exec: &mut dyn Executor,
+        token_hash: &BearerHash,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let now = timestamp_bind_value(exec.capability().native_timestamp, now);
+        let changed = exec_sql_with_placeholders(
+            exec,
+            "UPDATE cadre_bearer_tokens SET revoked_at = {1} WHERE token_hash = {2} AND revoked_at IS NULL",
+            [now, token_hash.to_hex().into()],
+        )
+        .await?;
+        Ok(changed == 1)
+    }
+
+    /// Revokes all unrevoked tokens for this tenant and label and returns the count.
+    ///
+    /// Pass `None` to match tokens issued without a tenant identifier.
+    pub async fn revoke_bearer_by_label(
+        &self,
+        exec: &mut dyn Executor,
+        tenant_id: Option<&str>,
+        label: &str,
+        now: Timestamp,
+    ) -> Result<u64> {
+        let now = timestamp_bind_value(exec.capability().native_timestamp, now);
+        let mut params = vec![now, label.into()];
+        let statement = if let Some(tenant_id) = tenant_id {
+            params.push(tenant_id.into());
+            "UPDATE cadre_bearer_tokens SET revoked_at = {1} WHERE label = {2} AND tenant_id = {3} AND revoked_at IS NULL"
+        } else {
+            "UPDATE cadre_bearer_tokens SET revoked_at = {1} WHERE label = {2} AND tenant_id IS NULL AND revoked_at IS NULL"
+        };
+        exec_sql_with_placeholders(exec, statement, params).await
     }
 
     /// Checks the presented session and follows up to 32 rotation links.
@@ -288,32 +370,23 @@ async fn insert_session<U: AuthUser, M: Serialize>(
     Ok(())
 }
 
-fn placeholder_prefix(placeholder: Option<SqlPlaceholder>) -> Result<char> {
-    match placeholder {
-        Some(SqlPlaceholder::NumberedQuestionMark) => Ok('?'),
-        Some(SqlPlaceholder::DollarNumber) => Ok('$'),
-        _ => Err(Error::msg(
-            "managed auth requires a SQLite or PostgreSQL driver",
-        )),
-    }
-}
-
 async fn rotate_session_exec<U: AuthUser, M: Serialize>(
     exec: &mut dyn Executor,
     old_hash: &TokenHash,
     replacement: NewSession<'_, U, M>,
     now: Timestamp,
 ) -> Result<RotateOutcome> {
-    let cap = exec.capability();
-    let p = placeholder_prefix(cap.sql_placeholder)?;
-    let changed = toasty::sql::statement(format!(
-        "UPDATE {SESSIONS_TABLE_NAME} SET revoked_at = {p}1, replaced_by = {p}3 \
-         WHERE token_hash = {p}2 AND revoked_at IS NULL AND expires_at > {p}1"
-    ))
-    .bind(timestamp_bind_value(cap.native_timestamp, now))
-    .bind(token_hash_hex(old_hash))
-    .bind(token_hash_hex(replacement.token_hash))
-    .exec(exec)
+    let revoked_at = timestamp_bind_value(exec.capability().native_timestamp, now);
+    let changed = exec_sql_with_placeholders(
+        exec,
+        "UPDATE cadre_sessions SET revoked_at = {1}, replaced_by = {3}
+         WHERE token_hash = {2} AND revoked_at IS NULL AND expires_at > {1}",
+        [
+            revoked_at,
+            token_hash_hex(old_hash).into(),
+            token_hash_hex(replacement.token_hash).into(),
+        ],
+    )
     .await?;
 
     if changed != 1 {
@@ -329,15 +402,13 @@ async fn revoke_session_exec(
     token_hash: &TokenHash,
     now: Timestamp,
 ) -> Result<bool> {
-    let cap = exec.capability();
-    let p = placeholder_prefix(cap.sql_placeholder)?;
-    let changed = toasty::sql::statement(format!(
-        "UPDATE {SESSIONS_TABLE_NAME} SET revoked_at = {p}1 \
-         WHERE token_hash = {p}2 AND revoked_at IS NULL AND expires_at > {p}1"
-    ))
-    .bind(timestamp_bind_value(cap.native_timestamp, now))
-    .bind(token_hash_hex(token_hash))
-    .exec(exec)
+    let revoked_at = timestamp_bind_value(exec.capability().native_timestamp, now);
+    let changed = exec_sql_with_placeholders(
+        exec,
+        "UPDATE cadre_sessions SET revoked_at = {1}
+         WHERE token_hash = {2} AND revoked_at IS NULL AND expires_at > {1}",
+        [revoked_at, token_hash_hex(token_hash).into()],
+    )
     .await?;
     Ok(changed == 1)
 }

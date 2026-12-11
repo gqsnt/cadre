@@ -103,6 +103,7 @@ mod auth_store;
 mod cursor;
 mod database;
 mod error;
+mod exec_auth;
 mod flash_store;
 mod idempotency;
 mod models;
@@ -112,16 +113,16 @@ mod tx;
 
 pub use app::{CadreApp, StartupErrors, password_hasher, public_origin, rate_limiter};
 pub use auth_store::{
-    AuthUser, BearerEntryId, CadreBearerToken, CadreSession, ClearStaleDecision, IdentityLoader,
-    ManagedAuth, SessionEntryId,
+    AuthUser, BearerEntryId, BearerTokenMetadata, CadreBearerToken, CadreSession,
+    ClearStaleDecision, IdentityLoader, ManagedAuth, SessionEntryId,
 };
 pub use cadre_auth::{PasswordHasher, SignedUrlConfig};
 pub use cadre_core::{
     AfterCommit, AfterCommitError, Clock, CommitWitness, PublicOrigin, SystemClock, TestClock,
 };
 pub use cadre_http::{
-    BucketCheck, HstsPolicy, LimitDecision, LimitKey, LocalRateLimiter, RateLimit, RateLimiter,
-    RateLimiterError, RouteLimitExt, check_rate_limit,
+    BucketCheck, HstsPolicy, LimitDecision, LimitFuture, LimitKey, LocalRateLimiter, RateLimit,
+    RateLimiter, RateLimiterError, RouteLimitExt, check_rate_limit,
 };
 pub use cursor::{Paged, PerPage, next_cursor, open_cursor};
 pub use database::{Database, DatabaseDriver, DatabaseHandle, DatabaseMap, PrimaryDb};
@@ -130,6 +131,7 @@ pub use error::{
     is_busy_or_locked, is_condition_failed, is_foreign_key_violation, is_record_not_found,
     is_serialization_failure, is_transaction_timeout, is_unique_violation,
 };
+pub use exec_auth::{DbAuth, ExecAuthBackend, ExecDelegatedActor};
 pub use flash_store::{FlashEntry, FlashId, ToastyFlashStore, timestamp_bind_value};
 #[doc(hidden)]
 pub use garde;
@@ -148,7 +150,8 @@ pub use outbox::{
     OutboxJob, OutboxState,
 };
 pub use sql::{
-    TenantAuthority, TenantKey, TenantQuery, TenantStatement, WriteAuthority, sql, sql_query,
+    TenantAuthority, TenantKey, TenantQuery, TenantStatement, WriteAuthority,
+    exec_sql_with_placeholders, sql, sql_query,
 };
 pub use tx::{
     Data, Tx, begin, begin_for, begin_immediate, begin_write, begin_write_for, begin_write_raw, db,

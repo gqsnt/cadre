@@ -5,7 +5,8 @@ use std::fmt;
 use cadre_auth::{Access, Guard, RoutePolicy};
 use cadre_core::{Format, LeafSecurityClass};
 use cadre_http::{
-    BodyLimitBytes, CorsPolicy, PreAuthRateLimit, RateLimit, RouteRateLimit, WebhookVerifier,
+    BodyLimitBytes, CorsPolicy, PreAuthRateLimit, RateLimit, RouteRateLimit, WebhookResolver,
+    WebhookVerifier,
 };
 use serde::Serialize;
 use topcoat::router::{Methods, RegisteredRoute};
@@ -155,7 +156,8 @@ impl From<RegisteredRoute<'_>> for RouteDescription {
             cors_origins: context
                 .get::<CorsPolicy>()
                 .map_or_else(Vec::new, |policy| policy.allowed_origins().to_vec()),
-            webhook: context.get::<WebhookVerifier>().is_some(),
+            webhook: context.get::<WebhookVerifier>().is_some()
+                || context.get::<WebhookResolver>().is_some(),
         }
     }
 }

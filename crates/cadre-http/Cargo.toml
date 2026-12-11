@@ -6,7 +6,6 @@ rust-version = "1.99"
 publish = false
 
 [dependencies]
-async-trait = "0.1"
 cadre-core = { path = "../cadre-core" }
 cadre-route = { path = "../cadre-route" }
 getrandom = "0.4"

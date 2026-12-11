@@ -302,15 +302,7 @@ impl TenantStatement {
         let (rendered_sql, ordered_params) =
             render_tenant_sql(self.template, placeholder, tenant_val, &self.params)?;
 
-        let mut stmt = toasty::sql::statement(rendered_sql);
-        for param in ordered_params {
-            stmt = match param {
-                BindParam::Infer(v) => stmt.bind(v),
-                BindParam::Typed(v, ty) => stmt.bind_typed(v, ty),
-            };
-        }
-        let changed = stmt.exec(tx).await?;
-        Ok(changed)
+        execute_statement(tx, rendered_sql, ordered_params).await
     }
 
     /// Executes a conditional/CAS statement inside `tx` and requires **exactly one** affected row:
@@ -693,13 +685,57 @@ fn validate_read_only_query(template: &str) -> Result<()> {
     Ok(())
 }
 
+/// Executes an application-authored SQL statement with numbered binds (`{1}`,
+/// `{2}`, etc.) using the executor's placeholder syntax. Double braces escape
+/// literal braces. Pass untrusted values through `params`.
+pub async fn exec_sql_with_placeholders(
+    exec: &mut dyn Executor,
+    template: &str,
+    params: impl IntoIterator<Item = Value>,
+) -> Result<u64> {
+    let style = exec
+        .capability()
+        .sql_placeholder
+        .ok_or_else(|| Error::msg("active database driver does not support SQL placeholders"))?;
+    let params: Vec<_> = params.into_iter().map(BindParam::Infer).collect();
+    let (rendered, ordered) = render_sql(template, style, None, &params)?;
+    execute_statement(exec, rendered, ordered).await
+}
+
+async fn execute_statement(
+    exec: &mut dyn Executor,
+    rendered: String,
+    ordered: Vec<BindParam>,
+) -> Result<u64> {
+    let mut statement = toasty::sql::statement(rendered);
+    for bind in ordered {
+        statement = match bind {
+            BindParam::Infer(value) => statement.bind(value),
+            BindParam::Typed(value, ty) => statement.bind_typed(value, ty),
+        };
+    }
+    Ok(statement.exec(exec).await?)
+}
+
 fn render_tenant_sql(
     template: &str,
     style: SqlPlaceholder,
     tenant_val: Value,
     params: &[BindParam],
 ) -> Result<(String, Vec<BindParam>)> {
-    validate_bind_value(&tenant_val)?;
+    render_sql(template, style, Some(tenant_val), params)
+}
+
+fn render_sql(
+    template: &str,
+    style: SqlPlaceholder,
+    tenant_val: Option<Value>,
+    params: &[BindParam],
+) -> Result<(String, Vec<BindParam>)> {
+    if let Some(tenant) = &tenant_val {
+        validate_bind_value(tenant)?;
+    }
+    let tenant_offset = usize::from(tenant_val.is_some());
     for p in params {
         match p {
             BindParam::Infer(v) | BindParam::Typed(v, _) => validate_bind_value(v)?,
@@ -724,14 +760,16 @@ fn render_tenant_sql(
                     return Err(TemplateError::MalformedBrace.into());
                 };
                 let token = &template[i + 1..i + 1 + rel_end];
-                if token == "tenant" {
+                if token == "tenant"
+                    && let Some(tenant) = &tenant_val
+                {
                     saw_tenant = true;
                     match style {
                         SqlPlaceholder::NumberedQuestionMark => out.push_str("?1"),
                         SqlPlaceholder::DollarNumber => out.push_str("$1"),
                         SqlPlaceholder::QuestionMark => {
                             out.push('?');
-                            positional_binds.push(BindParam::Infer(tenant_val.clone()));
+                            positional_binds.push(BindParam::Infer(tenant.clone()));
                         }
                     }
                 } else if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
@@ -748,10 +786,10 @@ fn render_tenant_sql(
                     used[idx - 1] = true;
                     match style {
                         SqlPlaceholder::NumberedQuestionMark => {
-                            let _ = write!(out, "?{}", idx + 1);
+                            let _ = write!(out, "?{}", idx + tenant_offset);
                         }
                         SqlPlaceholder::DollarNumber => {
-                            let _ = write!(out, "${}", idx + 1);
+                            let _ = write!(out, "${}", idx + tenant_offset);
                         }
                         SqlPlaceholder::QuestionMark => {
                             out.push('?');
@@ -779,7 +817,7 @@ fn render_tenant_sql(
         }
     }
 
-    if !saw_tenant {
+    if tenant_val.is_some() && !saw_tenant {
         return Err(TemplateError::MissingTenant.into());
     }
     for (idx, was_used) in used.iter().enumerate() {
@@ -790,8 +828,8 @@ fn render_tenant_sql(
 
     let ordered = match style {
         SqlPlaceholder::NumberedQuestionMark | SqlPlaceholder::DollarNumber => {
-            let mut v = Vec::with_capacity(1 + params.len());
-            v.push(BindParam::Infer(tenant_val));
+            let mut v = Vec::with_capacity(tenant_offset + params.len());
+            v.extend(tenant_val.map(BindParam::Infer));
             v.extend(params.iter().cloned());
             v
         }

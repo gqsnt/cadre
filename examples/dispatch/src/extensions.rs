@@ -13,7 +13,7 @@ use cadre::{
     Clock, Cx, CxExt, Error, ErrorMapper, ErrorObserver, HtmlErrorRenderer, IdempotencyScope,
     IntoProblem, Problem, SystemClock,
     forms::{FlashErrorObserver, escape_html},
-    http::{BucketCheck, LimitDecision, LocalRateLimiter, RateLimiter, RateLimiterError},
+    http::{BucketCheck, LimitDecision, LimitFuture, LocalRateLimiter, RateLimiter},
     now_utc,
 };
 use http::StatusCode;
@@ -48,29 +48,32 @@ impl ObservingRateLimiter {
     }
 }
 
-#[async_trait::async_trait]
 impl RateLimiter for ObservingRateLimiter {
-    async fn check_many(&self, checks: &[BucketCheck]) -> Result<LimitDecision, RateLimiterError> {
-        self.checks.fetch_add(1, Ordering::Relaxed);
-        let decision = self.local.check_many(checks).await;
-        let denied = matches!(decision, Ok(LimitDecision::Denied { .. }));
-        if denied {
-            self.denials.fetch_add(1, Ordering::Relaxed);
-        }
-        let outcome = match decision {
-            Ok(LimitDecision::Allowed) => "allowed",
-            Ok(LimitDecision::Denied { .. }) => "denied",
-            Err(_) => "unavailable",
-        };
-        // Bucket keys can contain request identity. Audit only the outcome and quota count.
-        self.audit.record(AuditEvent {
-            tenant_id: None,
-            action: "rate_limit_check".into(),
-            detail: json!({ "outcome": outcome, "denied": denied, "quotas": checks.len() }),
-            occurred_at: SystemClock.now_utc(),
-            is_error: decision.is_err(),
-        });
-        decision
+    fn check_many(&self, checks: &[BucketCheck]) -> LimitFuture<'_> {
+        let decision = self.local.check_many(checks);
+        let quotas = checks.len();
+        Box::pin(async move {
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            let decision = decision.await;
+            let denied = matches!(decision, Ok(LimitDecision::Denied { .. }));
+            if denied {
+                self.denials.fetch_add(1, Ordering::Relaxed);
+            }
+            let outcome = match decision {
+                Ok(LimitDecision::Allowed) => "allowed",
+                Ok(LimitDecision::Denied { .. }) => "denied",
+                Err(_) => "unavailable",
+            };
+            // Bucket keys can contain request identity. Audit only the outcome and quota count.
+            self.audit.record(AuditEvent {
+                tenant_id: None,
+                action: "rate_limit_check".into(),
+                detail: json!({ "outcome": outcome, "denied": denied, "quotas": quotas }),
+                occurred_at: SystemClock.now_utc(),
+                is_error: decision.is_err(),
+            });
+            decision
+        })
     }
 }
 

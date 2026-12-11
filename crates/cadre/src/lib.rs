@@ -14,12 +14,17 @@ pub use cadre_auth as auth;
 pub use cadre_core as core;
 pub use cadre_data as data;
 pub use cadre_forms as forms;
-pub use cadre_http as http;
+/// Standard HTTP types and Cadre's HTTP boundary extensions.
+pub mod http {
+    pub use ::http::*;
+    pub use cadre_http::*;
+}
 pub use cadre_jobs as jobs;
 pub use cadre_route as route;
 pub use clap;
 pub use jiff;
 pub use serde;
+pub use serde_json;
 pub use toasty;
 pub use toasty::codegen_support::core as toasty_core;
 pub use topcoat;
@@ -41,12 +46,14 @@ pub use core::{
 };
 pub use cx_ext::CxExt;
 pub use data::{
-    AuthUser, CadreApp, ClearStaleDecision, Data, Database, DatabaseDriver, DatabaseHandle,
-    DatabaseMap, IdempotencyConflictError, IdempotencyEntry, IdempotencyKey, IdempotencyScope,
-    IdentityLoader, ManagedAuth, Paged, PerPage, PrimaryDb, StartupErrors, Tx, begin, begin_for,
-    begin_immediate, begin_write, begin_write_for, begin_write_raw, db, db_for, framework_models,
-    idempotency_key, now_utc, password_hasher, public_origin, purge_expired_idempotency,
-    rate_limiter, sql, sql_query, try_idempotency_key, with_framework_models,
+    AuthUser, BearerTokenMetadata, CadreApp, ClearStaleDecision, Data, Database, DatabaseDriver,
+    DatabaseHandle, DatabaseMap, DbAuth, ExecAuthBackend, ExecDelegatedActor,
+    IdempotencyConflictError, IdempotencyEntry, IdempotencyKey, IdempotencyScope, IdentityLoader,
+    ManagedAuth, Paged, PerPage, PrimaryDb, StartupErrors, Tx, begin, begin_for, begin_immediate,
+    begin_write, begin_write_for, begin_write_raw, db, db_for, exec_sql_with_placeholders,
+    framework_models, idempotency_key, now_utc, password_hasher, public_origin,
+    purge_expired_idempotency, rate_limiter, sql, sql_query, try_idempotency_key,
+    with_framework_models,
 };
 pub use database::{
     MigrationFile, MigrationReport, MigrationSet, connect_database, migrate_database,
@@ -63,9 +70,9 @@ pub use forms::{
     ValidatedQuery,
 };
 pub use http::{
-    BodyLimit, BodyLimitBytes, CorsPolicy, HstsPolicy, RateLimit, RateLimiter, RouteBodyLimitExt,
-    RouteCorsExt, RouteLimitExt, RouteWebhookExt, TraceLayer, WebhookError, WebhookVerifier,
-    request_id, verify_webhook_body,
+    BodyLimit, BodyLimitBytes, CorsPolicy, HstsPolicy, LimitFuture, RateLimit, RateLimiter,
+    RouteBodyLimitExt, RouteCorsExt, RouteLimitExt, RouteWebhookExt, TraceLayer, WebhookError,
+    WebhookResolver, WebhookVerifier, request_id, verify_webhook_body,
 };
 pub use jobs::{
     ActorId, CancellationToken, CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler,

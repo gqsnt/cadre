@@ -7,13 +7,12 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use cadre_core::{LeafSecurityClass, Profile, PublicOrigin, RateLimitSubject, TestClock, jiff};
 use cadre_http::{
-    BucketCheck, HeadersLayer, HstsPolicy, LimitDecision, LimitKey, LimitLayer, LocalRateLimiter,
-    PreAuthLimitLayer, PreAuthRateLimit, RateLimit, RateLimiter, RateLimiterError, RouteLimitExt,
-    RouteRateLimit, RuntimeUpgradeOriginLayer, check_rate_limit, finalize_response,
-    finalize_response_with_hsts,
+    BucketCheck, HeadersLayer, HstsPolicy, LimitDecision, LimitFuture, LimitKey, LimitLayer,
+    LocalRateLimiter, PreAuthLimitLayer, PreAuthRateLimit, RateLimit, RateLimiter,
+    RateLimiterError, RouteLimitExt, RouteRateLimit, RuntimeUpgradeOriginLayer, check_rate_limit,
+    finalize_response, finalize_response_with_hsts,
 };
 use cadre_route::{RouterBuilderExt, Scope};
 use http::{HeaderValue, Method, Request, StatusCode, header};
@@ -820,13 +819,9 @@ async fn pre_auth_quota_blocks_inner_layers_handler_and_page_rendering() {
 async fn handler_can_check_explicit_quota_and_backend_failure_stops_dispatch() {
     struct Unavailable;
 
-    #[async_trait]
     impl RateLimiter for Unavailable {
-        async fn check_many(
-            &self,
-            _: &[BucketCheck],
-        ) -> std::result::Result<LimitDecision, RateLimiterError> {
-            Err(RateLimiterError::BackendUnavailable("test".into()))
+        fn check_many(&self, _: &[BucketCheck]) -> LimitFuture<'_> {
+            Box::pin(async { Err(RateLimiterError::BackendUnavailable("test".into())) })
         }
     }
 
@@ -864,4 +859,70 @@ async fn handler_can_check_explicit_quota_and_backend_failure_stops_dispatch() {
         StatusCode::INTERNAL_SERVER_ERROR
     );
     assert_eq!(calls.handler.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn webhook_from_resolves_the_verifier_from_request_context() {
+    use cadre_core::Secret;
+    use cadre_http::{RouteWebhookExt, WebhookVerifier, verify_webhook_body};
+    use jiff::Timestamp;
+
+    #[derive(Clone)]
+    struct Service(Secret<Vec<u8>>);
+
+    const NOW: i64 = 1_700_000_000;
+    const PAYLOAD: &str = "event body";
+    let service = Service(Secret::new(b"service key".to_vec()));
+    let signer = WebhookVerifier::new(service.0.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let build = |service: Option<Service>| {
+        let calls = Arc::clone(&calls);
+        let binding = Scope::root()
+            .lit("hook")
+            .post()
+            .route(async |cx: &Cx, body: Body| -> Result<&'static str> {
+                let bytes =
+                    verify_webhook_body(cx, body, Timestamp::from_second(NOW).unwrap()).await?;
+                assert_eq!(bytes.as_ref(), PAYLOAD.as_bytes());
+                Ok("ok")
+            })
+            .webhook_from::<Service>(move |service| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                WebhookVerifier::new(service.0.clone())
+            });
+        let mut builder = Router::builder().mount(binding);
+        if let Some(service) = service {
+            builder = builder.with(service);
+        }
+        builder.build()
+    };
+    let router = build(Some(service));
+    let missing_service = build(None);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let valid = signer.sign(NOW, PAYLOAD.as_bytes());
+    let invalid = signer.sign(NOW, b"different body");
+    for (router, signature, status) in [
+        (&router, Some(valid.as_str()), StatusCode::OK),
+        (&router, Some(invalid.as_str()), StatusCode::UNAUTHORIZED),
+        (&router, None, StatusCode::UNAUTHORIZED),
+        (
+            &missing_service,
+            Some(valid.as_str()),
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let mut request = request("/hook")
+            .method(Method::POST)
+            .header(header::ORIGIN, "https://sender.test")
+            .header("x-webhook-timestamp", NOW.to_string());
+        if let Some(signature) = signature {
+            request = request.header("x-webhook-signature", signature);
+        }
+        let response = router
+            .handle(request.body(Body::from(PAYLOAD)).unwrap())
+            .await;
+        assert_eq!(response.status(), status);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
 }

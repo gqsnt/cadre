@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use cadre_core::Secret;
 use cadre_route::{MethodMarker, Params, RouteBinding};
@@ -145,6 +145,12 @@ impl fmt::Display for WebhookError {
 
 impl std::error::Error for WebhookError {}
 
+type ResolveVerifier = dyn Fn(&Cx) -> Option<WebhookVerifier> + Send + Sync;
+
+/// Resolves a webhook verifier from request context when the handler verifies a body.
+#[derive(Clone)]
+pub struct WebhookResolver(Arc<ResolveVerifier>);
+
 /// Configures a route to receive HMAC-authenticated webhooks from other origins.
 pub trait RouteWebhookExt: Sized {
     /// Disables origin checking for this route and attaches its verifier.
@@ -152,6 +158,15 @@ pub trait RouteWebhookExt: Sized {
     /// The handler must call [`verify_webhook_body`] before processing the payload.
     #[must_use]
     fn webhook(self, verifier: WebhookVerifier) -> Self;
+
+    /// Disables origin checking and builds a verifier from the request's service of type `S`.
+    ///
+    /// The handler must call [`verify_webhook_body`] before processing the payload.
+    #[must_use]
+    fn webhook_from<S: Send + Sync + 'static>(
+        self,
+        make: impl Fn(&S) -> WebhookVerifier + Send + Sync + 'static,
+    ) -> Self;
 }
 
 impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteWebhookExt
@@ -160,13 +175,29 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteWebhookE
     fn webhook(self, verifier: WebhookVerifier) -> Self {
         self.with(OriginPolicy::dangerous_disable()).with(verifier)
     }
+
+    fn webhook_from<T: Send + Sync + 'static>(
+        self,
+        make: impl Fn(&T) -> WebhookVerifier + Send + Sync + 'static,
+    ) -> Self {
+        self.with(OriginPolicy::dangerous_disable())
+            .with(WebhookResolver(Arc::new(move |cx| {
+                try_context::<T>(cx).map(&make)
+            })))
+    }
 }
 
 /// Buffers the webhook body up to the configured body limit and authenticates its raw bytes.
 ///
 /// Returns 401 for missing verifier configuration or missing, invalid, or stale credentials.
 pub async fn verify_webhook_body(cx: &Cx, body: Body, now: Timestamp) -> Result<Bytes> {
-    let verifier = try_context::<WebhookVerifier>(cx).ok_or_else(unauthorized)?;
+    let verifier = try_context::<WebhookVerifier>(cx)
+        .map(Cow::Borrowed)
+        .or_else(|| {
+            let resolver = try_context::<WebhookResolver>(cx)?;
+            (resolver.0)(cx).map(Cow::Owned)
+        })
+        .ok_or_else(unauthorized)?;
     let headers = try_headers(cx).ok_or_else(unauthorized)?;
     let timestamp = single_header(headers, &verifier.timestamp_header).ok_or_else(unauthorized)?;
     let signature = single_header(headers, &verifier.signature_header).ok_or_else(unauthorized)?;

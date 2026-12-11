@@ -550,3 +550,44 @@ async fn production_migrate_records_framework_history_without_app_migrations() -
     assert_eq!(app.migrate_all().await?["main"], MigrationReport::default());
     Ok(())
 }
+
+#[tokio::test]
+async fn bearer_metadata_migration_preserves_existing_v1_rows() -> Result<()> {
+    use cadre::data::CadreBearerToken;
+
+    let cfg = &config().databases["main"];
+    let mut db = connect_database(cfg, with_framework_models(ModelSet::new())?).await?;
+    for statement in [
+        "CREATE TABLE __cadre_migrations (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",
+        "INSERT INTO __cadre_migrations (id, name) VALUES (1, 'initial')",
+        "CREATE TABLE cadre_bearer_tokens (
+            id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+            token_hash TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            grant_json TEXT NOT NULL,
+            expires_at TEXT,
+            revoked_at TEXT,
+            created_at TEXT NOT NULL
+        )",
+        "INSERT INTO cadre_bearer_tokens (token_hash, user_id, grant_json, created_at)
+         VALUES ('preserved', '7', 'null', '2026-06-01T12:00:00Z')",
+    ] {
+        sql::statement(statement).exec(&mut db).await?;
+    }
+
+    assert!(verify_framework_migrations_applied(&db).await.is_err());
+    for _ in 0..2 {
+        cadre::migrate_framework_migrations(&db, DatabaseDriver::Sqlite).await?;
+        verify_framework_migrations_applied(&db).await?;
+    }
+    let tokens = CadreBearerToken::all().exec(&mut db).await?;
+    let [token] = tokens.as_slice() else {
+        panic!("expected the original bearer row after migration");
+    };
+    assert_eq!(token.token_hash, "preserved");
+    assert_eq!(
+        (token.label.as_deref(), token.tenant_id.as_deref()),
+        (None, None)
+    );
+    Ok(())
+}
