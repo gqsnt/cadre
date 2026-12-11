@@ -11,31 +11,31 @@ sqlite = ["dep:rusqlite"]
 
 [dependencies]
 async-trait = "0.1"
-base64 = "0.22"
+base64 = { workspace = true }
 cadre-auth = { path = "../cadre-auth" }
 cadre-core = { path = "../cadre-core" }
 cadre-forms = { path = "../cadre-forms" }
 cadre-http = { path = "../cadre-http" }
 cadre-route = { path = "../cadre-route" }
-garde = "0.22"
-getrandom = "0.4"
-hmac = "0.12"
-http = "1"
-jiff = "0.2"
+garde = { workspace = true }
+getrandom = { workspace = true }
+hmac = { workspace = true }
+http = { workspace = true }
+jiff = { workspace = true }
 rusqlite = { version = "0.40", default-features = false, optional = true }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-subtle = "2.6"
-toasty = { version = "=0.11.0", default-features = false, features = ["sqlite", "postgresql", "jiff", "migration"] }
-toasty-core = { version = "=0.11.0", default-features = false, features = ["jiff"] }
-topcoat = { version = "=0.12.1", default-features = false, features = ["cookie", "router"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+toasty = { workspace = true, features = ["sqlite", "postgresql", "jiff", "migration"] }
+toasty-core = { workspace = true, features = ["jiff"] }
+topcoat = { workspace = true, features = ["cookie", "router"] }
 uuid = "1"
 
 [dev-dependencies]
-garde = { version = "0.22", features = ["derive"] }
-http = "1"
-http-body-util = "0.1"
-serde_urlencoded = "0.7"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
-topcoat = { version = "=0.12.1", default-features = false, features = ["cookie", "router", "view"] }
+garde = { workspace = true, features = ["derive"] }
+http = { workspace = true }
+http-body-util = { workspace = true }
+serde_urlencoded = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+topcoat = { workspace = true, features = ["cookie", "router", "view"] }

@@ -7,12 +7,12 @@ publish = false
 
 [dependencies]
 cadre-core = { path = "../cadre-core" }
-http = "1"
-serde = "1"
-serde_urlencoded = "0.7"
-topcoat = { version = "=0.12.1", default-features = false, features = ["router", "view"] }
+http = { workspace = true }
+serde = { workspace = true }
+serde_urlencoded = { workspace = true }
+topcoat = { workspace = true, features = ["router", "view"] }
 url = "2"
 
 [dev-dependencies]
-http-body-util = "0.1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+http-body-util = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

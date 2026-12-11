@@ -6,9 +6,7 @@ use cadre::{
     CorsPolicy, Guard, GuestCsrfExt, PolicyGroup, RateLimit,
     auth::{Access, TenantScope},
     http::LimitKey,
-    livez,
     prelude::*,
-    readyz,
 };
 use topcoat::router::RouterBuilder;
 
@@ -77,8 +75,7 @@ impl Mountable for &TenantsRoutes {
 pub struct AppRoutes {
     root: Scope,
     api_tenant: TenantScope,
-    pub livez: Endpoint<Get>,
-    pub readyz: Endpoint<Get>,
+    pub health: HealthRoutes,
     pub login: Endpoint<Get>,
     pub login_submit: Endpoint<Post>,
     pub logout: Endpoint<Post>,
@@ -114,8 +111,7 @@ impl AppRoutes {
             .param::<TenantId>(TENANT_ID);
         let invoice = api_tenant.lit("invoices").param::<InvoiceId>(INVOICE_ID);
         Self {
-            livez: root.lit("livez").get(),
-            readyz: root.lit("readyz").get(),
+            health: HealthRoutes::under(&root),
             login: Self::login_endpoint(&root),
             login_submit: root.lit("login").post(),
             logout: root.lit("logout").post(),
@@ -147,19 +143,8 @@ impl Mountable for &AppRoutes {
         let cors = CorsPolicy::origins(["https://portal.dispatch.example"])
             .allow_headers(["authorization", "content-type", "idempotency-key"])
             .max_age(Duration::from_secs(600));
-        builder
-            .mount(
-                self.livez
-                    .route(livez)
-                    .protected(Guard::None, Access::Public)
-                    .format(Format::Json),
-            )
-            .mount(
-                self.readyz
-                    .route(readyz)
-                    .protected(Guard::None, Access::Public)
-                    .format(Format::Json),
-            )
+        self.health
+            .mount_public(builder)
             .mount(
                 self.login
                     .page_with(self.clone(), handlers::login_page)

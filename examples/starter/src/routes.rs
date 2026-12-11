@@ -9,8 +9,7 @@ pub struct AppRoutes {
     pub home: Endpoint<Get>,
     pub create_note: Endpoint<Post>,
     pub api_notes: Endpoint<Get>,
-    pub livez: Endpoint<Get>,
-    pub readyz: Endpoint<Get>,
+    pub health: HealthRoutes,
 }
 
 impl AppRoutes {
@@ -20,8 +19,7 @@ impl AppRoutes {
             home: root.get(),
             create_note: root.lit("notes").post(),
             api_notes: root.lit("api").lit("notes").get(),
-            livez: root.lit("livez").get(),
-            readyz: root.lit("readyz").get(),
+            health: HealthRoutes::under(&root),
             root,
         }
     }
@@ -57,7 +55,6 @@ impl Mountable for AppRoutes {
                     .route(handlers::api_notes)
                     .format(Format::Json),
             )
-            .mount(self.livez.route(cadre::livez).format(Format::Json))
-            .mount(self.readyz.route(cadre::readyz).format(Format::Json))
+            .mount(self.health)
     }
 }

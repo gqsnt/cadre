@@ -198,6 +198,44 @@ pub trait Flashable {
     fn write_flash_old_input(&self, out: &mut FlashOldInput);
 }
 
+/// Declares form field names and implements [`Flashable`] from the same list.
+/// Each field maps to an associated constant. An optional expression produces
+/// an `Option` of the value to store. List excluded fields in a `skip` block.
+///
+/// ```
+/// struct Note { title: String, count: Option<u32>, password: String }
+/// cadre_forms::flash_fields!(Note {
+///     title => TITLE,
+///     count => COUNT = count.map(|n| n.to_string()),
+/// } skip { password });
+/// ```
+#[macro_export]
+macro_rules! flash_fields {
+    ($form:ident { $($field:ident => $key:ident $(= $value:expr)?),* $(,)? }
+        $(skip { $($skip:ident),* $(,)? })?) => {
+        impl $form {
+            $(pub const $key: &'static str = stringify!($field);)*
+        }
+
+        impl $crate::Flashable for $form {
+            const ALLOWED_RAW_FIELDS: &'static [&'static str] = &[$(Self::$key),*];
+
+            fn write_flash_old_input(&self, out: &mut $crate::FlashOldInput) {
+                let Self { $($field,)* $($($skip: _,)*)? } = self;
+                $($crate::flash_fields!(@insert out, Self::$key, $field $(, $value)?);)*
+            }
+        }
+    };
+    (@insert $out:ident, $key:expr, $field:ident) => {
+        $out.insert($key, $field);
+    };
+    (@insert $out:ident, $key:expr, $field:ident, $value:expr) => {
+        if let Some(value) = $value {
+            $out.insert($key, value);
+        }
+    };
+}
+
 /// Server-side flash payload delivered once to the bound destination `GET` page.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlashPayload {
@@ -1146,4 +1184,36 @@ fn unseal_guest_bytes(key: &[u8; 32], token: &str) -> Option<[u8; NONCE_BYTES]> 
     let mut out = [0u8; NONCE_BYTES];
     out.copy_from_slice(&head[1..]);
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flash_fields_matches_raw_allowlist() {
+        struct Form {
+            label: String,
+            quantity: Option<u32>,
+        }
+        flash_fields!(Form {
+            label => LABEL,
+            quantity => QUANTITY = quantity.map(|n| n.to_string()),
+        });
+        let mut form = Form {
+            label: "boxes".into(),
+            quantity: Some(3),
+        };
+        let mut old = FlashOldInput::new();
+        form.write_flash_old_input(&mut old);
+        assert_eq!(old.get(Form::QUANTITY), Some("3"));
+        assert_eq!(
+            old.into_map().keys().collect::<Vec<_>>(),
+            Form::ALLOWED_RAW_FIELDS
+        );
+        form.quantity = None;
+        let mut old = FlashOldInput::new();
+        form.write_flash_old_input(&mut old);
+        assert_eq!(old.get(Form::QUANTITY), None);
+    }
 }

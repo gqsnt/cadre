@@ -11,23 +11,23 @@ cadre-core = { path = "../cadre-core" }
 cadre-data = { path = "../cadre-data" }
 cadre-http = { path = "../cadre-http" }
 cadre-route = { path = "../cadre-route" }
-http = "1"
-http-body-util = "0.1"
+http = { workspace = true }
+http-body-util = { workspace = true }
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "tokio"] }
-jiff = "0.2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toasty = { version = "=0.11.0", default-features = false, features = ["jiff"] }
-toasty-core = { version = "=0.11.0", default-features = false, features = ["jiff"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+jiff = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+toasty = { workspace = true, features = ["jiff"] }
+toasty-core = { workspace = true, features = ["jiff"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7"
-topcoat = { version = "=0.12.1", default-features = false, features = ["router", "websocket"] }
-tracing = "0.1"
+topcoat = { workspace = true, features = ["router", "websocket"] }
+tracing = { workspace = true }
 
 [dev-dependencies]
 cadre-forms = { path = "../cadre-forms" }
 futures-util = "0.3"
-tempfile = "3"
-toasty = { version = "=0.11.0", features = ["sqlite", "jiff"] }
+tempfile = { workspace = true }
+toasty = { workspace = true, features = ["default", "sqlite", "jiff"] }
 tokio-tungstenite = "0.29"

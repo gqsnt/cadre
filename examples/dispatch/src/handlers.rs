@@ -4,7 +4,6 @@ use cadre::{
     ActorId, Auth, FlashPayload, IdempotencyKey, JobEnqueueOptions, Paged, PerPage,
     auth::{BearerHash, LoginOptions, PasswordHashError, VerifyOutcome},
     data::ToastyErrorExt,
-    forms::{FlashOldInput, Flashable},
     guest_csrf_token,
     prelude::*,
     verify_webhook_body,
@@ -178,10 +177,10 @@ pub fn shipments_index(cx: &Cx, tenant_id: TenantId, routes: TenantsRoutes) -> B
                 }
                 <form (create.form_attrs())>
                     (csrf)
-                    <label>"Reference" <input name="reference" required=(true) value=(flash.old("reference").unwrap_or_default())></label>
-                    <label>"Risk score" <input type="number" min="0" name="risk_score" value=(flash.old("risk_score").unwrap_or_default())></label>
-                    for error in flash.errors("risk_score") {
-                        <p data-flash-error="risk_score">(error)</p>
+                    <label>"Reference" <input name=(ShipmentInput::REFERENCE) required=(true) value=(flash.old(ShipmentInput::REFERENCE).unwrap_or_default())></label>
+                    <label>"Risk score" <input type="number" min="0" name=(ShipmentInput::RISK_SCORE) value=(flash.old(ShipmentInput::RISK_SCORE).unwrap_or_default())></label>
+                    for error in flash.errors(ShipmentInput::RISK_SCORE) {
+                        <p data-flash-error=(ShipmentInput::RISK_SCORE)>(error)</p>
                     }
                     <button type="submit">"Create shipment"</button>
                 </form>
@@ -239,20 +238,10 @@ fn deserialize_risk_score<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-impl Flashable for ShipmentInput {
-    const ALLOWED_RAW_FIELDS: &'static [&'static str] = &["reference", "risk_score"];
-
-    fn write_flash_old_input(&self, out: &mut FlashOldInput) {
-        let Self {
-            reference,
-            risk_score,
-        } = self;
-        out.insert("reference", reference);
-        if let Some(score) = risk_score {
-            out.insert("risk_score", score.to_string());
-        }
-    }
-}
+flash_fields!(ShipmentInput {
+    reference => REFERENCE,
+    risk_score => RISK_SCORE = risk_score.map(|score| score.to_string()),
+});
 
 #[derive(Deserialize, Serialize)]
 pub struct ShipmentReceipt {
@@ -322,7 +311,7 @@ pub async fn shipment_create_form(
             cx,
             target,
             &input,
-            "risk_score",
+            ShipmentInput::RISK_SCORE,
             DispatchError::FraudBlocked.to_string(),
         )
         .await;

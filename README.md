@@ -10,9 +10,19 @@ From the workspace root, use Rust 1.99 or later. Each command prints the applica
 | --- | --- | --- |
 | [Starter](examples/starter) | Create a note through a validated HTML form, display flash feedback, and list notes as JSON. | `cargo run -p starter -- describe` |
 | [Backroom](examples/backroom) | Follow an order refund through tenant authorization, an idempotent API, and an outbox mail job. | `cargo run -p backroom -- describe` |
-| [Dispatch](examples/dispatch) | Follow fulfillment and billing across dedicated queues, webhook handling, and a separate analytics database. | `cargo run -p dispatch -- describe` |
+| [Dispatch](examples/dispatch) | Explore a PostgreSQL-only multi-database app with dedicated fulfillment and billing queues and a separate analytics database. | `cargo run -p dispatch -- describe` |
 
 Replace `describe` with `serve` to start the application with its development configuration. Starter and Backroom both default to port 3000. Dispatch uses port 4000. The debug binaries find their example's `cadre.toml` when run from the workspace root. The [raw Backroom baseline](examples/backroom-raw) shows the original Topcoat and Toasty implementation used to derive the framework boundaries.
+
+## Application declarations
+
+Each database has one driver and one set of migrations. Choose the driver with `Schema::sqlite(models, migrations)` or `Schema::postgres(models, migrations)`. Use the same `App::database::<D>(schema)` call for a primary database and a named database such as Dispatch’s `AnalyticsDb`. The corresponding configuration section supplies the connection URL.
+
+Register a work catalog and its housekeeping policy together with `App::work::<Work>(Housekeeping::Enabled)`. Each job declares the services and databases it needs through `Job::Inputs` and any recurring schedules through `Job::schedules`.
+
+Declare `HealthRoutes::under(&root)` alongside the application's typed endpoints. Mount the JSON probes at `/livez` and `/readyz` explicitly with `builder.mount(health)`. Applications using the auth layer can use `health.mount_public(builder)` or supply their own guard and access policy with `health.mount_protected(builder, guard, access)`.
+
+For a form with a string field named `title`, `flash_fields!(NoteForm { title => TITLE });` declares the raw-input allowlist and old-input writer together. Use `NoteForm::TITLE` for the HTML control’s `name`, `flash.old(NoteForm::TITLE)`, and `flash.errors(NoteForm::TITLE)`. Numeric or optional fields can supply a conversion such as `count => COUNT = count.map(|n| n.to_string())`. The macro exhaustively destructures the form, so adding a field requires choosing whether to flash or skip it.
 
 ## Runtime modes
 

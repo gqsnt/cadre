@@ -7,7 +7,6 @@ use cadre::{
     auth::{BearerHash, LoginOptions, PasswordHashError, VerifyOutcome},
     clear_stale_session_response,
     data::ToastyErrorExt,
-    forms::{FlashOldInput, Flashable},
     guest_csrf_token,
     prelude::*,
 };
@@ -112,20 +111,10 @@ pub struct RefundFormInput {
     pub reason: String,
 }
 
-impl Flashable for RefundFormInput {
-    const ALLOWED_RAW_FIELDS: &'static [&'static str] = &["amount_cents", "reason"];
-
-    fn write_flash_old_input(&self, out: &mut FlashOldInput) {
-        // Exhaustive destructure (no `..`): adding a field to `RefundFormInput` forces a compile
-        // error here so sensitive fields are never accidentally flashed or forgotten.
-        let Self {
-            amount_cents,
-            reason,
-        } = self;
-        out.insert("amount_cents", amount_cents.to_string());
-        out.insert("reason", reason);
-    }
-}
+flash_fields!(RefundFormInput {
+    amount_cents => AMOUNT_CENTS = Some(amount_cents.to_string()),
+    reason => REASON,
+});
 
 #[derive(Deserialize, Serialize, Validate)]
 pub struct ApiRefundInput {
@@ -483,14 +472,14 @@ pub fn order_show(
                 if can_refund {
                     <form (refund_form)>
                         (csrf)
-                        for err in flash.errors("amount_cents") {
-                            <p data-flash-error="amount_cents">(err)</p>
+                        for err in flash.errors(RefundFormInput::AMOUNT_CENTS) {
+                            <p data-flash-error=(RefundFormInput::AMOUNT_CENTS)>(err)</p>
                         }
-                        <input name="amount_cents" type="number" min="1" value=(flash.old("amount_cents").unwrap_or_default())>
-                        for err in flash.errors("reason") {
-                            <p data-flash-error="reason">(err)</p>
+                        <input name=(RefundFormInput::AMOUNT_CENTS) type="number" min="1" value=(flash.old(RefundFormInput::AMOUNT_CENTS).unwrap_or_default())>
+                        for err in flash.errors(RefundFormInput::REASON) {
+                            <p data-flash-error=(RefundFormInput::REASON)>(err)</p>
                         }
-                        <input name="reason" type="text" value=(flash.old("reason").unwrap_or_default())>
+                        <input name=(RefundFormInput::REASON) type="text" value=(flash.old(RefundFormInput::REASON).unwrap_or_default())>
                         <button type="submit">"Refund"</button>
                     </form>
                 }

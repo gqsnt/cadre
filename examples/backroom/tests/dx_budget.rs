@@ -112,6 +112,9 @@ fn check_sources(dir: &Path, example: &str) {
             }
         };
         forbid(&[
+            ".queue::",
+            ".cron(",
+            "fn needs(",
             "MainDb",
             "begin_immediate",
             "as_i64",
@@ -149,6 +152,35 @@ fn check_sources(dir: &Path, example: &str) {
     }
 }
 
+fn check_database_layout(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            assert!(
+                !name.ends_with("_postgres"),
+                "legacy migration directory {}",
+                path.display()
+            );
+            check_database_layout(&path);
+        } else if name.starts_with("cadre.") && name.ends_with(".toml") {
+            let config = fs::read_to_string(&path).unwrap();
+            for line in config.lines() {
+                if let Some((key, _)) = line.split_once('=') {
+                    assert_ne!(
+                        key.trim(),
+                        "driver",
+                        "driver belongs in Schema: {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn examples_follow_facade_conventions() {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
@@ -157,6 +189,7 @@ fn examples_follow_facade_conventions() {
     for example in ["starter", "backroom", "dispatch"] {
         let root = examples.join(example);
         assert_facade_dependency(&metadata, &root.join("Cargo.toml"));
+        check_database_layout(&root);
         check_sources(&root.join("src"), example);
     }
 }

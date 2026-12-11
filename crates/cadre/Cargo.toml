@@ -15,20 +15,20 @@ cadre-jobs = { path = "../cadre-jobs" }
 cadre-route = { path = "../cadre-route" }
 clap = { version = "4", features = ["derive"] }
 getrandom = "0.3"
-hex = "0.4"
+hex = { workspace = true }
 hkdf = "0.12"
-http = "1"
-jiff = "0.2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
+http = { workspace = true }
+jiff = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 toml = "1"
-toasty = { version = "=0.11.0", default-features = false, features = ["sqlite", "postgresql", "jiff", "migration"] }
+toasty = { workspace = true, features = ["sqlite", "postgresql", "jiff", "migration"] }
 toasty-driver-sqlite = "=0.11.0"
-tokio = { version = "1", features = ["net", "rt", "rt-multi-thread"] }
-topcoat = { version = "=0.12.1", default-features = false, features = ["cookie", "router", "websocket"] }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread"] }
+topcoat = { workspace = true, features = ["cookie", "router", "websocket"] }
 
 [dev-dependencies]
-http-body-util = "0.1"
-toasty = { version = "=0.11.0", features = ["sqlite", "jiff"] }
-tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+http-body-util = { workspace = true }
+toasty = { workspace = true, features = ["default", "sqlite", "jiff"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }

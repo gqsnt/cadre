@@ -9,18 +9,18 @@ publish = false
 argon2 = { version = "0.5", features = ["std"] }
 cadre-core = { path = "../cadre-core" }
 cadre-route = { path = "../cadre-route" }
-form_urlencoded = "1.2"
-getrandom = "0.4"
-hex = "0.4"
-hmac = "0.12"
-http = "1"
-jiff = "0.2"
-serde = { version = "1", features = ["derive"] }
-sha2 = "0.10"
-subtle = "2.6"
-tokio = { version = "1", features = ["rt", "sync", "time"] }
-topcoat = { version = "=0.12.1", default-features = false, features = ["cookie", "router", "session", "view"] }
+form_urlencoded = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+http = { workspace = true }
+jiff = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+topcoat = { workspace = true, features = ["cookie", "router", "session", "view"] }
 
 [dev-dependencies]
-http-body-util = "0.1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+http-body-util = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

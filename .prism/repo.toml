@@ -4,7 +4,7 @@ repo_docs = ["docs/0-north-star.md", "docs/seams.md"]
 allowed_bash_prefixes = ["cargo fmt", "cargo check", "cargo clippy", "cargo test", "cargo nextest"]
 cache_links = [["target", "target"]]
 writable_cache_links = ["target"]
-format_cmd = ["rustfmt"]
+format_cmd = ["rustfmt", "--edition", "2024"]
 worker_max_tool_steps = 48
 
 [checks.fmt]

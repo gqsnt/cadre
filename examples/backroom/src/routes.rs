@@ -11,9 +11,7 @@ use cadre::{
     Guard, GuestCsrfExt, PolicyGroup, RateLimit,
     auth::{Access, TenantScope},
     http::LimitKey,
-    livez,
     prelude::*,
-    readyz,
     route::UnmountedEndpoints,
 };
 use topcoat::router::{Router, RouterBuilder};
@@ -93,8 +91,7 @@ pub struct AppRoutes {
     root: Scope,
     api_tenant: TenantScope,
     pub home: Endpoint<Get>,
-    pub livez: Endpoint<Get>,
-    pub readyz: Endpoint<Get>,
+    pub health: HealthRoutes,
     pub signup: Endpoint<Post>,
     pub login: Endpoint<Get>,
     pub login_submit: Endpoint<Post>,
@@ -126,8 +123,7 @@ impl AppRoutes {
 
         Self {
             home: root.get(),
-            livez: root.lit("livez").get(),
-            readyz: root.lit("readyz").get(),
+            health: HealthRoutes::under(&root),
             signup: root.lit("signup").post(),
             login: root.lit("login").get(),
             login_submit: root.lit("login").post(),
@@ -170,24 +166,13 @@ impl RouteTree for AppRoutes {
 
 impl Mountable for &AppRoutes {
     fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
-        builder
+        self.health
+            .mount_public(builder)
             .mount(
                 self.home
                     .page_with(self.clone(), handlers::home)
                     .protected(Guard::Session, Access::Public)
                     .format(Format::Html),
-            )
-            .mount(
-                self.livez
-                    .route(livez)
-                    .protected(Guard::None, Access::Public)
-                    .format(Format::Json),
-            )
-            .mount(
-                self.readyz
-                    .route(readyz)
-                    .protected(Guard::None, Access::Public)
-                    .format(Format::Json),
             )
             .mount(
                 self.signup

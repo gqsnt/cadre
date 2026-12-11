@@ -353,7 +353,8 @@ impl Job for RollupDailyMetrics {
     const NAME: &'static str = "dispatch.rollup_daily_metrics";
 
     fn schedules(s: &mut JobSchedules<Self>) {
-        s.cron(
+        JobSchedules::cron(
+            s,
             RollupDailyMetrics::NAME,
             "0 2 * * *",
             "America/New_York",
@@ -409,9 +410,13 @@ impl Job for PruneAuditTrail {
     const MAX_PAYLOAD_BYTES: usize = 4096;
 
     fn schedules(s: &mut JobSchedules<Self>) {
-        s.cron(PruneAuditTrail::NAME, "0 3 * * *", "Europe/Paris", |_| {
-            PruneAuditTrail
-        })
+        JobSchedules::cron(
+            s,
+            PruneAuditTrail::NAME,
+            "0 3 * * *",
+            "Europe/Paris",
+            |_| PruneAuditTrail,
+        )
         .run_latest();
     }
 

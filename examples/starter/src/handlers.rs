@@ -1,8 +1,4 @@
-use cadre::{
-    FlashPayload,
-    forms::{FlashOldInput, Flashable},
-    prelude::*,
-};
+use cadre::{FlashPayload, prelude::*};
 use garde::Validate;
 use serde::Deserialize;
 use topcoat::{
@@ -22,15 +18,10 @@ pub struct CreateNoteForm {
     body: String,
 }
 
-impl Flashable for CreateNoteForm {
-    const ALLOWED_RAW_FIELDS: &'static [&'static str] = &["title", "body"];
-
-    fn write_flash_old_input(&self, out: &mut FlashOldInput) {
-        let Self { title, body } = self;
-        out.insert("title", title);
-        out.insert("body", body);
-    }
-}
+flash_fields!(CreateNoteForm {
+    title => TITLE,
+    body => BODY,
+});
 
 pub fn home(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
     view! {
@@ -50,13 +41,13 @@ pub fn home(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
                     }
                 </ul>
                 <form (routes.create_note.url_static().form_attrs())>
-                    <label>"Title" <input name="title" value=(flash.old("title").unwrap_or_default()) required=(true) maxlength="120"></label>
-                    for error in flash.errors("title") {
-                        <p data-flash-error="title">(error)</p>
+                    <label>"Title" <input name=(CreateNoteForm::TITLE) value=(flash.old(CreateNoteForm::TITLE).unwrap_or_default()) required=(true) maxlength="120"></label>
+                    for error in flash.errors(CreateNoteForm::TITLE) {
+                        <p data-flash-error=(CreateNoteForm::TITLE)>(error)</p>
                     }
-                    <label>"Body" <textarea name="body" required=(true) maxlength="2000">(flash.old("body").unwrap_or_default())</textarea></label>
-                    for error in flash.errors("body") {
-                        <p data-flash-error="body">(error)</p>
+                    <label>"Body" <textarea name=(CreateNoteForm::BODY) required=(true) maxlength="2000">(flash.old(CreateNoteForm::BODY).unwrap_or_default())</textarea></label>
+                    for error in flash.errors(CreateNoteForm::BODY) {
+                        <p data-flash-error=(CreateNoteForm::BODY)>(error)</p>
                     }
                     <button type="submit">"Create note"</button>
                 </form>

@@ -8,19 +8,19 @@ default-run = "starter"
 
 [dependencies]
 cadre = { path = "../../crates/cadre" }
-garde = { version = "0.22", features = ["derive", "email"] }
-jiff = "0.2"
-serde = { version = "1", features = ["derive"] }
-toasty = { version = "=0.11.0", features = ["sqlite", "jiff"] }
-topcoat = { version = "=0.12.1", default-features = false, features = ["cookie", "router", "session", "view"] }
+garde = { workspace = true, features = ["derive", "email"] }
+jiff = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+toasty = { workspace = true, features = ["default", "sqlite", "jiff"] }
+topcoat = { workspace = true, features = ["cookie", "router", "session", "view"] }
 
 [dev-dependencies]
-http = "1"
-serde_json = "1"
-http-body-util = "0.1"
-serde_urlencoded = "0.7"
-tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+http = { workspace = true }
+serde_json = { workspace = true }
+http-body-util = { workspace = true }
+serde_urlencoded = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [[bin]]
 name = "starter-seed"
