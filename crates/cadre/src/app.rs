@@ -57,22 +57,87 @@ enum HttpAssembly {
     Deferred(Vec<HttpStep>),
 }
 
-struct DatabaseDeclaration {
-    name: &'static str,
-    marker: TypeId,
+pub(crate) struct DatabaseDeclaration {
+    pub(crate) name: &'static str,
+    pub(crate) marker: TypeId,
     models: fn() -> ModelSet,
     migrations_for: fn(DatabaseDriver) -> MigrationSet,
     register_jobs: fn(JobRegistryBuilder, Db) -> JobRegistryBuilder,
     register: fn(HttpApp, Db) -> HttpApp,
-    register_map: fn(DatabaseMap, Db) -> DatabaseMap,
+    pub(crate) register_map: fn(DatabaseMap, Db) -> DatabaseMap,
 }
 
-struct OpenDatabase {
+impl DatabaseDeclaration {
+    pub(crate) fn new<D: Database>() -> Self {
+        Self {
+            name: D::NAME,
+            marker: TypeId::of::<D>(),
+            models: D::models,
+            migrations_for: D::migrations_for,
+            register_jobs: JobRegistryBuilder::with_database::<D>,
+            register: HttpApp::with_database::<D>,
+            register_map: DatabaseMap::with_database::<D>,
+        }
+    }
+
+    pub(crate) async fn open(
+        &self,
+        config: DatabaseConfig,
+        is_primary: bool,
+        schema_profile: Option<Profile>,
+    ) -> crate::Result<OpenDatabase> {
+        self.open_inner(config, is_primary, schema_profile)
+            .await
+            .map_err(|error| Error::msg(format!("database `{}`: {error}", self.name)))
+    }
+
+    async fn open_inner(
+        &self,
+        config: DatabaseConfig,
+        is_primary: bool,
+        schema_profile: Option<Profile>,
+    ) -> crate::Result<OpenDatabase> {
+        let mut models = (self.models)();
+        if is_primary {
+            models = with_framework_models(models)?;
+        }
+        let db = connect_database(&config, models).await?;
+        let migrations = (self.migrations_for)(config.driver);
+        if let Some(profile) = schema_profile {
+            if is_primary {
+                prepare_primary_database_schema(&db, &config, profile, &migrations).await?;
+            } else {
+                prepare_database_schema(&db, &config, profile, &migrations).await?;
+            }
+        }
+        Ok(OpenDatabase {
+            marker: self.marker,
+            is_primary,
+            db,
+            config,
+            migrations,
+        })
+    }
+}
+
+pub(crate) struct OpenDatabase {
     marker: TypeId,
     is_primary: bool,
-    db: Db,
+    pub(crate) db: Db,
     config: DatabaseConfig,
     migrations: MigrationSet,
+}
+
+impl OpenDatabase {
+    pub(crate) async fn migrate(&self) -> crate::Result<MigrationReport> {
+        if self.is_primary {
+            migrate_primary_database_locked(&self.config, &self.db, &self.migrations).await
+        } else if self.migrations.migrations().is_empty() {
+            Ok(MigrationReport::default())
+        } else {
+            migrate_database_locked(&self.config, &self.db, &self.migrations).await
+        }
+    }
 }
 
 /// Configures the HTTP router and the background runtime before startup.
@@ -701,16 +766,12 @@ impl ConfigAppBuilder {
     }
 
     /// Declares a configured database. The first declaration is the primary database.
-    pub fn database<D: Database>(mut self) -> Self {
-        self.databases.push(DatabaseDeclaration {
-            name: D::NAME,
-            marker: TypeId::of::<D>(),
-            models: D::models,
-            migrations_for: D::migrations_for,
-            register_jobs: JobRegistryBuilder::with_database::<D>,
-            register: HttpApp::with_database::<D>,
-            register_map: DatabaseMap::with_database::<D>,
-        });
+    pub fn database<D: Database>(self) -> Self {
+        self.register_database(DatabaseDeclaration::new::<D>())
+    }
+
+    pub(crate) fn register_database(mut self, declaration: DatabaseDeclaration) -> Self {
+        self.databases.push(declaration);
         self
     }
 
@@ -732,13 +793,14 @@ impl ConfigAppBuilder {
     }
 
     async fn build_with_schema_check(self, check_schema: bool) -> Result<App, StartupErrors> {
-        self.build_with_setup(check_schema, |builder, _| Ok(builder))
+        let schema_profile = check_schema.then(|| self.config.as_ref().unwrap().profile);
+        self.build_with_setup(schema_profile, |builder, _| Ok(builder))
             .await
     }
 
     pub(crate) async fn build_with_setup(
         mut self,
-        check_schema: bool,
+        schema_profile: Option<Profile>,
         setup: impl FnOnce(Self, DatabaseMap) -> Result<Self, StartupErrors>,
     ) -> Result<App, StartupErrors> {
         let config = self
@@ -781,45 +843,18 @@ impl ConfigAppBuilder {
         let mut http = None;
         for (index, declaration) in self.databases.iter().enumerate() {
             let name = declaration.name;
-            let db_config = &config.databases[name];
-            let is_primary = index == 0;
-            let mut models = (declaration.models)();
-            if is_primary {
-                models = with_framework_models(models).map_err(|error| {
-                    StartupErrors::from(vec![format!("database `{name}`: {error}")])
-                })?;
-            }
-            let db = connect_database(db_config, models).await.map_err(|error| {
-                StartupErrors::from(vec![format!("database `{name}`: {error}")])
-            })?;
-            let migrations = (declaration.migrations_for)(db_config.driver);
-            if check_schema {
-                let result = if is_primary {
-                    prepare_primary_database_schema(&db, db_config, config.profile, &migrations)
-                        .await
-                } else {
-                    prepare_database_schema(&db, db_config, config.profile, &migrations).await
-                };
-                result.map_err(|error| {
-                    StartupErrors::from(vec![format!("database `{name}`: {error}")])
-                })?;
-            }
+            let database = declaration
+                .open(config.databases[name].clone(), index == 0, schema_profile)
+                .await
+                .map_err(|error| StartupErrors::from(vec![error.to_string()]))?;
+            let db = &database.db;
             let http_app = http.take().unwrap_or_else(|| {
                 CadreApp::new(db.clone(), config.profile)
                     .with_clock(SharedClock(Arc::new(SystemClock)))
             });
             http = Some((declaration.register)(http_app, db.clone()));
             self.jobs = (declaration.register_jobs)(self.jobs, db.clone());
-            opened.insert(
-                name,
-                OpenDatabase {
-                    marker: declaration.marker,
-                    is_primary,
-                    db,
-                    config: db_config.clone(),
-                    migrations,
-                },
-            );
+            opened.insert(name, database);
         }
         let mut http = http.expect("database mirror validation requires a primary database");
         let databases = self
@@ -947,19 +982,10 @@ impl App {
     pub async fn migrate_all(&self) -> crate::Result<BTreeMap<String, MigrationReport>> {
         let mut reports = BTreeMap::new();
         for (&name, database) in &self.databases {
-            let report = if database.is_primary {
-                migrate_primary_database_locked(
-                    &database.config,
-                    &database.db,
-                    &database.migrations,
-                )
+            let report = database
+                .migrate()
                 .await
-            } else if database.migrations.migrations().is_empty() {
-                Ok(MigrationReport::default())
-            } else {
-                migrate_database_locked(&database.config, &database.db, &database.migrations).await
-            }
-            .map_err(|error| error.context(format!("database `{name}`")))?;
+                .map_err(|error| error.context(format!("database `{name}`")))?;
             reports.insert(name.to_owned(), report);
         }
         Ok(reports)

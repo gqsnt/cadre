@@ -1,0 +1,625 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use cadre::{
+    AppClock, Blueprint, Clock, ConfigDocument, ConfigSection, Cron, Database, DatabaseHandle,
+    DatabaseInput, DefaultQueue, Delivery, Job, JobCx, JobEnqueueOptions, MigrationFile,
+    MigrationSet, Mountable, PrimaryDb, Profile, Result, RouteTree, RuntimeLoader, RuntimeScope,
+    Scope, Secret, Section, Service, Shared, TestClock, TestLoader,
+    toasty::{ModelSet, sql},
+    topcoat::router::RouterBuilder,
+    verify_framework_migrations_applied,
+};
+use serde::{Deserialize, Serialize};
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        let path = env::current_dir().unwrap().join(format!(
+            ".runtime-loader-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn write(&self, name: &str, content: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, content).unwrap();
+        path
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+struct MainDb;
+struct AnalyticsDb;
+
+impl Database for MainDb {
+    const NAME: &'static str = "main";
+
+    fn models() -> ModelSet {
+        ModelSet::new()
+    }
+
+    fn migrations() -> MigrationSet {
+        const MIGRATIONS: &[MigrationFile] = &[MigrationFile::new(
+            1,
+            "accounts",
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY);",
+        )];
+        MigrationSet::new(MIGRATIONS)
+    }
+}
+
+impl Database for AnalyticsDb {
+    const NAME: &'static str = "analytics";
+
+    fn models() -> ModelSet {
+        ModelSet::new()
+    }
+
+    fn migrations() -> MigrationSet {
+        const MIGRATIONS: &[MigrationFile] = &[MigrationFile::new(
+            1,
+            "visits",
+            "CREATE TABLE visits (id INTEGER PRIMARY KEY);",
+        )];
+        MigrationSet::new(MIGRATIONS)
+    }
+}
+
+#[derive(Deserialize)]
+struct MailConfig {
+    key: Secret<String>,
+}
+
+impl ConfigSection for MailConfig {
+    const PATH: &'static str = "services.mailer";
+}
+
+#[derive(Clone)]
+struct Mailer(Secret<String>);
+
+impl Service for Mailer {
+    type Inputs = Section<MailConfig>;
+
+    fn boot(config: MailConfig) -> Result<Self> {
+        Ok(Self(config.key))
+    }
+}
+
+#[derive(Clone)]
+struct Reporting {
+    mailer: Mailer,
+    clock: Arc<dyn Clock>,
+}
+
+impl Service for Reporting {
+    type Inputs = (Shared<Mailer>, DatabaseInput<AnalyticsDb>, AppClock);
+
+    fn boot(
+        (mailer, _, clock): (Mailer, DatabaseHandle<AnalyticsDb>, Arc<dyn Clock>),
+    ) -> Result<Self> {
+        Ok(Self { mailer, clock })
+    }
+}
+
+struct EmptyRoutes(Scope<()>);
+
+impl Mountable for EmptyRoutes {
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
+        builder
+    }
+}
+
+impl RouteTree for EmptyRoutes {
+    fn root_scope(&self) -> &Scope<()> {
+        &self.0
+    }
+}
+
+fn blueprint() -> Blueprint {
+    Blueprint::new()
+        .database::<MainDb>()
+        .database::<AnalyticsDb>()
+        .service::<Mailer>()
+        .service::<Reporting>()
+}
+
+fn clock() -> TestClock {
+    TestClock::new("2026-07-01T10:00:00Z".parse().unwrap())
+}
+
+#[test]
+fn cli_arguments_work_in_empty_directory() {
+    let dir = TestDir::new();
+    let result = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "cli_arguments_in_child"])
+        .env("CADRE_TEST_RUNTIME_LOADER_CHILD", "1")
+        .env_remove("CADRE_CONFIG")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[tokio::test]
+async fn cli_arguments_in_child() {
+    if env::var_os("CADRE_TEST_RUNTIME_LOADER_CHILD").is_none() {
+        return;
+    }
+    assert!(!Path::new("cadre.toml").exists());
+
+    let mut help = Vec::new();
+    blueprint()
+        .run_with(["app", "--help"], &mut help)
+        .await
+        .unwrap();
+    let help = String::from_utf8(help).unwrap();
+    for mode in [
+        "serve",
+        "serve-http",
+        "worker",
+        "cron",
+        "migrate",
+        "check",
+        "describe",
+    ] {
+        assert!(
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(mode)),
+            "{help}"
+        );
+    }
+    for command in ["seed", "cli", "routes"] {
+        let error = blueprint()
+            .run_with(["app", command], &mut Vec::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unrecognized subcommand"), "{error}");
+        assert!(error.contains(command), "{error}");
+    }
+    let error = blueprint()
+        .run_with(["app"], &mut Vec::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("base configuration file"), "{error}");
+}
+
+#[tokio::test]
+async fn check_and_describe_build_the_full_runtime() {
+    let dir = TestDir::new();
+    let config = dir.write(
+        "app.toml",
+        r#"
+[app]
+profile = "development"
+[databases.main]
+memory = true
+auto_schema = true
+[databases.analytics]
+memory = true
+auto_schema = true
+[services.mailer]
+key = '${secret:mailer_key}'
+"#,
+    );
+    let secrets = dir.write("secrets.toml", "mailer_key = 'test mailer'");
+    let args = [
+        "app",
+        "--config",
+        config.to_str().unwrap(),
+        "--secrets",
+        secrets.to_str().unwrap(),
+    ];
+    let blueprint = || {
+        blueprint()
+            .queue::<DefaultQueue>(|queue| queue.job::<ReportJob>())
+            .routes(|boot| {
+                assert_eq!(
+                    boot.service::<Reporting>()?.mailer.0.expose(),
+                    "test mailer"
+                );
+                Ok(EmptyRoutes(Scope::root()))
+            })
+    };
+
+    let mut output = Vec::new();
+    blueprint()
+        .run_with(args.into_iter().chain(["check"]), &mut output)
+        .await
+        .unwrap();
+    assert_eq!(output, b"OK\n");
+
+    let mut output = Vec::new();
+    blueprint()
+        .run_with(args.into_iter().chain(["describe", "--json"]), &mut output)
+        .await
+        .unwrap();
+    let description: cadre::serde_json::Value = cadre::serde_json::from_slice(&output).unwrap();
+    assert_eq!(
+        description["databases"],
+        cadre::serde_json::json!(["analytics", "main"])
+    );
+    assert_eq!(description["jobs"][0]["name"], ReportJob::NAME);
+}
+
+const PRODUCTION_CONFIG: &str = r#"
+[app]
+profile = "production"
+public_origin = "https://app.test"
+[databases.main]
+url = '${secret:main_url}'
+[databases.analytics]
+url = '${secret:analytics_url}'
+[services.mailer]
+key = '${secret:mailer_key}'
+[services.payment]
+key = '${secret:payment_key}'
+"#;
+
+#[tokio::test]
+async fn production_migrate_only_resolves_database_secrets() {
+    let dir = TestDir::new();
+    let config = dir.write("cadre.toml", PRODUCTION_CONFIG);
+    let main_file = dir.path().join("main.db");
+    let analytics_file = dir.path().join("analytics.db");
+    let analytics_secret = format!("analytics_url = 'sqlite://{}'\n", analytics_file.display());
+    let secrets = dir.write("secrets.toml", &analytics_secret);
+    let args = [
+        "app",
+        "--config",
+        config.to_str().unwrap(),
+        "--secrets",
+        secrets.to_str().unwrap(),
+    ];
+    let mut output = Vec::new();
+    let blueprint =
+        || blueprint().routes(|_| -> Result<EmptyRoutes> { panic!("migrate built HTTP routes") });
+    blueprint()
+        .run_with(
+            args.into_iter()
+                .chain(["migrate", "--database", "analytics"]),
+            &mut output,
+        )
+        .await
+        .unwrap();
+    assert!(!main_file.exists());
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "analytics: 1 app migrations applied, 0 skipped\n"
+    );
+
+    fs::write(
+        &secrets,
+        format!(
+            "{analytics_secret}main_url = 'sqlite://{}'\n",
+            main_file.display()
+        ),
+    )
+    .unwrap();
+    let mut output = Vec::new();
+    blueprint()
+        .run_with(args.into_iter().chain(["migrate"]), &mut output)
+        .await
+        .unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(
+        output.contains("main: 1 app migrations applied"),
+        "{output}"
+    );
+    assert!(
+        output.contains("framework migrations up to date"),
+        "{output}"
+    );
+    assert!(
+        output.contains("analytics: 0 app migrations applied, 1 skipped"),
+        "{output}"
+    );
+
+    let runtime: RuntimeScope = blueprint()
+        .runtime()
+        .config_path(&config)
+        .secrets_path(&secrets)
+        .all_databases()
+        .open()
+        .await
+        .unwrap();
+    let mut main = runtime.primary_db().unwrap();
+    let mut analytics = runtime.db::<AnalyticsDb>().unwrap();
+    verify_framework_migrations_applied(&main).await.unwrap();
+    assert!(
+        verify_framework_migrations_applied(&analytics)
+            .await
+            .is_err()
+    );
+    sql::query("SELECT id FROM accounts")
+        .exec(&mut main)
+        .await
+        .unwrap();
+    sql::query("SELECT id FROM visits")
+        .exec(&mut analytics)
+        .await
+        .unwrap();
+
+    let error = blueprint()
+        .run_with(args.into_iter().chain(["serve"]), &mut Vec::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("secrets.master_key"), "{error}");
+}
+
+const SELECTIVE_CONFIG: &str = r#"
+[app]
+profile = "test"
+[secrets]
+master_key = '${secret:missing_master_key}'
+[databases.main]
+url = '${secret:missing_main}'
+[databases.analytics]
+memory = true
+auto_schema = true
+[services.mailer]
+key = '${secret:mailer_key}'
+[services.payment]
+key = '${secret:missing_payment}'
+"#;
+
+#[tokio::test]
+async fn selective_scope_does_not_open_or_resolve_unrequested_resources() {
+    let document = ConfigDocument::from_toml_str_with_env(SELECTIVE_CONFIG, None, |name| {
+        assert!(
+            !name.starts_with("CADRE_SECRET_"),
+            "unexpected lookup {name}"
+        );
+        None
+    })
+    .unwrap();
+    let rt = blueprint()
+        .runtime()
+        .database::<AnalyticsDb>()
+        .config_document(document)
+        .open()
+        .await
+        .unwrap();
+    assert!(rt.db::<MainDb>().is_err());
+    assert!(rt.db::<PrimaryDb>().is_err());
+    assert!(rt.primary_db().is_err());
+    assert!(rt.jobs().is_err());
+    assert!(
+        rt.service::<Mailer>()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("not requested")
+    );
+    let mut analytics = rt.database::<AnalyticsDb>().unwrap().db();
+    sql::query("SELECT id FROM visits")
+        .exec(&mut analytics)
+        .await
+        .unwrap();
+    assert!(
+        verify_framework_migrations_applied(&analytics)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn requested_service_opens_transitive_database_and_peer_inputs() {
+    let lookups = AtomicUsize::new(0);
+    let source_guard = Arc::new(());
+    let weak_guard = Arc::downgrade(&source_guard);
+    let document = ConfigDocument::from_toml_str_with_env(SELECTIVE_CONFIG, None, {
+        let lookups = &lookups;
+        move |name| match name {
+            "CADRE_SECRET_MAILER_KEY" => {
+                let _ = &source_guard;
+                lookups.fetch_add(1, Ordering::Relaxed);
+                Some("test mailer".into())
+            }
+            name if name.starts_with("CADRE_SECRET_") => panic!("unexpected lookup {name}"),
+            _ => None,
+        }
+    })
+    .unwrap();
+    let clock = clock();
+    let rt: RuntimeScope = blueprint()
+        .runtime()
+        .config_document(document)
+        .service::<Reporting>()
+        .service::<Mailer>()
+        .clock(clock.clone())
+        .open()
+        .await
+        .unwrap();
+    assert!(weak_guard.upgrade().is_none());
+    assert_eq!(lookups.load(Ordering::Relaxed), 1);
+    let reporting = rt.service::<Reporting>().unwrap();
+    assert_eq!(reporting.mailer.0.expose(), "test mailer");
+    assert_eq!(rt.service::<Mailer>().unwrap().0.expose(), "test mailer");
+    assert_eq!(reporting.clock.now_utc(), clock.now_utc());
+    assert!(rt.db::<AnalyticsDb>().is_ok());
+    assert!(rt.primary_db().is_err());
+}
+
+#[derive(Deserialize, Serialize)]
+struct ReportJob;
+
+impl Job for ReportJob {
+    type Queue = DefaultQueue;
+    const NAME: &'static str = "runtime.report";
+
+    async fn run(self, _: &JobCx, _: Delivery) -> Result<()> {
+        panic!("enqueue startup must not start a worker");
+    }
+}
+
+#[tokio::test]
+async fn jobs_use_primary_and_stamp_detached_transactions() {
+    let settings = r#"
+[app]
+profile = "test"
+[databases.main]
+memory = true
+auto_schema = true
+"#;
+    let document = ConfigDocument::from_toml_str_with_env(settings, None, |_| None).unwrap();
+    let clock = clock();
+    let rt = blueprint()
+        .queue::<DefaultQueue>(|queue| queue.job::<ReportJob>())
+        .routes(|_| -> Result<EmptyRoutes> { panic!("scoped startup built HTTP routes") })
+        .runtime()
+        .database::<MainDb>()
+        .jobs()
+        .clock(clock.clone())
+        .config_document(document)
+        .open()
+        .await
+        .unwrap();
+    assert_eq!(rt.clock().now_utc(), clock.now_utc());
+    assert_eq!(rt.shared_clock().now_utc(), clock.now_utc());
+    let mut db = rt.db::<MainDb>().unwrap();
+    let mut tx = rt.begin_write::<PrimaryDb>(&mut db).await.unwrap();
+    assert_eq!(tx.now_utc(), clock.now_utc());
+    rt.jobs()
+        .unwrap()
+        .enqueue_in(&mut tx, ReportJob, JobEnqueueOptions::default())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut primary = rt.primary_db().unwrap();
+    let rows = sql::query("SELECT id FROM cadre_outbox")
+        .exec(&mut primary)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+}
+
+#[tokio::test]
+async fn production_guard_uses_document_profile() {
+    for (name, profile) in [
+        ("production", Profile::Production),
+        ("development", Profile::Development),
+        ("test", Profile::Test),
+    ] {
+        let source = format!("[app]\nprofile = '{name}'");
+        let document = ConfigDocument::from_toml_str_with_env(&source, None, |_| None).unwrap();
+        let rt = Blueprint::new()
+            .runtime()
+            .config_document(document)
+            .open()
+            .await
+            .unwrap();
+        assert_eq!(rt.profile(), profile);
+        assert_eq!(
+            rt.require_non_production().is_err(),
+            profile == Profile::Production
+        );
+    }
+}
+
+#[test]
+fn script_wrapper_skips_schema_checks_on_request() {
+    let document = ConfigDocument::from_toml_str_with_env(
+        "[app]\nprofile = 'test'\n[databases.main]\nmemory = true",
+        None,
+        |_| None,
+    )
+    .unwrap();
+    let loader: RuntimeLoader<'_> = blueprint()
+        .runtime()
+        .config_document(document)
+        .database::<PrimaryDb>()
+        .skip_schema_check();
+    loader
+        .run(|rt| async move {
+            assert!(rt.db::<MainDb>().is_ok());
+            assert!(rt.db::<AnalyticsDb>().is_err());
+            assert!(
+                verify_framework_migrations_applied(&rt.primary_db()?)
+                    .await
+                    .is_err()
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_loader_synthesizes_databases_and_queues_and_injects_dependencies() {
+    let clock = clock();
+    let route_clock = clock.clone();
+    let dir = TestDir::new();
+    let analytics = dir.path().join("analytics.db");
+    let bind = "127.0.0.1:0".to_owned();
+    let loader: TestLoader<'_> = blueprint()
+        .cron(Cron::housekeeping())
+        .routes(move |boot| {
+            assert_eq!(boot.profile(), Profile::Production);
+            assert_eq!(boot.clock().now_utc(), route_clock.now_utc());
+            assert_eq!(boot.service::<Mailer>()?.0.expose(), "replacement");
+            assert_eq!(
+                boot.service::<Reporting>()?.clock.now_utc(),
+                route_clock.now_utc()
+            );
+            Ok(EmptyRoutes(Scope::root()))
+        })
+        .test()
+        .profile(Profile::Production)
+        .clock(clock.clone())
+        .replace(Mailer(Secret::new("replacement".to_owned())))
+        .database_at::<AnalyticsDb>(&analytics)
+        .config(|config| {
+            assert!(config.databases["main"].memory);
+            assert!(config.databases["main"].auto_schema);
+            assert!(config.jobs.queues.contains_key("default"));
+            config.server.bind.clone_from(&bind);
+        });
+    let app = loader.open().await.unwrap();
+    assert_eq!(app.profile(), Profile::Production);
+    assert_eq!(app.bind_addr(), bind);
+    assert_eq!(app.clock().now_utc(), clock.now_utc());
+    assert_eq!(app.database_names(), ["analytics", "main"]);
+    assert_eq!(app.queue_names(), ["default"]);
+    assert!(analytics.exists());
+    let mut main = app.db_for::<MainDb>().unwrap();
+    let mut analytics = app.db_for::<AnalyticsDb>().unwrap();
+    sql::query("SELECT id FROM accounts")
+        .exec(&mut main)
+        .await
+        .unwrap();
+    sql::query("SELECT id FROM visits")
+        .exec(&mut analytics)
+        .await
+        .unwrap();
+}

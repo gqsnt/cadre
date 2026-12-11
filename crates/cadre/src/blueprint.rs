@@ -20,9 +20,10 @@ use crate::{
     PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, RateLimiter, Result, RouteTree, RouteUrl,
     Router, ScheduleExpr, Service, ServiceGraph, ServiceInputs, ServiceOverrides, ServiceResolver,
     StartupErrors, SystemClock,
+    app::DatabaseDeclaration,
     forms::FlashErrorObserver,
     jobs::{BackoffPolicy, CronPattern},
-    service::ServiceConfig,
+    service::{ScopedDatabases, ServiceConfig},
 };
 
 type BuilderStep = Box<dyn FnOnce(ConfigAppBuilder) -> ConfigAppBuilder>;
@@ -33,8 +34,8 @@ type BootStep = Box<dyn FnOnce(&Boot<'_>) -> Result<BuilderStep>>;
 #[must_use]
 pub struct Blueprint {
     debug_fallback_dir: Option<&'static str>,
-    databases: Vec<DatabaseDeclaration>,
-    services: ServiceGraph,
+    pub(crate) databases: Vec<DatabaseDeclaration>,
+    pub(crate) services: ServiceGraph,
     queues: Vec<QueueDeclaration>,
     cron: Vec<Cron>,
     auth: Option<BuilderStep>,
@@ -62,10 +63,7 @@ impl Blueprint {
 
     /// Declares a database. The first declaration is the primary database.
     pub fn database<D: Database>(mut self) -> Self {
-        self.databases.push(DatabaseDeclaration {
-            name: D::NAME,
-            register: ConfigAppBuilder::database::<D>,
-        });
+        self.databases.push(DatabaseDeclaration::new::<D>());
         self
     }
 
@@ -142,11 +140,14 @@ impl Blueprint {
         config: Config,
         overrides: ServiceOverrides,
     ) -> std::result::Result<App, StartupErrors> {
+        let schema_profile = config.profile;
         self.build(
             config.clone(),
             ServiceConfig::Resolved(&config),
             overrides,
             Arc::new(SystemClock),
+            schema_profile,
+            false,
         )
         .await
     }
@@ -158,6 +159,16 @@ impl Blueprint {
         overrides: ServiceOverrides,
         clock: Arc<dyn Clock>,
     ) -> std::result::Result<App, StartupErrors> {
+        self.build_document(document, overrides, clock, false).await
+    }
+
+    pub(crate) async fn build_document(
+        self,
+        document: &ConfigDocument<'_>,
+        overrides: ServiceOverrides,
+        clock: Arc<dyn Clock>,
+        all_services: bool,
+    ) -> std::result::Result<App, StartupErrors> {
         let names = document.database_names().map_err(startup_error)?;
         let unknown: Vec<_> = names
             .iter()
@@ -168,16 +179,26 @@ impl Blueprint {
             return Err(unknown.into());
         }
         let config = document.framework_config().map_err(startup_error)?;
-        self.build(config, ServiceConfig::Document(document), overrides, clock)
-            .await
+        let schema_profile = config.profile;
+        self.build(
+            config,
+            ServiceConfig::Document(document),
+            overrides,
+            clock,
+            schema_profile,
+            all_services,
+        )
+        .await
     }
 
-    async fn build(
+    pub(crate) async fn build(
         self,
         mut config: Config,
         source: ServiceConfig<'_>,
         overrides: ServiceOverrides,
         clock: Arc<dyn Clock>,
+        schema_profile: Profile,
+        all_services: bool,
     ) -> std::result::Result<App, StartupErrors> {
         let Self {
             databases,
@@ -242,7 +263,7 @@ impl Blueprint {
         errors.append(&mut schedules.errors);
 
         let mut worker_steps = Vec::new();
-        for queue in queues {
+        for queue in &queues {
             let mut settings = config
                 .jobs
                 .queues
@@ -276,25 +297,12 @@ impl Blueprint {
         let profile = config.profile;
         let mut builder = App::from_config(config).shared_clock(Arc::clone(&clock));
         for declare in databases {
-            builder = (declare.register)(builder);
-        }
-        let has_job = |id| {
-            worker_steps
-                .iter()
-                .any(|(queue, _)| queue.jobs.iter().any(|job| job.marker == id))
-        };
-        if flash && !has_job(TypeId::of::<PurgeExpiredFlash>()) {
-            builder = builder.jobs(JobRegistryBuilder::register::<PurgeExpiredFlash>);
-        }
-        if housekeeping && !has_job(TypeId::of::<PurgeExpiredIdempotency>()) {
-            builder = builder.jobs(JobRegistryBuilder::register::<PurgeExpiredIdempotency>);
+            builder = builder.register_database(declare);
         }
         for (queue, worker) in worker_steps {
             builder = (queue.install)(builder, worker);
-            for job in queue.jobs {
-                builder = builder.jobs(job.register);
-            }
         }
+        builder = builder.jobs(|jobs| register_jobs(jobs, &queues, housekeeping, flash));
         builder = builder.cron(move |builder| {
             schedules
                 .entries
@@ -305,14 +313,17 @@ impl Blueprint {
             builder = auth(builder);
         }
         builder
-            .build_with_setup(true, move |mut builder, databases| {
+            .build_with_setup(Some(schema_profile), move |mut builder, databases| {
                 let resolver = ServiceResolver::from_source(
                     &services,
                     source,
-                    databases,
+                    ScopedDatabases::full(databases),
                     Arc::clone(&clock),
                     &overrides,
                 );
+                if all_services {
+                    resolver.resolve_all()?;
+                }
                 let boot = Boot {
                     profile,
                     clock,
@@ -331,6 +342,24 @@ impl Blueprint {
                 Ok(boot.services.install(builder))
             })
             .await
+    }
+
+    pub(crate) fn default_queue_configs(&self, config: &mut Config) {
+        for queue in &self.queues {
+            config.jobs.queues.entry(queue.name.into()).or_default();
+        }
+        if self.cron.iter().any(|cron| cron.housekeeping) {
+            config
+                .jobs
+                .queues
+                .entry(DefaultQueue::NAME.into())
+                .or_default();
+        }
+    }
+
+    pub(crate) fn register_scope_jobs(&self, jobs: JobRegistryBuilder) -> JobRegistryBuilder {
+        let housekeeping = self.cron.iter().any(|cron| cron.housekeeping);
+        register_jobs(jobs, &self.queues, housekeeping, housekeeping)
     }
 }
 
@@ -371,9 +400,21 @@ impl Boot<'_> {
     }
 }
 
-struct DatabaseDeclaration {
-    name: &'static str,
-    register: fn(ConfigAppBuilder) -> ConfigAppBuilder,
+fn register_jobs(
+    mut registry: JobRegistryBuilder,
+    queues: &[QueueDeclaration],
+    housekeeping: bool,
+    flash: bool,
+) -> JobRegistryBuilder {
+    let jobs = queues.iter().flat_map(|queue| &queue.jobs);
+    let has_job = |id| jobs.clone().any(|job| job.marker == id);
+    if flash && !has_job(TypeId::of::<PurgeExpiredFlash>()) {
+        registry = registry.register::<PurgeExpiredFlash>();
+    }
+    if housekeeping && !has_job(TypeId::of::<PurgeExpiredIdempotency>()) {
+        registry = registry.register::<PurgeExpiredIdempotency>();
+    }
+    jobs.fold(registry, |registry, job| (job.register)(registry))
 }
 
 struct QueueDeclaration {

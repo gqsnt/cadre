@@ -9,6 +9,7 @@ pub mod database;
 pub mod describe;
 mod managed_auth;
 pub mod prelude;
+pub mod runtime;
 pub mod service;
 
 pub use app::{App, AppBuilder, ConfigAppBuilder};
@@ -93,6 +94,7 @@ pub use route::{
     Delete, Endpoint, Get, Head, Mountable, Options, Patch, Post, Put, RouteTree, RouteUrl,
     RouterBuilderExt, SafeRedirect, Scope,
 };
+pub use runtime::{RuntimeLoader, RuntimeScope, TestLoader};
 pub use service::{
     AppClock, DatabaseInput, OptionalSection, Section, Service, ServiceGraph, ServiceInputs,
     ServiceOverrides, ServiceResolver, Shared,

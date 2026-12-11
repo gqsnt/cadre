@@ -130,24 +130,9 @@ impl App {
             return Err(Error::msg("application is already draining"));
         }
         match cli.command {
-            CadreCommand::Serve => {
-                let listener = TcpListener::bind(self.bind_addr()).await?;
-                self.serve_until_ref(listener, shutdown_signal()).await?;
-            }
-            CadreCommand::ServeHttp => {
-                let listener = TcpListener::bind(self.bind_addr()).await?;
-                self.serve_http_until_ref(listener, shutdown_signal())
-                    .await?;
-            }
-            CadreCommand::Worker { queues } => {
-                if queues.is_empty() && self.queue_names().is_empty() {
-                    return Err(Error::msg("no worker queues configured"));
-                }
-                let names: Vec<_> = queues.iter().map(String::as_str).collect();
-                let filter = (!names.is_empty()).then_some(names.as_slice());
-                self.run_workers_until_ref(filter, shutdown_signal())
-                    .await?;
-            }
+            CadreCommand::Serve => self.serve_configured(true).await?,
+            CadreCommand::ServeHttp => self.serve_configured(false).await?,
+            CadreCommand::Worker { queues } => self.run_configured_workers(&queues).await?,
             CadreCommand::Cron => {
                 self.run_cron_until_ref(shutdown_signal()).await?;
             }
@@ -168,16 +153,41 @@ impl App {
                 self.check_databases().await?;
                 writeln!(output, "OK")?;
             }
-            CadreCommand::Describe { json } => {
-                let description = self.describe();
-                if json {
-                    serde_json::to_writer_pretty(&mut output, &description)?;
-                    writeln!(output)?;
-                } else {
-                    write!(output, "{description}")?;
-                }
-            }
+            CadreCommand::Describe { json } => self.write_description(json, output)?,
             CadreCommand::Cli { command } => command.run(self).await?,
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn serve_configured(&self, background: bool) -> Result<()> {
+        let listener = TcpListener::bind(self.bind_addr()).await?;
+        if background {
+            self.serve_until_ref(listener, shutdown_signal()).await?;
+        } else {
+            self.serve_http_until_ref(listener, shutdown_signal())
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn run_configured_workers(&self, queues: &[String]) -> Result<()> {
+        if queues.is_empty() && self.queue_names().is_empty() {
+            return Err(Error::msg("no worker queues configured"));
+        }
+        let names: Vec<_> = queues.iter().map(String::as_str).collect();
+        let filter = (!names.is_empty()).then_some(names.as_slice());
+        self.run_workers_until_ref(filter, shutdown_signal())
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) fn write_description(&self, json: bool, mut out: impl Write) -> Result<()> {
+        let description = self.describe();
+        if json {
+            serde_json::to_writer_pretty(&mut out, &description)?;
+            writeln!(out)?;
+        } else {
+            write!(out, "{description}")?;
         }
         Ok(())
     }

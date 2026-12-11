@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     Clock, Config, ConfigAppBuilder, ConfigDocument, ConfigSection, Database, DatabaseHandle,
-    DatabaseMap, Error, Result, StartupErrors,
+    DatabaseMap, Db, Error, PrimaryDb, Result, StartupErrors, app::DatabaseDeclaration,
 };
 
 /// An application service constructed from typed startup inputs.
@@ -28,6 +28,11 @@ pub trait ServiceInputs {
 
     /// Lists peer services in input order for graph validation.
     fn dependencies() -> Vec<TypeId> {
+        Vec::new()
+    }
+
+    /// Lists the database markers required by these inputs.
+    fn database_dependencies() -> Vec<(TypeId, &'static str)> {
         Vec::new()
     }
 }
@@ -82,6 +87,10 @@ impl<D: Database> ServiceInputs for DatabaseInput<D> {
             .handle_for::<D>()
             .ok_or_else(|| Error::msg(format!("undeclared database input `{}`", D::NAME)))
     }
+
+    fn database_dependencies() -> Vec<(TypeId, &'static str)> {
+        vec![(TypeId::of::<D>(), D::NAME)]
+    }
 }
 
 impl<S: Clone + Send + Sync + 'static> ServiceInputs for Shared<S> {
@@ -116,6 +125,10 @@ macro_rules! tuple_inputs {
             fn dependencies() -> Vec<TypeId> {
                 [$($input::dependencies(),)+].into_iter().flatten().collect()
             }
+
+            fn database_dependencies() -> Vec<(TypeId, &'static str)> {
+                [$($input::database_dependencies(),)+].into_iter().flatten().collect()
+            }
         }
     };
 }
@@ -125,6 +138,7 @@ tuple_inputs!(A, B, C);
 tuple_inputs!(A, B, C, D);
 
 type Value = Arc<dyn Any + Send + Sync>;
+pub(crate) type ServiceValues = HashMap<TypeId, Value>;
 type InstallService = fn(ConfigAppBuilder, &Value) -> ConfigAppBuilder;
 
 fn install<S: Clone + Send + Sync + 'static>(
@@ -142,6 +156,7 @@ fn install<S: Clone + Send + Sync + 'static>(
 struct Declaration {
     name: &'static str,
     dependencies: Vec<TypeId>,
+    databases: Vec<(TypeId, &'static str)>,
     boot: fn(&ServiceResolver<'_>) -> Result<Value>,
     install: InstallService,
 }
@@ -151,7 +166,7 @@ struct Declaration {
 pub struct ServiceGraph {
     declarations: HashMap<TypeId, Declaration>,
     order: Vec<TypeId>,
-    errors: Vec<String>,
+    errors: Vec<(TypeId, String)>,
 }
 
 impl ServiceGraph {
@@ -168,20 +183,21 @@ impl ServiceGraph {
                 entry.insert(Declaration {
                     name: type_name::<S>(),
                     dependencies: S::Inputs::dependencies(),
+                    databases: S::Inputs::database_dependencies(),
                     boot: |resolver| Ok(Arc::new(S::boot(S::Inputs::resolve(resolver)?)?)),
                     install: install::<S>,
                 });
             }
-            Entry::Occupied(_) => self.errors.push(format!(
-                "duplicate service declaration for `{}`",
-                type_name::<S>()
+            Entry::Occupied(_) => self.errors.push((
+                id,
+                format!("duplicate service declaration for `{}`", type_name::<S>()),
             )),
         }
     }
 
     /// Checks declarations without deserializing sections or constructing services.
     pub fn validate(&self, overrides: &ServiceOverrides) -> std::result::Result<(), StartupErrors> {
-        let mut errors = self.errors.clone();
+        let mut errors: Vec<_> = self.errors.iter().map(|(_, error)| error.clone()).collect();
         let mut visited = HashSet::new();
         let mut stack = Vec::new();
         for &id in &self.order {
@@ -192,6 +208,36 @@ impl ServiceGraph {
         } else {
             Err(errors.into())
         }
+    }
+
+    pub(crate) fn requested_databases(
+        &self,
+        roots: &[(TypeId, &'static str)],
+        overrides: &ServiceOverrides,
+    ) -> Result<impl Iterator<Item = (TypeId, &'static str)> + '_> {
+        let mut visited = HashSet::new();
+        let mut stack = Vec::new();
+        let mut errors = Vec::new();
+        for &(id, name) in roots {
+            if !self.declarations.contains_key(&id) {
+                errors.push(format!("undeclared service `{name}`"));
+            }
+            self.visit(id, overrides, &mut visited, &mut stack, &mut errors);
+        }
+        errors.extend(
+            self.errors
+                .iter()
+                .filter(|(id, _)| visited.contains(id))
+                .map(|(_, error)| error.clone()),
+        );
+        if !errors.is_empty() {
+            return Err(StartupErrors::from(errors).into());
+        }
+        Ok(self
+            .order
+            .iter()
+            .filter(move |id| visited.contains(id))
+            .flat_map(|id| self.declarations[id].databases.iter().copied()))
     }
 
     fn visit(
@@ -257,11 +303,50 @@ pub(crate) enum ServiceConfig<'a> {
     Resolved(&'a Config),
 }
 
+// DatabaseMap requires a primary handle even when a scope opens only secondary databases.
+#[derive(Default)]
+pub(crate) struct ScopedDatabases {
+    map: Option<DatabaseMap>,
+    has_primary: bool,
+}
+
+impl ScopedDatabases {
+    pub(crate) fn full(map: DatabaseMap) -> Self {
+        Self {
+            map: Some(map),
+            has_primary: true,
+        }
+    }
+
+    pub(crate) fn register(&mut self, declaration: &DatabaseDeclaration, db: Db, primary: bool) {
+        let map = self
+            .map
+            .take()
+            .unwrap_or_else(|| DatabaseMap::new(db.clone()));
+        self.map = Some((declaration.register_map)(map, db));
+        self.has_primary |= primary;
+    }
+
+    pub(crate) fn handle_for<D: Database>(&self) -> Option<DatabaseHandle<D>> {
+        if TypeId::of::<D>() == TypeId::of::<PrimaryDb>() && !self.has_primary {
+            return None;
+        }
+        self.map.as_ref()?.handle_for::<D>()
+    }
+
+    pub(crate) fn primary_map(&self) -> Result<&DatabaseMap> {
+        self.map
+            .as_ref()
+            .filter(|_| self.has_primary)
+            .ok_or_else(|| Error::msg("primary database was not requested"))
+    }
+}
+
 /// Resolves requested services and their transitive inputs once for one runtime.
 pub struct ServiceResolver<'a> {
     graph: &'a ServiceGraph,
     config: ServiceConfig<'a>,
-    databases: DatabaseMap,
+    databases: ScopedDatabases,
     clock: Arc<dyn Clock>,
     overrides: &'a ServiceOverrides,
     cache: RefCell<HashMap<TypeId, Result<Value>>>,
@@ -282,7 +367,7 @@ impl<'a> ServiceResolver<'a> {
         Ok(Self::from_source(
             graph,
             ServiceConfig::Document(config),
-            databases,
+            ScopedDatabases::full(databases),
             clock,
             overrides,
         ))
@@ -291,7 +376,7 @@ impl<'a> ServiceResolver<'a> {
     pub(crate) fn from_source(
         graph: &'a ServiceGraph,
         config: ServiceConfig<'a>,
-        databases: DatabaseMap,
+        databases: ScopedDatabases,
         clock: Arc<dyn Clock>,
         overrides: &'a ServiceOverrides,
     ) -> Self {
@@ -309,16 +394,44 @@ impl<'a> ServiceResolver<'a> {
 
     /// Returns the shared value for a service type, constructing its dependencies as needed.
     pub fn service<S: Clone + Send + Sync + 'static>(&self) -> Result<S> {
-        let id = TypeId::of::<S>();
-        let cached = self.cache.borrow().get(&id).cloned();
-        let value = match cached {
-            Some(result) => result?,
-            None => self.construct(id, type_name::<S>())?,
-        };
+        let value = self.value(TypeId::of::<S>(), type_name::<S>())?;
         Ok(value
             .downcast_ref::<S>()
             .expect("service type matches its registration")
             .clone())
+    }
+
+    pub(crate) fn value(&self, id: TypeId, name: &'static str) -> Result<Value> {
+        let cached = self.cache.borrow().get(&id).cloned();
+        cached.unwrap_or_else(|| self.construct(id, name))
+    }
+
+    pub(crate) fn resolve_all(&self) -> std::result::Result<(), StartupErrors> {
+        let errors: Vec<_> = self
+            .graph
+            .order
+            .iter()
+            .filter_map(|&id| {
+                self.value(id, self.graph.declarations[&id].name)
+                    .err()
+                    .map(|error| error.to_string())
+            })
+            .collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.into())
+        }
+    }
+
+    pub(crate) fn into_scope(self) -> (ScopedDatabases, ServiceValues) {
+        let values = self
+            .cache
+            .into_inner()
+            .into_iter()
+            .filter_map(|(id, result)| result.ok().map(|value| (id, value)))
+            .collect();
+        (self.databases, values)
     }
 
     fn construct(&self, id: TypeId, name: &'static str) -> Result<Value> {
