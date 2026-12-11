@@ -54,9 +54,9 @@ pub use data::{
     AuthUser, BearerTokenMetadata, CadreApp, ClearStaleDecision, Data, Database, DatabaseDriver,
     DatabaseHandle, DatabaseMap, DbAuth, DelegatedAuthRecheck, ExecAuthBackend, ExecDelegatedActor,
     IdempotencyConflictError, IdempotencyEntry, IdempotencyKey, IdempotencyScope, IdentityLoader,
-    ManagedAuth, Paged, PerPage, PrimaryDb, StartupErrors, TenantAuthority, TenantKey, TenantOwned,
-    Tx, begin_write_raw, database, db, db_for, exec_sql_with_placeholders, framework_models,
-    idempotency_key, load_in_tenant, now_utc, password_hasher, public_origin,
+    IssuedBearer, ManagedAuth, Paged, PerPage, PrimaryDb, StartupErrors, TenantAuthority,
+    TenantKey, TenantOwned, Tx, begin_write_raw, database, db, db_for, exec_sql_with_placeholders,
+    framework_models, idempotency_key, load_in_tenant, now_utc, password_hasher, public_origin,
     purge_expired_idempotency, rate_limiter, sql, sql_query, try_idempotency_key, update_one,
     with_framework_models,
 };

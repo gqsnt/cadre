@@ -8,15 +8,93 @@ use dispatch::{
 };
 use toasty::{ModelSet, sql, stmt::Value};
 
+const PG_BIN: &str = "/usr/lib/postgresql/18/bin";
+
+struct LocalPostgres(tempfile::TempDir);
+
+impl LocalPostgres {
+    fn command(&self, name: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new(Path::new(PG_BIN).join(name));
+        cmd.current_dir(self.0.path()).args(["-D", "data"]);
+        cmd
+    }
+
+    fn start() -> Result<Option<Self>> {
+        let required = std::env::var("CADRE_REQUIRE_POSTGRES").as_deref() == Ok("1");
+        if !required && !Path::new(PG_BIN).join("pg_ctl").is_file() {
+            eprintln!("Skipping Dispatch PostgreSQL suite: pg_ctl is unavailable");
+            return Ok(None);
+        }
+        let cluster = Self(tempfile::tempdir_in("/tmp")?);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(cluster.0.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let options = format!(r#"-k {} -h "" -F"#, cluster.0.path().display());
+        for (command, args) in [
+            (
+                "initdb",
+                &["-U", "postgres", "--auth=trust", "--no-sync"][..],
+            ),
+            (
+                "pg_ctl",
+                &["-l", "pg.log", "-o", &options, "-t", "10", "start"][..],
+            ),
+        ] {
+            let result = cluster.command(command).args(args).output()?;
+            if !result.status.success() {
+                let log =
+                    std::fs::read_to_string(cluster.0.path().join("pg.log")).unwrap_or_default();
+                let message = format!(
+                    "{command}: {}\n{log}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                if !required
+                    && [
+                        "Permission denied",
+                        "Operation not permitted",
+                        "could not create Unix-domain socket",
+                    ]
+                    .iter()
+                    .any(|cause| message.contains(cause))
+                {
+                    eprintln!("Skipping Dispatch PostgreSQL suite: {message}");
+                    return Ok(None);
+                }
+                return Err(cadre::Error::msg(message));
+            }
+        }
+        Ok(Some(cluster))
+    }
+}
+
+impl Drop for LocalPostgres {
+    fn drop(&mut self) {
+        if self.0.path().join("data/postmaster.pid").exists() {
+            let _ = self
+                .command("pg_ctl")
+                .args(["-m", "immediate", "stop"])
+                .output();
+        }
+    }
+}
+
 #[tokio::test]
 async fn production_overlay_migrates_and_boots_on_postgres_18() -> Result<()> {
-    let Ok(url) = std::env::var("CADRE_TEST_POSTGRES_URL") else {
-        assert!(
-            std::env::var("CADRE_REQUIRE_POSTGRES").as_deref() != Ok("1"),
-            "CADRE_TEST_POSTGRES_URL is required for the Dispatch PostgreSQL suite"
-        );
-        eprintln!("Skipping live Dispatch test: CADRE_TEST_POSTGRES_URL is unset");
-        return Ok(());
+    let cluster;
+    let url = match std::env::var("CADRE_TEST_POSTGRES_URL") {
+        Ok(url) => url,
+        Err(_) => {
+            let Some(local) = LocalPostgres::start()? else {
+                return Ok(());
+            };
+            cluster = local;
+            format!(
+                "postgresql:///postgres?host={}&user=postgres",
+                cluster.0.path().display()
+            )
+        }
     };
     let config = DatabaseConfig {
         driver: DatabaseDriver::Postgres,
@@ -88,6 +166,20 @@ async fn migrate_and_boot(dir: &Path, main: &str, analytics: &str) -> Result<()>
         .build_with_document(&document, Default::default(), Arc::new(SystemClock))
         .await?;
     let mut primary = app.db();
+    assert_eq!(
+        cadre::data::CadreSession::all()
+            .count()
+            .exec(&mut primary)
+            .await?,
+        0
+    );
+    assert_eq!(
+        cadre::data::CadreBearerToken::all()
+            .count()
+            .exec(&mut primary)
+            .await?,
+        0
+    );
     let tenant = Tenant::create()
         .name("Postgres tenant")
         .exec(&mut primary)

@@ -1,11 +1,11 @@
-use cadre::PrimaryDb;
+use cadre::{BearerLabel, ManagedAuth, PrimaryDb};
 use cadre::{
     BindingFormatExt, BindingPolicyExt, Clock, ConfigDocument, Cx, Format, Guard, Mountable,
     Result, RouteTree, RouterBuilderExt, Runtime, Scope, TestClock, auth::Access,
     data::OutboxEntry,
 };
 use dispatch::{
-    Account, AnalyticsDb, AuditSink, CarrierGatewayError, DailyMetric, DispatchAuth,
+    Account, AnalyticsDb, AuditSink, CarrierGatewayError, DailyMetric, DispatchIdentity,
     DispatchScopes, Invoice, PaymentGateway, Shipment, Tenant, app, seed_demo,
 };
 use http::{Request, StatusCode, header};
@@ -255,6 +255,27 @@ async fn seeded_browser_flow_handles_guest_csrf_flash_cursors_and_signed_labels(
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
+    let mut account = Account::all().first().exec(&mut db).await?.unwrap();
+    account
+        .update()
+        .disabled_at(Some(now()))
+        .exec(&mut db)
+        .await?;
+    let denied = router
+        .handle(
+            request("GET", &index)
+                .header(header::COOKIE, &session)
+                .body(Body::empty())?,
+        )
+        .await;
+    assert_eq!(denied.status(), StatusCode::SEE_OTHER);
+    assert_eq!(denied.headers()[header::LOCATION], "/login");
+    account
+        .update()
+        .disabled_at(None::<Timestamp>)
+        .exec(&mut db)
+        .await?;
+
     let response = router
         .handle(
             request("POST", "/logout")
@@ -284,20 +305,21 @@ async fn bearer_routes_enforce_policies_and_enqueue_once_per_idempotency_scope()
     let tenant = Tenant::all().first().exec(&mut db).await?.unwrap();
     let owner = Account::all().first().exec(&mut db).await?.unwrap();
     let invoice = Invoice::all().first().exec(&mut db).await?.unwrap();
-    let token = DispatchAuth
-        .create_api_key(
-            &mut db,
+    let token = ManagedAuth::new(db.db(), DispatchIdentity)
+        .issue_api_key(
             &owner,
-            "http test",
-            DispatchScopes {
+            &DispatchScopes {
                 shipments_write: true,
                 billing_refund: true,
                 analytics_read: true,
             },
+            BearerLabel::new("http test")?,
+            Some(tenant.id),
             None,
             now(),
         )
-        .await?;
+        .await?
+        .token;
     let router = app.router();
     let root = format!("/api/v1/tenants/{}", tenant.id);
     let shipments = format!("{root}/shipments");

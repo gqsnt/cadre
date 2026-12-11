@@ -15,7 +15,7 @@ fn main() -> Result<()> {
         return Ok(());
     };
     let tenant_id: TenantId = common::value(&options, "--tenant-id", None)?;
-    let label = common::value::<String>(&options, "--label", None)?;
+    let label = common::value::<cadre::BearerLabel>(&options, "--label", None)?;
     dispatch::app()
         .runtime()
         .database::<PrimaryDb>()

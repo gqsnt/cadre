@@ -13,8 +13,6 @@ cadre::id_types!(
     MembershipId,
     ShipmentId,
     InvoiceId,
-    SessionId,
-    ApiKeyId,
     TelemetryEventId,
     DailyMetricId,
 );
@@ -119,47 +117,6 @@ pub struct Invoice {
     pub created_at: Timestamp,
 }
 
-#[derive(Clone, Model)]
-#[table = "dispatch_sessions"]
-pub struct DispatchSessionRow {
-    #[key]
-    #[auto]
-    pub id: SessionId,
-    #[unique]
-    pub token_hash: String,
-    #[index]
-    pub account_id: AccountId,
-    pub csrf_token: String,
-    pub auth_hash: String,
-    pub device_fingerprint: String,
-    pub user_agent: String,
-    pub replaced_by: Option<String>,
-    pub reauth_at: Option<Timestamp>,
-    #[index]
-    pub expires_at: Timestamp,
-    pub revoked_at: Option<Timestamp>,
-    pub created_at: Timestamp,
-}
-
-#[derive(Clone, Model)]
-#[table = "dispatch_api_keys"]
-#[index(tenant_id, label)]
-pub struct DispatchApiKeyRow {
-    #[key]
-    #[auto]
-    pub id: ApiKeyId,
-    pub tenant_id: Option<TenantId>,
-    #[index]
-    pub account_id: AccountId,
-    pub label: String,
-    #[unique]
-    pub token_hash: String,
-    pub scopes_json: String,
-    pub expires_at: Option<Timestamp>,
-    pub revoked_at: Option<Timestamp>,
-    pub created_at: Timestamp,
-}
-
 #[derive(Debug, Clone, Model)]
 #[table = "telemetry_events"]
 #[index(tenant_id, occurred_at)]
@@ -188,17 +145,7 @@ pub struct DailyMetric {
 }
 
 pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
-    models: || {
-        toasty::models!(
-            Tenant,
-            Account,
-            Membership,
-            Shipment,
-            Invoice,
-            DispatchSessionRow,
-            DispatchApiKeyRow
-        )
-    },
+    models: || toasty::models!(Tenant, Account, Membership, Shipment, Invoice),
     migrations: |driver| match driver {
         DatabaseDriver::Sqlite => MAIN_SQLITE,
         DatabaseDriver::Postgres => MAIN_POSTGRES,

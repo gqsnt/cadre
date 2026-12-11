@@ -1,6 +1,6 @@
 use cadre::{
-    AuthBackend, AuthRecheck, AuthSessionTx, DatabaseHandle, Db, DbAuth, DelegatedAuthBackend,
-    ExecAuthBackend, PrimaryDb, Result, SharedClock, TestClock,
+    AuthBackend, AuthRecheck, AuthSessionTx, AuthSpec, DatabaseHandle, DbAuth,
+    DelegatedAuthBackend, ExecAuthBackend, PrimaryDb, Result, SharedClock, TestClock,
     auth::{
         ActorId, BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord,
         generate_token, token_hash_hex,
@@ -142,11 +142,16 @@ impl ExecAuthBackend for Store {
 
 #[tokio::test]
 async fn executor_backend_supports_admission_transactions_and_delegation() -> Result<()> {
-    let db = Db::builder()
-        .models(models())
-        .connect("sqlite::memory:")
+    let runtime = cadre::App::new()
+        .primary(cadre::Schema {
+            models,
+            ..Default::default()
+        })
+        .auth(AuthSpec::exec(Store))
+        .test()
+        .open()
         .await?;
-    db.push_schema().await?;
+    let db = runtime.db().db();
     let auth = DbAuth::new(db.clone(), Store);
     let now: Timestamp = "2026-06-01T12:00:00Z".parse()?;
     let expires_at = now.checked_add(SignedDuration::from_secs(60))?;

@@ -19,7 +19,7 @@ pub use ops::*;
 pub use routes::*;
 pub use services::*;
 
-use cadre::{AuthSpec, Cron, DbAuth};
+use cadre::Cron;
 
 /// Declares Dispatch's databases, services, job queues, schedules, and HTTP application.
 pub fn app() -> cadre::App {
@@ -44,7 +44,7 @@ pub fn app() -> cadre::App {
         .queue::<NotificationsQueue>(|q| q.job::<SendInvoiceEmail>().job::<SendShipmentAlert>())
         .queue::<AnalyticsQueue>(|q| q.job::<RollupDailyMetrics>().job::<PruneAuditTrail>())
         .cron(Cron::housekeeping().with(jobs::schedules))
-        .auth(AuthSpec::custom(|db| DbAuth::new(db, DispatchAuth)).delegated())
+        .auth_managed::<DispatchIdentity>()
         .extend::<DispatchHttp>()
         .routes(|boot| Ok(AppRoutes::for_profile(boot.profile())))
 }

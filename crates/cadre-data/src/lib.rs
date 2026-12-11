@@ -138,7 +138,7 @@ mod tx;
 pub use app::{CadreApp, StartupErrors, password_hasher, public_origin, rate_limiter};
 pub use auth_store::{
     AuthUser, BearerEntryId, BearerTokenMetadata, CadreBearerToken, CadreSession,
-    ClearStaleDecision, IdentityLoader, ManagedAuth, SessionEntryId,
+    ClearStaleDecision, IdentityLoader, IssuedBearer, ManagedAuth, SessionEntryId,
 };
 pub use cadre_auth::{PasswordHasher, SignedUrlConfig};
 pub use cadre_core::{

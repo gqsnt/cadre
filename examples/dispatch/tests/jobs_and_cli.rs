@@ -8,20 +8,20 @@ use std::{
 };
 
 use cadre::{
-    ActorId, CancellationToken, Clock, Config, ConfigDocument, DbAuth, Job, JobEnqueueOptions,
-    JobId, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, Result,
-    Runtime, RuntimeScope, ScheduleExpr, TestClock, TestLoader,
+    ActorId, BearerLabel, CancellationToken, Clock, Config, ConfigDocument, Job, JobEnqueueOptions,
+    JobId, ManagedAuth, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash, PurgeExpiredIdempotency,
+    Queue, Result, Runtime, RuntimeScope, ScheduleExpr, TestClock, TestLoader,
     auth::BearerHash,
-    data::{OutboxEntry, OutboxState},
+    data::{CadreBearerToken, OutboxEntry, OutboxState},
     jobs::{BackoffPolicy, ProcessOutcome, SingleTickOutcome},
 };
 use dispatch::{
     Account, AnalyticsDb, AuditSink, CancelShipment, CarrierClient, ChargeInvoice,
-    CreateShippingLabel, DailyMetric, DispatchApiKeyRow, Invoice, InvoiceStatus, IssueRefund,
-    MailerService, Membership, PaymentGateway, PaymentOperation, ProcessPaymentWebhook,
-    PruneAuditTrail, Role, RollupDailyMetrics, SendInvoiceEmail, SendShipmentAlert, Shipment,
-    ShipmentStatus, SyncCarrierTracking, Tenant, TrackingStatus, app, audit_summary,
-    backfill_metrics, enqueue_sync, reconcile_dead, rotate_api_key,
+    CreateShippingLabel, DailyMetric, Invoice, InvoiceStatus, IssueRefund, MailerService,
+    Membership, PaymentGateway, PaymentOperation, ProcessPaymentWebhook, PruneAuditTrail, Role,
+    RollupDailyMetrics, SendInvoiceEmail, SendShipmentAlert, Shipment, ShipmentStatus,
+    SyncCarrierTracking, Tenant, TrackingStatus, app, audit_summary, backfill_metrics,
+    enqueue_sync, reconcile_dead, rotate_api_key,
 };
 use jiff::{SignedDuration, Timestamp};
 
@@ -543,7 +543,7 @@ async fn jobs_crossing_delivery_deadline_do_not_call_providers() -> Result<()> {
 async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
     use cadre::{Action, AuthBackend, CredentialGrant, Decision, auth::TenantAction};
     use dispatch::{
-        ApproveRefund, CancelShipmentAction, CreateShipmentAction, DailyMetricId, DispatchAuth,
+        ApproveRefund, CancelShipmentAction, CreateShipmentAction, DailyMetricId, DispatchIdentity,
         DispatchScopes, ReadAnalyticsAction,
     };
 
@@ -558,63 +558,77 @@ async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
         .role(Role::Owner)
         .exec(&mut db)
         .await?;
-    let hash = BearerHash::from_raw("tenant-binding-test-fixture");
-    DispatchApiKeyRow::create()
-        .tenant_id(Some(tenant_a.id))
-        .account_id(owner.id)
-        .label("test")
-        .token_hash(hash.to_hex())
-        .scopes_json(serde_json::to_string(&DispatchScopes {
-            shipments_write: true,
-            billing_refund: true,
-            analytics_read: true,
-        })?)
-        .created_at(now())
-        .exec(&mut db)
+    let auth = ManagedAuth::new(db.db(), DispatchIdentity);
+    let issued = auth
+        .issue_api_key(
+            &owner,
+            &DispatchScopes {
+                shipments_write: true,
+                billing_refund: true,
+                analytics_read: true,
+            },
+            BearerLabel::new("test")?,
+            Some(tenant_a.id),
+            None,
+            now(),
+        )
         .await?;
-
-    let auth = DbAuth::new(db.db(), DispatchAuth);
-    let bearer = auth.load_bearer(&hash).await?.unwrap();
+    let bearer = auth
+        .load_bearer(&BearerHash::from_raw(&issued.token))
+        .await?
+        .unwrap();
+    assert_eq!(bearer.binding.tenant, Some(tenant_a.id));
     let grant = CredentialGrant::Bearer(&bearer.grant);
-    for (tenant_id, expected) in [
-        (tenant_a.id, Decision::Allow),
-        (tenant_b.id, Decision::Hide),
+    for (tenant_id, status) in [
+        (tenant_a.id, http::StatusCode::OK),
+        (tenant_b.id, http::StatusCode::FORBIDDEN),
     ] {
-        let member = auth
-            .load_membership(&tenant_id, &bearer.user)
-            .await?
-            .unwrap();
-        shipment.tenant_id = tenant_id;
-        invoice.tenant_id = tenant_id;
-        let metric = DailyMetric {
-            id: DailyMetricId::new(1).unwrap(),
-            tenant_id,
-            day: "2026-03-05".into(),
-            shipment_count: 1,
-            revenue_cents: 0,
-        };
-        let decisions = [
-            Action::decide(
-                CreateShipmentAction,
-                &bearer.user,
-                Some(&member),
-                grant,
-                &shipment,
-            ),
-            CancelShipmentAction.decide(&bearer.user, Some(&member), grant, &shipment),
-            ApproveRefund.decide(&bearer.user, Some(&member), grant, &invoice),
-            Action::decide(
-                ReadAnalyticsAction,
-                &bearer.user,
-                Some(&member),
-                grant,
-                &metric,
-            ),
-            TenantAction::decide(CreateShipmentAction, &bearer.user, &member, grant),
-            TenantAction::decide(ReadAnalyticsAction, &bearer.user, &member, grant),
-        ];
-        assert_eq!(decisions, [expected; 6], "tenant {tenant_id}");
+        let request = http::Request::builder()
+            .uri(format!(
+                "http://127.0.0.1:4000/api/v1/tenants/{tenant_id}/analytics"
+            ))
+            .header(
+                http::header::AUTHORIZATION,
+                format!("Bearer {}", issued.token),
+            )
+            .body(topcoat::router::Body::empty())?;
+        assert_eq!(app.router().handle(request).await.status(), status);
     }
+    let tenant_id = tenant_a.id;
+    let member = auth
+        .load_membership(&tenant_id, &bearer.user)
+        .await?
+        .unwrap();
+    shipment.tenant_id = tenant_id;
+    invoice.tenant_id = tenant_id;
+    let metric = DailyMetric {
+        id: DailyMetricId::new(1).unwrap(),
+        tenant_id,
+        day: "2026-03-05".into(),
+        shipment_count: 1,
+        revenue_cents: 0,
+    };
+    let decisions = [
+        Action::decide(
+            CreateShipmentAction,
+            &bearer.user,
+            Some(&member),
+            grant,
+            &shipment,
+        ),
+        CancelShipmentAction.decide(&bearer.user, Some(&member), grant, &shipment),
+        ApproveRefund.decide(&bearer.user, Some(&member), grant, &invoice),
+        Action::decide(
+            ReadAnalyticsAction,
+            &bearer.user,
+            Some(&member),
+            grant,
+            &metric,
+        ),
+        TenantAction::decide(CreateShipmentAction, &bearer.user, &member, grant),
+        TenantAction::decide(ReadAnalyticsAction, &bearer.user, &member, grant),
+    ];
+    assert_eq!(decisions, [Decision::Allow; 6], "tenant {tenant_id}");
     Ok(())
 }
 
@@ -643,12 +657,12 @@ async fn api_key_rotation_preserves_scopes_from_latest_active_key() -> Result<()
         ("latest-active", &latest_scopes, None),
         ("already-revoked", &default_scopes, Some(now())),
     ] {
-        let key = DispatchApiKeyRow::create()
-            .tenant_id(Some(tenant.id))
-            .account_id(owner.id)
-            .label("ops")
+        let key = CadreBearerToken::create()
+            .tenant_id(Some(tenant.id.to_string()))
+            .user_id(owner.id.to_string())
+            .label(Some("ops".to_owned()))
             .token_hash(BearerHash::from_raw(fixture_token).to_hex())
-            .scopes_json(scopes_json.as_str())
+            .grant_json(scopes_json.as_str())
             .revoked_at(revoked_at)
             .created_at(now())
             .exec(&mut db)
@@ -656,11 +670,11 @@ async fn api_key_rotation_preserves_scopes_from_latest_active_key() -> Result<()
         prior_ids.push(key.id);
     }
 
-    let raw = rotate_api_key(&runtime, tenant.id, "ops".to_owned()).await?;
+    let raw = rotate_api_key(&runtime, tenant.id, BearerLabel::new("ops")?).await?;
 
-    let fields = DispatchApiKeyRow::fields();
-    let keys = DispatchApiKeyRow::filter(fields.tenant_id().eq(Some(tenant.id)))
-        .filter(fields.label().eq("ops"))
+    let fields = CadreBearerToken::fields();
+    let keys = CadreBearerToken::filter(fields.tenant_id().eq(Some(tenant.id.to_string())))
+        .filter(fields.label().eq(Some("ops".to_owned())))
         .exec(&mut db)
         .await?;
     assert_eq!(keys.len(), prior_ids.len() + 1);
@@ -669,7 +683,7 @@ async fn api_key_rotation_preserves_scopes_from_latest_active_key() -> Result<()
         assert_eq!(key.revoked_at, Some(now()));
     }
     let replacement = keys.iter().find(|key| key.revoked_at.is_none()).unwrap();
-    assert_eq!(replacement.scopes_json, latest_scopes);
+    assert_eq!(replacement.grant_json, latest_scopes);
     assert_eq!(replacement.token_hash, BearerHash::from_raw(&raw).to_hex());
     Ok(())
 }
@@ -752,24 +766,24 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
         .exec(&mut main)
         .await?;
     let other_hash = BearerHash::from_raw("fixture-key").to_hex();
-    let untouched = DispatchApiKeyRow::create()
-        .tenant_id(Some(other_tenant.id))
-        .account_id(owner.id)
-        .label("ops")
+    let untouched = CadreBearerToken::create()
+        .tenant_id(Some(other_tenant.id.to_string()))
+        .user_id(owner.id.to_string())
+        .label(Some("ops".to_owned()))
         .token_hash(other_hash.clone())
-        .scopes_json("{}")
+        .grant_json("{}")
         .created_at(now())
         .exec(&mut main)
         .await?;
-    rotate_api_key(&runtime, tenant.id, "ops".to_owned()).await?;
-    let key_fields = DispatchApiKeyRow::fields();
-    let first = DispatchApiKeyRow::filter(key_fields.tenant_id().eq(Some(tenant.id)))
+    rotate_api_key(&runtime, tenant.id, BearerLabel::new("ops")?).await?;
+    let key_fields = CadreBearerToken::fields();
+    let first = CadreBearerToken::filter(key_fields.tenant_id().eq(Some(tenant.id.to_string())))
         .first()
         .exec(&mut main)
         .await?
         .unwrap();
-    rotate_api_key(&runtime, tenant.id, "ops".to_owned()).await?;
-    let keys = DispatchApiKeyRow::filter(key_fields.tenant_id().eq(Some(tenant.id)))
+    rotate_api_key(&runtime, tenant.id, BearerLabel::new("ops")?).await?;
+    let keys = CadreBearerToken::filter(key_fields.tenant_id().eq(Some(tenant.id.to_string())))
         .exec(&mut main)
         .await?;
     assert_eq!(keys.len(), 2);
@@ -785,8 +799,8 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
             .is_some()
     );
     let replacement = keys.iter().find(|key| key.revoked_at.is_none()).unwrap();
-    assert_eq!(replacement.account_id, owner.id);
-    assert_eq!(replacement.label, "ops");
+    assert_eq!(replacement.user_id, owner.id.to_string());
+    assert_eq!(replacement.label.as_deref(), Some("ops"));
     assert_ne!(replacement.token_hash, first.token_hash);
     assert_eq!(replacement.token_hash.len(), other_hash.len());
     assert!(
@@ -796,7 +810,7 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
             .all(|byte| byte.is_ascii_hexdigit())
     );
     assert!(
-        DispatchApiKeyRow::get_by_id(&mut main, untouched.id)
+        CadreBearerToken::get_by_id(&mut main, untouched.id)
             .await?
             .revoked_at
             .is_none()

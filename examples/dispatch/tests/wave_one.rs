@@ -1,12 +1,13 @@
 use cadre::{
-    Action, ActorId, AuthBackend, AuthSessionTx, ConfigDocument, CredentialGrant, Database,
-    DatabaseHandle, DbAuth, Decision, PrimaryDb, Result,
+    Action, ActorId, AuthBackend, AuthSessionTx, BearerLabel, ConfigDocument, CredentialGrant,
+    Database, DatabaseHandle, Decision, ManagedAuth, PrimaryDb, Result,
     auth::{BearerHash, NewSession, RotateOutcome, authorize_delegated, token_hash_hex},
+    data::CadreSession,
     verify_framework_migrations_applied, verify_migrations_applied,
 };
 use dispatch::{
-    Account, AnalyticsDb, ApproveRefund, AuditSink, CarrierClient, DispatchAuth, DispatchScopes,
-    DispatchSessionMeta, DispatchSessionRow, Invoice, InvoiceStatus, MailerService, Membership,
+    Account, AnalyticsDb, ApproveRefund, AuditSink, CarrierClient, DeviceSessionMeta,
+    DispatchIdentity, DispatchScopes, Invoice, InvoiceStatus, MailerService, Membership,
     PaymentGateway, Role, ShipmentId, Tenant, TrackingStatus, app,
 };
 use jiff::{SignedDuration, Timestamp};
@@ -15,10 +16,10 @@ use topcoat::session::TokenHash;
 #[tokio::test]
 async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()> {
     let (mut db, account) = database().await?;
-    let auth = DbAuth::new(db.db(), DispatchAuth);
+    let auth = ManagedAuth::new(db.db(), DispatchIdentity);
     let now = Timestamp::UNIX_EPOCH;
     let expires_at = now + SignedDuration::from_hours(1);
-    let meta = DispatchSessionMeta {
+    let meta = DeviceSessionMeta {
         device_fingerprint: "browser-1".into(),
         user_agent: "dispatch-test".into(),
     };
@@ -65,8 +66,8 @@ async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()>
             .await?,
         RotateOutcome::Rotated
     );
-    let old = DispatchSessionRow::filter(
-        DispatchSessionRow::fields()
+    let old = CadreSession::filter(
+        CadreSession::fields()
             .token_hash()
             .eq(token_hash_hex(&original)),
     )
@@ -75,18 +76,32 @@ async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()>
     .await?
     .unwrap();
     assert_eq!(old.replaced_by, Some(token_hash_hex(&replacement)));
-    let new = DispatchSessionRow::filter(
-        DispatchSessionRow::fields()
-            .token_hash()
-            .eq(token_hash_hex(&replacement)),
-    )
-    .first()
-    .exec(&mut db)
-    .await?
-    .unwrap();
+    let new = auth.load_session_meta(&replacement).await?.unwrap();
     assert_eq!(new.device_fingerprint, meta.device_fingerprint);
     assert_eq!(new.user_agent, meta.user_agent);
-    assert_eq!(new.reauth_at, Some(now));
+    assert_eq!(auth.load_reauth_at(&replacement).await?, Some(now));
+    let mut tx = db.begin().await?;
+    assert_eq!(
+        auth.load_session_meta_in_tx(&mut tx, &replacement).await?,
+        Some(meta.clone())
+    );
+    Account::filter(Account::fields().id().eq(account.id))
+        .update()
+        .disabled_at(Some(now))
+        .exec(&mut tx)
+        .await?;
+    let denied = TokenHash::new([3; 32]);
+    assert!(
+        auth.create_session_in_tx(&mut tx, make_session(&denied))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        auth.rotate_session_in_tx(&mut tx, &replacement, make_session(&denied), now)
+            .await?,
+        RotateOutcome::StaleOrRevoked
+    );
+    tx.rollback().await?;
     assert_eq!(
         auth.rotate_session(&original, make_session(&replacement), now)
             .await?,
@@ -101,7 +116,7 @@ async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()>
 #[tokio::test]
 async fn bearer_and_delegated_refunds_use_current_tenant_membership() -> Result<()> {
     let (mut db, account) = database().await?;
-    let auth = DbAuth::new(db.db(), DispatchAuth);
+    let auth = ManagedAuth::new(db.db(), DispatchIdentity);
     let now = Timestamp::UNIX_EPOCH;
     let tenant = Tenant::create().name("Test tenant").exec(&mut db).await?;
     let member = Membership::create()
@@ -118,21 +133,37 @@ async fn bearer_and_delegated_refunds_use_current_tenant_membership() -> Result<
         .created_at(now)
         .exec(&mut db)
         .await?;
-    let key = DispatchAuth
-        .create_api_key(
-            &mut db,
+    let other = Tenant::create()
+        .name("Non-member tenant")
+        .exec(&mut db)
+        .await?;
+    assert!(
+        auth.issue_api_key(
             &account,
-            "read-only",
-            DispatchScopes {
+            &DispatchScopes::default(),
+            BearerLabel::new("denied")?,
+            Some(other.id),
+            None,
+            now
+        )
+        .await
+        .is_err()
+    );
+    let key = auth
+        .issue_api_key(
+            &account,
+            &DispatchScopes {
                 analytics_read: true,
                 ..DispatchScopes::default()
             },
+            BearerLabel::new("read-only")?,
+            Some(tenant.id),
             None,
             now,
         )
         .await?;
     let bearer = auth
-        .load_bearer(&BearerHash::from_raw(&key))
+        .load_bearer(&BearerHash::from_raw(&key.token))
         .await?
         .unwrap();
     assert_eq!(bearer.user.id, account.id);
@@ -160,6 +191,33 @@ async fn bearer_and_delegated_refunds_use_current_tenant_membership() -> Result<
         authorize_delegated(&auth, &actor, ApproveRefund, &invoice)
             .await
             .is_err()
+    );
+    Account::filter(Account::fields().id().eq(account.id))
+        .update()
+        .disabled_at(Some(now))
+        .exec(&mut db)
+        .await?;
+    assert!(
+        auth.issue_api_key(
+            &account,
+            &DispatchScopes::default(),
+            BearerLabel::new("disabled")?,
+            None,
+            None,
+            now
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        auth.load_bearer(&BearerHash::from_raw(&key.token))
+            .await?
+            .is_none()
+    );
+    assert!(
+        cadre::DelegatedAuthBackend::load_delegated_actor(&auth, &actor)
+            .await?
+            .is_none()
     );
     Ok(())
 }
@@ -393,4 +451,28 @@ fn migrate_uses_the_config_directory_from_different_working_directories() -> Res
         }
     }
     Ok(())
+}
+
+#[test]
+fn dispatch_auth_uses_managed_storage() {
+    let source = include_str!("../src/auth.rs");
+    for plumbing in [
+        "dispatch_sessions",
+        "dispatch_api_keys",
+        "cadre_sessions",
+        "cadre_bearer_tokens",
+        "constant_time_eq",
+        "token_hash_hex",
+        "timestamp_bind_value",
+        "exec_sql_with_placeholders",
+        "generate_token",
+        "Sha256",
+        "bearer_tenant_mismatch",
+        "sql::",
+    ] {
+        assert!(
+            !source.contains(plumbing),
+            "unexpected auth plumbing: {plumbing}"
+        );
+    }
 }

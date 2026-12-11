@@ -3,14 +3,14 @@
 use std::io::Write;
 
 use cadre::{
-    Error, JobEnqueueOptions, PasswordHasher, Result, RuntimeScope,
-    auth::{BearerHash, PasswordHasherConfig, generate_token},
-    data::{OutboxEntry, OutboxState},
+    BearerLabel, Error, JobEnqueueOptions, ManagedAuth, PasswordHasher, Result, RuntimeScope,
+    auth::PasswordHasherConfig,
+    data::{CadreBearerToken, OutboxEntry, OutboxState},
 };
 use jiff::{SignedDuration, tz::TimeZone};
 
 use crate::{
-    Account, AnalyticsDb, DailyMetric, DispatchApiKeyRow, DispatchScopes, Invoice, InvoiceStatus,
+    Account, AnalyticsDb, DailyMetric, DispatchIdentity, DispatchScopes, Invoice, InvoiceStatus,
     Membership, Role, Shipment, ShipmentId, ShipmentStatus, SyncCarrierTracking, TelemetryEvent,
     Tenant, TenantId,
     metrics::{utc_midnight, write_daily_metric},
@@ -232,16 +232,27 @@ pub async fn audit_summary(
 pub async fn rotate_api_key(
     runtime: &RuntimeScope,
     tenant_id: TenantId,
-    label: String,
+    label: BearerLabel,
 ) -> Result<String> {
     let mut main = runtime.db()?;
+    let auth = ManagedAuth::new(main.db(), DispatchIdentity);
     let mut tx = main.begin().await?;
-    if Tenant::filter(Tenant::fields().id().eq(tenant_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .is_none()
-    {
+    // Serialize concurrent rotations, including the first rotation for a new label.
+    // SQLite already holds the write lock from begin().
+    let tenant_exists = if toasty::Executor::capability(&mut tx).select_for_update {
+        !toasty::sql::query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")
+            .bind(tenant_id.get())
+            .exec(&mut tx)
+            .await?
+            .is_empty()
+    } else {
+        Tenant::filter(Tenant::fields().id().eq(tenant_id))
+            .first()
+            .exec(&mut tx)
+            .await?
+            .is_some()
+    };
+    if !tenant_exists {
         return Err(Error::msg("tenant not found"));
     }
 
@@ -262,33 +273,31 @@ pub async fn rotate_api_key(
         .ok_or_else(|| Error::msg("API key rotation requires an active tenant owner"))?;
 
     let now = runtime.clock().now_utc();
-    let keys = DispatchApiKeyRow::fields();
-    let active_keys = DispatchApiKeyRow::filter(keys.tenant_id().eq(Some(tenant_id)))
-        .filter(keys.label().eq(label.as_str()))
-        .filter(keys.revoked_at().is_none())
-        .order_by(keys.id().desc())
+    let fields = CadreBearerToken::fields();
+    let latest = CadreBearerToken::filter(fields.tenant_id().eq(Some(tenant_id.to_string())))
+        .filter(fields.label().eq(Some(label.as_str().to_owned())))
+        .filter(fields.revoked_at().is_none())
+        .filter(
+            fields
+                .expires_at()
+                .is_none()
+                .or(fields.expires_at().gt(now)),
+        )
+        .order_by(fields.id().desc())
+        .first()
         .exec(&mut tx)
         .await?;
-    let scopes_json = match active_keys.first() {
-        Some(key) => key.scopes_json.clone(),
-        None => serde_json::to_string(&DispatchScopes::default())?,
-    };
-    for mut key in active_keys {
-        key.update().revoked_at(Some(now)).exec(&mut tx).await?;
-    }
-
-    let raw = generate_token()?.encode();
-    DispatchApiKeyRow::create()
-        .tenant_id(Some(tenant_id))
-        .account_id(owner.id)
-        .label(label)
-        .token_hash(BearerHash::from_raw(&raw).to_hex())
-        .scopes_json(scopes_json)
-        .created_at(now)
-        .exec(&mut tx)
+    let scopes: DispatchScopes = latest
+        .map(|key| serde_json::from_str(&key.grant_json))
+        .transpose()?
+        .unwrap_or_default();
+    auth.revoke_bearer_by_label(&mut tx, Some(&tenant_id), None, &label, now)
+        .await?;
+    let key = auth
+        .issue_api_key_in_tx(&mut tx, &owner, &scopes, label, Some(tenant_id), None)
         .await?;
     tx.commit().await?;
-    Ok(raw)
+    Ok(key.token)
 }
 
 /// Enqueues a carrier tracking sync using the runtime clock.

@@ -85,6 +85,13 @@ impl<T> Default for BearerTokenMetadata<T> {
     }
 }
 
+/// A newly issued API key and its binding. Deliver the secret once.
+pub struct IssuedBearer<T> {
+    pub token: String,
+    pub label: BearerLabel,
+    pub tenant: Option<T>,
+}
+
 /// Application identity with a stable ID that round-trips through its text representation.
 pub trait AuthUser: Clone + Send + Sync + 'static {
     type Id: Display + FromStr + Clone + Eq + Send + Sync + 'static;
@@ -104,6 +111,11 @@ pub trait IdentityLoader: Send + Sync + 'static + Default {
     type Membership: Send + Sync + 'static;
     type BearerGrant: Serialize + DeserializeOwned + Send + Sync + 'static;
     type SessionMeta: Serialize + DeserializeOwned + Default + Send + Sync + 'static;
+
+    /// Whether this account can authenticate or receive credentials.
+    fn is_active(&self, _user: &Self::User) -> bool {
+        true
+    }
 
     fn load_user(
         &self,
@@ -217,6 +229,97 @@ impl<L: IdentityLoader> ManagedAuth<L> {
             .exec(exec)
             .await?;
         Ok(raw_token)
+    }
+
+    /// Issues a labeled API key, checking the current account and tenant membership.
+    pub async fn issue_api_key(
+        &self,
+        user: &L::User,
+        grant: &L::BearerGrant,
+        label: BearerLabel,
+        tenant: Option<L::TenantId>,
+        expires_at: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<IssuedBearer<L::TenantId>> {
+        let mut db = self.db();
+        let mut tx = begin_write_raw(&mut db).await?;
+        let issued = self
+            .issue_checked_key(&mut tx, user, grant, (label, tenant), expires_at, now)
+            .await?;
+        tx.commit().await?;
+        Ok(issued)
+    }
+
+    /// Issues an API key in the caller's primary write transaction.
+    pub async fn issue_api_key_in_tx(
+        &self,
+        tx: &mut Tx<'_, PrimaryDb>,
+        user: &L::User,
+        grant: &L::BearerGrant,
+        label: BearerLabel,
+        tenant: Option<L::TenantId>,
+        expires_at: Option<Timestamp>,
+    ) -> Result<IssuedBearer<L::TenantId>> {
+        let now = tx.now_utc();
+        self.issue_checked_key(tx, user, grant, (label, tenant), expires_at, now)
+            .await
+    }
+
+    async fn issue_checked_key(
+        &self,
+        exec: &mut dyn Executor,
+        user: &L::User,
+        grant: &L::BearerGrant,
+        (label, tenant): (BearerLabel, Option<L::TenantId>),
+        expires_at: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<IssuedBearer<L::TenantId>> {
+        let current = self.active_account(exec, user).await?;
+        if let Some(tenant) = &tenant
+            && self
+                .loader
+                .load_membership(exec, tenant, &current)
+                .await?
+                .is_none()
+        {
+            return Err(Error::msg("API key requires tenant membership"));
+        }
+        let metadata = BearerTokenMetadata {
+            label: Some(label.clone()),
+            tenant_id: tenant.clone(),
+        };
+        let token = self
+            .issue_bearer_with_metadata(exec, &current, grant, expires_at, now, metadata)
+            .await?;
+        Ok(IssuedBearer {
+            token,
+            label,
+            tenant,
+        })
+    }
+
+    async fn active_account(&self, exec: &mut dyn Executor, user: &L::User) -> Result<L::User> {
+        if self.loader.is_active(user)
+            && let Some(current) = self.loader.load_user(exec, user.id()).await?
+            && self.loader.is_active(&current)
+        {
+            return Ok(current);
+        }
+        Err(Error::msg("credential requires an active account"))
+    }
+
+    /// Reads the typed metadata recorded at login or rotation for this session.
+    pub async fn load_session_meta(&self, hash: &TokenHash) -> Result<Option<L::SessionMeta>> {
+        load_session_meta_exec(&mut self.db(), hash).await
+    }
+
+    /// Reads session metadata in the caller's transaction.
+    pub async fn load_session_meta_in_tx(
+        &self,
+        tx: &mut Tx<'_, PrimaryDb>,
+        hash: &TokenHash,
+    ) -> Result<Option<L::SessionMeta>> {
+        load_session_meta_exec(tx, hash).await
     }
 
     /// Revokes an unrevoked bearer token by hash.
@@ -333,7 +436,11 @@ impl<L: IdentityLoader> ManagedAuth<L> {
         let id = id
             .parse()
             .map_err(|_| Error::msg("invalid user ID in managed auth store"))?;
-        self.loader.load_user(exec, id).await
+        Ok(self
+            .loader
+            .load_user(exec, id)
+            .await?
+            .filter(|user| self.loader.is_active(user)))
     }
 
     async fn load_session_exec(
@@ -401,6 +508,16 @@ impl<L: IdentityLoader> ManagedAuth<L> {
     }
 }
 
+async fn load_session_meta_exec<M: DeserializeOwned>(
+    exec: &mut dyn Executor,
+    hash: &TokenHash,
+) -> Result<Option<M>> {
+    Ok(find_session(exec, token_hash_hex(hash))
+        .await?
+        .map(|row| serde_json::from_str(&row.meta_json))
+        .transpose()?)
+}
+
 async fn mark_reauthenticated_exec(
     exec: &mut dyn Executor,
     hash: &TokenHash,
@@ -461,7 +578,10 @@ async fn rotate_session_exec<L: IdentityLoader>(
     let Some(user) = loader.load_user(exec, id.clone()).await? else {
         return Ok(RotateOutcome::StaleOrRevoked);
     };
-    if !constant_time_eq(&digest, &session_auth_digest(&user)) {
+    if !loader.is_active(replacement.user)
+        || !loader.is_active(&user)
+        || !constant_time_eq(&digest, &session_auth_digest(&user))
+    {
         return Ok(RotateOutcome::StaleOrRevoked);
     }
     let revoked_at = timestamp_bind_value(exec.capability().native_timestamp, now);
@@ -540,7 +660,12 @@ impl<L: IdentityLoader> AuthBackend for ManagedAuth<L> {
 
     async fn create_session(&self, session: NewSession<'_, L::User, L::SessionMeta>) -> Result<()> {
         let reauth_at = Some(session.created_at);
-        insert_session(&mut self.db(), session, reauth_at).await
+        let mut db = self.db();
+        let mut tx = begin_write_raw(&mut db).await?;
+        self.active_account(&mut tx, session.user).await?;
+        insert_session(&mut tx, session, reauth_at).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn rotate_session(
@@ -578,6 +703,7 @@ impl<L: IdentityLoader> crate::DelegatedAuthRecheck for ManagedAuth<L> {
             .loader()
             .load_user(exec, id)
             .await?
+            .filter(|user| self.loader.is_active(user))
             .map(|user| DelegatedGrant { user, grant: None }))
     }
 }
@@ -633,6 +759,7 @@ impl<L: IdentityLoader> AuthSessionTx<Tx<'_, PrimaryDb>> for ManagedAuth<L> {
         session: NewSession<'_, L::User, L::SessionMeta>,
     ) -> Result<()> {
         let reauth_at = Some(session.created_at);
+        self.active_account(tx, session.user).await?;
         insert_session(tx, session, reauth_at).await
     }
 
