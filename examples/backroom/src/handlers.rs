@@ -283,16 +283,16 @@ pub async fn signup(
         .exec(&mut tx)
         .await?;
 
-    enqueue_in(
-        cx,
-        &mut tx,
-        SendWelcomeEmail {
-            user_id: user.id,
-            org_id: org.id,
-        },
-        JobEnqueueOptions::default(),
-    )
-    .await?;
+    Jobs::<crate::BackroomWork>::from_http(cx)?
+        .enqueue_in(
+            &mut tx,
+            SendWelcomeEmail {
+                user_id: user.id,
+                org_id: org.id,
+            },
+            JobEnqueueOptions::default(),
+        )
+        .await?;
 
     tx.commit_and(cookie).await?;
 
@@ -627,15 +627,15 @@ async fn apply_refund(
         .exec(tx)
         .await?;
 
-    enqueue_in(
-        cx,
-        tx,
-        NotifyRefund {
-            refund_id: refund.id,
-        },
-        JobEnqueueOptions::default(),
-    )
-    .await?;
+    Jobs::<crate::BackroomWork>::from_http(cx)?
+        .enqueue_in(
+            tx,
+            NotifyRefund {
+                refund_id: refund.id,
+            },
+            JobEnqueueOptions::default(),
+        )
+        .await?;
 
     Ok(RefundDto {
         refund_id: refund.id,

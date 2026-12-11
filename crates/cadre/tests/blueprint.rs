@@ -7,11 +7,12 @@ use cadre::{
     Access, Action, ActorId, App, AppClock, Auth, AuthSpec, AuthUser, BindingFormatExt,
     BindingPolicyExt, CancellationToken, Clock, Config, ConfigDocument, ConfigSection,
     CredentialGrant, Cron, Cx, Database, DatabaseHandle, DatabaseInput, Db, Decision, DefaultQueue,
-    DelegatedAction, Delivery, Error, Format, Guard, HttpExtension, HttpPolicies, IdentityLoader,
-    Job, JobCx, JobEnqueueOptions, JobError, ManagedAuth, MissedTickPolicy, Mountable,
-    OptionalSection, PrimaryDb, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
-    QueueConfig, Read, Resource, Result, RouteTree, RouterBuilderExt, ScheduleExpr, Scope, Secret,
-    Section, Service, ServiceOverrides, Shared, TestClock, app,
+    DelegatedAction, Delivery, Error, Format, Guard, Housekeeping, HttpExtension, HttpPolicies,
+    IdentityLoader, Job, JobCx, JobEnqueueOptions, JobError, JobSchedules, ManagedAuth,
+    MissedTickPolicy, Mountable, On, OptionalSection, PrimaryDb, Profile, PurgeExpiredFlash,
+    PurgeExpiredIdempotency, Queue, QueueConfig, Read, Resource, Result, RouteTree,
+    RouterBuilderExt, ScheduleExpr, Scope, Secret, Section, Service, ServiceOverrides, Shared,
+    TestClock, app,
     jiff::{SignedDuration, Timestamp},
     jobs::ProcessOutcome,
     toasty::{Executor, ModelSet},
@@ -323,6 +324,84 @@ impl Job for RetryMail {
     async fn run(self, _: &JobCx, _: Delivery) -> Result<()> {
         Err(JobError::retryable("test backoff").into())
     }
+}
+
+#[derive(Deserialize, Serialize)]
+struct ScheduledMail;
+
+type ScheduledWork = (On<MailQueue, (ScheduledMail,)>,);
+
+impl Job for ScheduledMail {
+    type Queue = DefaultQueue;
+    const NAME: &'static str = "scheduled_mail";
+
+    fn schedules(s: &mut JobSchedules<Self>) {
+        s.every_minutes("minutes", 10, |_| Self).skip_missed();
+        s.every_seconds("seconds", 30, |_| Self).run_latest();
+        s.daily_at("daily", 9, 0, 0, "UTC", |_| Self).catch_up(2);
+        s.cron("weekly", "0 9 * * 1", "UTC", |_| Self);
+    }
+
+    async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
+        cx.jobs::<ScheduledWork>()?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn work_catalog_places_scheduled_jobs_and_installs_only_its_producer() {
+    fn has_mail<C: cadre::ContainsQueue<MailQueue, P>, P>() {}
+    has_mail::<ScheduledWork, _>();
+    let app = || {
+        app!()
+            .database::<PrimaryDb>(EMPTY_SCHEMA)
+            .work::<ScheduledWork>(Housekeeping::Disabled)
+    };
+    let runtime = app().test().open().await.unwrap();
+    let description = runtime.describe();
+    assert_eq!(description.jobs.len(), 1);
+    assert_eq!(description.jobs[0].queue, MailQueue::NAME);
+    assert_eq!(description.crons.len(), 4);
+    assert!(
+        description
+            .crons
+            .iter()
+            .all(|cron| cron.job == ScheduledMail::NAME)
+    );
+
+    let mut db = runtime.db();
+    let mut tx = db.begin().await.unwrap();
+    runtime
+        .jobs()
+        .jobs_for::<ScheduledWork>()
+        .unwrap()
+        .enqueue_in(&mut tx, ScheduledMail, Default::default())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let result = runtime
+        .worker_pool_for::<MailQueue>()
+        .unwrap()
+        .process_one(CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(matches!(result, ProcessOutcome::Acked { .. }));
+
+    let doc = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None).unwrap();
+    let scope = app()
+        .runtime()
+        .config_document(doc)
+        .jobs()
+        .skip_schema_check()
+        .open()
+        .await
+        .unwrap();
+    scope.jobs_for::<ScheduledWork>().unwrap();
+    assert!(
+        scope
+            .jobs_for::<(On<DefaultQueue, (ScheduledMail,)>,)>()
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -764,6 +843,25 @@ async fn bad_declarations_leave_the_database_directory_empty() {
         })
     };
     for (app, settings, expected) in [
+        (
+            base().work::<(On<MailQueue, (RetryMail,)>, On<MailQueue, (Review,)>)>(
+                Housekeeping::Disabled,
+            ),
+            "",
+            "duplicate queue name `mail`",
+        ),
+        (
+            base().work::<(On<DefaultQueue, (RetryMail,)>, On<MailQueue, (RetryMail,)>)>(
+                Housekeeping::Disabled,
+            ),
+            "",
+            "duplicate job registration",
+        ),
+        (
+            base().work::<(On<MailQueue, (RetryMail, OtherRetryMail)>,)>(Housekeeping::Disabled),
+            "",
+            "duplicate job registration",
+        ),
         (
             base().service::<Left>(),
             "",

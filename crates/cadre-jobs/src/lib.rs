@@ -105,7 +105,11 @@
 //! }
 //! ```
 
+mod catalog;
 mod cron;
+mod schedules;
+pub use catalog::{Catalog, CatalogVisitor, ContainsJob, ContainsQueue, Housekeeping, Jobs, On};
+pub use schedules::{JobSchedules, SchedulePolicy, Schedules};
 mod engine;
 mod flash;
 mod idempotency;

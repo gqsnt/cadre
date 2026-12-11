@@ -84,10 +84,11 @@ pub use http::{
     WebhookError, WebhookResolver, WebhookVerifier, request_id, verify_webhook_body,
 };
 pub use jobs::{
-    ActorId, CancellationToken, CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler,
-    DeadFilter, DefaultQueue, DelegatedAction, DelegatedAuthBackend, Delivery, DrainOutcome, Job,
-    JobCx, JobEnqueueOptions, JobError, JobId, JobNeeds, JobRegistry, JobRegistryBuilder,
-    LeaseLost, MissedTickPolicy, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, RequeueReport,
+    ActorId, CancellationToken, Catalog, ContainsJob, ContainsQueue, CronConfig, CronSchedule,
+    CronScheduleBuilder, CronScheduler, DeadFilter, DefaultQueue, DelegatedAction,
+    DelegatedAuthBackend, Delivery, DrainOutcome, Housekeeping, Job, JobCx, JobEnqueueOptions,
+    JobError, JobId, JobNeeds, JobRegistry, JobRegistryBuilder, JobSchedules, Jobs, LeaseLost,
+    MissedTickPolicy, On, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, RequeueReport,
     ScheduleExpr, ShutdownReport, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool,
     enqueue_in, livez, readyz, requeue_dead, shutdown_signal, shutdown_token, tracked_upgrade,
 };

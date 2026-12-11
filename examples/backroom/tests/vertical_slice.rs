@@ -2154,6 +2154,8 @@ async fn m5_html_refund_enqueues_notify_refund_and_worker_delivers_exactly_once(
     let mut tx = db.begin().await.unwrap();
     let archive_id = app
         .jobs()
+        .jobs_for::<backroom::BackroomWork>()
+        .unwrap()
         .enqueue_in(
             &mut tx,
             ArchiveOrder {
@@ -2498,10 +2500,6 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
         config.auth().cookie_base.as_deref(),
         Some(SESSION_COOKIE_BASE)
     );
-    for (queue, concurrency, lease) in [("default", 4, 30), ("mail", 2, 60)] {
-        assert_eq!(config.jobs().queues[queue].concurrency, concurrency);
-        assert_eq!(config.jobs().queues[queue].lease_duration_secs, lease);
-    }
 
     let mail = MailProvider::from_config(config.require::<MailConfig>().unwrap());
     let mail_config = mail.config().unwrap();
@@ -2515,6 +2513,11 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
             .database_at::<PrimaryDb>(directory.path().join("backroom.db"))
     };
     let app = build().open().await.unwrap();
+    let config = app.config().unwrap();
+    for (queue, concurrency, lease) in [("default", 4, 30), ("mail", 2, 60)] {
+        assert_eq!(config.jobs().queues[queue].concurrency, concurrency);
+        assert_eq!(config.jobs().queues[queue].lease_duration_secs, lease);
+    }
     assert_eq!(app.bind_addr(), "127.0.0.1:3000");
     assert_eq!(app.queue_names(), ["default", "mail"]);
     let seeded = seed(&mut app.db_for::<PrimaryDb>().unwrap().db()).await;
@@ -2593,6 +2596,8 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
         let mut tx = db.begin().await.unwrap();
         let id = app
             .jobs()
+            .jobs_for::<backroom::BackroomWork>()
+            .unwrap()
             .enqueue_in(
                 &mut tx,
                 ArchiveOrder {

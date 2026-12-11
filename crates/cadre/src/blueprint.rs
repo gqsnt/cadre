@@ -4,25 +4,25 @@ use std::{
     any::{TypeId, type_name},
     collections::BTreeSet,
     marker::PhantomData,
-    num::NonZeroU32,
     path::Path,
     sync::Arc,
 };
 
 use crate::RouterBuilderExt;
-use jiff::{SignedDuration, Timestamp, tz::TimeZone};
+pub use cadre_jobs::{SchedulePolicy, Schedules};
+use jiff::SignedDuration;
 use topcoat::router::TrustedProxies;
 
 use crate::{
-    AuthBackend, Clock, Config, ConfigDocument, ConfigRuntimeBuilder, CronSchedule, Database, Db,
-    DefaultQueue, DelegatedAuthBackend, Error, ErrorMapper, ErrorObserver, Get, HtmlErrorRenderer,
-    IdentityLoader, IntoProblem, Job, JobRegistryBuilder, MissedTickPolicy, PrimaryDb, Profile,
-    PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, RateLimiter, Result, RouteTree, RouteUrl,
-    Router, Runtime, ScheduleExpr, Service, ServiceGraph, ServiceInputs, ServiceOverrides,
-    ServiceResolver, StartupErrors, SystemClock,
+    AuthBackend, Clock, Config, ConfigDocument, ConfigRuntimeBuilder, Database, Db, DefaultQueue,
+    DelegatedAuthBackend, Error, ErrorMapper, ErrorObserver, Get, HtmlErrorRenderer,
+    IdentityLoader, IntoProblem, Job, JobRegistryBuilder, PrimaryDb, Profile, PurgeExpiredFlash,
+    PurgeExpiredIdempotency, Queue, RateLimiter, Result, RouteTree, RouteUrl, Router, Runtime,
+    Service, ServiceGraph, ServiceInputs, ServiceOverrides, ServiceResolver, StartupErrors,
+    SystemClock,
     app::DatabaseDeclaration,
     forms::FlashErrorObserver,
-    jobs::{BackoffPolicy, CronPattern},
+    jobs::{BackoffPolicy, Catalog, CatalogVisitor, Housekeeping},
     service::{ScopedDatabases, ServiceConfig},
 };
 
@@ -71,6 +71,7 @@ pub struct App {
     debug_fallback_dir: Option<&'static str>,
     pub(crate) databases: Vec<DatabaseDeclaration>,
     pub(crate) services: ServiceGraph,
+    catalog_jobs: JobRegistryBuilder,
     queues: Vec<QueueDeclaration>,
     cron: Vec<Cron>,
     auth: Option<Box<dyn AuthSetup>>,
@@ -122,6 +123,16 @@ impl App {
     /// Declares a queue and the jobs it owns.
     pub fn queue<Q: Queue>(mut self, configure: impl FnOnce(QueueSpec<Q>) -> QueueSpec<Q>) -> Self {
         self.queues.push(configure(QueueSpec::new()).erase());
+        self
+    }
+
+    /// Registers the queues, handlers, producers and schedules of a work catalog.
+    pub fn work<C: Catalog>(mut self, housekeeping: Housekeeping) -> Self {
+        let registry = std::mem::take(&mut self.catalog_jobs);
+        self.catalog_jobs = registry.register_catalog::<C>(&mut WorkVisitor(&mut self));
+        if housekeeping == Housekeeping::Enabled {
+            self.cron.push(Cron::housekeeping());
+        }
         self
     }
 
@@ -315,7 +326,7 @@ impl App {
 
         let flash = housekeeping && flash_enabled;
         let jobs = register_jobs(
-            JobRegistryBuilder::default(),
+            std::mem::take(&mut self.catalog_jobs),
             &self.queues,
             housekeeping,
             flash,
@@ -326,27 +337,22 @@ impl App {
                 configure(&mut schedules);
             }
         }
-        let interval = ScheduleExpr::Every {
-            interval: SignedDuration::from_secs(15 * 60),
-            anchor_utc: Timestamp::UNIX_EPOCH,
-        };
         if flash {
-            schedules.add(PurgeExpiredFlash::NAME, Ok(interval.clone()), |_| {
-                PurgeExpiredFlash
-            });
+            schedules.every_minutes(PurgeExpiredFlash::NAME, 15, |_| PurgeExpiredFlash);
         }
         if housekeeping {
-            schedules.add(PurgeExpiredIdempotency::NAME, Ok(interval), |_| {
+            schedules.every_minutes(PurgeExpiredIdempotency::NAME, 15, |_| {
                 PurgeExpiredIdempotency
             });
         }
+        let (entries, mut schedule_errors) = schedules.into_parts();
         let mut schedule_ids = BTreeSet::new();
-        for schedule in &schedules.entries {
+        for schedule in &entries {
             if !schedule_ids.insert(schedule.id()) {
                 errors.push(format!("duplicate cron schedule id `{}`", schedule.id()));
             }
         }
-        errors.append(&mut schedules.errors);
+        errors.append(&mut schedule_errors);
 
         let mut worker_steps = Vec::new();
         let mut names = BTreeSet::new();
@@ -390,8 +396,7 @@ impl App {
                 ));
             }
         }
-        let cron = schedules
-            .entries
+        let cron = entries
             .into_iter()
             .fold(crate::CronScheduleBuilder::new(), |builder, schedule| {
                 builder.schedule(schedule)
@@ -607,14 +612,32 @@ impl App {
         Ok(self.document_jobs(document, |_| true)?.jobs)
     }
 
-    pub(crate) async fn build(
+    async fn build(
         mut self,
         mut config: Config,
         overrides: ServiceOverrides,
         clock: Arc<dyn Clock>,
     ) -> std::result::Result<Runtime, StartupErrors> {
-        self.validate_inputs(&overrides)?;
-        let plan = self.prepare_jobs(&mut config.jobs, config.flash.enabled, |_| true)?;
+        let plan = self.prepare_build(&mut config, &overrides)?;
+        self.build_prepared(config, overrides, clock, plan).await
+    }
+
+    pub(crate) fn prepare_build(
+        &mut self,
+        config: &mut Config,
+        overrides: &ServiceOverrides,
+    ) -> std::result::Result<PreparedJobs, StartupErrors> {
+        self.validate_inputs(overrides)?;
+        self.prepare_jobs(&mut config.jobs, config.flash.enabled, |_| true)
+    }
+
+    pub(crate) async fn build_prepared(
+        self,
+        config: Config,
+        overrides: ServiceOverrides,
+        clock: Arc<dyn Clock>,
+        plan: PreparedJobs,
+    ) -> std::result::Result<Runtime, StartupErrors> {
         let metadata = self.metadata();
         let Self {
             read_only,
@@ -739,19 +762,48 @@ fn register_jobs(
     flash: bool,
 ) -> JobRegistryBuilder {
     let jobs = queues.iter().flat_map(|queue| &queue.jobs);
-    let has_job = |id| jobs.clone().any(|job| job.marker == id);
-    if flash && !has_job(TypeId::of::<PurgeExpiredFlash>()) {
+    let on_default = |id| {
+        queues
+            .iter()
+            .filter(|queue| queue.marker == TypeId::of::<DefaultQueue>())
+            .flat_map(|queue| &queue.jobs)
+            .any(|job| job.marker == id)
+    };
+    if flash && !on_default(TypeId::of::<PurgeExpiredFlash>()) {
         registry = registry.register::<PurgeExpiredFlash>();
     }
-    if housekeeping && !has_job(TypeId::of::<PurgeExpiredIdempotency>()) {
+    if housekeeping && !on_default(TypeId::of::<PurgeExpiredIdempotency>()) {
         registry = registry.register::<PurgeExpiredIdempotency>();
     }
-    jobs.fold(registry, |registry, job| (job.register)(registry))
+    jobs.filter_map(|job| job.register)
+        .fold(registry, |registry, register| register(registry))
+}
+
+struct WorkVisitor<'a>(&'a mut App);
+
+impl CatalogVisitor for WorkVisitor<'_> {
+    fn queue<Q: Queue<Db = PrimaryDb>>(&mut self) {
+        self.0.queues.push(QueueSpec::<Q>::new().erase());
+    }
+
+    fn job<Q: Queue<Db = PrimaryDb>, J: Job>(&mut self) {
+        let queue = self
+            .0
+            .queues
+            .last_mut()
+            .expect("queue visited before its members");
+        queue.jobs.push(JobDeclaration {
+            marker: TypeId::of::<J>(),
+            needs: J::needs,
+            register: None,
+        });
+        self.0.cron.push(Cron::custom(Schedules::for_job::<J>));
+    }
 }
 
 type InstallQueue = fn(ConfigRuntimeBuilder, crate::WorkerConfig) -> ConfigRuntimeBuilder;
 
-struct PreparedJobs {
+pub(crate) struct PreparedJobs {
     jobs: JobRegistryBuilder,
     cron: crate::CronScheduleBuilder,
     workers: Vec<(InstallQueue, crate::WorkerConfig)>,
@@ -769,7 +821,7 @@ struct QueueDeclaration {
 struct JobDeclaration {
     marker: TypeId,
     needs: fn(&mut crate::JobNeeds),
-    register: fn(JobRegistryBuilder) -> JobRegistryBuilder,
+    register: Option<fn(JobRegistryBuilder) -> JobRegistryBuilder>,
 }
 
 /// Jobs and retry policy for one declared queue.
@@ -816,7 +868,7 @@ impl<Q: Queue> QueueSpec<Q> {
         self.jobs.push(JobDeclaration {
             marker: TypeId::of::<J>(),
             needs: J::needs,
-            register: JobRegistryBuilder::register::<J>,
+            register: Some(JobRegistryBuilder::register::<J>),
         });
         self
     }
@@ -869,135 +921,6 @@ impl Cron {
     pub fn with(mut self, configure: impl FnOnce(&mut Schedules) + 'static) -> Self {
         self.configure.push(Box::new(configure));
         self
-    }
-}
-
-/// Checked schedule declarations. Input errors are collected during startup.
-#[derive(Default)]
-pub struct Schedules {
-    entries: Vec<CronSchedule>,
-    errors: Vec<String>,
-}
-
-impl Schedules {
-    /// Schedules a job on a positive whole-minute interval.
-    pub fn every_minutes<J>(
-        &mut self,
-        id: impl Into<String>,
-        mins: i64,
-        make_job: impl Fn(Timestamp) -> J + Send + Sync + 'static,
-    ) -> SchedulePolicy<'_>
-    where
-        J: Job<Queue: Queue<Db = PrimaryDb>>,
-    {
-        let expr = mins
-            .checked_mul(60)
-            .ok_or_else(|| Error::msg("minute interval is out of range"))
-            .and_then(|seconds| ScheduleExpr::every(SignedDuration::from_secs(seconds)));
-        self.add(id, expr, make_job)
-    }
-
-    /// Schedules a job with a five-field cron expression and an IANA timezone.
-    pub fn cron<J>(
-        &mut self,
-        id: impl Into<String>,
-        expr: &str,
-        tz: &str,
-        make_job: impl Fn(Timestamp) -> J + Send + Sync + 'static,
-    ) -> SchedulePolicy<'_>
-    where
-        J: Job<Queue: Queue<Db = PrimaryDb>>,
-    {
-        let id = id.into();
-        let pattern = CronPattern::parse(expr);
-        let zone = TimeZone::get(tz);
-        if let Err(error) = &zone {
-            self.errors.push(format!(
-                "cron schedule `{id}`: unknown IANA timezone `{tz}`: {error}"
-            ));
-        }
-        let expr = pattern.map(|pattern| zone.ok().map(|tz| ScheduleExpr::Cron { pattern, tz }));
-        self.add_checked(id, expr, make_job)
-    }
-
-    fn add<J>(
-        &mut self,
-        id: impl Into<String>,
-        expr: Result<ScheduleExpr>,
-        make_job: impl Fn(Timestamp) -> J + Send + Sync + 'static,
-    ) -> SchedulePolicy<'_>
-    where
-        J: Job<Queue: Queue<Db = PrimaryDb>>,
-    {
-        self.add_checked(id.into(), expr.map(Some), make_job)
-    }
-
-    fn add_checked<J>(
-        &mut self,
-        id: String,
-        expr: Result<Option<ScheduleExpr>>,
-        make_job: impl Fn(Timestamp) -> J + Send + Sync + 'static,
-    ) -> SchedulePolicy<'_>
-    where
-        J: Job<Queue: Queue<Db = PrimaryDb>>,
-    {
-        let valid_id = !id.trim().is_empty();
-        if !valid_id {
-            self.errors
-                .push("cron schedule id must not be empty".into());
-        }
-        let index = match expr {
-            Ok(Some(expr)) if valid_id => {
-                let index = self.entries.len();
-                self.entries
-                    .push(CronSchedule::new(id.clone(), expr, make_job));
-                Some(index)
-            }
-            Err(error) => {
-                self.errors.push(format!("cron schedule `{id}`: {error}"));
-                None
-            }
-            Ok(_) => None,
-        };
-        SchedulePolicy {
-            schedules: self,
-            id,
-            index,
-        }
-    }
-}
-
-/// Sets the missed-tick policy for a schedule.
-pub struct SchedulePolicy<'a> {
-    schedules: &'a mut Schedules,
-    id: String,
-    index: Option<usize>,
-}
-
-impl SchedulePolicy<'_> {
-    pub fn skip_missed(self) {
-        self.set(MissedTickPolicy::Skip);
-    }
-
-    pub fn run_latest(self) {
-        self.set(MissedTickPolicy::RunLatest);
-    }
-
-    pub fn catch_up(self, max: u32) {
-        match NonZeroU32::new(max) {
-            Some(max) => self.set(MissedTickPolicy::CatchUp { max }),
-            None => self.schedules.errors.push(format!(
-                "cron schedule `{}`: catch_up max must be positive",
-                self.id
-            )),
-        }
-    }
-
-    fn set(self, policy: MissedTickPolicy) {
-        if let Some(index) = self.index {
-            let schedule = &mut self.schedules.entries[index];
-            *schedule = schedule.clone().missed_policy(policy);
-        }
     }
 }
 

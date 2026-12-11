@@ -26,10 +26,6 @@ auto_schema = true
 [auth]
 cookie_base = 'backroom_session'
 
-[jobs.queues.default]
-concurrency = 4
-lease_duration_secs = 30
-
 [jobs.queues.mail]
 concurrency = 2
 lease_duration_secs = 60

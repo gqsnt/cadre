@@ -4,7 +4,7 @@
 
 use std::{
     any::{Any, TypeId, type_name},
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fmt,
     future::Future,
     marker::PhantomData,
@@ -457,6 +457,9 @@ pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
     /// Declares resources needed to execute this job.
     fn needs(_needs: &mut JobNeeds) {}
 
+    /// Declares recurring deliveries of this job.
+    fn schedules(_s: &mut crate::JobSchedules<Self>) {}
+
     /// Queue polled by workers handling this job.
     type Queue: Queue;
 
@@ -561,6 +564,13 @@ impl fmt::Debug for JobCx {
 }
 
 impl JobCx {
+    pub fn jobs<C: crate::Catalog>(&self) -> Result<crate::Jobs<C>> {
+        Ok(self
+            .registry
+            .jobs_for::<C>()?
+            .with_request_id(self.caused_by_request_id()))
+    }
+
     pub(crate) fn new(
         databases: DatabaseMap,
         clock: Arc<dyn Clock>,
@@ -793,6 +803,7 @@ type JobDispatchFn = Arc<
 
 #[derive(Clone)]
 pub(crate) struct RegisteredJob {
+    database: TypeId,
     pub(crate) type_id: TypeId,
     pub(crate) name: &'static str,
     pub(crate) queue: &'static str,
@@ -806,6 +817,7 @@ pub(crate) struct RegisteredJob {
 type DatabaseRegistration = Box<dyn Fn(DatabaseMap) -> DatabaseMap + Send + Sync>;
 
 struct JobRegistryInner {
+    catalogs: HashSet<TypeId>,
     by_key: HashMap<(&'static str, u32), RegisteredJob>,
     services: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
     databases: Option<DatabaseMap>,
@@ -834,6 +846,10 @@ impl fmt::Debug for JobRegistry {
 }
 
 impl JobRegistry {
+    pub(crate) fn has_catalog<C: crate::Catalog>(&self) -> bool {
+        self.inner.catalogs.contains(&TypeId::of::<C>())
+    }
+
     /// Starts building a [`JobRegistry`].
     #[must_use]
     pub fn builder() -> JobRegistryBuilder {
@@ -920,9 +936,9 @@ impl JobRegistry {
         self.enqueue_correlated_in(tx, job, options, None).await
     }
 
-    async fn enqueue_correlated_in<J: Job>(
+    pub(crate) async fn enqueue_correlated_in<J: Job, D: Database>(
         &self,
-        tx: &mut Tx<'_, <J::Queue as Queue>::Db>,
+        tx: &mut Tx<'_, D>,
         job: J,
         options: JobEnqueueOptions,
         caused_by_request_id: Option<&str>,
@@ -941,6 +957,15 @@ impl JobRegistry {
                 J::NAME,
                 J::VERSION,
                 type_name::<J>()
+            )));
+        }
+
+        if spec.database != TypeId::of::<D>() {
+            return Err(Error::msg(format!(
+                "job `{}@v{}` cannot enqueue on database `{}`",
+                spec.name,
+                spec.version,
+                D::NAME
             )));
         }
 
@@ -1024,6 +1049,7 @@ impl JobRegistry {
 /// `MAX_AGE`, and duplicate worker service types at build time.
 #[derive(Default)]
 pub struct JobRegistryBuilder {
+    pub(crate) catalogs: HashSet<TypeId>,
     by_key: HashMap<(&'static str, u32), RegisteredJob>,
     services: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
     errors: Vec<String>,
@@ -1041,7 +1067,11 @@ impl JobRegistryBuilder {
     /// Registers a typed [`Job`] implementation (reads `J::NAME`, `J::VERSION`, `J::MAX_ATTEMPTS`,
     /// `J::MAX_AGE`, and `J::MAX_PAYLOAD_BYTES`).
     #[must_use]
-    pub fn register<J: Job>(mut self) -> Self {
+    pub fn register<J: Job>(self) -> Self {
+        self.register_on::<J, J::Queue>()
+    }
+
+    pub(crate) fn register_on<J: Job, Q: Queue>(mut self) -> Self {
         if J::NAME.trim().is_empty() {
             self.errors.push(format!(
                 "Job::NAME must not be empty for `{}`",
@@ -1049,7 +1079,7 @@ impl JobRegistryBuilder {
             ));
             return self;
         }
-        if J::Queue::NAME.trim().is_empty() {
+        if Q::NAME.trim().is_empty() {
             self.errors.push(format!(
                 "Queue::NAME must not be empty for `{}@v{}`",
                 J::NAME,
@@ -1099,9 +1129,10 @@ impl JobRegistryBuilder {
         self.by_key.insert(
             key,
             RegisteredJob {
+                database: TypeId::of::<Q::Db>(),
                 type_id: TypeId::of::<J>(),
                 name: J::NAME,
-                queue: J::Queue::NAME,
+                queue: Q::NAME,
                 version: J::VERSION,
                 max_attempts: J::MAX_ATTEMPTS,
                 max_age: J::MAX_AGE,
@@ -1202,6 +1233,7 @@ impl JobRegistryBuilder {
         self.validate()?;
         Ok(JobRegistry {
             inner: Arc::new(JobRegistryInner {
+                catalogs: self.catalogs,
                 by_key: self.by_key,
                 services: self.services,
                 databases: self.databases,

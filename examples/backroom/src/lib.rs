@@ -17,12 +17,17 @@ pub use handlers::{BackroomError, login_page, order_receipt, session_reset};
 pub use jobs::{ArchiveOrder, MailConfig, MailProvider, MailQueue};
 pub use ops::seed_demo;
 
-use cadre::{Cron, DefaultQueue, MigrationFile, MigrationSet};
+use cadre::{DefaultQueue, Housekeeping, MigrationFile, MigrationSet, On};
 
 use crate::{
     jobs::{NotifyRefund, SendWelcomeEmail},
     routes::AppRoutes,
 };
+
+pub type BackroomWork = (
+    On<DefaultQueue, (ArchiveOrder,)>,
+    On<MailQueue, (NotifyRefund, SendWelcomeEmail)>,
+);
 
 /// Backroom's primary database.
 pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema::sqlite(
@@ -42,9 +47,7 @@ pub fn app() -> cadre::App {
         .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .service::<MailProvider>()
         .service::<BrandService>()
-        .queue::<DefaultQueue>(|q| q.job::<ArchiveOrder>())
-        .queue::<MailQueue>(|q| q.job::<NotifyRefund>().job::<SendWelcomeEmail>())
-        .cron(Cron::housekeeping())
+        .work::<BackroomWork>(Housekeeping::Enabled)
         .auth_managed::<BackroomIdentity>()
         .error_type::<BackroomError>()
         .routes(|_| Ok(AppRoutes::new()))

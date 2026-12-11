@@ -84,6 +84,10 @@ impl RuntimeScope {
             .ok_or_else(|| Error::msg(format!("service `{}` was not requested", type_name::<S>())))
     }
 
+    pub fn jobs_for<C: crate::Catalog>(&self) -> Result<crate::Jobs<C>> {
+        self.jobs()?.jobs_for::<C>()
+    }
+
     pub fn jobs(&self) -> Result<&JobRegistry> {
         self.jobs
             .as_ref()
@@ -329,7 +333,7 @@ impl<'configure> TestLoader<'configure> {
 
     pub async fn open(self) -> Result<Runtime> {
         let Self {
-            blueprint,
+            mut blueprint,
             clock,
             profile,
             overrides,
@@ -358,7 +362,7 @@ impl<'configure> TestLoader<'configure> {
         blueprint.validate_database_declarations()?;
         let server = postgres.or_else(|| std::env::var("CADRE_TEST_POSTGRES_URL").ok());
         let mut pending_schemas = Vec::new();
-        for declaration in &blueprint.databases {
+        for (index, declaration) in blueprint.databases.iter().enumerate() {
             let path = paths.remove(&declaration.marker).map(|(_, path)| path);
             let url = if declaration.schema.driver() == Driver::Postgres {
                 let name = declaration.name;
@@ -371,7 +375,7 @@ impl<'configure> TestLoader<'configure> {
                     Error::msg(format!("PostgreSQL database `{name}` needs a server URL via postgres() or CADRE_TEST_POSTGRES_URL"))
                 )?;
                 let (schema, url) = TestSchema::target(server)?;
-                pending_schemas.push((declaration, server, schema, url.clone()));
+                pending_schemas.push((index, server, schema, url.clone()));
                 Some(url.into())
             } else {
                 None
@@ -405,8 +409,10 @@ impl<'configure> TestLoader<'configure> {
                 .get(db.name)
                 .map(|cfg| (db.name, db.schema.driver(), cfg))
         }))?;
+        let plan = blueprint.prepare_build(&mut config, &overrides)?;
         let mut schemas = Vec::new();
-        for (declaration, server, schema, url) in pending_schemas {
+        for (index, server, schema, url) in pending_schemas {
+            let declaration = &blueprint.databases[index];
             let database = config
                 .databases
                 .get(declaration.name)
@@ -423,7 +429,9 @@ impl<'configure> TestLoader<'configure> {
                 opened.migrate().await?;
             }
         }
-        let mut runtime = blueprint.build(config, overrides, clock.0).await?;
+        let mut runtime = blueprint
+            .build_prepared(config, overrides, clock.0, plan)
+            .await?;
         runtime.test_schemas = schemas;
         Ok(runtime)
     }

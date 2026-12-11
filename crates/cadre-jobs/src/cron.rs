@@ -744,6 +744,17 @@ impl CronSchedule {
         J: Job<Queue: Queue<Db = PrimaryDb>>,
         F: Fn(Timestamp) -> (J, JobEnqueueOptions) + Send + Sync + 'static,
     {
+        Self::for_registered_job(id, expr, make_job)
+    }
+
+    pub(crate) fn for_registered_job<J: Job, F>(
+        id: impl Into<String>,
+        expr: ScheduleExpr,
+        make_job: F,
+    ) -> Self
+    where
+        F: Fn(Timestamp) -> (J, JobEnqueueOptions) + Send + Sync + 'static,
+    {
         let id = id.into();
         assert!(!id.trim().is_empty(), "CronSchedule id must not be empty");
         let factory = Arc::new(make_job);
@@ -752,7 +763,7 @@ impl CronSchedule {
                 let factory = Arc::clone(&factory);
                 Box::pin(async move {
                     let (job, opts) = factory(scheduled_for_utc);
-                    registry.enqueue_in(tx, job, opts).await
+                    registry.enqueue_correlated_in(tx, job, opts, None).await
                 })
             });
         Self {
