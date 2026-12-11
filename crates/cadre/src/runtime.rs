@@ -168,7 +168,7 @@ impl<'env> RuntimeLoader<'env> {
 
     pub async fn open(self) -> Result<RuntimeScope> {
         let Self {
-            blueprint,
+            mut blueprint,
             config_path,
             secrets_path,
             document,
@@ -185,11 +185,13 @@ impl<'env> RuntimeLoader<'env> {
         };
         let profile = document.profile();
         let overrides = ServiceOverrides::new();
+        blueprint.validate_inputs(&overrides)?;
         databases.extend(
             blueprint
                 .services
                 .requested_databases(&services, &overrides)?,
         );
+        let registry = blueprint.prepare_scope_jobs(&document)?;
         if jobs {
             databases.insert(TypeId::of::<PrimaryDb>(), PrimaryDb::NAME);
         }
@@ -201,14 +203,13 @@ impl<'env> RuntimeLoader<'env> {
         blueprint.validate_database_declarations()?;
 
         let mut opened = ScopedDatabases::default();
-        for declaration in &blueprint.databases {
-            if all_databases || databases.contains_key(&declaration.marker) {
-                let config = document.database(declaration.name)?;
-                let database = declaration
-                    .open(config, check_schema.then_some(profile))
-                    .await?;
-                opened.register(declaration, database.db);
-            }
+        let selected = blueprint
+            .open_selected(&document, check_schema.then_some(profile), |db| {
+                all_databases || databases.contains_key(&db.marker)
+            })
+            .await?;
+        for (declaration, database) in selected {
+            opened.register(declaration, database.db);
         }
 
         let resolver = ServiceResolver::from_source(
@@ -223,10 +224,12 @@ impl<'env> RuntimeLoader<'env> {
         }
         let (databases, services) = resolver.into_scope();
         let jobs = if jobs {
-            let registry = JobRegistry::builder()
-                .with_databases(databases.primary_map()?.clone())
-                .with_shared_services(Arc::new(services.clone()));
-            Some(blueprint.register_scope_jobs(registry).build()?)
+            Some(
+                registry
+                    .with_databases(databases.primary_map()?.clone())
+                    .with_shared_services(Arc::new(services.clone()))
+                    .build()?,
+            )
         } else {
             None
         };
@@ -528,12 +531,40 @@ impl App {
         Ok(())
     }
 
+    async fn open_selected(
+        &self,
+        document: &ConfigDocument<'_>,
+        schema_profile: Option<Profile>,
+        select: impl Fn(&crate::app::DatabaseDeclaration) -> bool,
+    ) -> Result<Vec<(&crate::app::DatabaseDeclaration, crate::app::OpenDatabase)>> {
+        let mut prepared = Vec::new();
+        for declaration in self.databases.iter().filter(|db| select(db)) {
+            let config = document.database(declaration.name)?;
+            let (database, activation) = declaration
+                .prepare(config)
+                .await
+                .map_err(|error| error.context(format!("database `{}`", declaration.name)))?;
+            prepared.push((declaration, database, activation));
+        }
+        let mut opened = Vec::new();
+        for (declaration, database, activation) in prepared {
+            database
+                .activate(activation, schema_profile)
+                .await
+                .map_err(|error| error.context(format!("database `{}`", declaration.name)))?;
+            opened.push((declaration, database));
+        }
+        Ok(opened)
+    }
+
     async fn migrate_document(
-        self,
+        mut self,
         document: &ConfigDocument<'_>,
         target: Option<&str>,
         mut out: impl Write,
     ) -> Result<()> {
+        self.validate_inputs(&ServiceOverrides::new())?;
+        self.prepare_scope_jobs(document)?;
         self.validate_database_declarations()?;
         if self.databases.is_empty() {
             return Err(Error::msg(
@@ -545,20 +576,18 @@ impl App {
         {
             return Err(Error::msg(format!("undeclared database `{name}`")));
         }
-        let mut opened = Vec::new();
-        for declaration in &self.databases {
-            if target.is_none_or(|name| name == declaration.name) {
-                let config = document.database(declaration.name)?;
-                let db = declaration.open(config, None).await?;
-                opened.push((declaration.name, declaration.is_primary, db));
-            }
-        }
-        for (name, primary, db) in opened {
+        let opened = self
+            .open_selected(document, None, |db| {
+                target.is_none_or(|name| name == db.name)
+            })
+            .await?;
+        for (declaration, db) in opened {
+            let name = declaration.name;
             let report = db
                 .migrate()
                 .await
                 .map_err(|error| error.context(format!("database `{name}`")))?;
-            let framework = if primary {
+            let framework = if declaration.is_primary {
                 " (framework migrations up to date)"
             } else {
                 ""

@@ -654,6 +654,7 @@ impl<C: Clock + Clone> CadreApp<C> {
             builder = builder.mount(flash);
         }
         builder = builder.layer(LimitLayer::new(limiter.clone()));
+        let auth_enabled = self.auth.is_some();
         let auth_verifier = if let Some(make_auth) = self.auth.take() {
             let (mount_auth, verify_auth) =
                 make_auth(self.db.clone(), profile, shared_clock, self.signed_urls);
@@ -704,6 +705,23 @@ impl<C: Clock + Clone> CadreApp<C> {
         if let Some(verify_auth) = auth_verifier {
             verify_auth(&router, &mut errors);
         }
+        let mut route_errors = Vec::new();
+        for route in router.routes() {
+            let path = route.path().as_str();
+            let context = route.context();
+            if !auth_enabled && context.get::<RoutePolicy>().is_some() {
+                route_errors.push(format!(
+                    "protected route `{path}` requires authentication; configure App auth"
+                ));
+            }
+            if context.get::<cadre_http::WebhookResolver>().is_some()
+                && context.get::<cadre_http::WebhookVerifier>().is_some()
+            {
+                route_errors.push(format!("route `{path}` has both webhook and webhook_from"));
+            }
+        }
+        route_errors.sort();
+        errors.extend(route_errors);
         if let Err(fmt_errs) = error_layer.verify_formats(&router) {
             for e in fmt_errs.errors() {
                 errors.push(e.to_string());

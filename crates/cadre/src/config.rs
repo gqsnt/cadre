@@ -883,6 +883,34 @@ impl<'env> ConfigDocument<'env> {
             .transpose()
     }
 
+    pub(crate) fn jobs_config(&self) -> Result<JobsConfig, ConfigError> {
+        let mut jobs = self
+            .values
+            .get("jobs")
+            .map(|value| self.decode::<JobsConfig>(value, "jobs"))
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(value) = self.values.get("queue") {
+            if !jobs.queues.is_empty() {
+                return Err(ConfigError::new(
+                    "queue",
+                    "cannot be combined with [jobs.queues.*]",
+                ));
+            }
+            jobs.queues
+                .insert("default".into(), self.decode(value, "queue")?);
+        }
+        Ok(jobs)
+    }
+
+    pub(crate) fn flash_enabled(&self) -> Result<bool, ConfigError> {
+        self.values
+            .get("flash")
+            .map(|value| self.decode::<FlashConfig>(value, "flash"))
+            .transpose()
+            .map(|flash| flash.unwrap_or_default().enabled)
+    }
+
     /// Resolves the secrets section and derives the application keys.
     pub fn derived_keys(&self) -> Result<DerivedKeys, ConfigError> {
         let secrets: SecretsConfig = self
@@ -1058,7 +1086,7 @@ impl<'env> ConfigDocument<'env> {
     }
 }
 
-fn validate_auto_schema(
+pub(crate) fn validate_auto_schema(
     profile: Profile,
     database_path: &str,
     enabled: bool,

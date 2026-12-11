@@ -48,6 +48,15 @@ const APP_HISTORY: &str = "SELECT id, name FROM __toasty_migrations";
 /// Opens a database with the configured models, pool size, and table name prefix.
 /// SQLite uses the URL first, then in-memory mode, then the configured file path.
 pub async fn connect_database(cfg: &DatabaseConfig, models: ModelSet) -> Result<Db> {
+    let (db, activation) = prepare_database_handle(cfg, models).await?;
+    activation.activate().await?;
+    Ok(db)
+}
+
+pub(crate) async fn prepare_database_handle(
+    cfg: &DatabaseConfig,
+    models: ModelSet,
+) -> Result<(Db, cadre_data::DatabaseActivation)> {
     let mut builder = Db::builder();
     builder.models(models);
     if let Some(size) = cfg.max_pool_size {
@@ -60,7 +69,7 @@ pub async fn connect_database(cfg: &DatabaseConfig, models: ModelSet) -> Result<
         builder.table_name_prefix(prefix);
     }
 
-    match cfg.driver {
+    let prepared = match cfg.driver {
         DatabaseDriver::Sqlite => {
             let driver = if let Some(url) = &cfg.url {
                 Sqlite::new(url.expose()).map_err(|_| Error::msg("invalid SQLite database url"))?
@@ -73,11 +82,17 @@ pub async fn connect_database(cfg: &DatabaseConfig, models: ModelSet) -> Result<
                     "SQLite database requires a url, memory, or path",
                 ));
             };
-            Ok(builder.build(driver).await?)
+            cadre_data::DatabaseActivation::prepare(&mut builder, driver).await
         }
-        DatabaseDriver::Postgres => connect_postgres(&mut builder, postgres_url(cfg)?).await,
-        DatabaseDriver::Mysql => Err(Error::msg("MySQL databases are unsupported")),
-    }
+        DatabaseDriver::Postgres => {
+            let driver = toasty::db::Connect::new(postgres_url(cfg)?)
+                .await
+                .map_err(|_| Error::msg("invalid PostgreSQL database url"))?;
+            cadre_data::DatabaseActivation::prepare(&mut builder, driver).await
+        }
+        DatabaseDriver::Mysql => return Err(Error::msg("MySQL databases are unsupported")),
+    };
+    Ok(prepared?)
 }
 
 fn postgres_url(cfg: &DatabaseConfig) -> Result<&str> {

@@ -953,6 +953,12 @@ pub struct JobRegistryBuilder {
 }
 
 impl JobRegistryBuilder {
+    pub(crate) fn has_target(&self, id: TypeId, name: &str, version: u32) -> bool {
+        self.by_key
+            .get(&(name, version))
+            .is_some_and(|job| job.type_id == id)
+    }
+
     /// Registers a typed [`Job`] implementation (reads `J::NAME`, `J::VERSION`, `J::MAX_ATTEMPTS`,
     /// `J::MAX_AGE`, and `J::MAX_PAYLOAD_BYTES`).
     #[must_use]
@@ -1101,14 +1107,20 @@ impl JobRegistryBuilder {
         self.with_service(DelegatedAuthSlot(adapter))
     }
 
-    /// Builds the immutable [`JobRegistry`], failing if any registration invariant was violated.
-    pub fn build(self) -> Result<JobRegistry> {
+    /// Checks declaration errors before any runtime resources are attached.
+    pub fn validate(&self) -> Result<()> {
         if !self.errors.is_empty() {
             return Err(Error::msg(format!(
                 "JobRegistry configuration failed:\n  - {}",
                 self.errors.join("\n  - ")
             )));
         }
+        Ok(())
+    }
+
+    /// Builds the immutable job registry.
+    pub fn build(self) -> Result<JobRegistry> {
+        self.validate()?;
         Ok(JobRegistry {
             inner: Arc::new(JobRegistryInner {
                 by_key: self.by_key,

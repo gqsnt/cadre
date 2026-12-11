@@ -22,6 +22,9 @@ use cadre::{
 };
 use serde::{Deserialize, Serialize};
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
 const CONFIG: &str = r#"
 [app]
 profile = "test"
@@ -676,5 +679,210 @@ async fn both_full_builds_require_inputs_for_unreferenced_services() {
         .unwrap_err();
     for error in [from_config, from_document] {
         assert!(error.to_string().contains("services.mail"), "{error}");
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct OtherRetryMail;
+
+impl Job for OtherRetryMail {
+    type Queue = MailQueue;
+    const NAME: &'static str = RetryMail::NAME;
+    const VERSION: u32 = RetryMail::VERSION;
+
+    async fn run(self, _: &JobCx, _: Delivery) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct WebhookRoutes {
+    root: Scope<()>,
+    static_verifier: bool,
+}
+
+impl Mountable for WebhookRoutes {
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
+        use cadre::{RouteWebhookExt, WebhookVerifier};
+        let hook = self
+            .root
+            .lit("hook")
+            .post()
+            .route(check_auth)
+            .webhook_from::<Mailer>(|_| WebhookVerifier::new(vec![1]));
+        builder.mount(if self.static_verifier {
+            hook.webhook(WebhookVerifier::new(vec![2]))
+        } else {
+            hook
+        })
+    }
+}
+
+impl RouteTree for WebhookRoutes {
+    fn root_scope(&self) -> &Scope<()> {
+        &self.root
+    }
+}
+
+struct ProxyPolicy;
+struct SecondProxyPolicy;
+
+impl HttpExtension for ProxyPolicy {
+    type Inputs = ();
+    fn install(_: (), policies: &mut HttpPolicies) -> Result<()> {
+        policies.trusted_proxies(cadre::topcoat::router::TrustedProxies::new());
+        Ok(())
+    }
+}
+
+impl HttpExtension for SecondProxyPolicy {
+    type Inputs = ();
+    fn install(_: (), policies: &mut HttpPolicies) -> Result<()> {
+        ProxyPolicy::install((), policies)
+    }
+}
+
+#[tokio::test]
+async fn bad_declarations_leave_the_database_directory_empty() {
+    let fixture = test_dir::TestDir::new();
+    let dir = fixture.path().join("databases");
+    std::fs::create_dir(&dir).unwrap();
+    let config = CONFIG.replace(
+        "memory = true",
+        &format!("path = '{}'", dir.join("main.sqlite").display()),
+    );
+    let base = || App::new().primary(cadre::Schema::default());
+    let backoff = || {
+        base().queue::<MailQueue>(|queue| {
+            queue.backoff(SignedDuration::from_secs(2), SignedDuration::from_secs(4))
+        })
+    };
+    let webhook = |both| {
+        base().routes(move |_| {
+            Ok(WebhookRoutes {
+                root: Scope::root(),
+                static_verifier: both,
+            })
+        })
+    };
+    for (app, settings, expected) in [
+        (
+            base().service::<Left>(),
+            "",
+            "requires undeclared service `blueprint::Right`",
+        ),
+        (
+            base().service::<Left>().service::<Right>(),
+            "",
+            "blueprint::Left -> blueprint::Right -> blueprint::Left",
+        ),
+        (
+            base()
+                .service::<Report>()
+                .service::<Audit>()
+                .service::<Mailer>(),
+            "",
+            "undeclared database input `blueprint::ReportingDb`",
+        ),
+        (
+            base().extend::<Extension>(),
+            "",
+            "HTTP extension `blueprint::Extension` requires undeclared service `blueprint::Audit`",
+        ),
+        (base(), "[jobs.queues.typo]", "queue `typo` in jobs.queues"),
+        (
+            backoff(),
+            "[jobs.queues.mail]\nbackoff_base_secs = 0",
+            "jobs.queues.mail.backoff_base_secs",
+        ),
+        (
+            backoff(),
+            "[jobs.queues.mail]\nbackoff_base_secs = 6\nbackoff_max_secs = 2",
+            "jobs.queues.mail.backoff_base_secs",
+        ),
+        (
+            base()
+                .queue::<MailQueue>(|queue| queue)
+                .cron(Cron::custom(|s| {
+                    s.every_minutes("mail", 1, |_| RetryMail);
+                })),
+            "",
+            "cron schedule `mail` targets unregistered job `blueprint.retry_mail@v1`",
+        ),
+        (
+            base()
+                .queue::<MailQueue>(|queue| queue.job::<OtherRetryMail>())
+                .cron(Cron::custom(|s| {
+                    s.every_minutes("mail", 1, |_| RetryMail);
+                })),
+            "",
+            "cron schedule `mail` targets unregistered job `blueprint.retry_mail@v1`",
+        ),
+        (
+            base().routes(|_| Ok(Routes(Scope::root()))),
+            "",
+            "protected route `/check` requires authentication",
+        ),
+        (
+            webhook(false),
+            "",
+            "webhook_from route `/hook` requires undeclared service `blueprint::Mailer`",
+        ),
+        (
+            webhook(true),
+            "",
+            "route `/hook` has both webhook and webhook_from",
+        ),
+        (
+            base().extend::<ProxyPolicy>().extend::<SecondProxyPolicy>(),
+            "",
+            "duplicate HTTP policy `trusted_proxies` claimed by `blueprint::ProxyPolicy` and `blueprint::SecondProxyPolicy`",
+        ),
+    ] {
+        let path = fixture.write("cadre.toml", &format!("{config}\n{settings}"));
+        let document = ConfigDocument::load_files(&path, None).unwrap();
+        let error = app
+            .build_with_document(&document, ServiceOverrides::new(), test_clock())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "expected {expected:?}, got {error}"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{expected}");
+    }
+}
+
+#[tokio::test]
+async fn script_and_worker_housekeeping_follow_flash_configuration() {
+    for enabled in [false, true] {
+        let source = format!("{CONFIG}\n[flash]\nenabled = {enabled}");
+        let blueprint = || {
+            App::new()
+                .primary(cadre::Schema::default())
+                .cron(Cron::housekeeping())
+        };
+        let doc = ConfigDocument::from_toml_str_with_env(&source, None, |_| None).unwrap();
+        let script = blueprint()
+            .runtime()
+            .jobs()
+            .config_document(doc)
+            .open()
+            .await
+            .unwrap();
+        let worker = blueprint()
+            .build_with_config(
+                Config::from_toml_str(&source, None).unwrap(),
+                ServiceOverrides::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            script.jobs().unwrap().registered_jobs(),
+            worker.jobs().registered_jobs()
+        );
+        assert_eq!(
+            script.jobs().unwrap().is_registered::<PurgeExpiredFlash>(),
+            enabled
+        );
     }
 }

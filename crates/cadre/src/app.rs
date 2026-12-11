@@ -33,8 +33,8 @@ use crate::{
     Error, Schema,
     config::{Config, DEFAULT_BIND_ADDR, DatabaseConfig},
     database::{
-        MigrationReport, MigrationSet, connect_database, migrate_database_locked,
-        migrate_primary_database_locked, prepare_database_schema, prepare_primary_database_schema,
+        MigrationReport, MigrationSet, migrate_database_locked, migrate_primary_database_locked,
+        prepare_database_handle, prepare_database_schema, prepare_primary_database_schema,
     },
     describe::QueueDescription,
 };
@@ -87,40 +87,25 @@ impl DatabaseDeclaration {
         }
     }
 
-    pub(crate) async fn open(
+    pub(crate) async fn prepare(
         &self,
         config: DatabaseConfig,
-        schema_profile: Option<Profile>,
-    ) -> crate::Result<OpenDatabase> {
-        self.open_inner(config, schema_profile)
-            .await
-            .map_err(|error| Error::msg(format!("database `{}`: {error}", self.name)))
-    }
-
-    async fn open_inner(
-        &self,
-        config: DatabaseConfig,
-        schema_profile: Option<Profile>,
-    ) -> crate::Result<OpenDatabase> {
+    ) -> crate::Result<(OpenDatabase, cadre_data::DatabaseActivation)> {
         let mut models = (self.schema.models)();
         if self.is_primary {
             models = with_framework_models(models)?;
         }
-        let db = connect_database(&config, models).await?;
+        let (db, activation) = prepare_database_handle(&config, models).await?;
         let migrations = (self.schema.migrations)(config.driver);
-        if let Some(profile) = schema_profile {
-            if self.is_primary {
-                prepare_primary_database_schema(&db, &config, profile, &migrations).await?;
-            } else {
-                prepare_database_schema(&db, &config, profile, &migrations).await?;
-            }
-        }
-        Ok(OpenDatabase {
-            is_primary: self.is_primary,
-            db,
-            config,
-            migrations,
-        })
+        Ok((
+            OpenDatabase {
+                is_primary: self.is_primary,
+                db,
+                config,
+                migrations,
+            },
+            activation,
+        ))
     }
 }
 
@@ -132,6 +117,23 @@ pub(crate) struct OpenDatabase {
 }
 
 impl OpenDatabase {
+    pub(crate) async fn activate(
+        &self,
+        activation: cadre_data::DatabaseActivation,
+        schema_profile: Option<Profile>,
+    ) -> crate::Result<()> {
+        activation.activate().await?;
+        let Some(profile) = schema_profile else {
+            return Ok(());
+        };
+
+        if self.is_primary {
+            prepare_primary_database_schema(&self.db, &self.config, profile, &self.migrations).await
+        } else {
+            prepare_database_schema(&self.db, &self.config, profile, &self.migrations).await
+        }
+    }
+
     pub(crate) async fn migrate(&self) -> crate::Result<MigrationReport> {
         if self.is_primary {
             migrate_primary_database_locked(&self.config, &self.db, &self.migrations).await
@@ -155,6 +157,8 @@ pub struct RuntimeBuilder<const OPEN_DATABASES: bool = false> {
     services: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
     queues: BTreeMap<&'static str, (&'static str, WorkerConfig)>,
     errors: Vec<String>,
+    policy_owner: &'static str,
+    singleton_owners: BTreeMap<&'static str, &'static str>,
     cron: CronScheduleBuilder,
     cron_config: CronConfig,
     drain_timeout: Duration,
@@ -177,6 +181,8 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
             services: HashMap::new(),
             queues: BTreeMap::new(),
             errors: Vec::new(),
+            policy_owner: "RuntimeBuilder",
+            singleton_owners: BTreeMap::new(),
             cron: CronScheduleBuilder::new(),
             cron_config: CronConfig::default(),
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
@@ -316,8 +322,28 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
         self.configure_http(move |http| http.with_password_hasher(hasher))
     }
 
+    pub(crate) fn with_policy_owner(mut self, owner: &'static str) -> Self {
+        self.policy_owner = owner;
+        self
+    }
+
+    fn claim_policy(mut self, name: &'static str) -> Self {
+        match self.singleton_owners.entry(name) {
+            btree_map::Entry::Vacant(entry) => {
+                entry.insert(self.policy_owner);
+            }
+            btree_map::Entry::Occupied(first) => self.errors.push(format!(
+                "duplicate HTTP policy `{name}` claimed by `{}` and `{}`",
+                first.get(),
+                self.policy_owner
+            )),
+        }
+        self
+    }
+
     pub fn rate_limiter(self, limiter: Arc<dyn RateLimiter>) -> Self {
-        self.configure_http(move |http| http.with_rate_limiter(limiter))
+        self.claim_policy("rate_limiter")
+            .configure_http(move |http| http.with_rate_limiter(limiter))
     }
 
     pub fn hsts_policy(mut self, policy: HstsPolicy) -> Self {
@@ -326,7 +352,8 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
     }
 
     pub fn trusted_proxies(self, proxies: TrustedProxies) -> Self {
-        self.configure_http(move |http| http.with_trusted_proxies(proxies))
+        self.claim_policy("trusted_proxies")
+            .configure_http(move |http| http.with_trusted_proxies(proxies))
     }
 
     pub fn cursor_key(self, key: [u8; 32]) -> Self {
@@ -346,7 +373,8 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
     }
 
     pub fn flash_error_observer(self, observer: impl FlashErrorObserver) -> Self {
-        self.configure_http(move |http| http.with_flash_error_observer(observer))
+        self.claim_policy("flash_error_observer")
+            .configure_http(move |http| http.with_flash_error_observer(observer))
     }
 
     pub fn without_flash(self) -> Self {
@@ -367,15 +395,18 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
     }
 
     pub fn html_error_renderer(self, renderer: impl HtmlErrorRenderer) -> Self {
-        self.configure_http(move |http| http.with_html_error_renderer(renderer))
+        self.claim_policy("html_error_renderer")
+            .configure_http(move |http| http.with_html_error_renderer(renderer))
     }
 
     pub fn error_observer(self, observer: impl ErrorObserver) -> Self {
-        self.configure_http(move |http| http.with_error_observer(observer))
+        self.claim_policy("error_observer")
+            .configure_http(move |http| http.with_error_observer(observer))
     }
 
     pub fn html_unauthorized_redirect(self, login_url: RouteUrl<Get>) -> Self {
-        self.configure_http(move |http| http.with_html_unauthorized_redirect(login_url))
+        self.claim_policy("login_redirect")
+            .configure_http(move |http| http.with_html_unauthorized_redirect(login_url))
     }
 
     #[track_caller]
@@ -584,6 +615,8 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
 
     fn finish(self, mut http: HttpApp) -> Result<Runtime, StartupErrors> {
         let Self {
+            policy_owner: _,
+            singleton_owners: _,
             http: _,
             databases: _,
             config,
@@ -609,7 +642,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
                 }
             }
             for &name in queues.keys() {
-                if !config.jobs.queues.contains_key(name) {
+                if !OPEN_DATABASES && !config.jobs.queues.contains_key(name) {
                     errors.push(format!(
                         "queue `{name}` declared in Rust is missing from jobs.queues"
                     ));
@@ -628,6 +661,23 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
         let mut scheduler = None;
         let mut cron_schedules = Vec::new();
         let mut queue_descriptions = Vec::new();
+        let service_ids: BTreeSet<_> = services.keys().copied().collect();
+        http = http.with_startup_check(move |router, errors| {
+            let mut missing = Vec::new();
+            for route in router.routes() {
+                if let Some(resolver) = route.context().get::<crate::WebhookResolver>() {
+                    let (id, name) = resolver.required_service();
+                    if !service_ids.contains(&id) {
+                        missing.push(format!(
+                            "webhook_from route `{}` requires undeclared service `{name}`",
+                            route.path().as_str()
+                        ));
+                    }
+                }
+            }
+            missing.sort();
+            errors.extend(missing);
+        });
         let registry = match cron.build_with_registry(jobs.with_shared_services(Arc::new(services)))
         {
             Ok((schedules, registry)) => {
@@ -772,6 +822,16 @@ impl ConfigRuntimeBuilder {
             .config
             .as_ref()
             .expect("ConfigRuntimeBuilder has configuration");
+        for name in config.jobs.queues.keys() {
+            if !self.queues.contains_key(name.as_str()) {
+                self.errors.push(format!(
+                    "queue `{name}` in jobs.queues has no matching Rust declaration"
+                ));
+            }
+        }
+        if let Err(error) = self.cron.validate_targets(&self.jobs) {
+            self.errors.push(error.to_string());
+        }
         let mut declared = BTreeSet::new();
         for db in &self.databases {
             if !declared.insert(db.name) {
@@ -789,7 +849,14 @@ impl ConfigRuntimeBuilder {
                 ));
             }
         }
-        for name in config.databases.keys() {
+        for (name, settings) in &config.databases {
+            if let Err(error) = crate::config::validate_auto_schema(
+                config.profile(),
+                &format!("databases.{name}"),
+                settings.auto_schema,
+            ) {
+                self.errors.push(error.to_string());
+            }
             if !declared.contains(name.as_str()) {
                 self.errors.push(format!(
                     "database `{name}` in config.databases has no matching Rust declaration via .database::<D>()"
@@ -804,14 +871,19 @@ impl ConfigRuntimeBuilder {
             return Err(self.errors.into());
         }
 
+        let profile = config.profile();
+        let mut activations = Vec::new();
         let mut opened = BTreeMap::new();
         let mut http = None;
         for declaration in &self.databases {
             let name = declaration.name;
-            let database = declaration
-                .open(config.databases[name].clone(), Some(config.profile()))
+            let (database, activation) = declaration
+                .prepare(config.databases[name].clone())
                 .await
-                .map_err(|error| StartupErrors::from(vec![error.to_string()]))?;
+                .map_err(|error| {
+                    StartupErrors::from(vec![format!("database `{name}`: {error}")])
+                })?;
+            activations.push((name, activation));
             let db = &database.db;
             let http_app = http.take().unwrap_or_else(|| {
                 CadreApp::new(db.clone(), config.profile())
@@ -838,6 +910,14 @@ impl ConfigRuntimeBuilder {
             http = step(http);
         }
         let mut app = self.finish(http)?;
+        for (name, activation) in activations {
+            opened[name]
+                .activate(activation, Some(profile))
+                .await
+                .map_err(|error| {
+                    StartupErrors::from(vec![format!("database `{name}`: {error}")])
+                })?;
+        }
         app.databases = opened;
         app.handles = databases;
         Ok(app)

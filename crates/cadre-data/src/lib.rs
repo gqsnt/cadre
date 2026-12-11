@@ -185,3 +185,7 @@ pub use tx::{Data, Tx, begin_write_raw, database, db, db_for, now_utc};
 pub mod __internal_outbox {
     pub use crate::outbox::{NewOutboxEntry, enqueue, enqueue_with};
 }
+
+mod deferred_driver;
+#[doc(hidden)]
+pub use deferred_driver::DatabaseActivation;

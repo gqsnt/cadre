@@ -3,7 +3,8 @@
 //! `docs/5-system.md` §5.4).
 
 use std::{
-    collections::BTreeSet, future::Future, num::NonZeroU32, pin::Pin, sync::Arc, time::Duration,
+    any::TypeId, collections::BTreeSet, future::Future, num::NonZeroU32, pin::Pin, sync::Arc,
+    time::Duration,
 };
 
 use cadre_core::{Clock, SharedClock};
@@ -475,6 +476,7 @@ pub struct CronSchedule {
     expr: ScheduleExpr,
     missed_policy: MissedTickPolicy,
     misfire_grace: SignedDuration,
+    target: (TypeId, &'static str, u32),
     enqueue_job: EnqueueScheduledJobFn,
 }
 
@@ -534,8 +536,22 @@ impl CronSchedule {
             expr,
             missed_policy: MissedTickPolicy::default(),
             misfire_grace: SignedDuration::from_secs(1),
+            target: (TypeId::of::<J>(), J::NAME, J::VERSION),
             enqueue_job,
         }
+    }
+
+    /// The Rust type and durable identity of the job enqueued by this schedule.
+    pub fn target(&self) -> (TypeId, &'static str, u32) {
+        self.target
+    }
+
+    fn unregistered_target(&self) -> Error {
+        let (_, name, version) = self.target;
+        Error::msg(format!(
+            "cron schedule `{}` targets unregistered job `{name}@v{version}`",
+            self.id
+        ))
     }
 
     /// Sets the explicit [`MissedTickPolicy`] (`Skip`, `RunLatest`, or `CatchUp { max }`).
@@ -633,6 +649,19 @@ impl CronScheduleBuilder {
         self.schedules
     }
 
+    /// Checks every schedule against the jobs that will be installed at startup.
+    pub fn validate_targets(&self, jobs: &JobRegistryBuilder) -> Result<()> {
+        for schedule in &self.schedules {
+            let (id, name, version) = schedule.target();
+            let built_in = (self.flash_purge && id == TypeId::of::<PurgeExpiredFlash>())
+                || (self.idempotency_purge && id == TypeId::of::<PurgeExpiredIdempotency>());
+            if !built_in && !jobs.has_target(id, name, version) {
+                return Err(schedule.unregistered_target());
+            }
+        }
+        Ok(())
+    }
+
     /// Builds the schedules and the registry to share with the scheduler and worker pools.
     ///
     /// Registers the framework jobs enabled by [`Self::flash_purge`] and [`Self::idempotency_purge`].
@@ -640,6 +669,7 @@ impl CronScheduleBuilder {
         self,
         jobs: JobRegistryBuilder,
     ) -> Result<(Vec<CronSchedule>, JobRegistry)> {
+        self.validate_targets(&jobs)?;
         let jobs = if self.flash_purge {
             jobs.register::<PurgeExpiredFlash>()
         } else {
@@ -765,6 +795,15 @@ impl CronScheduler {
         for s in &schedules {
             if !seen.insert(s.id.as_str()) {
                 return Err(Error::msg(format!("duplicate CronSchedule id `{}`", s.id)));
+            }
+        }
+        for schedule in &schedules {
+            let (id, name, version) = schedule.target();
+            if registry
+                .lookup(name, version)
+                .is_none_or(|job| job.type_id != id)
+            {
+                return Err(schedule.unregistered_target());
             }
         }
         Ok(Self {

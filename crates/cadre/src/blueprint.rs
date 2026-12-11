@@ -57,6 +57,8 @@ pub struct App {
     auth: Option<AuthStep>,
     duplicate_auth: bool,
     http: Vec<BootStep>,
+    extension_services: Vec<(&'static str, TypeId, &'static str)>,
+    extension_databases: Vec<(&'static str, TypeId, &'static str)>,
     http_sections: Vec<&'static str>,
 }
 
@@ -136,6 +138,17 @@ impl App {
 
     /// Installs HTTP policies using typed startup dependencies.
     pub fn extend<X: HttpExtension>(mut self) -> Self {
+        let owner = type_name::<X>();
+        self.extension_services.extend(
+            X::Inputs::named_dependencies()
+                .into_iter()
+                .map(|(id, name)| (owner, id, name)),
+        );
+        self.extension_databases.extend(
+            X::Inputs::database_dependencies()
+                .into_iter()
+                .map(|(id, name)| (owner, id, name)),
+        );
         self.http_sections.extend(X::Inputs::sections());
         self.http.push(Box::new(|boot| {
             let mut policies = HttpPolicies::default();
@@ -144,7 +157,11 @@ impl App {
                 .map_err(|error| {
                     Error::msg(format!("HTTP extension `{}`: {error}", type_name::<X>()))
                 })?;
-            Ok(Box::new(move |builder| policies.apply(builder)))
+            Ok(Box::new(move |builder| {
+                policies
+                    .apply(builder.with_policy_owner(type_name::<X>()))
+                    .with_policy_owner("RuntimeBuilder")
+            }))
         }));
         self
     }
@@ -201,35 +218,60 @@ impl App {
         document.framework_config(&active, &skipped)
     }
 
-    pub(crate) async fn build(
-        self,
-        mut config: Config,
-        overrides: ServiceOverrides,
-        clock: Arc<dyn Clock>,
-    ) -> std::result::Result<Runtime, StartupErrors> {
-        let Self {
-            databases,
-            services,
-            mut queues,
-            cron,
-            auth,
-            duplicate_auth,
-            http,
-            ..
-        } = self;
-        let mut errors = services
-            .validate(&overrides)
+    pub(crate) fn validate_inputs(
+        &self,
+        overrides: &ServiceOverrides,
+    ) -> std::result::Result<(), StartupErrors> {
+        let mut errors = self
+            .services
+            .validate(overrides)
             .err()
             .map_or_else(Vec::new, |error| error.errors().to_vec());
-        if duplicate_auth {
+        for &(owner, id, name) in &self.extension_services {
+            if !self.services.contains(id, overrides) {
+                errors.push(format!(
+                    "HTTP extension `{owner}` requires undeclared service `{name}`"
+                ));
+            }
+        }
+        for (owner, id, name) in self
+            .services
+            .database_inputs(overrides)
+            .chain(self.extension_databases.iter().copied())
+        {
+            if !self.databases.iter().any(|db| db.marker == id) {
+                errors.push(format!(
+                    "`{owner}` requires undeclared database input `{name}`"
+                ));
+            }
+        }
+        if self.duplicate_auth {
             errors.push("duplicate App authentication declaration".into());
         }
 
-        let housekeeping = cron.iter().any(|cron| cron.housekeeping);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.into())
+        }
+    }
+
+    fn prepare_jobs(
+        &mut self,
+        settings: &mut crate::JobsConfig,
+        flash_enabled: bool,
+    ) -> std::result::Result<PreparedJobs, StartupErrors> {
+        let mut errors = Vec::new();
+        let housekeeping = self.cron.iter().any(|cron| cron.housekeeping);
         if housekeeping {
-            if !queues.iter().any(|queue| queue.name == DefaultQueue::NAME) {
-                queues.push(QueueSpec::<DefaultQueue>::new().erase());
-            } else if !queues
+            if !self
+                .queues
+                .iter()
+                .any(|queue| queue.name == DefaultQueue::NAME)
+            {
+                self.queues.push(QueueSpec::<DefaultQueue>::new().erase());
+            } else if !self
+                .queues
                 .iter()
                 .any(|queue| queue.marker == TypeId::of::<DefaultQueue>())
             {
@@ -240,8 +282,15 @@ impl App {
             }
         }
 
+        let flash = housekeeping && flash_enabled;
+        let jobs = register_jobs(
+            JobRegistryBuilder::default(),
+            &self.queues,
+            housekeeping,
+            flash,
+        );
         let mut schedules = Schedules::default();
-        for cron in cron {
+        for cron in std::mem::take(&mut self.cron) {
             for configure in cron.configure {
                 configure(&mut schedules);
             }
@@ -250,7 +299,6 @@ impl App {
             interval: SignedDuration::from_secs(15 * 60),
             anchor_utc: Timestamp::UNIX_EPOCH,
         };
-        let flash = housekeeping && config.flash.enabled;
         if flash {
             schedules.add(PurgeExpiredFlash::NAME, Ok(interval.clone()), |_| {
                 PurgeExpiredFlash
@@ -270,17 +318,12 @@ impl App {
         errors.append(&mut schedules.errors);
 
         let mut worker_steps = Vec::new();
-        for queue in &queues {
-            let mut settings = config
-                .jobs
-                .queues
-                .entry(queue.name.to_owned())
-                .or_default()
-                .clone();
-            if queue.backoff.is_some() {
-                settings.backoff_base_secs = None;
-                settings.backoff_max_secs = None;
+        let mut names = BTreeSet::new();
+        for queue in &self.queues {
+            if !names.insert(queue.name) {
+                errors.push(format!("duplicate queue name `{}`", queue.name));
             }
+            let settings = settings.queues.entry(queue.name.to_owned()).or_default();
             match settings.to_worker_config(queue.name) {
                 Ok(mut worker) => {
                     if let Some(backoff) = queue.backoff {
@@ -292,31 +335,80 @@ impl App {
                         }
                         worker.backoff = backoff;
                     }
-                    worker_steps.push((queue, worker));
+                    if let Err(error) = worker.validate() {
+                        errors.push(format!("queue `{}`: {error}", queue.name));
+                    }
+                    worker_steps.push((queue.install, worker));
                 }
                 Err(error) => errors.push(error.to_string()),
             }
+        }
+        for name in settings.queues.keys() {
+            if !names.contains(name.as_str()) {
+                errors.push(format!(
+                    "queue `{name}` in jobs.queues has no matching Rust declaration"
+                ));
+            }
+        }
+        let cron = schedules
+            .entries
+            .into_iter()
+            .fold(crate::CronScheduleBuilder::new(), |builder, schedule| {
+                builder.schedule(schedule)
+            });
+        if let Err(error) = cron.validate_targets(&jobs) {
+            errors.push(error.to_string());
+        }
+        if let Err(error) = jobs.validate() {
+            errors.push(error.to_string());
         }
         if !errors.is_empty() {
             return Err(errors.into());
         }
 
+        Ok(PreparedJobs {
+            jobs,
+            cron,
+            workers: worker_steps,
+        })
+    }
+
+    pub(crate) fn prepare_scope_jobs(
+        &mut self,
+        document: &ConfigDocument<'_>,
+    ) -> Result<JobRegistryBuilder> {
+        let flash_enabled =
+            self.cron.iter().any(|cron| cron.housekeeping) && document.flash_enabled()?;
+        Ok(self
+            .prepare_jobs(&mut document.jobs_config()?, flash_enabled)?
+            .jobs)
+    }
+
+    pub(crate) async fn build(
+        mut self,
+        mut config: Config,
+        overrides: ServiceOverrides,
+        clock: Arc<dyn Clock>,
+    ) -> std::result::Result<Runtime, StartupErrors> {
+        self.validate_inputs(&overrides)?;
+        let plan = self.prepare_jobs(&mut config.jobs, config.flash.enabled)?;
+        let Self {
+            databases,
+            services,
+            auth,
+            http,
+            ..
+        } = self;
         let profile = config.profile();
         let service_config = config.clone();
         let mut builder = Runtime::from_config(config).shared_clock(Arc::clone(&clock));
         for declare in databases {
             builder = builder.register_database(declare);
         }
-        for (queue, worker) in worker_steps {
-            builder = (queue.install)(builder, worker);
+        for (install, worker) in plan.workers {
+            builder = install(builder, worker);
         }
-        builder = builder.jobs(|jobs| register_jobs(jobs, &queues, housekeeping, flash));
-        builder = builder.cron(move |builder| {
-            schedules
-                .entries
-                .into_iter()
-                .fold(builder, |builder, schedule| builder.schedule(schedule))
-        });
+        builder = builder.jobs(|_| plan.jobs).cron(|_| plan.cron);
         builder
             .build_with_setup(move |mut builder, databases| {
                 if let Some(auth) = auth {
@@ -361,11 +453,6 @@ impl App {
                 .entry(DefaultQueue::NAME.into())
                 .or_default();
         }
-    }
-
-    pub(crate) fn register_scope_jobs(&self, jobs: JobRegistryBuilder) -> JobRegistryBuilder {
-        let housekeeping = self.cron.iter().any(|cron| cron.housekeeping);
-        register_jobs(jobs, &self.queues, housekeeping, housekeeping)
     }
 }
 
@@ -423,10 +510,18 @@ fn register_jobs(
     jobs.fold(registry, |registry, job| (job.register)(registry))
 }
 
+type InstallQueue = fn(ConfigRuntimeBuilder, crate::WorkerConfig) -> ConfigRuntimeBuilder;
+
+struct PreparedJobs {
+    jobs: JobRegistryBuilder,
+    cron: crate::CronScheduleBuilder,
+    workers: Vec<(InstallQueue, crate::WorkerConfig)>,
+}
+
 struct QueueDeclaration {
     name: &'static str,
     marker: TypeId,
-    install: fn(ConfigRuntimeBuilder, crate::WorkerConfig) -> ConfigRuntimeBuilder,
+    install: InstallQueue,
     jobs: Vec<JobDeclaration>,
     backoff: Option<BackoffPolicy>,
 }
@@ -735,6 +830,10 @@ pub struct HttpPolicies {
 impl HttpPolicies {
     pub fn rate_limiter(&mut self, limiter: Arc<dyn RateLimiter>) -> &mut Self {
         self.push(move |builder| builder.rate_limiter(limiter))
+    }
+
+    pub fn error_type<E: IntoProblem>(&mut self) -> &mut Self {
+        self.push(ConfigRuntimeBuilder::error_type::<E>)
     }
 
     pub fn error_mapper(&mut self, mapper: impl ErrorMapper) -> &mut Self {

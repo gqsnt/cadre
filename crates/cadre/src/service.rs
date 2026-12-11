@@ -36,6 +36,14 @@ pub trait ServiceInputs {
         Vec::new()
     }
 
+    /// Lists peer services with names for startup diagnostics.
+    fn named_dependencies() -> Vec<(TypeId, &'static str)> {
+        Self::dependencies()
+            .into_iter()
+            .map(|id| (id, "unnamed service"))
+            .collect()
+    }
+
     /// Lists the database markers required by these inputs.
     fn database_dependencies() -> Vec<(TypeId, &'static str)> {
         Vec::new()
@@ -100,7 +108,7 @@ impl<D: Database> ServiceInputs for DatabaseInput<D> {
     }
 
     fn database_dependencies() -> Vec<(TypeId, &'static str)> {
-        vec![(TypeId::of::<D>(), D::NAME)]
+        vec![(TypeId::of::<D>(), type_name::<D>())]
     }
 }
 
@@ -113,6 +121,10 @@ impl<S: Clone + Send + Sync + 'static> ServiceInputs for Shared<S> {
 
     fn dependencies() -> Vec<TypeId> {
         vec![TypeId::of::<S>()]
+    }
+
+    fn named_dependencies() -> Vec<(TypeId, &'static str)> {
+        vec![(TypeId::of::<S>(), type_name::<S>())]
     }
 }
 
@@ -137,6 +149,10 @@ macro_rules! tuple_inputs {
 
             fn dependencies() -> Vec<TypeId> {
                 [$($input::dependencies(),)+].into_iter().flatten().collect()
+            }
+
+            fn named_dependencies() -> Vec<(TypeId, &'static str)> {
+                [$($input::named_dependencies(),)+].into_iter().flatten().collect()
             }
 
             fn database_dependencies() -> Vec<(TypeId, &'static str)> {
@@ -168,7 +184,7 @@ fn install<S: Clone + Send + Sync + 'static>(
 
 struct Declaration {
     name: &'static str,
-    dependencies: Vec<TypeId>,
+    dependencies: Vec<(TypeId, &'static str)>,
     sections: Vec<&'static str>,
     databases: Vec<(TypeId, &'static str)>,
     boot: fn(&ServiceResolver<'_>) -> Result<Value>,
@@ -196,7 +212,7 @@ impl ServiceGraph {
                 self.order.push(id);
                 entry.insert(Declaration {
                     name: type_name::<S>(),
-                    dependencies: S::Inputs::dependencies(),
+                    dependencies: S::Inputs::named_dependencies(),
                     sections: S::Inputs::sections(),
                     databases: S::Inputs::database_dependencies(),
                     boot: |resolver| Ok(Arc::new(S::boot(S::Inputs::resolve(resolver)?)?)),
@@ -223,6 +239,26 @@ impl ServiceGraph {
         } else {
             Err(errors.into())
         }
+    }
+
+    pub(crate) fn contains(&self, id: TypeId, overrides: &ServiceOverrides) -> bool {
+        self.declarations.contains_key(&id) || overrides.values.contains_key(&id)
+    }
+
+    pub(crate) fn database_inputs(
+        &self,
+        overrides: &ServiceOverrides,
+    ) -> impl Iterator<Item = (&'static str, TypeId, &'static str)> {
+        self.order
+            .iter()
+            .filter(|id| !overrides.values.contains_key(id))
+            .flat_map(|id| {
+                let declaration = &self.declarations[id];
+                declaration
+                    .databases
+                    .iter()
+                    .map(|&(marker, name)| (declaration.name, marker, name))
+            })
     }
 
     pub(crate) fn section_usage(
@@ -294,7 +330,13 @@ impl ServiceGraph {
             && visited.insert(id)
         {
             stack.push(id);
-            for &dependency in &declaration.dependencies {
+            for &(dependency, name) in &declaration.dependencies {
+                if !self.contains(dependency, overrides) {
+                    errors.push(format!(
+                        "service `{}` requires undeclared service `{name}`",
+                        declaration.name
+                    ));
+                }
                 self.visit(dependency, overrides, visited, stack, errors);
             }
             stack.pop();

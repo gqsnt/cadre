@@ -95,7 +95,7 @@ impl CxExt for Cx {
     fn service<T: Send + Sync + 'static>(&self) -> Result<&T> {
         try_context(self).ok_or_else(|| {
             Error::msg(format!(
-                "application service `{}` is missing from request context (register with RuntimeBuilder::service)",
+                "application service `{}` is missing from request context (register with App::service)",
                 type_name::<T>()
             ))
         })

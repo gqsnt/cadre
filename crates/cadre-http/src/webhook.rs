@@ -1,4 +1,9 @@
-use std::{borrow::Cow, fmt, sync::Arc};
+use std::{
+    any::{TypeId, type_name},
+    borrow::Cow,
+    fmt,
+    sync::Arc,
+};
 
 use cadre_core::Secret;
 use cadre_route::{MethodMarker, Params, RouteBinding};
@@ -149,7 +154,17 @@ type ResolveVerifier = dyn Fn(&Cx) -> Option<WebhookVerifier> + Send + Sync;
 
 /// Resolves a webhook verifier from request context when the handler verifies a body.
 #[derive(Clone)]
-pub struct WebhookResolver(Arc<ResolveVerifier>);
+pub struct WebhookResolver {
+    resolve: Arc<ResolveVerifier>,
+    required_service: (TypeId, &'static str),
+}
+
+impl WebhookResolver {
+    /// Service registration required to authenticate this route.
+    pub fn required_service(&self) -> (TypeId, &'static str) {
+        self.required_service
+    }
+}
 
 /// Configures a route to receive HMAC-authenticated webhooks from other origins.
 pub trait RouteWebhookExt: Sized {
@@ -181,9 +196,10 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteWebhookE
         make: impl Fn(&T) -> WebhookVerifier + Send + Sync + 'static,
     ) -> Self {
         self.with(OriginPolicy::dangerous_disable())
-            .with(WebhookResolver(Arc::new(move |cx| {
-                try_context::<T>(cx).map(&make)
-            })))
+            .with(WebhookResolver {
+                required_service: (TypeId::of::<T>(), type_name::<T>()),
+                resolve: Arc::new(move |cx| try_context::<T>(cx).map(&make)),
+            })
     }
 }
 
@@ -195,7 +211,7 @@ pub async fn verify_webhook_body(cx: &Cx, body: Body, now: Timestamp) -> Result<
         .map(Cow::Borrowed)
         .or_else(|| {
             let resolver = try_context::<WebhookResolver>(cx)?;
-            (resolver.0)(cx).map(Cow::Owned)
+            (resolver.resolve)(cx).map(Cow::Owned)
         })
         .ok_or_else(unauthorized)?;
     let headers = try_headers(cx).ok_or_else(unauthorized)?;

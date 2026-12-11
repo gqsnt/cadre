@@ -97,6 +97,16 @@ async fn help_lists_the_seven_builtin_modes_without_loading_config() {
     );
 }
 
+#[derive(Clone)]
+struct WebhookKey;
+
+impl cadre::Service for WebhookKey {
+    type Inputs = ();
+    fn boot(_: ()) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
 struct Routes(Scope);
 
 impl RouteTree for Routes {
@@ -137,7 +147,7 @@ impl Mountable for Routes {
                     .route(ok)
                     .protected(Guard::None, Access::Public)
                     .format(Format::Json)
-                    .webhook_from::<Secret<Vec<u8>>>(|_| {
+                    .webhook_from::<WebhookKey>(|_| {
                         panic!("verifier resolves only at request time")
                     }),
             )
@@ -153,6 +163,7 @@ async fn describe_reads_materialized_route_and_service_metadata() {
         App::new()
             .primary(cadre::Schema::default())
             .auth_managed::<Users>()
+            .service::<WebhookKey>()
             .queue::<DefaultQueue>(|queue| queue.job::<PurgeExpiredFlash>())
             .cron(Cron::custom(|schedules| {
                 schedules.every_minutes(PurgeExpiredFlash::NAME, 1, |_| PurgeExpiredFlash);
