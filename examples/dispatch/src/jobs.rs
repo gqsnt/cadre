@@ -1,20 +1,16 @@
 //! Dispatch's typed outbox jobs, worker queues, and recurring schedules.
 
-use std::num::NonZeroU32;
-
 pub use cadre::DefaultQueue;
-use cadre::{
-    Config, CronSchedule, CronScheduleBuilder, Delivery, Error, Job, JobCx, JobError,
-    JobRegistryBuilder, MissedTickPolicy, PrimaryDb, Queue, Result, ScheduleExpr, WorkerConfig,
-    jobs::BackoffPolicy,
-};
+use cadre::{Delivery, Job, JobCx, JobError, PrimaryDb, Queue, Result, Schedules, data::CronTick};
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    ApproveRefund, AuditEvent, AuditSink, CancelShipmentAction, CarrierClient, Invoice, InvoiceId,
-    InvoiceStatus, MailerService, PaymentGateway, Shipment, ShipmentId, ShipmentStatus, TenantId,
+    AnalyticsDb, ApproveRefund, AuditEvent, AuditSink, CancelShipmentAction, CarrierClient,
+    Invoice, InvoiceId, InvoiceStatus, MailerService, PaymentGateway, Shipment, ShipmentId,
+    ShipmentStatus, Tenant, TenantId,
+    metrics::{utc_midnight, write_daily_metric},
 };
 
 pub struct CriticalQueue;
@@ -36,20 +32,6 @@ pub struct AnalyticsQueue;
 impl Queue for AnalyticsQueue {
     type Db = PrimaryDb;
     const NAME: &'static str = "analytics";
-}
-
-pub fn critical_worker_config(config: &Config) -> Result<WorkerConfig> {
-    let queue = config
-        .jobs
-        .queues
-        .get(CriticalQueue::NAME)
-        .ok_or_else(|| Error::msg("missing jobs.queues.critical configuration"))?;
-    let mut worker = queue.to_worker_config(CriticalQueue::NAME)?;
-    worker.backoff = BackoffPolicy {
-        base: SignedDuration::from_secs(2),
-        max: SignedDuration::from_mins(2),
-    };
-    Ok(worker)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,11 +294,32 @@ impl Job for RollupDailyMetrics {
     type Queue = AnalyticsQueue;
     const NAME: &'static str = "dispatch.rollup_daily_metrics";
 
-    async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
+    async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
+        let audit = cx.service::<AuditSink>()?;
         let mut db = cx.db();
         let shipment_count = Shipment::all().count().exec(&mut db).await?;
         let invoice_count = Invoice::all().count().exec(&mut db).await?;
-        cx.service::<AuditSink>()?.record(audit_event(
+        // A catch-up delivery rolls up the day preceding its original scheduled tick.
+        let tick = CronTick::fields();
+        let scheduled_for = CronTick::filter(tick.schedule_id().eq(Self::NAME))
+            .filter(tick.outbox_id().eq(delivery.id()))
+            .select(tick.scheduled_for_utc())
+            .first()
+            .exec(&mut db)
+            .await?;
+        let end = utc_midnight(scheduled_for.unwrap_or_else(|| cx.now_utc()))?;
+        let start = end.checked_sub(SignedDuration::from_hours(24))?;
+        let tenants = Tenant::all()
+            .select(Tenant::fields().id())
+            .exec(&mut db)
+            .await?;
+        let mut analytics = cx.db_for::<AnalyticsDb>()?;
+        let mut tx = cx.begin_write_for::<AnalyticsDb>(&mut analytics).await?;
+        for tenant_id in tenants {
+            write_daily_metric(&mut db, &mut tx, tenant_id, start, end).await?;
+        }
+        tx.commit().await?;
+        audit.record(audit_event(
             cx,
             None,
             "daily_metrics_rollup",
@@ -346,49 +349,22 @@ impl Job for PruneAuditTrail {
     }
 }
 
-pub fn register_jobs(jobs: JobRegistryBuilder) -> JobRegistryBuilder {
-    jobs.register::<ChargeInvoice>()
-        .register::<ProcessPaymentWebhook>()
-        .register::<IssueRefund>()
-        .register::<CreateShippingLabel>()
-        .register::<SyncCarrierTracking>()
-        .register::<CancelShipment>()
-        .register::<SendInvoiceEmail>()
-        .register::<SendShipmentAlert>()
-        .register::<RollupDailyMetrics>()
-        .register::<PruneAuditTrail>()
-}
-
-pub fn register_cron(cron: CronScheduleBuilder) -> CronScheduleBuilder {
-    let purge_interval = ScheduleExpr::every(SignedDuration::from_mins(15)).unwrap();
-    cron.flash_purge(purge_interval.clone())
-        .idempotency_purge(purge_interval)
-        .schedule(
-            CronSchedule::new(
-                SyncCarrierTracking::NAME,
-                ScheduleExpr::every(SignedDuration::from_mins(5)).unwrap(),
-                |_| SyncCarrierTracking { shipment_id: None },
-            )
-            .missed_policy(MissedTickPolicy::Skip),
-        )
-        .schedule(
-            CronSchedule::new(
-                RollupDailyMetrics::NAME,
-                ScheduleExpr::cron("0 2 * * *", "America/New_York").unwrap(),
-                |_| RollupDailyMetrics,
-            )
-            .missed_policy(MissedTickPolicy::CatchUp {
-                max: NonZeroU32::new(3).unwrap(),
-            }),
-        )
-        .schedule(
-            CronSchedule::new(
-                PruneAuditTrail::NAME,
-                ScheduleExpr::cron("0 3 * * *", "Europe/Paris").unwrap(),
-                |_| PruneAuditTrail,
-            )
-            .missed_policy(MissedTickPolicy::RunLatest),
-        )
+pub fn schedules(s: &mut Schedules) {
+    s.every_minutes(SyncCarrierTracking::NAME, 5, |_| SyncCarrierTracking {
+        shipment_id: None,
+    })
+    .skip_missed();
+    s.cron(
+        RollupDailyMetrics::NAME,
+        "0 2 * * *",
+        "America/New_York",
+        |_| RollupDailyMetrics,
+    )
+    .catch_up(3);
+    s.cron(PruneAuditTrail::NAME, "0 3 * * *", "Europe/Paris", |_| {
+        PruneAuditTrail
+    })
+    .run_latest();
 }
 
 async fn load_invoice(cx: &JobCx, id: InvoiceId) -> Result<Invoice> {

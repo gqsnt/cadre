@@ -1,25 +1,23 @@
 //! Dispatch's session, API key, and tenant authorization policies.
 
 use cadre::{
-    Action, ActorId, AuthBackend, AuthRecheck, AuthSessionTx, CredentialGrant, Database, Db,
-    Decision, DelegatedAction, DelegatedAuthBackend, Error, PrimaryDb, Read, Resource, Result, Tx,
-    Write,
+    Action, ActorId, CredentialGrant, DbAuth, Decision, DelegatedAction, Error, ExecAuthBackend,
+    Read, Resource, Result, Write,
     auth::{
-        BearerHash, BearerRecord, DelegatedGrant, NewSession, RotateOutcome, SessionRecord,
-        TenantAction, constant_time_eq, generate_token, token_hash_hex,
+        BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, TenantAction,
+        constant_time_eq, generate_token, token_hash_hex,
     },
-    begin_write_raw,
     data::timestamp_bind_value,
+    exec_sql_with_placeholders,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use toasty::Executor;
-use toasty_core::driver::SqlPlaceholder;
 use topcoat::session::TokenHash;
 
 use crate::models::{
     Account, AccountId, DailyMetric, DispatchApiKeyRow, DispatchSessionRow, Invoice, InvoiceStatus,
-    MainDb, Membership, Role, Shipment, ShipmentStatus, TenantId,
+    Membership, Role, Shipment, ShipmentStatus, TenantId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,16 +40,9 @@ pub struct DispatchBearerGrant {
     pub scopes: DispatchScopes,
 }
 
-#[derive(Clone)]
-pub struct DispatchAuth {
-    db: Db,
-}
+pub struct DispatchAuth;
 
 impl DispatchAuth {
-    pub fn new(db: Db) -> Self {
-        Self { db }
-    }
-
     /// Issues an API key on the supplied executor and returns its secret once.
     pub async fn create_api_key(
         &self,
@@ -183,14 +174,6 @@ async fn insert_session(
     Ok(())
 }
 
-fn placeholder_prefix(exec: &mut dyn Executor) -> Result<char> {
-    match exec.capability().sql_placeholder {
-        Some(SqlPlaceholder::NumberedQuestionMark) => Ok('?'),
-        Some(SqlPlaceholder::DollarNumber) => Ok('$'),
-        _ => Err(Error::msg("Dispatch auth requires SQLite or PostgreSQL")),
-    }
-}
-
 async fn rotate_session(
     exec: &mut dyn Executor,
     old_hash: &TokenHash,
@@ -204,21 +187,20 @@ async fn rotate_session(
     if !constant_time_eq(&expected_hash, &auth_hash(&account)) {
         return Ok(RotateOutcome::StaleOrRevoked);
     }
-    let p = placeholder_prefix(exec)?;
-    let changed = toasty::sql::statement(format!(
-        "UPDATE dispatch_sessions SET revoked_at = {p}1, replaced_by = {p}3
-         WHERE token_hash = {p}2 AND revoked_at IS NULL AND expires_at > {p}1
-           AND account_id = {p}4 AND auth_hash = {p}5"
-    ))
-    .bind(timestamp_bind_value(
-        exec.capability().native_timestamp,
-        now,
-    ))
-    .bind(token_hash_hex(old_hash))
-    .bind(token_hash_hex(replacement.token_hash))
-    .bind(replacement.user.id.as_i64()?)
-    .bind(expected_hash)
-    .exec(exec)
+    let now_value = timestamp_bind_value(exec.capability().native_timestamp, now);
+    let changed = exec_sql_with_placeholders(
+        exec,
+        "UPDATE dispatch_sessions SET revoked_at = {1}, replaced_by = {3}
+         WHERE token_hash = {2} AND revoked_at IS NULL AND expires_at > {1}
+           AND account_id = {4} AND auth_hash = {5}",
+        [
+            now_value,
+            token_hash_hex(old_hash).into(),
+            token_hash_hex(replacement.token_hash).into(),
+            replacement.user.id.as_i64()?.into(),
+            expected_hash.into(),
+        ],
+    )
     .await?;
     if changed != 1 {
         return Ok(RotateOutcome::StaleOrRevoked);
@@ -233,169 +215,93 @@ async fn revoke_session(
     token_hash: &TokenHash,
     now: Timestamp,
 ) -> Result<bool> {
-    let p = placeholder_prefix(exec)?;
-    let changed = toasty::sql::statement(format!(
-        "UPDATE dispatch_sessions SET revoked_at = {p}1
-         WHERE token_hash = {p}2 AND revoked_at IS NULL AND expires_at > {p}1"
-    ))
-    .bind(timestamp_bind_value(
-        exec.capability().native_timestamp,
-        now,
-    ))
-    .bind(token_hash_hex(token_hash))
-    .exec(exec)
+    let now_value = timestamp_bind_value(exec.capability().native_timestamp, now);
+    let changed = exec_sql_with_placeholders(
+        exec,
+        "UPDATE dispatch_sessions SET revoked_at = {1}
+         WHERE token_hash = {2} AND revoked_at IS NULL AND expires_at > {1}",
+        [now_value, token_hash_hex(token_hash).into()],
+    )
     .await?;
     Ok(changed == 1)
 }
 
-impl AuthBackend for DispatchAuth {
+impl ExecAuthBackend for DispatchAuth {
     type User = Account;
     type TenantId = TenantId;
     type Membership = Membership;
     type BearerGrant = DispatchBearerGrant;
     type SessionMeta = DispatchSessionMeta;
 
-    fn rate_limit_user_key(&self, user: &Account) -> Option<String> {
+    fn rate_limit_user_key(&self, _: &mut dyn Executor, user: &Account) -> Option<String> {
         Some(user.id.to_string())
     }
 
-    async fn load_session(&self, token_hash: &TokenHash) -> Result<Option<SessionRecord<Account>>> {
-        load_session(&mut self.db.clone(), token_hash).await
+    async fn load_session(
+        &self,
+        exec: &mut dyn Executor,
+        token_hash: &TokenHash,
+    ) -> Result<Option<SessionRecord<Account>>> {
+        load_session(exec, token_hash).await
     }
 
     async fn load_bearer(
         &self,
+        exec: &mut dyn Executor,
         token_hash: &BearerHash,
     ) -> Result<Option<BearerRecord<Account, DispatchBearerGrant>>> {
-        load_bearer(&mut self.db.clone(), token_hash).await
+        load_bearer(exec, token_hash).await
     }
 
     async fn load_membership(
         &self,
+        exec: &mut dyn Executor,
         tenant_id: &TenantId,
         user: &Account,
     ) -> Result<Option<Membership>> {
-        load_membership(&mut self.db.clone(), *tenant_id, user.id).await
+        load_membership(exec, *tenant_id, user.id).await
     }
 
     async fn create_session(
         &self,
+        exec: &mut dyn Executor,
         session: NewSession<'_, Account, DispatchSessionMeta>,
     ) -> Result<()> {
-        insert_session(&mut self.db.clone(), session, None).await
+        insert_session(exec, session, None).await
     }
 
     async fn rotate_session(
         &self,
+        exec: &mut dyn Executor,
         old_hash: &TokenHash,
         replacement: NewSession<'_, Account, DispatchSessionMeta>,
         now: Timestamp,
     ) -> Result<RotateOutcome> {
-        let mut db = self.db.clone();
-        let mut tx = begin_write_raw(&mut db).await?;
-        let outcome = rotate_session(&mut tx, old_hash, replacement, now).await?;
-        match outcome {
-            RotateOutcome::Rotated => tx.commit().await?,
-            RotateOutcome::StaleOrRevoked => tx.rollback().await?,
-        }
-        Ok(outcome)
+        rotate_session(exec, old_hash, replacement, now).await
     }
 
-    async fn revoke_session(&self, token_hash: &TokenHash, now: Timestamp) -> Result<bool> {
-        revoke_session(&mut self.db.clone(), token_hash, now).await
-    }
-}
-
-// Cadre exposes the first configured database through both of these markers.
-trait DispatchMainDatabase: Database {}
-impl DispatchMainDatabase for PrimaryDb {}
-impl DispatchMainDatabase for MainDb {}
-
-impl<D: DispatchMainDatabase> AuthSessionTx<Tx<'_, D>> for DispatchAuth {
-    async fn create_session_in_tx(
+    async fn revoke_session(
         &self,
-        tx: &mut Tx<'_, D>,
-        session: NewSession<'_, Account, DispatchSessionMeta>,
-    ) -> Result<()> {
-        insert_session(tx, session, None).await
-    }
-
-    async fn rotate_session_in_tx(
-        &self,
-        tx: &mut Tx<'_, D>,
-        old_hash: &TokenHash,
-        replacement: NewSession<'_, Account, DispatchSessionMeta>,
-        now: Timestamp,
-    ) -> Result<RotateOutcome> {
-        let mut savepoint = tx.savepoint().await?;
-        let result = rotate_session(&mut savepoint, old_hash, replacement, now).await;
-        match &result {
-            Ok(RotateOutcome::Rotated) => savepoint.commit().await?,
-            _ => savepoint.rollback().await?,
-        }
-        result
-    }
-
-    async fn revoke_session_in_tx(
-        &self,
-        tx: &mut Tx<'_, D>,
+        exec: &mut dyn Executor,
         token_hash: &TokenHash,
         now: Timestamp,
     ) -> Result<bool> {
-        revoke_session(tx, token_hash, now).await
-    }
-}
-
-impl<D: DispatchMainDatabase> AuthRecheck<Tx<'_, D>> for DispatchAuth {
-    async fn recheck_session_in_tx(
-        &self,
-        tx: &mut Tx<'_, D>,
-        token_hash: &TokenHash,
-    ) -> Result<Option<SessionRecord<Account>>> {
-        load_session(tx, token_hash).await
+        revoke_session(exec, token_hash, now).await
     }
 
-    async fn recheck_bearer_in_tx(
-        &self,
-        tx: &mut Tx<'_, D>,
-        token_hash: &BearerHash,
-    ) -> Result<Option<BearerRecord<Account, DispatchBearerGrant>>> {
-        load_bearer(tx, token_hash).await
-    }
-
-    async fn load_membership_in_tx(
-        &self,
-        tx: &mut Tx<'_, D>,
-        tenant_id: &TenantId,
-        user: &Account,
-    ) -> Result<Option<Membership>> {
-        load_membership(tx, *tenant_id, user.id).await
-    }
-}
-
-impl DelegatedAuthBackend<DispatchAuth> for DispatchAuth {
     /// Delegated jobs identify the account by its canonical account ID.
     async fn load_delegated_actor(
         &self,
+        exec: &mut dyn Executor,
         actor_id: &ActorId,
-    ) -> Result<Option<DelegatedGrant<Self>>> {
+    ) -> Result<Option<(Account, Option<DispatchBearerGrant>)>> {
         let Ok(id) = actor_id.as_str().parse::<AccountId>() else {
             return Ok(None);
         };
         if id.to_string() != actor_id.as_str() || id.as_i64().is_err() {
             return Ok(None);
         }
-        Ok(enabled_account(&mut self.db.clone(), id)
-            .await?
-            .map(|user| DelegatedGrant { user, grant: None }))
-    }
-
-    async fn load_delegated_membership(
-        &self,
-        tenant_id: &TenantId,
-        user: &Account,
-    ) -> Result<Option<Membership>> {
-        self.load_membership(tenant_id, user).await
+        Ok(enabled_account(exec, id).await?.map(|user| (user, None)))
     }
 }
 
@@ -463,7 +369,7 @@ fn bearer_tenant_mismatch(
 #[derive(Debug, Clone, Copy)]
 pub struct CreateShipmentAction;
 
-impl TenantAction<DispatchAuth> for CreateShipmentAction {
+impl TenantAction<DbAuth<DispatchAuth>> for CreateShipmentAction {
     type Kind = Write;
 
     fn decide(
@@ -483,7 +389,7 @@ impl TenantAction<DispatchAuth> for CreateShipmentAction {
     }
 }
 
-impl Action<DispatchAuth, Shipment> for CreateShipmentAction {
+impl Action<DbAuth<DispatchAuth>, Shipment> for CreateShipmentAction {
     type Kind = Write;
 
     fn decide(
@@ -503,7 +409,7 @@ impl Action<DispatchAuth, Shipment> for CreateShipmentAction {
 #[derive(Debug, Clone, Copy)]
 pub struct CancelShipmentAction;
 
-impl Action<DispatchAuth, Shipment> for CancelShipmentAction {
+impl Action<DbAuth<DispatchAuth>, Shipment> for CancelShipmentAction {
     type Kind = Write;
 
     fn decide(
@@ -521,13 +427,13 @@ impl Action<DispatchAuth, Shipment> for CancelShipmentAction {
 }
 
 impl DelegatedAction<Shipment> for CancelShipmentAction {
-    type Backend = DispatchAuth;
+    type Backend = DbAuth<DispatchAuth>;
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ApproveRefund;
 
-impl Action<DispatchAuth, Invoice> for ApproveRefund {
+impl Action<DbAuth<DispatchAuth>, Invoice> for ApproveRefund {
     type Kind = Write;
 
     fn decide(
@@ -548,7 +454,7 @@ impl Action<DispatchAuth, Invoice> for ApproveRefund {
 #[derive(Clone, Copy)]
 pub(crate) struct RefundAccess;
 
-impl Action<DispatchAuth, Invoice> for RefundAccess {
+impl Action<DbAuth<DispatchAuth>, Invoice> for RefundAccess {
     type Kind = Write;
 
     fn decide(
@@ -571,13 +477,13 @@ impl Action<DispatchAuth, Invoice> for RefundAccess {
 }
 
 impl DelegatedAction<Invoice> for ApproveRefund {
-    type Backend = DispatchAuth;
+    type Backend = DbAuth<DispatchAuth>;
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ReadAnalyticsAction;
 
-impl TenantAction<DispatchAuth> for ReadAnalyticsAction {
+impl TenantAction<DbAuth<DispatchAuth>> for ReadAnalyticsAction {
     type Kind = Read;
 
     fn decide(
@@ -595,7 +501,7 @@ impl TenantAction<DispatchAuth> for ReadAnalyticsAction {
     }
 }
 
-impl Action<DispatchAuth, DailyMetric> for ReadAnalyticsAction {
+impl Action<DbAuth<DispatchAuth>, DailyMetric> for ReadAnalyticsAction {
     type Kind = Read;
 
     fn decide(

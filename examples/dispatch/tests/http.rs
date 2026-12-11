@@ -1,14 +1,15 @@
 use cadre::{
-    App, BindingFormatExt, BindingPolicyExt, Cli, Config, Cx, Format, Guard, Result, Scope,
-    TestClock, auth::Access, data::OutboxEntry,
+    App, BindingFormatExt, BindingPolicyExt, Clock, Config, ConfigDocument, Cx, Format, Guard,
+    Mountable, Result, RouteTree, RouterBuilderExt, Scope, TestClock, auth::Access,
+    data::OutboxEntry,
 };
 use dispatch::{
-    Account, AnalyticsDb, CarrierGatewayError, DailyMetric, DispatchAuth, DispatchCli,
-    DispatchScopes, DispatchServices, Invoice, Shipment, Tenant, app_builder_from_config,
+    Account, AnalyticsDb, AuditSink, CarrierGatewayError, DailyMetric, DispatchAuth,
+    DispatchScopes, Invoice, MainDb, PaymentGateway, Shipment, Tenant, app, seed_demo,
 };
 use http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use topcoat::router::{Body, RemoteAddr, response::Response};
 
@@ -19,34 +20,73 @@ fn now() -> Timestamp {
     "2026-03-05T12:00:00Z".parse().unwrap()
 }
 
-async fn fixture() -> Result<(tempfile::TempDir, App, DispatchServices)> {
-    let mut config = Config::from_toml_str_with_env(include_str!("../cadre.toml"), None, |_| None)?;
-    let dir = tempfile::tempdir()?;
-    for database in config.databases.values_mut() {
-        database.path = Some(dir.path().join(database.path.as_ref().unwrap()));
-    }
-    let services = DispatchServices::from_config(&config)?;
-    let app = app_builder_from_config(config, services.clone())?
-        .clock(TestClock::new(now()))
-        .mount(
-            Scope::root()
+const CONFIG: &str = include_str!("../cadre.toml");
+
+struct CarrierProbe(Scope);
+
+impl Mountable for CarrierProbe {
+    fn mount_into(self, builder: topcoat::router::RouterBuilder) -> topcoat::router::RouterBuilder {
+        builder.mount(
+            self.0
                 .lit("carrier-probe")
                 .get()
                 .route(async |_: &Cx| -> Result<()> { Err(CarrierGatewayError.into()) })
                 .protected(Guard::None, Access::Public)
                 .format(Format::Json),
         )
-        .build()
-        .await?;
-    Ok((dir, app, services))
+    }
 }
 
-async fn seed(app: &App) -> Result<()> {
-    app.run_with_output(
-        Cli::<DispatchCli>::try_parse_from(["dispatch", "seed"])?,
-        Vec::new(),
-    )
-    .await
+impl RouteTree for CarrierProbe {
+    fn root_scope(&self) -> &Scope {
+        &self.0
+    }
+}
+
+async fn fixture(clock: TestClock) -> Result<(tempfile::TempDir, App, PaymentGateway, AuditSink)> {
+    let dir = tempfile::tempdir()?;
+    let mut config = Config::from_toml_str_with_env(CONFIG, None, |_| None)?;
+    for database in config.databases.values_mut() {
+        database.path = Some(dir.path().join(database.path.as_ref().unwrap()));
+    }
+    let payments = PaymentGateway::new(config.require()?);
+    let audit = AuditSink::new(config.require()?);
+    let app = app()
+        .routes(|_| Ok(CarrierProbe(Scope::root())))
+        .test()
+        .profile(config.profile)
+        .config(move |test| *test = config)
+        .replace(payments.clone())
+        .replace(audit.clone())
+        .clock(clock)
+        .open()
+        .await?;
+    Ok((dir, app, payments, audit))
+}
+
+async fn seed(dir: &tempfile::TempDir) -> Result<()> {
+    let source = CONFIG
+        .replace(
+            "dispatch_main.db",
+            dir.path().join("dispatch_main.db").to_str().unwrap(),
+        )
+        .replace(
+            "dispatch_analytics.db",
+            dir.path().join("dispatch_analytics.db").to_str().unwrap(),
+        );
+    let runtime = app()
+        .runtime()
+        .config_document(ConfigDocument::from_toml_str_with_env(
+            &source,
+            None,
+            |_| None,
+        )?)
+        .database::<MainDb>()
+        .database::<AnalyticsDb>()
+        .clock(TestClock::new(now()))
+        .open()
+        .await?;
+    seed_demo(&runtime).await
 }
 
 fn request(method: &str, path: &str) -> http::request::Builder {
@@ -91,9 +131,9 @@ fn attribute_after<'a>(html: &'a str, marker: &str) -> &'a str {
 
 #[tokio::test]
 async fn seeded_browser_flow_handles_guest_csrf_flash_cursors_and_signed_labels() -> Result<()> {
-    let (_dir, app, _) = fixture().await?;
-    seed(&app).await?;
-    seed(&app).await?;
+    let (dir, app, _, _) = fixture(TestClock::new(now())).await?;
+    seed(&dir).await?;
+    seed(&dir).await?;
 
     let mut db = app.db();
     let tenant = Tenant::all().first().exec(&mut db).await?.unwrap();
@@ -237,13 +277,13 @@ async fn seeded_browser_flow_handles_guest_csrf_flash_cursors_and_signed_labels(
 
 #[tokio::test]
 async fn bearer_routes_enforce_policies_and_enqueue_once_per_idempotency_scope() -> Result<()> {
-    let (_dir, app, services) = fixture().await?;
-    seed(&app).await?;
+    let (dir, app, payments, _) = fixture(TestClock::new(now())).await?;
+    seed(&dir).await?;
     let mut db = app.db();
     let tenant = Tenant::all().first().exec(&mut db).await?.unwrap();
     let owner = Account::all().first().exec(&mut db).await?.unwrap();
     let invoice = Invoice::all().first().exec(&mut db).await?.unwrap();
-    let token = DispatchAuth::new(db.clone())
+    let token = DispatchAuth
         .create_api_key(
             &mut db,
             &owner,
@@ -339,7 +379,7 @@ async fn bearer_routes_enforce_policies_and_enqueue_once_per_idempotency_scope()
     assert_eq!(metrics[0]["shipment_count"], 1);
 
     let payload = format!(r#"{{"invoice_id":{}}}"#, invoice.id);
-    let verifier = services.payments.webhook_verifier();
+    let verifier = payments.webhook_verifier();
     let timestamp = now().as_second();
     let webhook = |signature: String| {
         request("POST", "/webhooks/payments")
@@ -370,7 +410,8 @@ async fn bearer_routes_enforce_policies_and_enqueue_once_per_idempotency_scope()
 
 #[tokio::test]
 async fn extension_hooks_report_rate_denials_and_correlated_gateway_errors() -> Result<()> {
-    let (_dir, app, services) = fixture().await?;
+    let clock = TestClock::new(now());
+    let (_dir, app, _, audit) = fixture(clock.clone()).await?;
     let router = app.router();
     for _ in 0..5 {
         let response = router
@@ -402,7 +443,7 @@ async fn extension_hooks_report_rate_denials_and_correlated_gateway_errors() -> 
     let request_id = response.headers()["x-request-id"].to_str()?.to_owned();
     assert!(body(response).await.contains(&request_id));
 
-    let events = services.audit.events();
+    let events = audit.events();
     assert_eq!(
         events
             .iter()
@@ -416,5 +457,29 @@ async fn extension_hooks_report_rate_denials_and_correlated_gateway_errors() -> 
             .iter()
             .any(|event| event.is_error && event.detail["correlation_id"] == correlation_id)
     );
+    assert!(events.iter().all(|event| event.occurred_at == now()));
+
+    clock.advance(SignedDuration::from_secs(12));
+    let response = router
+        .handle(
+            request("POST", "/login")
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("email=invalid&password=example"))?,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let recovered = audit.events().pop().unwrap();
+    assert_eq!(recovered.action, "rate_limit_check");
+    assert_eq!(recovered.detail["outcome"], "allowed");
+    assert_eq!(recovered.occurred_at, clock.now_utc());
+
+    let response = router
+        .handle(request("GET", "/carrier-probe").body(Body::empty())?)
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let error = audit.events().pop().unwrap();
+    assert_eq!(error.action, "http_server_error");
+    assert_eq!(error.occurred_at, clock.now_utc());
     Ok(())
 }

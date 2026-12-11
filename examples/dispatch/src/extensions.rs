@@ -10,8 +10,8 @@ use std::{
 };
 
 use cadre::{
-    Clock, Cx, CxExt, Error, ErrorMapper, ErrorObserver, HtmlErrorRenderer, IdempotencyScope,
-    IntoProblem, Problem, SystemClock,
+    AppClock, Clock, Cx, CxExt, Error, ErrorMapper, ErrorObserver, HtmlErrorRenderer,
+    HttpExtension, HttpPolicies, IdempotencyScope, IntoProblem, Problem, Result, Shared,
     forms::{FlashErrorObserver, escape_html},
     http::{BucketCheck, LimitDecision, LimitFuture, LocalRateLimiter, RateLimiter},
     now_utc,
@@ -19,20 +19,56 @@ use cadre::{
 use http::StatusCode;
 use serde_json::{Value, json};
 
-use crate::{AuditEvent, AuditSink};
+use crate::{AppRoutes, AuditEvent, AuditSink};
+
+pub struct DispatchHttp;
+
+impl HttpExtension for DispatchHttp {
+    type Inputs = (AppClock, Shared<AuditSink>);
+
+    fn install(
+        (clock, audit): (Arc<dyn Clock>, AuditSink),
+        policies: &mut HttpPolicies,
+    ) -> Result<()> {
+        policies
+            .rate_limiter(Arc::new(ObservingRateLimiter::new(
+                clock.clone(),
+                audit.clone(),
+            )))
+            .error_mapper(DispatchErrorMapper)
+            .error_mapper(CarrierErrorMapper)
+            .html_error_renderer(BrandedHtmlErrorRenderer)
+            .error_observer(AuditErrorObserver::new(clock.clone(), audit.clone()))
+            .flash_error_observer(AuditFlashObserver::new(clock, audit))
+            .html_unauthorized_redirect(AppRoutes::login_url());
+        Ok(())
+    }
+}
+
+struct DispatchErrorMapper;
+
+impl ErrorMapper for DispatchErrorMapper {
+    fn map(&self, _: &Cx, error: &Error) -> Option<Problem> {
+        error
+            .downcast_ref::<DispatchError>()
+            .map(DispatchError::into_problem)
+    }
+}
 
 /// Preserves the local limiter's atomic admission decision and audits each check.
 pub struct ObservingRateLimiter {
     local: LocalRateLimiter,
+    clock: Arc<dyn Clock>,
     audit: AuditSink,
     checks: AtomicU64,
     denials: AtomicU64,
 }
 
 impl ObservingRateLimiter {
-    pub fn new(audit: AuditSink) -> Self {
+    pub fn new(clock: Arc<dyn Clock>, audit: AuditSink) -> Self {
         Self {
-            local: LocalRateLimiter::new(Arc::new(SystemClock)),
+            local: LocalRateLimiter::new(clock.clone()),
+            clock,
             audit,
             checks: AtomicU64::new(0),
             denials: AtomicU64::new(0),
@@ -69,7 +105,7 @@ impl RateLimiter for ObservingRateLimiter {
                 tenant_id: None,
                 action: "rate_limit_check".into(),
                 detail: json!({ "outcome": outcome, "denied": denied, "quotas": quotas }),
-                occurred_at: SystemClock.now_utc(),
+                occurred_at: self.clock.now_utc(),
                 is_error: decision.is_err(),
             });
             decision
@@ -174,18 +210,22 @@ impl HtmlErrorRenderer for BrandedHtmlErrorRenderer {
     }
 }
 
-pub struct AuditErrorObserver(AuditSink);
+pub struct AuditErrorObserver {
+    clock: Arc<dyn Clock>,
+    audit: AuditSink,
+}
 
 impl AuditErrorObserver {
-    pub fn new(audit: AuditSink) -> Self {
-        Self(audit)
+    pub fn new(clock: Arc<dyn Clock>, audit: AuditSink) -> Self {
+        Self { clock, audit }
     }
 }
 
 impl ErrorObserver for AuditErrorObserver {
     fn on_server_error(&self, cx: &Cx, correlation_id: &str, error: &Error) {
         record_error(
-            &self.0,
+            &self.audit,
+            self.clock.as_ref(),
             cx,
             "http_server_error",
             json!({ "correlation_id": correlation_id, "error": diagnostic(error) }),
@@ -193,18 +233,22 @@ impl ErrorObserver for AuditErrorObserver {
     }
 }
 
-pub struct AuditFlashObserver(AuditSink);
+pub struct AuditFlashObserver {
+    clock: Arc<dyn Clock>,
+    audit: AuditSink,
+}
 
 impl AuditFlashObserver {
-    pub fn new(audit: AuditSink) -> Self {
-        Self(audit)
+    pub fn new(clock: Arc<dyn Clock>, audit: AuditSink) -> Self {
+        Self { clock, audit }
     }
 }
 
 impl FlashErrorObserver for AuditFlashObserver {
     fn on_consume_error(&self, cx: &Cx, error: &Error) {
         record_error(
-            &self.0,
+            &self.audit,
+            self.clock.as_ref(),
             cx,
             "flash_consume_error",
             json!({ "request_id": cx.request_id().map(|id| id.as_str()), "error": diagnostic(error) }),
@@ -216,12 +260,12 @@ fn diagnostic(error: &Error) -> String {
     cadre::core::redact_diagnostic(&error.to_string(), 1024)
 }
 
-fn record_error(audit: &AuditSink, cx: &Cx, action: &str, detail: Value) {
+fn record_error(audit: &AuditSink, clock: &dyn Clock, cx: &Cx, action: &str, detail: Value) {
     audit.record(AuditEvent {
         tenant_id: None,
         action: action.to_owned(),
         detail,
-        occurred_at: now_utc(cx).unwrap_or_else(|_| SystemClock.now_utc()),
+        occurred_at: now_utc(cx).unwrap_or_else(|_| clock.now_utc()),
         is_error: true,
     });
 }

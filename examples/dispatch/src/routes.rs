@@ -95,7 +95,6 @@ pub struct AppRoutes {
     root: Scope,
     pub(crate) profile: Profile,
     api_tenant: TenantScope,
-    webhook_verifier: WebhookVerifier,
     pub livez: Endpoint<Get>,
     pub readyz: Endpoint<Get>,
     pub login: Endpoint<Get>,
@@ -109,7 +108,15 @@ pub struct AppRoutes {
 }
 
 impl AppRoutes {
-    pub fn new(profile: Profile, payments: &PaymentGateway) -> Self {
+    fn login_endpoint(root: &Scope) -> Endpoint<Get> {
+        root.lit("login").get()
+    }
+
+    pub fn login_url() -> RouteUrl<Get> {
+        Self::login_endpoint(&Scope::root()).url_static()
+    }
+
+    pub fn for_profile(profile: Profile) -> Self {
         let root = Scope::root();
         let tenant = root.lit("tenants").param::<TenantId>(TENANT_ID);
         let api_tenant = root
@@ -121,7 +128,7 @@ impl AppRoutes {
         Self {
             livez: root.lit("livez").get(),
             readyz: root.lit("readyz").get(),
-            login: root.lit("login").get(),
+            login: Self::login_endpoint(&root),
             login_submit: root.lit("login").post(),
             logout: root.lit("logout").post(),
             tenants: TenantsRoutes::under(&tenant),
@@ -130,7 +137,6 @@ impl AppRoutes {
             api_tenant_analytics: api_tenant.lit("analytics").get(),
             payment_webhook: root.lit("webhooks").lit("payments").post(),
             api_tenant: TenantScope::new(&api_tenant),
-            webhook_verifier: payments.webhook_verifier(),
             profile,
             root,
         }
@@ -221,7 +227,7 @@ impl Mountable for &AppRoutes {
                     .route(handlers::payment_webhook)
                     .protected(Guard::None, Access::Public)
                     .format(Format::Json)
-                    .webhook(self.webhook_verifier.clone()),
+                    .webhook_from::<PaymentGateway>(PaymentGateway::webhook_verifier),
             )
     }
 }

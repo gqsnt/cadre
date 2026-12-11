@@ -1,11 +1,13 @@
 use cadre::{
-    Action, ActorId, AuthBackend, CredentialGrant, Database, Db, Decision, Result,
+    Action, ActorId, AuthBackend, AuthSessionTx, Config, ConfigDocument, CredentialGrant, Database,
+    Db, DbAuth, Decision, PrimaryDb, Result, TestClock, Tx,
     auth::{BearerHash, NewSession, RotateOutcome, authorize_delegated, token_hash_hex},
+    verify_framework_migrations_applied, verify_migrations_applied,
 };
 use dispatch::{
-    Account, ApproveRefund, DispatchAuth, DispatchScopes, DispatchServices, DispatchSessionMeta,
-    DispatchSessionRow, Invoice, InvoiceStatus, MainDb, Membership, Role, ShipmentId, Tenant,
-    TrackingStatus,
+    Account, AnalyticsDb, ApproveRefund, AuditSink, CarrierClient, DispatchAuth, DispatchScopes,
+    DispatchSessionMeta, DispatchSessionRow, Invoice, InvoiceStatus, MailerService, MainDb,
+    Membership, PaymentGateway, Role, ShipmentId, Tenant, TrackingStatus, app,
 };
 use jiff::{SignedDuration, Timestamp};
 use topcoat::session::TokenHash;
@@ -13,7 +15,7 @@ use topcoat::session::TokenHash;
 #[tokio::test]
 async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()> {
     let (mut db, account) = database().await?;
-    let auth = DispatchAuth::new(db.clone());
+    let auth = DbAuth::new(db.clone(), DispatchAuth);
     let now = Timestamp::UNIX_EPOCH;
     let expires_at = now + SignedDuration::from_hours(1);
     let meta = DispatchSessionMeta {
@@ -45,6 +47,18 @@ async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()>
     let session = auth.load_session(&original).await?.unwrap();
     assert_eq!(session.user.id, account.id);
     assert_eq!(session.revoked_at, None);
+
+    let mut tx = Tx::<PrimaryDb>::begin_write_detached(&mut db, TestClock::new(now)).await?;
+    assert!(
+        auth.rotate_session_in_tx(&mut tx, &original, make_session(&original), now)
+            .await
+            .is_err()
+    );
+    tx.commit().await?;
+    assert_eq!(
+        auth.load_session(&original).await?.unwrap().revoked_at,
+        None
+    );
 
     assert_eq!(
         auth.rotate_session(&original, make_session(&replacement), now)
@@ -87,7 +101,7 @@ async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()>
 #[tokio::test]
 async fn bearer_and_delegated_refunds_use_current_tenant_membership() -> Result<()> {
     let (mut db, account) = database().await?;
-    let auth = DispatchAuth::new(db.clone());
+    let auth = DbAuth::new(db.clone(), DispatchAuth);
     let now = Timestamp::UNIX_EPOCH;
     let tenant = Tenant::create().name("Test tenant").exec(&mut db).await?;
     let member = Membership::create()
@@ -104,7 +118,7 @@ async fn bearer_and_delegated_refunds_use_current_tenant_membership() -> Result<
         .created_at(now)
         .exec(&mut db)
         .await?;
-    let key = auth
+    let key = DispatchAuth
         .create_api_key(
             &mut db,
             &account,
@@ -150,29 +164,38 @@ async fn bearer_and_delegated_refunds_use_current_tenant_membership() -> Result<
     Ok(())
 }
 
-#[test]
-fn payment_and_carrier_retries_reuse_provider_results() -> Result<()> {
-    let config =
-        cadre::Config::from_toml_str_with_env(include_str!("../cadre.toml"), None, |_| None)?;
-    let services = DispatchServices::from_config(&config)?;
-    let payment = services
-        .payments
-        .charge_idempotent("charge", dispatch::InvoiceId(1), 500)?;
+#[tokio::test]
+async fn payment_and_carrier_retries_reuse_provider_results() -> Result<()> {
+    let runtime = app()
+        .runtime()
+        .config_document(ConfigDocument::from_toml_str_with_env(
+            include_str!("../cadre.toml"),
+            None,
+            |_| None,
+        )?)
+        .service::<PaymentGateway>()
+        .service::<CarrierClient>()
+        .open()
+        .await?;
+    let payments = runtime.service::<PaymentGateway>()?;
+    let carrier = runtime.service::<CarrierClient>()?;
+    assert!(runtime.primary_db().is_err());
+    assert!(runtime.jobs().is_err());
+    assert!(runtime.service::<AuditSink>().is_err());
+    let payment = payments.charge_idempotent("charge", dispatch::InvoiceId(1), 500)?;
     assert_eq!(
         payment,
-        services
-            .payments
+        payments
             .clone()
             .charge_idempotent("charge", payment.invoice_id, 500)?
     );
     assert!(
-        services
-            .payments
+        payments
             .charge_idempotent("charge", payment.invoice_id, 600)
             .is_err()
     );
-    assert_eq!(services.payments.receipts().len(), 1);
-    let verifier = services.payments.webhook_verifier();
+    assert_eq!(payments.receipts().len(), 1);
+    let verifier = payments.webhook_verifier();
     let signature = verifier.sign(0, b"event");
     assert!(
         verifier
@@ -180,31 +203,33 @@ fn payment_and_carrier_retries_reuse_provider_results() -> Result<()> {
             .is_ok()
     );
 
-    let label = services
-        .carrier
-        .create_label_idempotent("label", ShipmentId(1))?;
+    let label = carrier.create_label_idempotent("label", ShipmentId(1))?;
     assert_eq!(
         label,
-        services
-            .carrier
-            .create_label_idempotent("label", ShipmentId(1))?
+        carrier.create_label_idempotent("label", ShipmentId(1))?
     );
-    services
-        .carrier
-        .set_tracking_status(&label.tracking_number, TrackingStatus::InTransit)?;
+    carrier.set_tracking_status(&label.tracking_number, TrackingStatus::InTransit)?;
     assert_eq!(
-        services.carrier.sync_tracking(&label.tracking_number),
+        carrier.sync_tracking(&label.tracking_number),
         Some(TrackingStatus::InTransit)
     );
     Ok(())
 }
 
 async fn database() -> Result<(Db, Account)> {
-    let mut db = Db::builder()
-        .models(MainDb::models())
-        .connect("sqlite::memory:")
+    let config = Config::from_toml_str_with_env(include_str!("../cadre.toml"), None, |_| None)?;
+    let app = app()
+        .test()
+        .config(move |test| {
+            let databases = std::mem::take(&mut test.databases);
+            let database = test.database.clone();
+            *test = config;
+            test.databases = databases;
+            test.database = database;
+        })
+        .open()
         .await?;
-    MainDb::migrations().apply(&db).await?;
+    let mut db = app.db_for::<MainDb>()?;
     let account = Account::create()
         .email("test@dispatch.example")
         .name("Test account")
@@ -212,4 +237,130 @@ async fn database() -> Result<(Db, Account)> {
         .exec(&mut db)
         .await?;
     Ok((db, account))
+}
+
+#[tokio::test]
+async fn development_config_and_both_migrations() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = include_str!("../cadre.toml")
+        .replace(
+            "dispatch_main.db",
+            dir.path().join("main.db").to_str().unwrap(),
+        )
+        .replace(
+            "dispatch_analytics.db",
+            dir.path().join("analytics.db").to_str().unwrap(),
+        );
+    let runtime = app()
+        .runtime()
+        .config_document(ConfigDocument::from_toml_str_with_env(
+            &source,
+            None,
+            |_| None,
+        )?)
+        .all_databases()
+        .service::<MailerService>()
+        .service::<AuditSink>()
+        .open()
+        .await?;
+    assert_eq!(
+        runtime.service::<MailerService>()?.config().from,
+        "dispatch@dispatch.example"
+    );
+    assert_eq!(
+        runtime.service::<AuditSink>()?.config().environment,
+        "development"
+    );
+    let main = runtime.db::<MainDb>()?;
+    let analytics = runtime.db::<AnalyticsDb>()?;
+    verify_migrations_applied(&main, &MainDb::migrations()).await?;
+    verify_migrations_applied(&analytics, &AnalyticsDb::migrations()).await?;
+    verify_framework_migrations_applied(&main).await?;
+    assert!(
+        verify_framework_migrations_applied(&analytics)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn production_migrate_only_resolves_database_secrets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().join("cadre.toml");
+    let overlay = dir.path().join("cadre.production.toml");
+    let secrets = dir.path().join("secrets.toml");
+    let main = dir.path().join("main.db");
+    let analytics = dir.path().join("analytics.db");
+
+    // The production overlay uses PostgreSQL. Exercise the bundled migrations with SQLite.
+    std::fs::write(
+        &base,
+        include_str!("../cadre.toml").replace("profile = 'development'", "profile = 'production'"),
+    )?;
+    std::fs::write(
+        &overlay,
+        include_str!("../cadre.production.toml")
+            .replace("driver = 'postgres'", "driver = 'sqlite'"),
+    )?;
+    let analytics_secret = format!(
+        "analytics_db_url = 'sqlite://{}'
+",
+        analytics.display()
+    );
+    std::fs::write(&secrets, &analytics_secret)?;
+    let args = [
+        "dispatch",
+        "--config",
+        base.to_str().unwrap(),
+        "--secrets",
+        secrets.to_str().unwrap(),
+    ];
+    let mut output = Vec::new();
+    app()
+        .run_with(
+            args.into_iter()
+                .chain(["migrate", "--database", "analytics"]),
+            &mut output,
+        )
+        .await?;
+    assert!(!main.exists());
+    assert_eq!(
+        String::from_utf8(output)?,
+        "analytics: 1 app migrations applied, 0 skipped
+"
+    );
+
+    std::fs::write(
+        &secrets,
+        format!(
+            "{analytics_secret}main_db_url = 'sqlite://{}'
+",
+            main.display()
+        ),
+    )?;
+    let mut output = Vec::new();
+    app()
+        .run_with(args.into_iter().chain(["migrate"]), &mut output)
+        .await?;
+    let output = String::from_utf8(output)?;
+    assert!(
+        output.contains(
+            "main: 2 app migrations applied, 0 skipped (framework migrations up to date)"
+        )
+    );
+    assert!(output.contains("analytics: 0 app migrations applied, 1 skipped"));
+
+    let runtime = app()
+        .runtime()
+        .config_path(base)
+        .secrets_path(secrets)
+        .all_databases()
+        .open()
+        .await?;
+    assert_eq!(runtime.profile(), cadre::Profile::Production);
+    assert!(runtime.require_non_production().is_err());
+    assert!(runtime.service::<PaymentGateway>().is_err());
+    verify_framework_migrations_applied(&runtime.db::<MainDb>()?).await?;
+    Ok(())
 }

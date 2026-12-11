@@ -1093,9 +1093,7 @@ dependencies = [
 name = "dispatch"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "cadre",
- "clap",
  "garde",
  "http",
  "http-body-util",
@@ -1105,7 +1103,6 @@ dependencies = [
  "serde_urlencoded",
  "tempfile",
  "toasty",
- "toasty-core",
  "tokio",
  "topcoat",
 ]

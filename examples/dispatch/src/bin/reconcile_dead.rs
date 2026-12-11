@@ -1,0 +1,20 @@
+mod common;
+
+use cadre::Result;
+use dispatch::MainDb;
+
+fn main() -> Result<()> {
+    let Some(mut options) = common::options(
+        "dispatch-reconcile-dead [--queue QUEUE] [--limit N]",
+        &["--queue", "--limit"],
+    )?
+    else {
+        return Ok(());
+    };
+    let queue = options.remove("--queue");
+    let limit = common::value(&options, "--limit", Some(50))?;
+    dispatch::app()
+        .runtime()
+        .database::<MainDb>()
+        .run(async move |runtime| dispatch::reconcile_dead(&runtime, queue, limit).await)
+}

@@ -1,0 +1,310 @@
+//! Operations shared by the standalone Dispatch scripts.
+
+use std::io::Write;
+
+use cadre::{
+    Error, JobEnqueueOptions, PasswordHasher, PrimaryDb, Result, RuntimeScope,
+    auth::{BearerHash, PasswordHasherConfig, generate_token},
+    data::{OutboxEntry, OutboxState},
+};
+use jiff::{SignedDuration, tz::TimeZone};
+
+use crate::{
+    Account, AnalyticsDb, DailyMetric, DispatchApiKeyRow, DispatchScopes, Invoice, InvoiceStatus,
+    MainDb, Membership, Role, Shipment, ShipmentId, ShipmentStatus, SyncCarrierTracking,
+    TelemetryEvent, Tenant, TenantId,
+    metrics::{utc_midnight, write_daily_metric},
+};
+
+/// Seeds the demo tenant and its initial metric in a non-production runtime.
+pub async fn seed_demo(runtime: &RuntimeScope) -> Result<()> {
+    runtime.require_non_production()?;
+    let mut main = runtime.db::<MainDb>()?;
+    let mut analytics = runtime.db::<AnalyticsDb>()?;
+    let now = runtime.clock().now_utc();
+    const TENANT_NAME: &str = "Dispatch Demo";
+    const OWNER_EMAIL: &str = "admin@dispatch.example";
+    const SHIPMENT_REFERENCE: &str = "DEMO-SHIPMENT";
+    const INVOICE_REFERENCE: &str = "DEMO-INVOICE";
+    const TOTAL_CENTS: i64 = 10_000;
+
+    let mut tx = runtime.begin_write::<MainDb>(&mut main).await?;
+    let tenant = match Tenant::filter(Tenant::fields().name().eq(TENANT_NAME))
+        .order_by(Tenant::fields().id().asc())
+        .first()
+        .exec(&mut tx)
+        .await?
+    {
+        Some(tenant) => tenant,
+        None => Tenant::create().name(TENANT_NAME).exec(&mut tx).await?,
+    };
+    let owner = match Account::filter(Account::fields().email().eq(OWNER_EMAIL))
+        .first()
+        .exec(&mut tx)
+        .await?
+    {
+        Some(owner) => owner,
+        None => {
+            let hasher = PasswordHasher::new(PasswordHasherConfig::default())?;
+            let hash = hasher.hash_password("dispatch-demo").await?;
+            Account::create()
+                .email(OWNER_EMAIL)
+                .name("Dispatch Demo Owner")
+                .password_hash(hash)
+                .exec(&mut tx)
+                .await?
+        }
+    };
+    if Membership::filter(Membership::fields().tenant_id().eq(tenant.id))
+        .filter(Membership::fields().account_id().eq(owner.id))
+        .first()
+        .exec(&mut tx)
+        .await?
+        .is_none()
+    {
+        Membership::create()
+            .tenant_id(tenant.id)
+            .account_id(owner.id)
+            .role(Role::Owner)
+            .exec(&mut tx)
+            .await?;
+    }
+    if Shipment::filter(Shipment::fields().tenant_id().eq(tenant.id))
+        .filter(Shipment::fields().reference().eq(SHIPMENT_REFERENCE))
+        .first()
+        .exec(&mut tx)
+        .await?
+        .is_none()
+    {
+        Shipment::create()
+            .tenant_id(tenant.id)
+            .reference(SHIPMENT_REFERENCE)
+            .status(ShipmentStatus::Labeled)
+            .tracking_number(Some("DSP-DEMO".to_owned()))
+            .version(1)
+            .created_at(now)
+            .exec(&mut tx)
+            .await?;
+    }
+    let invoice = match Invoice::filter(Invoice::fields().tenant_id().eq(tenant.id))
+        .filter(Invoice::fields().reference().eq(INVOICE_REFERENCE))
+        .first()
+        .exec(&mut tx)
+        .await?
+    {
+        Some(invoice) => invoice,
+        None => {
+            Invoice::create()
+                .tenant_id(tenant.id)
+                .reference(INVOICE_REFERENCE)
+                .status(InvoiceStatus::Paid)
+                .total_cents(TOTAL_CENTS)
+                .version(1)
+                .created_at(now)
+                .exec(&mut tx)
+                .await?
+        }
+    };
+    tx.commit().await?;
+
+    // Use the persisted seed date so rerunning after a partial failure fills the same row.
+    let day = invoice
+        .created_at
+        .to_zoned(TimeZone::UTC)
+        .date()
+        .to_string();
+    let mut tx = runtime.begin_write::<AnalyticsDb>(&mut analytics).await?;
+    if DailyMetric::filter(DailyMetric::fields().tenant_id().eq(tenant.id))
+        .filter(DailyMetric::fields().day().eq(&day))
+        .first()
+        .exec(&mut tx)
+        .await?
+        .is_none()
+    {
+        DailyMetric::create()
+            .tenant_id(tenant.id)
+            .day(day)
+            .shipment_count(1)
+            .revenue_cents(invoice.total_cents)
+            .exec(&mut tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn reconcile_dead(
+    runtime: &RuntimeScope,
+    queue: Option<String>,
+    limit: usize,
+) -> Result<()> {
+    if limit == 0 {
+        return Ok(());
+    }
+
+    let mut db = runtime.db::<MainDb>()?;
+    let mut tx = runtime.begin_write::<MainDb>(&mut db).await?;
+    let now = runtime.clock().now_utc();
+    let fields = OutboxEntry::fields();
+    let mut jobs = OutboxEntry::filter(fields.state().eq(OutboxState::Dead)).filter(
+        fields
+            .deadline_utc()
+            .is_none()
+            .or(fields.deadline_utc().gt(Some(now))),
+    );
+    if let Some(queue) = queue {
+        jobs = jobs.filter(fields.queue().eq(queue));
+    }
+
+    for mut job in jobs
+        .order_by(fields.id().asc())
+        .limit(limit.min(i64::MAX as usize))
+        .exec(&mut tx)
+        .await?
+    {
+        job.update()
+            .state(OutboxState::Ready)
+            .attempt(1)
+            .run_at(now)
+            .lease_until(None)
+            .last_error(None)
+            .exec(&mut tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn backfill_metrics(
+    runtime: &RuntimeScope,
+    tenant_id: TenantId,
+    days: u32,
+) -> Result<()> {
+    tenant_id.as_i64()?;
+    let mut main = runtime.db::<MainDb>()?;
+    let mut analytics = runtime.db::<AnalyticsDb>()?;
+    let mut end = utc_midnight(runtime.clock().now_utc())?;
+    let mut tx = runtime.begin_write::<AnalyticsDb>(&mut analytics).await?;
+    for _ in 0..days {
+        let start = end.checked_sub(SignedDuration::from_hours(24))?;
+        write_daily_metric(&mut main, &mut tx, tenant_id, start, end).await?;
+        end = start;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn audit_summary(
+    runtime: &RuntimeScope,
+    limit: usize,
+    mut output: impl Write,
+) -> Result<()> {
+    let mut main = runtime.db::<MainDb>()?;
+    let mut analytics = runtime.db::<AnalyticsDb>()?;
+    let shipments = Shipment::all().count().exec(&mut main).await?;
+    let invoices = Invoice::all().count().exec(&mut main).await?;
+    let metrics = DailyMetric::all().count().exec(&mut analytics).await?;
+    let telemetry = TelemetryEvent::all().count().exec(&mut analytics).await?;
+    let recent_jobs = if limit == 0 {
+        Vec::new()
+    } else {
+        OutboxEntry::all()
+            .order_by(OutboxEntry::fields().id().desc())
+            .limit(limit.min(i64::MAX as usize))
+            .exec(&mut main)
+            .await?
+    };
+    writeln!(output, "main shipments={shipments} invoices={invoices}")?;
+    writeln!(
+        output,
+        "analytics daily_metrics={metrics} telemetry_events={telemetry}"
+    )?;
+    for job in recent_jobs {
+        writeln!(
+            output,
+            "job {} {} {} {:?}",
+            job.id, job.queue, job.job_name, job.state
+        )?;
+    }
+    Ok(())
+}
+
+/// Atomically replaces a tenant's keys for the label and returns the new secret once.
+pub async fn rotate_api_key(
+    runtime: &RuntimeScope,
+    tenant_id: TenantId,
+    label: String,
+) -> Result<String> {
+    tenant_id.as_i64()?;
+    let mut main = runtime.db::<MainDb>()?;
+    let mut tx = runtime.begin_write::<MainDb>(&mut main).await?;
+    if Tenant::filter(Tenant::fields().id().eq(tenant_id))
+        .first()
+        .exec(&mut tx)
+        .await?
+        .is_none()
+    {
+        return Err(Error::msg("tenant not found"));
+    }
+
+    let members = Membership::fields();
+    let owners = Membership::filter(members.tenant_id().eq(tenant_id))
+        .filter(members.role().eq(Role::Owner))
+        .select(members.account_id());
+    let accounts = Account::fields();
+    let owner = Account::filter(accounts.id().in_query(owners))
+        .filter(accounts.disabled_at().is_none())
+        .order_by(accounts.id().asc())
+        .first()
+        .exec(&mut tx)
+        .await?
+        .ok_or_else(|| Error::msg("API key rotation requires an active tenant owner"))?;
+
+    let now = runtime.clock().now_utc();
+    let keys = DispatchApiKeyRow::fields();
+    let active_keys = DispatchApiKeyRow::filter(keys.tenant_id().eq(Some(tenant_id)))
+        .filter(keys.label().eq(label.as_str()))
+        .filter(keys.revoked_at().is_none())
+        .order_by(keys.id().desc())
+        .exec(&mut tx)
+        .await?;
+    let scopes_json = match active_keys.first() {
+        Some(key) => key.scopes_json.clone(),
+        None => serde_json::to_string(&DispatchScopes::default())?,
+    };
+    for mut key in active_keys {
+        key.update().revoked_at(Some(now)).exec(&mut tx).await?;
+    }
+
+    let raw = generate_token()?.encode();
+    DispatchApiKeyRow::create()
+        .tenant_id(Some(tenant_id))
+        .account_id(owner.id)
+        .label(label)
+        .token_hash(BearerHash::from_raw(&raw).to_hex())
+        .scopes_json(scopes_json)
+        .created_at(now)
+        .exec(&mut tx)
+        .await?;
+    tx.commit().await?;
+    Ok(raw)
+}
+
+/// Enqueues a carrier tracking sync using the runtime clock.
+pub async fn enqueue_sync(runtime: &RuntimeScope, shipment_id: ShipmentId) -> Result<()> {
+    shipment_id.as_i64()?;
+    let mut db = runtime.primary_db()?;
+    let mut tx = runtime.begin_write::<PrimaryDb>(&mut db).await?;
+    runtime
+        .jobs()?
+        .enqueue_in(
+            &mut tx,
+            SyncCarrierTracking {
+                shipment_id: Some(shipment_id),
+            },
+            JobEnqueueOptions::default(),
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}

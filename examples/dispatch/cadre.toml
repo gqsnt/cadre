@@ -40,6 +40,8 @@ concurrency = 4
 [jobs.queues.critical]
 concurrency = 2
 lease_duration_secs = 60
+backoff_base_secs = 2
+backoff_max_secs = 120
 
 [jobs.queues.notifications]
 concurrency = 2

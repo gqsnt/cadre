@@ -1,6 +1,5 @@
 use std::{
     num::NonZeroU32,
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -9,19 +8,20 @@ use std::{
 };
 
 use cadre::{
-    ActorId, App, CancellationToken, Cli, Clock, Config, Job, JobEnqueueOptions, JobId,
-    MissedTickPolicy, PrimaryDb, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, Result,
-    ScheduleExpr, TestClock, Tx,
+    ActorId, App, CancellationToken, Clock, Config, ConfigDocument, DbAuth, Job, JobEnqueueOptions,
+    JobId, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, Result,
+    RuntimeScope, ScheduleExpr, TestClock, TestLoader, Tx,
     auth::BearerHash,
     data::{OutboxEntry, OutboxState},
-    jobs::{BackoffPolicy, ProcessOutcome},
+    jobs::{BackoffPolicy, ProcessOutcome, SingleTickOutcome},
 };
 use dispatch::{
-    Account, AnalyticsDb, CancelShipment, ChargeInvoice, CreateShippingLabel, DailyMetric,
-    DispatchApiKeyRow, DispatchCli, DispatchServices, Invoice, InvoiceStatus, IssueRefund,
-    Membership, PaymentOperation, ProcessPaymentWebhook, PruneAuditTrail, Role, RollupDailyMetrics,
-    SendInvoiceEmail, SendShipmentAlert, Shipment, ShipmentStatus, SyncCarrierTracking, Tenant,
-    TrackingStatus, app_builder_from_config, critical_worker_config,
+    Account, AnalyticsDb, AuditSink, CancelShipment, CarrierClient, ChargeInvoice,
+    CreateShippingLabel, DailyMetric, DispatchApiKeyRow, Invoice, InvoiceStatus, IssueRefund,
+    MailerService, MainDb, Membership, PaymentGateway, PaymentOperation, ProcessPaymentWebhook,
+    PruneAuditTrail, Role, RollupDailyMetrics, SendInvoiceEmail, SendShipmentAlert, Shipment,
+    ShipmentStatus, SyncCarrierTracking, Tenant, TrackingStatus, app, audit_summary,
+    backfill_metrics, enqueue_sync, reconcile_dead, rotate_api_key,
 };
 use jiff::{SignedDuration, Timestamp};
 
@@ -29,38 +29,60 @@ fn now() -> Timestamp {
     "2026-03-05T12:00:00Z".parse().unwrap()
 }
 
-fn config() -> Result<(tempfile::TempDir, Config)> {
-    let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let source = std::fs::read_to_string(dir.join("cadre.toml"))?;
-    let mut config = Config::from_toml_str_with_env(&source, None, |_| None)?;
-    let temp = tempfile::tempdir()?;
-    for database in config.databases.values_mut() {
-        database.path = Some(temp.path().join(database.path.as_ref().unwrap()));
-    }
-    Ok((temp, config))
+const CONFIG: &str = include_str!("../cadre.toml");
+
+fn config() -> Result<Config> {
+    Ok(Config::from_toml_str_with_env(CONFIG, None, |_| None)?)
 }
 
-async fn fixture(clock: impl Clock) -> Result<(tempfile::TempDir, App, DispatchServices)> {
-    let (temp, config) = config()?;
-    let services = DispatchServices::from_config(&config)?;
-    let app = app_builder_from_config(config, services.clone())?
+fn fixture(clock: impl Clock) -> Result<TestLoader<'static>> {
+    let settings = config()?;
+    Ok(app().test().clock(clock).config(move |test| {
+        let databases = std::mem::take(&mut test.databases);
+        let database = test.database.clone();
+        *test = settings;
+        test.databases = databases;
+        test.database = database;
+    }))
+}
+
+async fn open_ops(temp: &tempfile::TempDir, clock: TestClock) -> Result<RuntimeScope> {
+    let source = CONFIG
+        .replace(
+            "dispatch_main.db",
+            temp.path().join("main.db").to_str().unwrap(),
+        )
+        .replace(
+            "dispatch_analytics.db",
+            temp.path().join("analytics.db").to_str().unwrap(),
+        );
+    app()
+        .runtime()
+        .config_document(ConfigDocument::from_toml_str_with_env(
+            &source,
+            None,
+            |_| None,
+        )?)
+        .database::<AnalyticsDb>()
+        .jobs()
         .clock(clock)
-        .build()
-        .await?;
-    Ok((temp, app, services))
+        .open()
+        .await
 }
 
 #[tokio::test]
 async fn registers_dispatch_queues_jobs_and_cron() -> Result<()> {
-    let (_temp, app, _) = fixture(TestClock::new(now())).await?;
+    let app = fixture(TestClock::new(now()))?.open().await?;
     assert_eq!(
         app.queue_names(),
         ["analytics", "critical", "default", "notifications"]
     );
-    let worker = critical_worker_config(app.config().unwrap())?;
+    let worker = app.config().unwrap().jobs.queues["critical"].to_worker_config("critical")?;
     assert_eq!(worker.concurrency, 2);
     assert_eq!(worker.lease_duration, SignedDuration::from_secs(60));
     assert_ne!(worker.backoff, BackoffPolicy::default());
+    assert_eq!(worker.backoff.base, SignedDuration::from_secs(2));
+    assert_eq!(worker.backoff.max, SignedDuration::from_secs(120));
 
     let registered = app.jobs().registered_jobs();
     let expected = [
@@ -209,7 +231,18 @@ async fn outbox(app: &App, id: JobId) -> Result<OutboxEntry> {
 
 #[tokio::test]
 async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
-    let (_temp, app, services) = fixture(TestClock::new(now())).await?;
+    let config = config()?;
+    let payments = PaymentGateway::new(config.require()?);
+    let carrier = CarrierClient::new(config.require()?);
+    let mailer = MailerService::new(config.require()?);
+    let audit = AuditSink::new(config.require()?);
+    let app = fixture(TestClock::new(now()))?
+        .replace(payments.clone())
+        .replace(carrier.clone())
+        .replace(mailer.clone())
+        .replace(audit.clone())
+        .open()
+        .await?;
     let (tenant, owner, shipment, invoice) = records(&app).await?;
     let mut main = app.db();
     let invoice_id = invoice.id;
@@ -234,7 +267,7 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
     let refunded = Invoice::get_by_id(&mut main, invoice_id).await?;
     assert_eq!(refunded.status, InvoiceStatus::Refunded);
     assert_eq!(refunded.version, invoice.version + 2);
-    let receipts = services.payments.receipts();
+    let receipts = payments.receipts();
     assert_eq!(receipts.len(), 2);
     for operation in [PaymentOperation::Charge, PaymentOperation::Refund] {
         assert!(receipts.iter().any(|receipt| receipt.operation == operation
@@ -246,10 +279,8 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
     let labeled = Shipment::get_by_id(&mut main, shipment_id).await?;
     assert_eq!(labeled.status, ShipmentStatus::Labeled);
     let tracking = labeled.tracking_number.unwrap();
-    assert_eq!(services.carrier.labels()[0].tracking_number, tracking);
-    services
-        .carrier
-        .set_tracking_status(&tracking, TrackingStatus::InTransit)?;
+    assert_eq!(carrier.labels()[0].tracking_number, tracking);
+    carrier.set_tracking_status(&tracking, TrackingStatus::InTransit)?;
     execute(
         &app,
         SyncCarrierTracking { shipment_id: None },
@@ -280,10 +311,9 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
         default.clone(),
     )
     .await?;
-    assert_eq!(services.mailer.sent_messages().len(), 2);
+    assert_eq!(mailer.sent_messages().len(), 2);
     assert!(
-        services
-            .mailer
+        mailer
             .sent_messages()
             .iter()
             .all(|message| message.to == to)
@@ -291,13 +321,77 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
 
     execute(&app, RollupDailyMetrics, default.clone()).await?;
     execute(&app, PruneAuditTrail, default).await?;
-    let events = services.audit.events();
+    let events = audit.events();
     assert_eq!(events.len(), 4);
     assert_eq!(events[0].tenant_id, Some(tenant.id));
     assert_eq!(events[1].detail["status"], "InTransit");
     assert_eq!(events[2].detail["shipment_count"], 1);
     assert_eq!(events[2].detail["invoice_count"], 1);
     assert_eq!(events[3].detail["retention_days"], 30);
+
+    let mut analytics = app.db_for::<AnalyticsDb>()?;
+    let metric = DailyMetric::all()
+        .first()
+        .exec(&mut analytics)
+        .await?
+        .unwrap();
+    assert_eq!(metric.tenant_id, tenant.id);
+    assert_eq!(metric.day, "2026-03-04");
+    assert_eq!(metric.shipment_count, 1);
+    assert_eq!(metric.revenue_cents, 0);
+    let mut refunded = refunded;
+    refunded
+        .update()
+        .status(InvoiceStatus::Paid)
+        .exec(&mut main)
+        .await?;
+    execute(&app, RollupDailyMetrics, JobEnqueueOptions::default()).await?;
+    let metrics = DailyMetric::all().exec(&mut analytics).await?;
+    assert_eq!(metrics.len(), 1);
+    assert_eq!(metrics[0].id, metric.id);
+    assert_eq!(metrics[0].revenue_cents, 1250);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollup_catch_up_uses_the_scheduled_day() -> Result<()> {
+    let app = fixture(TestClock::new(now()))?.open().await?;
+    let (tenant, _, _, _) = records(&app).await?;
+    let scheduler = app.cron_scheduler().unwrap();
+    let schedule = scheduler
+        .schedules()
+        .iter()
+        .find(|schedule| schedule.id() == RollupDailyMetrics::NAME)
+        .unwrap();
+    for days_ago in [2, 1, 0] {
+        let scheduled_for = now() - SignedDuration::from_hours(days_ago * 24 + 5);
+        let SingleTickOutcome::Committed(id) = scheduler
+            .commit_single_tick(schedule, scheduled_for, now())
+            .await?
+        else {
+            panic!("expected a new rollup tick");
+        };
+        assert_eq!(
+            process::<RollupDailyMetrics>(&app).await?,
+            ProcessOutcome::Acked { id }
+        );
+    }
+    let mut analytics = app.db_for::<AnalyticsDb>()?;
+    let metrics = DailyMetric::all()
+        .order_by(DailyMetric::fields().day().asc())
+        .exec(&mut analytics)
+        .await?;
+    assert_eq!(
+        metrics
+            .iter()
+            .map(|metric| (metric.tenant_id, metric.day.as_str(), metric.shipment_count))
+            .collect::<Vec<_>>(),
+        [
+            (tenant.id, "2026-03-02", 0),
+            (tenant.id, "2026-03-03", 0),
+            (tenant.id, "2026-03-04", 1)
+        ]
+    );
     Ok(())
 }
 
@@ -319,7 +413,14 @@ impl Clock for DeadlineClock {
 #[tokio::test]
 async fn jobs_crossing_delivery_deadline_do_not_call_providers() -> Result<()> {
     let clock = DeadlineClock::default();
-    let (_temp, app, services) = fixture(clock).await?;
+    let config = config()?;
+    let payments = PaymentGateway::new(config.require()?);
+    let mailer = MailerService::new(config.require()?);
+    let app = fixture(clock)?
+        .replace(payments.clone())
+        .replace(mailer.clone())
+        .open()
+        .await?;
     let (_, owner, _, invoice) = records(&app).await?;
     let invoice_id = invoice.id;
     let options = JobEnqueueOptions::default().max_age(SignedDuration::from_secs(1));
@@ -350,16 +451,9 @@ async fn jobs_crossing_delivery_deadline_do_not_call_providers() -> Result<()> {
                 .contains("idempotency_window_expired")
         );
     }
-    assert!(services.payments.receipts().is_empty());
-    assert!(services.mailer.sent_messages().is_empty());
+    assert!(payments.receipts().is_empty());
+    assert!(mailer.sent_messages().is_empty());
     Ok(())
-}
-
-async fn run_cli(app: &App, args: &[&str]) -> Result<()> {
-    let cli = Cli::<DispatchCli>::try_parse_from(
-        ["dispatch", "cli"].into_iter().chain(args.iter().copied()),
-    )?;
-    app.run_with_output(cli, Vec::new()).await
 }
 
 #[tokio::test]
@@ -370,7 +464,7 @@ async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
         DispatchScopes, ReadAnalyticsAction,
     };
 
-    let (_temp, app, _) = fixture(TestClock::new(now())).await?;
+    let app = fixture(TestClock::new(now()))?.open().await?;
     let (tenant_a, owner, mut shipment, mut invoice) = records(&app).await?;
     invoice.status = InvoiceStatus::Paid;
     let mut db = app.db();
@@ -396,7 +490,7 @@ async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
         .exec(&mut db)
         .await?;
 
-    let auth = DispatchAuth::new(db);
+    let auth = DbAuth::new(db, DispatchAuth);
     let bearer = auth.load_bearer(&hash).await?.unwrap();
     let grant = CredentialGrant::Bearer(&bearer.grant);
     for (tenant_id, expected) in [
@@ -445,7 +539,13 @@ async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
 async fn api_key_rotation_preserves_scopes_from_latest_active_key() -> Result<()> {
     use dispatch::DispatchScopes;
 
-    let (_temp, app, _) = fixture(TestClock::new(now())).await?;
+    let temp = tempfile::tempdir()?;
+    let clock = TestClock::new(now());
+    let app = fixture(clock.clone())?
+        .database_at::<MainDb>(temp.path().join("main.db"))
+        .open()
+        .await?;
+    let runtime = open_ops(&temp, clock).await?;
     let (tenant, owner, _, _) = records(&app).await?;
     let mut db = app.db();
     let default_scopes = serde_json::to_string(&DispatchScopes::default())?;
@@ -473,17 +573,7 @@ async fn api_key_rotation_preserves_scopes_from_latest_active_key() -> Result<()
         prior_ids.push(key.id);
     }
 
-    run_cli(
-        &app,
-        &[
-            "rotate-api-key",
-            "--tenant-id",
-            &tenant.id.to_string(),
-            "--label",
-            "ops",
-        ],
-    )
-    .await?;
+    let raw = rotate_api_key(&runtime, tenant.id, "ops".to_owned()).await?;
 
     let fields = DispatchApiKeyRow::fields();
     let keys = DispatchApiKeyRow::filter(fields.tenant_id().eq(Some(tenant.id)))
@@ -497,18 +587,24 @@ async fn api_key_rotation_preserves_scopes_from_latest_active_key() -> Result<()
     }
     let replacement = keys.iter().find(|key| key.revoked_at.is_none()).unwrap();
     assert_eq!(replacement.scopes_json, latest_scopes);
+    assert_eq!(replacement.token_hash, BearerHash::from_raw(&raw).to_hex());
     Ok(())
 }
 
 #[tokio::test]
-async fn dispatch_cli_commands_operate_on_the_configured_databases() -> Result<()> {
+async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
     let clock = TestClock::new(now());
-    let (_temp, app, _) = fixture(clock.clone()).await?;
+    let temp = tempfile::tempdir()?;
+    let app = fixture(clock.clone())?
+        .database_at::<MainDb>(temp.path().join("main.db"))
+        .database_at::<AnalyticsDb>(temp.path().join("analytics.db"))
+        .open()
+        .await?;
+    let runtime = open_ops(&temp, clock.clone()).await?;
+    assert!(runtime.service::<PaymentGateway>().is_err());
     let (tenant, owner, shipment, mut invoice) = records(&app).await?;
     let mut main = app.db();
     let mut analytics = app.db_for::<AnalyticsDb>()?;
-    let tenant_arg = tenant.id.to_string();
-    let shipment_arg = shipment.id.to_string();
     invoice
         .update()
         .status(InvoiceStatus::Paid)
@@ -538,32 +634,18 @@ async fn dispatch_cli_commands_operate_on_the_configured_databases() -> Result<(
             .await?;
     }
     clock.advance(SignedDuration::from_secs(1));
-    run_cli(
-        &app,
-        &["reconcile-dead", "--queue", "critical", "--limit", "1"],
-    )
-    .await?;
+    reconcile_dead(&runtime, Some("critical".to_owned()), 1).await?;
     let requeued = outbox(&app, live_dead).await?;
     assert_eq!(requeued.state, OutboxState::Ready);
     assert_eq!(requeued.attempt, 1);
     assert!(requeued.last_error.is_none());
     assert_eq!(outbox(&app, expired).await?.state, OutboxState::Dead);
     assert_eq!(outbox(&app, other_queue).await?.state, OutboxState::Dead);
-    run_cli(&app, &["reconcile-dead"]).await?;
+    reconcile_dead(&runtime, None, 50).await?;
     assert_eq!(outbox(&app, other_queue).await?.state, OutboxState::Ready);
 
     for _ in 0..2 {
-        run_cli(
-            &app,
-            &[
-                "backfill-metrics",
-                "--tenant-id",
-                &tenant_arg,
-                "--days",
-                "2",
-            ],
-        )
-        .await?;
+        backfill_metrics(&runtime, tenant.id, 2).await?;
     }
     let metrics = DailyMetric::all().exec(&mut analytics).await?;
     assert_eq!(metrics.len(), 2);
@@ -595,21 +677,14 @@ async fn dispatch_cli_commands_operate_on_the_configured_databases() -> Result<(
         .created_at(now())
         .exec(&mut main)
         .await?;
-    let rotate = [
-        "rotate-api-key",
-        "--tenant-id",
-        &tenant_arg,
-        "--label",
-        "ops",
-    ];
-    run_cli(&app, &rotate).await?;
+    rotate_api_key(&runtime, tenant.id, "ops".to_owned()).await?;
     let key_fields = DispatchApiKeyRow::fields();
     let first = DispatchApiKeyRow::filter(key_fields.tenant_id().eq(Some(tenant.id)))
         .first()
         .exec(&mut main)
         .await?
         .unwrap();
-    run_cli(&app, &rotate).await?;
+    rotate_api_key(&runtime, tenant.id, "ops".to_owned()).await?;
     let keys = DispatchApiKeyRow::filter(key_fields.tenant_id().eq(Some(tenant.id)))
         .exec(&mut main)
         .await?;
@@ -643,7 +718,7 @@ async fn dispatch_cli_commands_operate_on_the_configured_databases() -> Result<(
             .is_none()
     );
 
-    run_cli(&app, &["enqueue-sync", "--shipment-id", &shipment_arg]).await?;
+    enqueue_sync(&runtime, shipment.id).await?;
     let sync = OutboxEntry::filter(
         OutboxEntry::fields()
             .job_name()
@@ -656,9 +731,22 @@ async fn dispatch_cli_commands_operate_on_the_configured_databases() -> Result<(
     let job: SyncCarrierTracking = serde_json::from_str(&sync.payload_json)?;
     assert_eq!(sync.state, OutboxState::Ready);
     assert_eq!(sync.queue, "default");
+    assert_eq!(sync.run_at, clock.now_utc());
     assert_eq!(job.shipment_id, Some(shipment.id));
 
-    run_cli(&app, &["audit-summary", "--limit", "1"]).await?;
+    let mut output = Vec::new();
+    audit_summary(&runtime, 1, &mut output).await?;
+    let output = String::from_utf8(output)?;
+    assert!(output.contains("main shipments=1 invoices=1"));
+    assert!(output.contains("analytics daily_metrics=2 telemetry_events=0"));
+    assert_eq!(
+        output
+            .lines()
+            .filter(|line| line.starts_with("job "))
+            .count(),
+        1
+    );
+    assert!(output.contains(SyncCarrierTracking::NAME));
     assert_eq!(DailyMetric::all().count().exec(&mut analytics).await?, 2);
     assert_eq!(OutboxEntry::all().count().exec(&mut main).await?, 4);
     Ok(())

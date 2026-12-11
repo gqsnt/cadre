@@ -5,7 +5,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use cadre::{Config, ConfigSection, Delivery, Error, JobCx, Result, Secret, WebhookVerifier};
+use cadre::{
+    ConfigSection, Delivery, Error, JobCx, Result, Secret, Section, Service, WebhookVerifier,
+};
 use jiff::Timestamp;
 use serde::Deserialize;
 
@@ -34,6 +36,14 @@ pub struct SentMail {
 pub struct MailerService {
     config: MailerConfig,
     sent: Arc<Mutex<HashMap<String, SentMail>>>,
+}
+
+impl Service for MailerService {
+    type Inputs = Section<MailerConfig>;
+
+    fn boot(config: MailerConfig) -> Result<Self> {
+        Ok(Self::new(config))
+    }
 }
 
 impl MailerService {
@@ -109,6 +119,14 @@ pub struct PaymentReceipt {
 pub struct PaymentGateway {
     config: PaymentsConfig,
     receipts: Arc<Mutex<HashMap<(PaymentOperation, String), PaymentReceipt>>>,
+}
+
+impl Service for PaymentGateway {
+    type Inputs = Section<PaymentsConfig>;
+
+    fn boot(config: PaymentsConfig) -> Result<Self> {
+        Ok(Self::new(config))
+    }
 }
 
 impl PaymentGateway {
@@ -215,6 +233,14 @@ pub struct CarrierClient {
     state: Arc<Mutex<CarrierState>>,
 }
 
+impl Service for CarrierClient {
+    type Inputs = Section<CarrierConfig>;
+
+    fn boot(config: CarrierConfig) -> Result<Self> {
+        Ok(Self::new(config))
+    }
+}
+
 impl CarrierClient {
     pub fn new(config: CarrierConfig) -> Self {
         Self {
@@ -300,6 +326,14 @@ pub struct FraudScorer {
     config: FraudConfig,
 }
 
+impl Service for FraudScorer {
+    type Inputs = Section<FraudConfig>;
+
+    fn boot(config: FraudConfig) -> Result<Self> {
+        Ok(Self::new(config))
+    }
+}
+
 impl FraudScorer {
     pub fn new(config: FraudConfig) -> Self {
         Self { config }
@@ -343,6 +377,14 @@ pub struct AuditSink {
     events: Arc<Mutex<Vec<AuditEvent>>>,
 }
 
+impl Service for AuditSink {
+    type Inputs = Section<AuditConfig>;
+
+    fn boot(config: AuditConfig) -> Result<Self> {
+        Ok(Self::new(config))
+    }
+}
+
 impl AuditSink {
     pub fn new(config: AuditConfig) -> Self {
         Self {
@@ -370,26 +412,5 @@ impl AuditSink {
             .iter()
             .filter(|event| event.is_error)
             .count()
-    }
-}
-
-#[derive(Clone)]
-pub struct DispatchServices {
-    pub mailer: MailerService,
-    pub payments: PaymentGateway,
-    pub carrier: CarrierClient,
-    pub fraud: FraudScorer,
-    pub audit: AuditSink,
-}
-
-impl DispatchServices {
-    pub fn from_config(config: &Config) -> Result<Self> {
-        Ok(Self {
-            mailer: MailerService::new(config.require()?),
-            payments: PaymentGateway::new(config.require()?),
-            carrier: CarrierClient::new(config.require()?),
-            fraud: FraudScorer::new(config.require()?),
-            audit: AuditSink::new(config.require()?),
-        })
     }
 }
