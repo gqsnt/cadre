@@ -246,18 +246,77 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
         .clone()
         .delegated(ActorId::new(owner.id.to_string()));
 
-    execute(&app, ChargeInvoice { invoice_id }, default.clone()).await?;
-    execute(&app, ProcessPaymentWebhook { invoice_id }, default.clone()).await?;
+    let mismatched = enqueue(
+        &app,
+        ProcessPaymentWebhook {
+            tenant_id: Some(dispatch::TenantId::new(i64::MAX)?),
+            invoice_id,
+        },
+        default.clone(),
+    )
+    .await?;
+    assert_eq!(
+        process::<ProcessPaymentWebhook>(&app).await?,
+        ProcessOutcome::DeadLettered { id: mismatched }
+    );
+    assert_eq!(
+        Invoice::get_by_id(&mut main, invoice_id).await?.status,
+        InvoiceStatus::Open
+    );
+
+    execute(
+        &app,
+        ChargeInvoice {
+            tenant_id: Some(invoice.tenant_id),
+            invoice_id,
+        },
+        default.clone(),
+    )
+    .await?;
+    execute(
+        &app,
+        ProcessPaymentWebhook {
+            tenant_id: Some(invoice.tenant_id),
+            invoice_id,
+        },
+        default.clone(),
+    )
+    .await?;
     assert_eq!(
         Invoice::get_by_id(&mut main, invoice_id).await?.status,
         InvoiceStatus::Paid
     );
-    let unauthorized = enqueue(&app, IssueRefund { invoice_id }, default.clone()).await?;
+    let unauthorized = enqueue(
+        &app,
+        IssueRefund {
+            tenant_id: Some(invoice.tenant_id),
+            invoice_id,
+        },
+        default.clone(),
+    )
+    .await?;
     assert_eq!(
         process::<IssueRefund>(&app).await?,
         ProcessOutcome::DeadLettered { id: unauthorized }
     );
-    execute(&app, IssueRefund { invoice_id }, delegated.clone()).await?;
+    execute(
+        &app,
+        IssueRefund {
+            tenant_id: Some(invoice.tenant_id),
+            invoice_id,
+        },
+        delegated.clone(),
+    )
+    .await?;
+    execute(
+        &app,
+        IssueRefund {
+            tenant_id: Some(invoice.tenant_id),
+            invoice_id,
+        },
+        delegated.clone(),
+    )
+    .await?;
     let refunded = Invoice::get_by_id(&mut main, invoice_id).await?;
     assert_eq!(refunded.status, InvoiceStatus::Refunded);
     assert_eq!(refunded.version, invoice.version + 2);
@@ -269,7 +328,15 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
             && receipt.amount_cents == 1250));
     }
 
-    execute(&app, CreateShippingLabel { shipment_id }, default.clone()).await?;
+    execute(
+        &app,
+        CreateShippingLabel {
+            tenant_id: Some(shipment.tenant_id),
+            shipment_id,
+        },
+        default.clone(),
+    )
+    .await?;
     let labeled = Shipment::get_by_id(&mut main, shipment_id).await?;
     assert_eq!(labeled.status, ShipmentStatus::Labeled);
     let tracking = labeled.tracking_number.unwrap();
@@ -277,11 +344,22 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
     carrier.set_tracking_status(&tracking, TrackingStatus::InTransit)?;
     execute(
         &app,
-        SyncCarrierTracking { shipment_id: None },
+        SyncCarrierTracking {
+            tenant_id: None,
+            shipment_id: None,
+        },
         default.clone(),
     )
     .await?;
-    execute(&app, CancelShipment { shipment_id }, delegated).await?;
+    execute(
+        &app,
+        CancelShipment {
+            tenant_id: Some(shipment.tenant_id),
+            shipment_id,
+        },
+        delegated,
+    )
+    .await?;
     let cancelled = Shipment::get_by_id(&mut main, shipment_id).await?;
     assert_eq!(cancelled.status, ShipmentStatus::Cancelled);
     assert_eq!(cancelled.version, shipment.version + 2);
@@ -290,6 +368,7 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
     execute(
         &app,
         SendInvoiceEmail {
+            tenant_id: Some(invoice.tenant_id),
             invoice_id,
             to: to.clone(),
         },
@@ -299,6 +378,7 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
     execute(
         &app,
         SendShipmentAlert {
+            tenant_id: Some(shipment.tenant_id),
             shipment_id,
             to: to.clone(),
         },
@@ -418,10 +498,19 @@ async fn jobs_crossing_delivery_deadline_do_not_call_providers() -> Result<()> {
     let (_, owner, _, invoice) = records(&app).await?;
     let invoice_id = invoice.id;
     let options = JobEnqueueOptions::default().max_age(SignedDuration::from_secs(1));
-    let charge = enqueue(&app, ChargeInvoice { invoice_id }, options.clone()).await?;
+    let charge = enqueue(
+        &app,
+        ChargeInvoice {
+            tenant_id: Some(invoice.tenant_id),
+            invoice_id,
+        },
+        options.clone(),
+    )
+    .await?;
     let email = enqueue(
         &app,
         SendInvoiceEmail {
+            tenant_id: Some(invoice.tenant_id),
             invoice_id,
             to: owner.email,
         },
@@ -498,7 +587,7 @@ async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
         shipment.tenant_id = tenant_id;
         invoice.tenant_id = tenant_id;
         let metric = DailyMetric {
-            id: DailyMetricId(1),
+            id: DailyMetricId::new(1).unwrap(),
             tenant_id,
             day: "2026-03-05".into(),
             shipment_count: 1,
@@ -606,6 +695,7 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
         .await?;
 
     let charge = ChargeInvoice {
+        tenant_id: Some(invoice.tenant_id),
         invoice_id: invoice.id,
     };
     let default = JobEnqueueOptions::default();

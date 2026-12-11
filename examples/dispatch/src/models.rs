@@ -261,3 +261,31 @@ const ANALYTICS_POSTGRES: MigrationSet = MigrationSet::new(&[MigrationFile::new(
     "initial",
     include_str!("../migrations/analytics_postgres/0001_initial.sql"),
 )]);
+
+impl cadre::TenantOwned for Invoice {
+    type Id = InvoiceId;
+    type Tenant = TenantId;
+
+    fn in_tenant(
+        tenant: Self::Tenant,
+        id: Self::Id,
+    ) -> toasty::stmt::Query<toasty::stmt::List<Self>> {
+        toasty::stmt::Query::all()
+            .filter(Self::fields().tenant_id().eq(tenant))
+            .filter(Self::fields().id().eq(id))
+    }
+}
+
+impl cadre::TenantOwned for Shipment {
+    type Id = ShipmentId;
+    type Tenant = TenantId;
+
+    fn in_tenant(
+        tenant: Self::Tenant,
+        id: Self::Id,
+    ) -> toasty::stmt::Query<toasty::stmt::List<Self>> {
+        toasty::stmt::Query::all()
+            .filter(Self::fields().tenant_id().eq(tenant))
+            .filter(Self::fields().id().eq(id))
+    }
+}

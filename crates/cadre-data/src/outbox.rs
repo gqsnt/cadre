@@ -18,12 +18,30 @@ use crate::{Database, Tx};
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Embed,
 )]
-pub struct OutboxId(pub u64);
+#[serde(try_from = "i64", into = "i64")]
+pub struct OutboxId(i64);
 
 impl OutboxId {
-    /// Converts to signed `i64` for SQLite binds, rejecting out-of-range values.
-    pub fn as_i64(self) -> Result<i64> {
-        i64::try_from(self.0).map_err(|_| Error::msg("OutboxId exceeds SQLite signed i64 range"))
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl TryFrom<i64> for OutboxId {
+    type Error = Error;
+
+    fn try_from(value: i64) -> Result<Self> {
+        if value > 0 {
+            Ok(Self(value))
+        } else {
+            Err(Error::msg("expected a positive outbox ID"))
+        }
+    }
+}
+
+impl From<OutboxId> for i64 {
+    fn from(id: OutboxId) -> Self {
+        id.get()
     }
 }
 

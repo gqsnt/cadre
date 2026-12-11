@@ -3,7 +3,9 @@ use std::{path::Path, sync::Arc};
 use cadre::{
     ConfigDocument, DatabaseConfig, DatabaseDriver, Result, SystemClock, connect_database,
 };
-use dispatch::{AnalyticsDb, Membership, Role, TelemetryEvent, Tenant, app};
+use dispatch::{
+    AnalyticsDb, Invoice, InvoiceStatus, Membership, Role, TelemetryEvent, Tenant, app,
+};
 use toasty::{ModelSet, sql, stmt::Value};
 
 #[tokio::test]
@@ -92,10 +94,11 @@ async fn migrate_and_boot(dir: &Path, main: &str, analytics: &str) -> Result<()>
         .await?;
     Membership::create()
         .tenant_id(tenant.id)
-        .account_id(dispatch::AccountId(1))
+        .account_id(dispatch::AccountId::new(1).unwrap())
         .role(Role::Owner)
         .exec(&mut primary)
         .await?;
+    check_filtered_update(&app, tenant.id).await?;
     let mut secondary = app.db_for::<AnalyticsDb>()?;
     TelemetryEvent::create()
         .tenant_id(tenant.id)
@@ -104,5 +107,44 @@ async fn migrate_and_boot(dir: &Path, main: &str, analytics: &str) -> Result<()>
         .occurred_at(jiff::Timestamp::UNIX_EPOCH)
         .exec(&mut secondary)
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn filtered_update_counts_on_sqlite() -> Result<()> {
+    let document =
+        ConfigDocument::from_toml_str_with_env(include_str!("../cadre.toml"), None, |_| None)?;
+    let app = app().test().config_document(document).open().await?;
+    let tenant = Tenant::create().name("test").exec(&mut app.db()).await?;
+    check_filtered_update(&app, tenant.id).await
+}
+
+async fn check_filtered_update(app: &cadre::Runtime, tenant: dispatch::TenantId) -> Result<()> {
+    let mut db = app.db();
+    let mut tx = db.begin().await?;
+    let invoice = Invoice::create()
+        .tenant_id(tenant)
+        .reference("refund")
+        .status(InvoiceStatus::Paid)
+        .total_cents(100)
+        .created_at(tx.now_utc())
+        .exec(&mut tx)
+        .await?;
+    let fields = Invoice::fields();
+    let update = || {
+        Invoice::filter(fields.tenant_id().eq(tenant))
+            .filter(fields.id().eq(invoice.id))
+            .filter(fields.status().eq(InvoiceStatus::Paid))
+            .filter(fields.version().eq(invoice.version))
+            .update()
+            .status(InvoiceStatus::Refunded)
+            .version(invoice.version + 1)
+    };
+    assert!(cadre::update_one(&mut tx, update()).await?);
+    assert!(!cadre::update_one(&mut tx, update()).await?);
+    tx.commit().await?;
+    let saved = Invoice::get_by_id(&mut db, invoice.id).await?;
+    assert_eq!(saved.version, invoice.version + 1);
+    assert_eq!(saved.status, InvoiceStatus::Refunded);
     Ok(())
 }

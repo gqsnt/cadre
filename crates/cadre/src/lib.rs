@@ -52,12 +52,13 @@ pub use core::{
 pub use cx_ext::CxExt;
 pub use data::{
     AuthUser, BearerTokenMetadata, CadreApp, ClearStaleDecision, Data, Database, DatabaseDriver,
-    DatabaseHandle, DatabaseMap, DbAuth, ExecAuthBackend, ExecDelegatedActor,
+    DatabaseHandle, DatabaseMap, DbAuth, DelegatedAuthRecheck, ExecAuthBackend, ExecDelegatedActor,
     IdempotencyConflictError, IdempotencyEntry, IdempotencyKey, IdempotencyScope, IdentityLoader,
-    ManagedAuth, Paged, PerPage, PrimaryDb, StartupErrors, Tx, begin_write_raw, database, db,
-    db_for, exec_sql_with_placeholders, framework_models, idempotency_key, now_utc,
-    password_hasher, public_origin, purge_expired_idempotency, rate_limiter, sql, sql_query,
-    try_idempotency_key, with_framework_models,
+    ManagedAuth, Paged, PerPage, PrimaryDb, StartupErrors, TenantAuthority, TenantKey, TenantOwned,
+    Tx, begin_write_raw, database, db, db_for, exec_sql_with_placeholders, framework_models,
+    idempotency_key, load_in_tenant, now_utc, password_hasher, public_origin,
+    purge_expired_idempotency, rate_limiter, sql, sql_query, try_idempotency_key, update_one,
+    with_framework_models,
 };
 pub use database::{
     MigrationFile, MigrationReport, MigrationSet, connect_database, migrate_database,
@@ -106,12 +107,34 @@ pub mod __id_types {
     pub use crate::{serde as __cadre_id_serde, toasty};
 }
 
-/// Defines public, distinct `u64` identifiers for routes, Toasty models, and tenant SQL.
+/// Error returned for a nonpositive, out-of-range, or noncanonical identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidId;
+
+impl ::core::fmt::Display for InvalidId {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.write_str("expected a canonical positive signed 64-bit identifier")
+    }
+}
+
+impl ::std::error::Error for InvalidId {}
+
+/// Defines public, distinct positive `i64` identifiers for routes, Toasty models, and tenant SQL.
 ///
 /// ```
 /// cadre::id_types!(OrgId, OrderId);
 /// let org: OrgId = "42".parse().unwrap();
-/// assert_eq!(org.as_i64().unwrap(), 42);
+/// assert_eq!(org.get(), 42);
+/// ```
+///
+/// ```compile_fail,E0423
+/// mod ids { cadre::id_types!(OrderId); }
+/// let _ = ids::OrderId(0);
+/// ```
+///
+/// ```compile_fail,E0599
+/// cadre::id_types!(OrderId);
+/// let _ = OrderId::new(1).unwrap().as_i64();
 /// ```
 #[macro_export]
 macro_rules! id_types {
@@ -126,15 +149,30 @@ macro_rules! id_types {
                 Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord,
                 $crate::serde::Serialize, $crate::serde::Deserialize, $crate::toasty::Embed,
             )]
-            #[serde(crate = "__cadre_id_serde")]
-            pub struct $name(pub u64);
+            #[serde(crate = "__cadre_id_serde", try_from = "i64", into = "i64")]
+            pub struct $name(i64);
 
             impl $name {
-                /// Converts this ID to the signed integer used by SQL binds.
-                pub fn as_i64(self) -> $crate::Result<i64> {
-                    ::core::primitive::i64::try_from(self.0).map_err(|_| {
-                        $crate::Error::msg(concat!(stringify!($name), " exceeds signed i64 range"))
-                    })
+                pub const fn get(self) -> i64 {
+                    self.0
+                }
+
+                pub const fn new(value: i64) -> ::core::result::Result<Self, $crate::InvalidId> {
+                    if value > 0 { Ok(Self(value)) } else { Err($crate::InvalidId) }
+                }
+            }
+
+            impl ::core::convert::TryFrom<i64> for $name {
+                type Error = $crate::InvalidId;
+
+                fn try_from(value: i64) -> ::core::result::Result<Self, Self::Error> {
+                    Self::new(value)
+                }
+            }
+
+            impl From<$name> for i64 {
+                fn from(id: $name) -> Self {
+                    id.get()
                 }
             }
 
@@ -145,16 +183,19 @@ macro_rules! id_types {
             }
 
             impl ::core::str::FromStr for $name {
-                type Err = ::core::num::ParseIntError;
+                type Err = $crate::InvalidId;
 
                 fn from_str(s: &str) -> ::core::result::Result<Self, Self::Err> {
-                    s.parse::<u64>().map(Self)
+                    if !matches!(s.as_bytes().first(), Some(b'1'..=b'9')) {
+                        return Err($crate::InvalidId);
+                    }
+                    Self::new(s.parse().map_err(|_| $crate::InvalidId)?)
                 }
             }
 
             impl $crate::data::TenantKey for $name {
                 fn to_sql_value(&self) -> $crate::Result<$crate::toasty_core::stmt::Value> {
-                    self.as_i64().map(Into::into)
+                    Ok(self.get().into())
                 }
             }
         )+

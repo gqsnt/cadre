@@ -853,7 +853,7 @@ async fn real_sqlite_unique_violation_two_conn_busy_and_outbox_fenced_claim_spik
         .checked_add(SignedDuration::from_secs(30))
         .unwrap()
         .to_string();
-    let id_i64 = job_id.as_i64().unwrap();
+    let id_i64 = job_id.get();
 
     // Claim (ready -> running, generation 0 -> 1) on connection A:
     let claimed = toasty::sql::statement(

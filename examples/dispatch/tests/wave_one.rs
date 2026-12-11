@@ -153,7 +153,7 @@ async fn bearer_and_delegated_refunds_use_current_tenant_membership() -> Result<
     );
 
     toasty::sql::statement("UPDATE memberships SET role = 'viewer' WHERE id = ?1")
-        .bind(member.id.as_i64()?)
+        .bind(member.id.get())
         .exec(&mut db)
         .await?;
     assert!(
@@ -182,7 +182,8 @@ async fn payment_and_carrier_retries_reuse_provider_results() -> Result<()> {
     assert!(runtime.primary_db().is_err());
     assert!(runtime.jobs().is_err());
     assert!(runtime.service::<AuditSink>().is_err());
-    let payment = payments.charge_idempotent("charge", dispatch::InvoiceId(1), 500)?;
+    let payment =
+        payments.charge_idempotent("charge", dispatch::InvoiceId::new(1).unwrap(), 500)?;
     assert_eq!(
         payment,
         payments
@@ -203,10 +204,10 @@ async fn payment_and_carrier_retries_reuse_provider_results() -> Result<()> {
             .is_ok()
     );
 
-    let label = carrier.create_label_idempotent("label", ShipmentId(1))?;
+    let label = carrier.create_label_idempotent("label", ShipmentId::new(1).unwrap())?;
     assert_eq!(
         label,
-        carrier.create_label_idempotent("label", ShipmentId(1))?
+        carrier.create_label_idempotent("label", ShipmentId::new(1).unwrap())?
     );
     carrier.set_tracking_status(&label.tracking_number, TrackingStatus::InTransit)?;
     assert_eq!(

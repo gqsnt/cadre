@@ -135,3 +135,17 @@ pub struct AuditEvent {
     pub detail: String,
     pub created_at: Timestamp,
 }
+
+impl cadre::TenantOwned for Order {
+    type Id = OrderId;
+    type Tenant = OrgId;
+
+    fn in_tenant(
+        tenant: Self::Tenant,
+        id: Self::Id,
+    ) -> toasty::stmt::Query<toasty::stmt::List<Self>> {
+        toasty::stmt::Query::all()
+            .filter(Self::fields().org_id().eq(tenant))
+            .filter(Self::fields().id().eq(id))
+    }
+}

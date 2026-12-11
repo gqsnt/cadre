@@ -10,30 +10,13 @@ use cadre::{
     prelude::*,
     readyz,
 };
-use topcoat::router::{
-    Body, LayerFn, LayerFuture, Next, RouterBuilder, error::bad_request, try_raw_path_params,
-};
+use topcoat::router::RouterBuilder;
 
 use crate::{InvoiceId, PaymentGateway, ShipmentId, TenantId, handlers};
 
 const TENANT_ID: &str = "tenant_id";
 const SHIPMENT_ID: &str = "shipment_id";
 const INVOICE_ID: &str = "invoice_id";
-
-fn validate_id_captures<'a>(cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {
-    Box::pin(async move {
-        if let Some(params) = try_raw_path_params(cx) {
-            for (name, value) in params {
-                if matches!(name, TENANT_ID | SHIPMENT_ID | INVOICE_ID)
-                    && !value.as_str().parse::<i64>().is_ok_and(|id| id > 0)
-                {
-                    return Err(bad_request(format!("invalid path parameter `{name}`")).into());
-                }
-            }
-        }
-        next.run(cx, body).await
-    })
-}
 
 /// HTML shipments under a caller-supplied tenant scope.
 #[derive(Clone, Debug)]
@@ -161,7 +144,6 @@ impl Mountable for &AppRoutes {
             .allow_headers(["authorization", "content-type", "idempotency-key"])
             .max_age(Duration::from_secs(600));
         builder
-            .layer(LayerFn::new(Some("/"), validate_id_captures))
             .mount(
                 self.livez
                     .route(livez)

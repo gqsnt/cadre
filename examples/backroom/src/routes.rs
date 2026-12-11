@@ -16,10 +16,7 @@ use cadre::{
     readyz,
     route::UnmountedEndpoints,
 };
-use topcoat::router::{
-    Body, LayerFn, LayerFuture, Next, Router, RouterBuilder, error::bad_request,
-    try_raw_path_params,
-};
+use topcoat::router::{Router, RouterBuilder};
 
 use crate::{
     handlers,
@@ -28,22 +25,6 @@ use crate::{
 
 const ORG_ID_PARAM: &str = "org_id";
 const ORDER_ID_PARAM: &str = "order_id";
-
-// Model IDs accept u64. Backroom's HTTP captures must fit its positive signed database keys.
-fn validate_id_captures<'a>(cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {
-    Box::pin(async move {
-        if let Some(params) = try_raw_path_params(cx) {
-            for (name, value) in params {
-                if matches!(name, ORG_ID_PARAM | ORDER_ID_PARAM)
-                    && !value.as_str().parse::<i64>().is_ok_and(|id| id > 0)
-                {
-                    return Err(bad_request(format!("invalid path parameter `{name}`")).into());
-                }
-            }
-        }
-        next.run(cx, body).await
-    })
-}
 
 /// Portable orders subrouter — reusable under any `Scope<(OrgId,)>`.
 #[derive(Clone, Debug)]
@@ -196,7 +177,6 @@ impl RouteTree for AppRoutes {
 impl Mountable for &AppRoutes {
     fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
         builder
-            .layer(LayerFn::new(Some("/"), validate_id_captures))
             .mount(
                 self.home
                     .page_with(self.clone(), handlers::home)

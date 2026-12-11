@@ -299,7 +299,7 @@ impl OutboxEngine {
             return Ok(ClaimOutcome::Empty);
         };
 
-        let id_i64 = row.id.as_i64()?;
+        let id_i64 = row.id.get();
         let observed_gen = row.generation;
         let lease_until = now
             .checked_add(lease_duration)
@@ -472,7 +472,7 @@ impl OutboxEngine {
         let now_val = timestamp_bind_value(cap.native_timestamp, now);
         let affected = toasty::sql::statement(sql)
             .bind(timestamp_bind_value(cap.native_timestamp, next_lease))
-            .bind(id.as_i64()?)
+            .bind(id.get())
             .bind(generation)
             .bind(OutboxState::Running.label())
             .bind(now_val.clone())
@@ -511,7 +511,7 @@ impl OutboxEngine {
         )?;
         let affected = toasty::sql::statement(sql)
             .bind(OutboxState::Done.label())
-            .bind(id.as_i64()?)
+            .bind(id.get())
             .bind(generation)
             .bind(OutboxState::Running.label())
             .bind(timestamp_bind_value(cap.native_timestamp, now))
@@ -544,7 +544,7 @@ impl OutboxEngine {
         let affected = exec_retry(
             &mut tx,
             &cap,
-            id.as_i64()?,
+            id.get(),
             generation,
             timestamp_bind_value(cap.native_timestamp, now),
             timestamp_bind_value(cap.native_timestamp, next_run_at),
@@ -578,7 +578,7 @@ impl OutboxEngine {
         let affected = exec_dead_letter_exhausted(
             &mut tx,
             &cap,
-            id.as_i64()?,
+            id.get(),
             generation,
             timestamp_bind_value(cap.native_timestamp, now),
             timestamp_bind_value(cap.native_timestamp, next_run_at),
@@ -621,7 +621,7 @@ impl OutboxEngine {
         let affected = toasty::sql::statement(sql)
             .bind(OutboxState::Dead.label())
             .bind(redacted_error.to_owned())
-            .bind(id.as_i64()?)
+            .bind(id.get())
             .bind(generation)
             .bind(OutboxState::Running.label())
             .bind(timestamp_bind_value(cap.native_timestamp, now))
@@ -655,7 +655,7 @@ impl OutboxEngine {
             .map_err(|e| Error::msg(format!("next_run_at overflow: {e}")))?;
         let now_val = timestamp_bind_value(cap.native_timestamp, now);
         let next_val = timestamp_bind_value(cap.native_timestamp, next_run_at);
-        let id_i64 = id.as_i64()?;
+        let id_i64 = id.get();
 
         let retried = exec_retry(
             &mut tx,
@@ -938,12 +938,8 @@ fn extract_single_outbox_id(rows: Vec<Value>) -> Result<Option<OutboxId>> {
         other => Some(other),
     };
     match val {
-        Some(Value::I64(id)) => {
-            Ok(Some(OutboxId(u64::try_from(id).map_err(|_| {
-                Error::msg(format!("negative cadre_outbox.id: {id}"))
-            })?)))
-        }
-        Some(Value::U64(id)) => Ok(Some(OutboxId(id))),
+        Some(Value::I64(id)) => Ok(Some(OutboxId::try_from(id)?)),
+        Some(Value::U64(id)) => Ok(Some(OutboxId::try_from(i64::try_from(id)?)?)),
         other => Err(Error::msg(format!(
             "unexpected cadre_outbox.id query value: {other:?}"
         ))),

@@ -56,10 +56,65 @@ mod sealed {
     pub trait Sealed {}
 }
 
+/// A model that can be selected by its tenant and resource identifiers together.
+pub trait TenantOwned: toasty::schema::Model {
+    type Id;
+    type Tenant: TenantKey + Clone;
+
+    fn in_tenant(
+        tenant: Self::Tenant,
+        id: Self::Id,
+    ) -> toasty::stmt::Query<toasty::stmt::List<Self>>;
+}
+
+/// Loads a resource within the tenant established by its authorization proof.
+pub async fn load_in_tenant<M: TenantOwned>(
+    proof: &impl TenantAuthority<Tenant = M::Tenant>,
+    id: M::Id,
+    exec: &mut dyn Executor,
+) -> Result<Option<M>> {
+    Ok(M::in_tenant(proof.authorized_tenant()?.clone(), id)
+        .first()
+        .exec(exec)
+        .await?)
+}
+
+/// Toasty 0.11's generated filtered update builder discards the returned rows in
+/// `exec`. Execute its statement directly to check the optimistic write result.
+pub async fn update_one(
+    tx: &mut Tx<'_, impl Database>,
+    update: impl toasty::stmt::IntoStatement<Returning = ()>,
+) -> Result<bool> {
+    let stmt = update.into_statement().into_untyped();
+    let stmt::Statement::Update(stmt::Update {
+        returning: Some(stmt::Returning::Changed),
+        ..
+    }) = &stmt
+    else {
+        return Err(Error::msg("expected a filtered update"));
+    };
+    let result = tx
+        .exec_untyped(stmt)
+        .await?
+        .values
+        .collect_as_value()
+        .await?;
+    match result {
+        Value::List(rows) => Ok(rows.len() == 1),
+        _ => Err(Error::msg("expected changed rows from a filtered update")),
+    }
+}
+
 /// Any authorization proof capable of supplying an authorized `{tenant}` bind value for SQL queries.
 pub trait TenantAuthority: sealed::Sealed {
+    type Tenant: TenantKey;
+
+    fn authorized_tenant(&self) -> Result<&Self::Tenant>;
+
     /// Returns the authorized tenant bind value, failing closed if the proof has no tenant.
-    fn authorized_tenant_value(&self) -> Result<Value>;
+    fn authorized_tenant_value(&self) -> Result<Value> {
+        self.authorized_tenant()?.to_sql_value()
+    }
 }
 
 /// Authorization proof for a write action.
@@ -84,11 +139,12 @@ where
     R: Resource<TenantId = B::TenantId>,
     A: Action<B, R, Kind = Write>,
 {
-    fn authorized_tenant_value(&self) -> Result<Value> {
-        let tenant = self.tenant_id().ok_or_else(|| {
+    type Tenant = B::TenantId;
+
+    fn authorized_tenant(&self) -> Result<&Self::Tenant> {
+        self.tenant_id().ok_or_else(|| {
             Error::msg("cannot bind `{tenant}` from a proof over a non-tenant resource")
-        })?;
-        tenant.to_sql_value()
+        })
     }
 }
 
@@ -118,8 +174,10 @@ where
     B::TenantId: TenantKey,
     A: TenantAction<B, Kind = Write>,
 {
-    fn authorized_tenant_value(&self) -> Result<Value> {
-        self.tenant_id().to_sql_value()
+    type Tenant = B::TenantId;
+
+    fn authorized_tenant(&self) -> Result<&Self::Tenant> {
+        Ok(self.tenant_id())
     }
 }
 
@@ -150,11 +208,12 @@ where
     R: Resource<TenantId = B::TenantId>,
     A: Action<B, R, Kind = Read>,
 {
-    fn authorized_tenant_value(&self) -> Result<Value> {
-        let tenant = self.tenant_id().ok_or_else(|| {
+    type Tenant = B::TenantId;
+
+    fn authorized_tenant(&self) -> Result<&Self::Tenant> {
+        self.tenant_id().ok_or_else(|| {
             Error::msg("cannot bind `{tenant}` from a read proof over a non-tenant resource")
-        })?;
-        tenant.to_sql_value()
+        })
     }
 }
 
@@ -172,8 +231,10 @@ where
     B::TenantId: TenantKey,
     A: TenantAction<B, Kind = Read>,
 {
-    fn authorized_tenant_value(&self) -> Result<Value> {
-        self.tenant_id().to_sql_value()
+    type Tenant = B::TenantId;
+
+    fn authorized_tenant(&self) -> Result<&Self::Tenant> {
+        Ok(self.tenant_id())
     }
 }
 
@@ -193,11 +254,12 @@ where
     R: Resource<TenantId = B::TenantId>,
     A: Action<B, R>,
 {
-    fn authorized_tenant_value(&self) -> Result<Value> {
-        let tenant = self.tenant_id().ok_or_else(|| {
+    type Tenant = B::TenantId;
+
+    fn authorized_tenant(&self) -> Result<&Self::Tenant> {
+        self.tenant_id().ok_or_else(|| {
             Error::msg("cannot bind `{tenant}` from a proof over a non-tenant resource")
-        })?;
-        tenant.to_sql_value()
+        })
     }
 }
 

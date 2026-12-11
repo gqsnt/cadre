@@ -1,10 +1,12 @@
 //! Dispatch's typed outbox jobs, worker queues, and recurring schedules.
 
 pub use cadre::DefaultQueue;
+use cadre::TenantOwned;
 use cadre::{Delivery, Job, JobCx, JobError, PrimaryDb, Queue, Result, Schedules, data::CronTick};
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use toasty::Executor;
 
 use crate::{
     AnalyticsDb, ApproveRefund, AuditEvent, AuditSink, CancelShipmentAction, CarrierClient,
@@ -36,6 +38,8 @@ impl Queue for AnalyticsQueue {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChargeInvoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<TenantId>,
     pub invoice_id: InvoiceId,
 }
 
@@ -50,7 +54,7 @@ impl Job for ChargeInvoice {
     }
 
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
-        let invoice = load_invoice(cx, self.invoice_id).await?;
+        let invoice = load_invoice(&mut cx.db(), self.tenant_id, self.invoice_id).await?;
         let payments = cx.service::<PaymentGateway>()?;
         let key = delivery.idempotency_key();
         delivery.ensure_before_deadline(cx)?;
@@ -61,6 +65,8 @@ impl Job for ChargeInvoice {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessPaymentWebhook {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<TenantId>,
     pub invoice_id: InvoiceId,
 }
 
@@ -76,17 +82,21 @@ impl Job for ProcessPaymentWebhook {
 
     async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
         let audit = cx.service::<AuditSink>()?;
-        let mut invoice = load_invoice(cx, self.invoice_id).await?;
+        let mut db = cx.db();
+        let mut tx = db.begin().await?;
+        let mut invoice = load_invoice(&mut tx, self.tenant_id, self.invoice_id).await?;
         if invoice.status == InvoiceStatus::Refunded {
+            tx.commit().await?;
             return Ok(());
         }
         if invoice.status == InvoiceStatus::Open {
             invoice
                 .update()
                 .status(InvoiceStatus::Paid)
-                .exec(&mut cx.db())
+                .exec(&mut tx)
                 .await?;
         }
+        tx.commit().await?;
         audit.record(audit_event(
             cx,
             Some(invoice.tenant_id),
@@ -99,6 +109,8 @@ impl Job for ProcessPaymentWebhook {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IssueRefund {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<TenantId>,
     pub invoice_id: InvoiceId,
 }
 
@@ -112,32 +124,41 @@ impl Job for IssueRefund {
     }
 
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
-        let invoice = load_invoice(cx, self.invoice_id).await?;
-        let proof = cx.authorize_action(ApproveRefund, &invoice).await?;
         let payments = cx.service::<PaymentGateway>()?;
         let mut db = cx.db();
         let mut tx = db.begin().await?;
-        // Check the authorized snapshot and current membership under the write lock.
-        cadre::sql(
-            &proof,
-            "UPDATE invoices SET status = 'refunded', version = version + 1
-             WHERE tenant_id = {tenant} AND id = {1} AND version = {2} AND status = 'paid'
-               AND EXISTS (
-                   SELECT 1 FROM memberships JOIN accounts ON accounts.id = memberships.account_id
-                   WHERE memberships.tenant_id = {tenant} AND memberships.account_id = {3}
-                     AND memberships.role = 'owner' AND accounts.disabled_at IS NULL
-               )",
-        )
-        .bind(invoice.id.as_i64()?)
-        .bind(invoice.version)
-        .bind(proof.user().id.as_i64()?)
-        .exec_one_or(&mut tx, || {
-            JobError::retryable("invoice_or_authority_changed")
-        })
-        .await?;
-        let key = delivery.idempotency_key();
+        let invoice = load_invoice(&mut tx, self.tenant_id, self.invoice_id).await?;
+        if invoice.status == InvoiceStatus::Refunded {
+            cx.authorize_action_in(&mut tx, crate::auth::RefundAccess, &invoice)
+                .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        cx.authorize_action_in(&mut tx, ApproveRefund, &invoice)
+            .await?;
+        let next_version = invoice
+            .version
+            .checked_add(1)
+            .ok_or_else(|| JobError::dead_letter("invoice_version_overflow"))?;
+        tx.commit().await?;
+
+        // Two queued requests for this same full refund must share one provider effect.
+        let key = format!("invoice-refund/{}/{}", invoice.tenant_id, invoice.id);
         delivery.ensure_before_deadline(cx)?;
         payments.refund_idempotent(&key, invoice.id, invoice.total_cents)?;
+
+        let mut tx = db.begin().await?;
+        let fields = Invoice::fields();
+        let update = Invoice::filter(fields.tenant_id().eq(invoice.tenant_id))
+            .filter(fields.id().eq(invoice.id))
+            .filter(fields.version().eq(invoice.version))
+            .filter(fields.status().eq(InvoiceStatus::Paid))
+            .update()
+            .status(InvoiceStatus::Refunded)
+            .version(next_version);
+        if !cadre::update_one(&mut tx, update).await? {
+            return Err(JobError::retryable("invoice_changed").into());
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -145,6 +166,8 @@ impl Job for IssueRefund {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateShippingLabel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<TenantId>,
     pub shipment_id: ShipmentId,
 }
 
@@ -158,7 +181,7 @@ impl Job for CreateShippingLabel {
     }
 
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
-        let mut shipment = load_shipment(cx, self.shipment_id).await?;
+        let mut shipment = load_shipment(&mut cx.db(), self.tenant_id, self.shipment_id).await?;
         if shipment.status != ShipmentStatus::Pending {
             return Ok(());
         }
@@ -178,6 +201,8 @@ impl Job for CreateShippingLabel {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncCarrierTracking {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<TenantId>,
     /// An individual shipment for an on-demand sync, or all labeled shipments for cron.
     pub shipment_id: Option<ShipmentId>,
 }
@@ -194,11 +219,14 @@ impl Job for SyncCarrierTracking {
         let carrier = cx.service::<CarrierClient>()?;
         let audit = cx.service::<AuditSink>()?;
         let shipments = match self.shipment_id {
-            Some(id) => vec![load_shipment(cx, id).await?],
+            Some(id) => vec![load_shipment(&mut cx.db(), self.tenant_id, id).await?],
             None => {
-                Shipment::filter(Shipment::fields().status().eq(ShipmentStatus::Labeled))
-                    .exec(&mut cx.db())
-                    .await?
+                let mut shipments =
+                    Shipment::filter(Shipment::fields().status().eq(ShipmentStatus::Labeled));
+                if let Some(tenant) = self.tenant_id {
+                    shipments = shipments.filter(Shipment::fields().tenant_id().eq(tenant));
+                }
+                shipments.exec(&mut cx.db()).await?
             }
         };
         for shipment in shipments {
@@ -222,6 +250,8 @@ impl Job for SyncCarrierTracking {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelShipment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<TenantId>,
     pub shipment_id: ShipmentId,
 }
 
@@ -235,27 +265,26 @@ impl Job for CancelShipment {
     }
 
     async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
-        let shipment = load_shipment(cx, self.shipment_id).await?;
-        let proof = cx.authorize_action(CancelShipmentAction, &shipment).await?;
         let mut db = cx.db();
         let mut tx = db.begin().await?;
-        cadre::sql(
-            &proof,
-            "UPDATE shipments SET status = 'cancelled', version = version + 1
-             WHERE tenant_id = {tenant} AND id = {1} AND version = {2} AND status <> 'cancelled'
-               AND EXISTS (
-                   SELECT 1 FROM memberships JOIN accounts ON accounts.id = memberships.account_id
-                   WHERE memberships.tenant_id = {tenant} AND memberships.account_id = {3}
-                     AND memberships.role IN ('owner', 'ops') AND accounts.disabled_at IS NULL
-               )",
-        )
-        .bind(shipment.id.as_i64()?)
-        .bind(shipment.version)
-        .bind(proof.user().id.as_i64()?)
-        .exec_one_or(&mut tx, || {
-            JobError::retryable("shipment_or_authority_changed")
-        })
-        .await?;
+        let shipment = load_shipment(&mut tx, self.tenant_id, self.shipment_id).await?;
+        cx.authorize_action_in(&mut tx, CancelShipmentAction, &shipment)
+            .await?;
+        let next_version = shipment
+            .version
+            .checked_add(1)
+            .ok_or_else(|| JobError::dead_letter("shipment_version_overflow"))?;
+        let fields = Shipment::fields();
+        let update = Shipment::filter(fields.tenant_id().eq(shipment.tenant_id))
+            .filter(fields.id().eq(shipment.id))
+            .filter(fields.version().eq(shipment.version))
+            .filter(fields.status().eq(shipment.status))
+            .update()
+            .status(ShipmentStatus::Cancelled)
+            .version(next_version);
+        if !cadre::update_one(&mut tx, update).await? {
+            return Err(JobError::retryable("shipment_changed").into());
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -263,6 +292,8 @@ impl Job for CancelShipment {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendInvoiceEmail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<TenantId>,
     pub invoice_id: InvoiceId,
     pub to: String,
 }
@@ -277,7 +308,7 @@ impl Job for SendInvoiceEmail {
     }
 
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
-        let invoice = load_invoice(cx, self.invoice_id).await?;
+        let invoice = load_invoice(&mut cx.db(), self.tenant_id, self.invoice_id).await?;
         cx.service::<MailerService>()?
             .send_idempotent(
                 cx,
@@ -292,6 +323,8 @@ impl Job for SendInvoiceEmail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendShipmentAlert {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<TenantId>,
     pub shipment_id: ShipmentId,
     pub to: String,
 }
@@ -306,7 +339,7 @@ impl Job for SendShipmentAlert {
     }
 
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
-        let shipment = load_shipment(cx, self.shipment_id).await?;
+        let shipment = load_shipment(&mut cx.db(), self.tenant_id, self.shipment_id).await?;
         cx.service::<MailerService>()?
             .send_idempotent(
                 cx,
@@ -391,6 +424,7 @@ impl Job for PruneAuditTrail {
 
 pub fn schedules(s: &mut Schedules) {
     s.every_minutes(SyncCarrierTracking::NAME, 5, |_| SyncCarrierTracking {
+        tenant_id: None,
         shipment_id: None,
     })
     .skip_missed();
@@ -407,20 +441,48 @@ pub fn schedules(s: &mut Schedules) {
     .run_latest();
 }
 
-async fn load_invoice(cx: &JobCx, id: InvoiceId) -> Result<Invoice> {
-    id.as_i64()?;
-    Invoice::filter(Invoice::fields().id().eq(id))
+async fn load_invoice(
+    exec: &mut dyn Executor,
+    tenant: Option<TenantId>,
+    id: InvoiceId,
+) -> Result<Invoice> {
+    // Older outbox rows and signed provider events carry only the global resource ID.
+    let fields = Invoice::fields();
+    let tenant = match tenant {
+        Some(tenant) => tenant,
+        None => Invoice::filter(fields.id().eq(id))
+            .select(fields.tenant_id())
+            .first()
+            .exec(exec)
+            .await?
+            .ok_or_else(|| JobError::dead_letter("invoice_not_found"))?,
+    };
+    Invoice::in_tenant(tenant, id)
         .first()
-        .exec(&mut cx.db())
+        .exec(exec)
         .await?
         .ok_or_else(|| JobError::dead_letter("invoice_not_found").into())
 }
 
-async fn load_shipment(cx: &JobCx, id: ShipmentId) -> Result<Shipment> {
-    id.as_i64()?;
-    Shipment::filter(Shipment::fields().id().eq(id))
+async fn load_shipment(
+    exec: &mut dyn Executor,
+    tenant: Option<TenantId>,
+    id: ShipmentId,
+) -> Result<Shipment> {
+    // Older outbox rows and signed provider events carry only the global resource ID.
+    let fields = Shipment::fields();
+    let tenant = match tenant {
+        Some(tenant) => tenant,
+        None => Shipment::filter(fields.id().eq(id))
+            .select(fields.tenant_id())
+            .first()
+            .exec(exec)
+            .await?
+            .ok_or_else(|| JobError::dead_letter("shipment_not_found"))?,
+    };
+    Shipment::in_tenant(tenant, id)
         .first()
-        .exec(&mut cx.db())
+        .exec(exec)
         .await?
         .ok_or_else(|| JobError::dead_letter("shipment_not_found").into())
 }

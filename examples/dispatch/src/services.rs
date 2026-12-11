@@ -118,6 +118,8 @@ pub struct PaymentReceipt {
 #[derive(Clone)]
 pub struct PaymentGateway {
     config: PaymentsConfig,
+    #[cfg(test)]
+    on_refund: Option<Arc<dyn Fn() + Send + Sync>>,
     receipts: Arc<Mutex<HashMap<(PaymentOperation, String), PaymentReceipt>>>,
 }
 
@@ -133,6 +135,8 @@ impl PaymentGateway {
     pub fn new(config: PaymentsConfig) -> Self {
         Self {
             config,
+            #[cfg(test)]
+            on_refund: None,
             receipts: Arc::default(),
         }
     }
@@ -160,6 +164,10 @@ impl PaymentGateway {
         invoice_id: InvoiceId,
         amount_cents: i64,
     ) -> Result<PaymentReceipt> {
+        #[cfg(test)]
+        if let Some(probe) = &self.on_refund {
+            probe();
+        }
         self.record_payment(PaymentOperation::Refund, key, invoice_id, amount_cents)
     }
 
@@ -412,5 +420,97 @@ impl AuditSink {
             .iter()
             .filter(|event| event.is_error)
             .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Account, CriticalQueue, Invoice, InvoiceStatus, IssueRefund, Membership, Role, Tenant,
+    };
+    use cadre::{
+        ActorId, CancellationToken, ConfigDocument, JobEnqueueOptions, PrimaryDb,
+        jobs::ProcessOutcome,
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refund_provider_runs_without_a_write_transaction() -> Result<()> {
+        let config =
+            ConfigDocument::from_toml_str_with_env(include_str!("../cadre.toml"), None, |_| None)?;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("main.db");
+        let probe_path = path.clone();
+        let handle = tokio::runtime::Handle::current();
+        let mut gateway = PaymentGateway::new(config.require()?);
+        gateway.on_refund = Some(Arc::new(move || {
+            // BEGIN IMMEDIATE on an independent connection requires an available writer lock.
+            tokio::task::block_in_place(|| {
+                handle.block_on(async {
+                    let mut db = toasty::Db::builder()
+                        .connect(&format!("sqlite://{}", probe_path.display()))
+                        .await
+                        .unwrap();
+                    let tx = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        cadre::begin_write_raw(&mut db),
+                    )
+                    .await
+                    .expect("refund provider blocked by a write transaction")
+                    .unwrap();
+                    tx.rollback().await.unwrap();
+                })
+            });
+        }));
+        let app = crate::app()
+            .test()
+            .config_document(config)
+            .database_at::<PrimaryDb>(path)
+            .replace(gateway.clone())
+            .open()
+            .await?;
+        let mut db = app.db();
+        let mut tx = db.begin().await?;
+        let tenant = Tenant::create().name("test").exec(&mut tx).await?;
+        let owner = Account::create()
+            .name("owner")
+            .email("owner@test")
+            .password_hash("test")
+            .exec(&mut tx)
+            .await?;
+        Membership::create()
+            .tenant_id(tenant.id)
+            .account_id(owner.id)
+            .role(Role::Owner)
+            .exec(&mut tx)
+            .await?;
+        let invoice = Invoice::create()
+            .tenant_id(tenant.id)
+            .reference("refund")
+            .status(InvoiceStatus::Paid)
+            .total_cents(100)
+            .created_at(tx.now_utc())
+            .exec(&mut tx)
+            .await?;
+        let id = app
+            .jobs()
+            .enqueue_in(
+                &mut tx,
+                IssueRefund {
+                    tenant_id: Some(tenant.id),
+                    invoice_id: invoice.id,
+                },
+                JobEnqueueOptions::default().delegated(ActorId::from_display(owner.id)),
+            )
+            .await?;
+        tx.commit().await?;
+        let result = app
+            .worker_pool_for::<CriticalQueue>()
+            .unwrap()
+            .process_one(CancellationToken::new())
+            .await?;
+        assert_eq!(result, ProcessOutcome::Acked { id });
+        assert_eq!(gateway.receipts().len(), 1);
+        Ok(())
     }
 }

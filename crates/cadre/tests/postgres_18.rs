@@ -473,7 +473,7 @@ async fn outbox(mut db: Db) -> Result<()> {
     // A competing transaction holds the first row. Claim must skip to the second.
     let mut lock = db.transaction().await?;
     let select = sql::query("SELECT id FROM cadre_outbox WHERE id = $1 FOR UPDATE");
-    select.bind(id.as_i64()?).exec(&mut lock).await?;
+    select.bind(id.get()).exec(&mut lock).await?;
     let claim = || engine.claim_next(DEFAULT_QUEUE, lease);
     let timeout = Duration::from_secs(5);
     let ClaimOutcome::Claimed(job) = tokio::time::timeout(timeout, claim()).await?? else {

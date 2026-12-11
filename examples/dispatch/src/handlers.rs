@@ -1,5 +1,6 @@
 //! Dispatch's browser, bearer API, and payment webhook handlers.
 
+use cadre::TenantOwned;
 use cadre::{
     ActorId, DbAuth, FlashPayload, Paged, PerPage,
     auth::{BearerHash, LoginOptions, PasswordHashError, VerifyOutcome},
@@ -289,6 +290,7 @@ async fn insert_shipment(
         cx,
         tx,
         CreateShippingLabel {
+            tenant_id: Some(tenant_id),
             shipment_id: shipment.id,
         },
         JobEnqueueOptions::default(),
@@ -330,8 +332,7 @@ pub async fn shipment_create_form(
 pub fn shipment_label(cx: &Cx, (tenant_id, shipment_id): (TenantId, ShipmentId)) -> BoxView<'_> {
     view! {
         let mut db = cx.db()?;
-        let shipment = Shipment::filter(Shipment::fields().tenant_id().eq(tenant_id))
-            .filter(Shipment::fields().id().eq(shipment_id))
+        let shipment = Shipment::in_tenant(tenant_id, shipment_id)
             .first()
             .exec(&mut db)
             .await?
@@ -401,8 +402,7 @@ pub async fn api_refund_invoice(
     let key = cx.idempotency_key()?;
     let mut db = cx.db()?;
     let mut tx = db.begin().await?;
-    let invoice = Invoice::filter(Invoice::fields().tenant_id().eq(tenant_id))
-        .filter(Invoice::fields().id().eq(invoice_id))
+    let invoice = Invoice::in_tenant(tenant_id, invoice_id)
         .first()
         .exec(&mut tx)
         .await?
@@ -413,6 +413,9 @@ pub async fn api_refund_invoice(
     let amount = input.amount_cents;
     let receipt = tx
         .idempotent_scoped::<BillingRefundScope, _>(key, &binding, async move |tx| {
+            let invoice = cadre::load_in_tenant::<Invoice>(&access, invoice_id, tx)
+                .await?
+                .ok_or_else(not_found)?;
             if invoice.status != InvoiceStatus::Paid
                 || invoice.total_cents <= 0
                 || amount.is_some_and(|amount| amount != invoice.total_cents)
@@ -425,7 +428,10 @@ pub async fn api_refund_invoice(
             enqueue_in(
                 cx,
                 tx,
-                IssueRefund { invoice_id },
+                IssueRefund {
+                    tenant_id: Some(tenant_id),
+                    invoice_id,
+                },
                 JobEnqueueOptions::default().delegated(ActorId::from_display(proof.user().id)),
             )
             .await?;
@@ -472,9 +478,6 @@ pub async fn payment_webhook(cx: &Cx, body: Body) -> Result<(StatusCode, Json<se
     let bytes = verify_webhook_body(cx, body, now_utc(cx)?).await?;
     let job: ProcessPaymentWebhook = serde_json::from_slice(&bytes)
         .map_err(|_| bad_request("invalid payment webhook payload"))?;
-    if !job.invoice_id.as_i64().is_ok_and(|id| id > 0) {
-        return Err(bad_request("invalid webhook invoice_id").into());
-    }
     let mut db = cx.db()?;
     let mut tx = db.begin().await?;
     enqueue_in(cx, &mut tx, job, JobEnqueueOptions::default()).await?;

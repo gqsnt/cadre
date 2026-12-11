@@ -156,7 +156,7 @@ pub use error::{
     is_busy_or_locked, is_condition_failed, is_foreign_key_violation, is_record_not_found,
     is_serialization_failure, is_transaction_timeout, is_unique_violation,
 };
-pub use exec_auth::{DbAuth, ExecAuthBackend, ExecDelegatedActor};
+pub use exec_auth::{DbAuth, DelegatedAuthRecheck, ExecAuthBackend, ExecDelegatedActor};
 pub use flash_store::{FlashEntry, FlashId, ToastyFlashStore, timestamp_bind_value};
 #[doc(hidden)]
 pub use garde;
@@ -175,8 +175,8 @@ pub use outbox::{
     OutboxJob, OutboxState,
 };
 pub use sql::{
-    TenantAuthority, TenantKey, TenantQuery, TenantStatement, WriteAuthority,
-    exec_sql_with_placeholders, sql, sql_query,
+    TenantAuthority, TenantKey, TenantOwned, TenantQuery, TenantStatement, WriteAuthority,
+    exec_sql_with_placeholders, load_in_tenant, sql, sql_query, update_one,
 };
 pub use tx::{Data, Tx, begin_write_raw, database, db, db_for, now_utc};
 

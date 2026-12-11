@@ -1,5 +1,6 @@
 //! Backroom outbox jobs, idempotent mail delivery, and delegated worker authorization.
 
+use cadre::TenantOwned;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -152,8 +153,7 @@ impl Job for NotifyRefund {
         else {
             return Err(JobError::dead_letter("refund_not_found").into());
         };
-        let Some(order) = Order::filter(Order::fields().org_id().eq(refund.org_id))
-            .filter(Order::fields().id().eq(refund.order_id))
+        let Some(order) = Order::in_tenant(refund.org_id, refund.order_id)
             .first()
             .exec(&mut db)
             .await?
@@ -237,40 +237,29 @@ impl Job for ArchiveOrder {
 
     async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
         let mut db = cx.db();
-        let order = Order::filter(Order::fields().org_id().eq(self.org_id))
-            .filter(Order::fields().id().eq(self.order_id))
+        let mut tx = db.begin().await?;
+        let order = Order::in_tenant(self.org_id, self.order_id)
             .first()
-            .exec(&mut db)
+            .exec(&mut tx)
             .await?
             .ok_or_else(|| JobError::dead_letter("order_not_found"))?;
-        let proof = cx.authorize_action(ArchiveOrderAction, &order).await?;
-
-        let mut tx = db.begin().await?;
+        cx.authorize_action_in(&mut tx, ArchiveOrderAction, &order)
+            .await?;
         let next_version = order
             .version
             .checked_add(1)
             .ok_or_else(|| JobError::dead_letter("order_version_overflow"))?;
-        // Check the order snapshot and the actor's current role in the same statement.
-        cadre::sql(
-            &proof,
-            "UPDATE orders SET status = {1}, version = {2}
-             WHERE org_id = {tenant} AND id = {3} AND version = {4} AND status = {5}
-               AND EXISTS (
-                   SELECT 1 FROM memberships JOIN users ON users.id = memberships.user_id
-                   WHERE memberships.org_id = {tenant} AND memberships.user_id = {6}
-                     AND memberships.role = 'admin'
-               )",
-        )
-        .bind(OrderStatus::Archived.label())
-        .bind(next_version)
-        .bind(order.id.as_i64()?)
-        .bind(order.version)
-        .bind(order.status.label())
-        .bind(proof.user().id.as_i64()?)
-        .exec_one_or(&mut tx, || {
-            JobError::retryable("order_or_authority_changed")
-        })
-        .await?;
+        let fields = Order::fields();
+        let update = Order::filter(fields.org_id().eq(order.org_id))
+            .filter(fields.id().eq(order.id))
+            .filter(fields.version().eq(order.version))
+            .filter(fields.status().eq(order.status))
+            .update()
+            .status(OrderStatus::Archived)
+            .version(next_version);
+        if !cadre::update_one(&mut tx, update).await? {
+            return Err(JobError::retryable("order_or_authority_changed").into());
+        }
         tx.commit().await?;
         Ok(())
     }

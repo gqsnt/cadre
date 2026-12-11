@@ -1364,8 +1364,8 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
                 toasty::sql::statement(
                     "UPDATE memberships SET role = 'staff' WHERE org_id = ?1 AND user_id = ?2",
                 )
-                .bind(org_id.as_i64()?)
-                .bind(st.admin_id.as_i64()?)
+                .bind(org_id.get())
+                .bind(st.admin_id.get())
                 .exec(&mut conn_b)
                 .await?;
             }
@@ -2569,8 +2569,8 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
             let changed = toasty::sql::statement(
                 "UPDATE memberships SET role = 'staff' WHERE user_id = ?1 AND org_id = ?2",
             )
-            .bind(s.admin.id.as_i64().unwrap())
-            .bind(s.org.id.as_i64().unwrap())
+            .bind(s.admin.id.get())
+            .bind(s.org.id.get())
             .exec(&mut db)
             .await
             .unwrap();
@@ -3086,8 +3086,8 @@ async fn m5_5_signed_order_receipt_and_headers_boundary() {
 
     // A valid signature grants access only while the order belongs to the signed org.
     let changed = toasty::sql::statement("UPDATE orders SET org_id = ?1 WHERE id = ?2")
-        .bind(seeded.other_org.id.as_i64().unwrap())
-        .bind(seeded.order.id.as_i64().unwrap())
+        .bind(seeded.other_org.id.get())
+        .bind(seeded.order.id.get())
         .exec(&mut db)
         .await
         .unwrap();

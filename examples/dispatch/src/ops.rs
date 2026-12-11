@@ -180,7 +180,6 @@ pub async fn backfill_metrics(
     tenant_id: TenantId,
     days: u32,
 ) -> Result<()> {
-    tenant_id.as_i64()?;
     let mut main = runtime.db()?;
     let mut analytics = runtime.db_for::<AnalyticsDb>()?;
     let mut end = utc_midnight(runtime.clock().now_utc())?;
@@ -235,7 +234,6 @@ pub async fn rotate_api_key(
     tenant_id: TenantId,
     label: String,
 ) -> Result<String> {
-    tenant_id.as_i64()?;
     let mut main = runtime.db()?;
     let mut tx = main.begin().await?;
     if Tenant::filter(Tenant::fields().id().eq(tenant_id))
@@ -248,11 +246,14 @@ pub async fn rotate_api_key(
     }
 
     let members = Membership::fields();
+    // Toasty 0.11 cannot lower an embedded i64 column cast in an IN subquery.
     let owners = Membership::filter(members.tenant_id().eq(tenant_id))
         .filter(members.role().eq(Role::Owner))
-        .select(members.account_id());
+        .select(members.account_id())
+        .exec(&mut tx)
+        .await?;
     let accounts = Account::fields();
-    let owner = Account::filter(accounts.id().in_query(owners))
+    let owner = Account::filter(toasty::stmt::Expr::in_list(accounts.id(), owners))
         .filter(accounts.disabled_at().is_none())
         .order_by(accounts.id().asc())
         .first()
@@ -292,14 +293,20 @@ pub async fn rotate_api_key(
 
 /// Enqueues a carrier tracking sync using the runtime clock.
 pub async fn enqueue_sync(runtime: &RuntimeScope, shipment_id: ShipmentId) -> Result<()> {
-    shipment_id.as_i64()?;
     let mut db = runtime.db()?;
     let mut tx = db.begin().await?;
+    let tenant_id = Shipment::filter(Shipment::fields().id().eq(shipment_id))
+        .select(Shipment::fields().tenant_id())
+        .first()
+        .exec(&mut tx)
+        .await?
+        .ok_or_else(|| Error::msg("shipment not found"))?;
     runtime
         .jobs()?
         .enqueue_in(
             &mut tx,
             SyncCarrierTracking {
+                tenant_id: Some(tenant_id),
                 shipment_id: Some(shipment_id),
             },
             JobEnqueueOptions::default(),

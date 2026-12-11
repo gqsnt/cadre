@@ -1,5 +1,6 @@
 //! Backroom's account, order, and refund handlers.
 
+use cadre::TenantOwned;
 use std::fmt;
 
 use cadre::{
@@ -8,7 +9,6 @@ use cadre::{
     data::ToastyErrorExt,
     forms::{FlashOldInput, Flashable},
     prelude::*,
-    sql,
 };
 use garde::Validate;
 use http::header;
@@ -465,8 +465,7 @@ pub fn order_show(
 ) -> BoxView<'_> {
     view! {
         let mut db = cx.db()?;
-        let order = Order::filter(Order::fields().org_id().eq(org_id))
-            .filter(Order::fields().id().eq(order_id))
+        let order = Order::in_tenant(org_id, order_id)
             .first()
             .exec(&mut db)
             .await?
@@ -512,8 +511,7 @@ pub fn order_show(
 pub fn order_receipt(cx: &Cx, (org_id, order_id): (OrgId, OrderId)) -> BoxView<'_> {
     view! {
         let mut db = cx.db()?;
-        let order = Order::filter(Order::fields().org_id().eq(org_id))
-            .filter(Order::fields().id().eq(order_id))
+        let order = Order::in_tenant(org_id, order_id)
             .first()
             .exec(&mut db)
             .await?
@@ -539,8 +537,7 @@ async fn refund_order(
 ) -> Result<RefundDto> {
     let mut db = cx.db()?;
     let mut tx = db.begin().await?;
-    let live_order = Order::filter(Order::fields().org_id().eq(org_id))
-        .filter(Order::fields().id().eq(order_id))
+    let live_order = Order::in_tenant(org_id, order_id)
         .first()
         .exec(&mut tx)
         .await?
@@ -556,7 +553,10 @@ async fn refund_order(
         let actor_id = access.user().id;
         let input = (actor_id, org_id, order_id, &input);
         tx.idempotent(cx, key, &input, async move |tx| {
-            apply_refund(cx, tx, &live_order, amount_cents, reason).await
+            let order = cadre::load_in_tenant::<Order>(&access, order_id, tx)
+                .await?
+                .ok_or_else(not_found)?;
+            apply_refund(cx, tx, &order, amount_cents, reason).await
         })
         .await?
     } else {
@@ -607,18 +607,21 @@ async fn apply_refund(
         .checked_add(1)
         .ok_or_else(|| bad_request("version overflow"))?;
 
-    sql(
-        &proof,
-        "UPDATE orders SET status = {1}, version = {2} \
-         WHERE org_id = {tenant} AND id = {3} AND status = {4} AND version = {5}",
+    let fields = Order::fields();
+    let update = Order::filter(
+        fields
+            .org_id()
+            .eq(*cadre::TenantAuthority::authorized_tenant(&proof)?),
     )
-    .bind(next_status.label())
-    .bind(next_version)
-    .bind(order_id.as_i64()?)
-    .bind(live_order.status.label())
-    .bind(live_order.version)
-    .exec_one_or(tx, || BackroomError::OrderConflict)
-    .await?;
+    .filter(fields.id().eq(order_id))
+    .filter(fields.status().eq(live_order.status))
+    .filter(fields.version().eq(live_order.version))
+    .update()
+    .status(next_status)
+    .version(next_version);
+    if !cadre::update_one(tx, update).await? {
+        return Err(BackroomError::OrderConflict.into());
+    }
 
     let now = tx.now_utc();
     let refund = Refund::create()

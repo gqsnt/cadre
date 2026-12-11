@@ -205,7 +205,7 @@ async fn rotate_session(
             now_value,
             token_hash_hex(old_hash).into(),
             token_hash_hex(replacement.token_hash).into(),
-            replacement.user.id.as_i64()?.into(),
+            replacement.user.id.get().into(),
             expected_hash.into(),
         ],
     )
@@ -306,9 +306,6 @@ impl ExecAuthBackend for DispatchAuth {
         let Ok(id) = actor_id.as_str().parse::<AccountId>() else {
             return Ok(None);
         };
-        if id.to_string() != actor_id.as_str() || id.as_i64().is_err() {
-            return Ok(None);
-        }
         Ok(enabled_account(exec, id).await?.map(|user| (user, None)))
     }
 }
@@ -482,6 +479,10 @@ impl Action<DbAuth<DispatchAuth>, Invoice> for RefundAccess {
             membership.role == Role::Owner && scope_allows(grant, |scopes| scopes.billing_refund),
         )
     }
+}
+
+impl DelegatedAction<Invoice> for RefundAccess {
+    type Backend = DbAuth<DispatchAuth>;
 }
 
 impl DelegatedAction<Invoice> for ApproveRefund {

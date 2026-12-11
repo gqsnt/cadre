@@ -10,6 +10,29 @@ use topcoat::{Result, session::TokenHash};
 
 use crate::{PrimaryDb, Tx, begin_write_raw};
 
+/// Reloads delegated grants through the same transaction used for the protected write.
+pub trait DelegatedAuthRecheck: Sized + for<'a> AuthRecheck<Tx<'a>> {
+    fn delegated_actor_on(
+        &self,
+        exec: &mut dyn Executor,
+        actor: &ActorId,
+    ) -> impl Future<Output = Result<Option<DelegatedGrant<Self>>>> + Send;
+}
+
+impl<E: ExecAuthBackend> DelegatedAuthRecheck for DbAuth<E> {
+    async fn delegated_actor_on(
+        &self,
+        exec: &mut dyn Executor,
+        actor: &ActorId,
+    ) -> Result<Option<DelegatedGrant<Self>>> {
+        Ok(self
+            .inner
+            .load_delegated_actor(exec, actor)
+            .await?
+            .map(|(user, grant)| DelegatedGrant { user, grant }))
+    }
+}
+
 /// A live delegated actor and its optional bearer grant.
 pub type ExecDelegatedActor<U, G> = (U, Option<G>);
 
@@ -266,11 +289,7 @@ impl<E: ExecAuthBackend> DelegatedAuthBackend<Self> for DbAuth<E> {
         &self,
         actor_id: &ActorId,
     ) -> Result<Option<DelegatedGrant<Self>>> {
-        Ok(self
-            .inner
-            .load_delegated_actor(&mut self.db.clone(), actor_id)
-            .await?
-            .map(|(user, grant)| DelegatedGrant { user, grant }))
+        crate::DelegatedAuthRecheck::delegated_actor_on(self, &mut self.db.clone(), actor_id).await
     }
 
     async fn load_delegated_membership(

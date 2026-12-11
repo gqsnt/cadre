@@ -565,19 +565,29 @@ impl<L: IdentityLoader> AuthBackend for ManagedAuth<L> {
     }
 }
 
+impl<L: IdentityLoader> crate::DelegatedAuthRecheck for ManagedAuth<L> {
+    async fn delegated_actor_on(
+        &self,
+        exec: &mut dyn Executor,
+        actor: &ActorId,
+    ) -> Result<Option<DelegatedGrant<Self>>> {
+        let Ok(id) = actor.as_str().parse() else {
+            return Ok(None);
+        };
+        Ok(self
+            .loader()
+            .load_user(exec, id)
+            .await?
+            .map(|user| DelegatedGrant { user, grant: None }))
+    }
+}
+
 impl<L: IdentityLoader> DelegatedAuthBackend<ManagedAuth<L>> for ManagedAuth<L> {
     async fn load_delegated_actor(
         &self,
         actor_id: &ActorId,
     ) -> Result<Option<DelegatedGrant<Self>>> {
-        let Ok(id) = actor_id.as_str().parse() else {
-            return Ok(None);
-        };
-        Ok(self
-            .loader()
-            .load_user(&mut self.db(), id)
-            .await?
-            .map(|user| DelegatedGrant { user, grant: None }))
+        crate::DelegatedAuthRecheck::delegated_actor_on(self, &mut self.db(), actor_id).await
     }
 
     async fn load_delegated_membership(

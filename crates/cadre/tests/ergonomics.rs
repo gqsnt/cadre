@@ -59,8 +59,22 @@ fn id_types_are_route_segments_and_checked_sql_keys() {
     let id: TestOrgId = "42".parse().unwrap();
     let json = serde_json::to_string(&id).unwrap();
     assert_eq!(serde_json::from_str::<TestOrgId>(&json).unwrap(), id);
-    assert_eq!(id.as_i64().unwrap(), 42);
-    assert!(TestOrderId(u64::MAX).to_sql_value().is_err());
+    assert_eq!(id.get(), 42);
+    assert_eq!(TestOrgId::try_from(42), Ok(id));
+    assert_eq!(i64::from(TestOrgId::new(i64::MAX).unwrap()), i64::MAX);
+    for value in [i64::MIN, -1, 0] {
+        assert_eq!(TestOrgId::new(value), Err(cadre::InvalidId));
+    }
+    assert_eq!(
+        id.to_sql_value().unwrap(),
+        cadre::toasty_core::stmt::Value::I64(42)
+    );
+    for invalid in ["0", "-1", "01", "+1", "9223372036854775808"] {
+        assert!(invalid.parse::<TestOrderId>().is_err());
+    }
+    for invalid in ["0", "-1", "9223372036854775808"] {
+        assert!(serde_json::from_str::<TestOrderId>(invalid).is_err());
+    }
     assert!("-1".parse::<TestOrderId>().is_err());
     let route = Scope::root().lit("orgs").param::<TestOrgId>("id").get();
     assert_eq!(route.url(id).unwrap().as_str(), "/orgs/42");
@@ -218,18 +232,18 @@ async fn cursors_follow_the_matched_method_and_pattern() {
     let mut db = database().await;
     for id in [1, 2] {
         Order::create()
-            .id(TestOrderId(id))
+            .id(TestOrderId::new(id).unwrap())
             .exec(&mut db)
             .await
             .unwrap();
     }
     let root = Scope::root();
-    let orders = root.lit("orders").param::<u64>("id");
+    let orders = root.lit("orders").param::<TestOrderId>("id");
     let app = Runtime::builder(db, Profile::Test)
         .mount(
             orders
                 .get()
-                .route(async |cx: &Cx, _: u64| paginate(cx).await)
+                .route(async |cx: &Cx, _: TestOrderId| paginate(cx).await)
                 .format(Format::Json),
         )
         .mount(root.lit("other").get().route(paginate).format(Format::Json))
@@ -237,6 +251,10 @@ async fn cursors_follow_the_matched_method_and_pattern() {
 
     let response = request(&app, Method::GET, "/orders/1", &[]).await;
     assert_eq!(response.status(), StatusCode::OK);
+    for invalid in ["0", "-1", "01", "+1", "9223372036854775808"] {
+        let response = request(&app, Method::GET, &format!("/orders/{invalid}"), &[]).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
     let first = body(response).await;
     let token = first.strip_prefix("1:").unwrap();
     for (method, path, scope, status) in [

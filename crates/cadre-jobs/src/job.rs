@@ -17,13 +17,13 @@ use std::{
 };
 
 use cadre_auth::{
-    Action, ActorId, AuthBackend, DelegatedAction, DelegatedAuthBackend, DelegatedAuthError,
-    DelegatedGrant, DelegatedProof, Resource,
+    Action, ActorId, AuthBackend, AuthRecheck, CredentialGrant, Decision, DelegatedAction,
+    DelegatedAuthBackend, DelegatedAuthError, DelegatedGrant, DelegatedProof, Resource,
 };
 use cadre_core::{Clock, RequestId, SharedClock, redact_diagnostic};
 use cadre_data::{
     __internal_outbox::NewOutboxEntry, AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, Database,
-    DatabaseHandle, DatabaseMap, OutboxId, PrimaryDb, Tx,
+    DatabaseHandle, DatabaseMap, DelegatedAuthRecheck, OutboxId, PrimaryDb, Tx,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Serialize, de::DeserializeOwned};
@@ -206,6 +206,8 @@ type DelegatedLookup<'a, T> = Pin<Box<dyn Future<Output = Result<Option<T>>> + S
 
 /// Type-erased wrapper stored in the job service map for `DelegatedAuthBackend<B>`.
 trait ErasedDelegatedBackend<B: AuthBackend>: Send + Sync + 'static {
+    fn backend(&self) -> &dyn Any;
+
     fn load_actor<'a>(&'a self, actor_id: &'a ActorId) -> DelegatedLookup<'a, DelegatedGrant<B>>;
 
     fn load_membership<'a>(
@@ -225,6 +227,10 @@ where
     B: AuthBackend,
     D: DelegatedAuthBackend<B>,
 {
+    fn backend(&self) -> &dyn Any {
+        &self.inner
+    }
+
     fn load_actor<'a>(&'a self, actor_id: &'a ActorId) -> DelegatedLookup<'a, DelegatedGrant<B>> {
         Box::pin(self.inner.load_delegated_actor(actor_id))
     }
@@ -672,6 +678,51 @@ impl JobCx {
     {
         self.authorize_delegated::<A::Backend, _, _>(action, resource)
             .await
+    }
+
+    /// Rechecks the registered database backend's actor, membership and action on the
+    /// transaction performing the protected write.
+    pub async fn authorize_action_in<R, A>(
+        &self,
+        tx: &mut Tx<'_>,
+        action: A,
+        resource: &R,
+    ) -> Result<()>
+    where
+        R: Resource,
+        A: DelegatedAction<R>,
+        A::Backend: DelegatedAuthRecheck,
+    {
+        let JobAuthKind::Delegated(actor) = self.auth.kind() else {
+            return Err(JobError::dead_letter("delegated_authority_required").into());
+        };
+        let backend = self
+            .try_service::<DelegatedAuthSlot<A::Backend>>()
+            .and_then(|slot| slot.0.backend().downcast_ref::<A::Backend>())
+            .ok_or_else(|| {
+                JobError::dead_letter("transactional delegated backend not configured")
+            })?;
+        let loaded = backend
+            .delegated_actor_on(tx, actor)
+            .await?
+            .ok_or_else(|| JobError::dead_letter("delegated_actor_not_found_or_revoked"))?;
+        let membership = match resource.tenant_id() {
+            Some(tenant) => {
+                backend
+                    .load_membership_in_tx(tx, tenant, &loaded.user)
+                    .await?
+            }
+            None => None,
+        };
+        let grant = loaded
+            .grant
+            .as_ref()
+            .map_or(CredentialGrant::Session, CredentialGrant::Bearer);
+        match action.decide(&loaded.user, membership.as_ref(), grant, resource) {
+            Decision::Allow => Ok(()),
+            Decision::Deny => Err(JobError::dead_letter("delegated_authorization_denied").into()),
+            Decision::Hide => Err(JobError::dead_letter("delegated_authorization_hidden").into()),
+        }
     }
 
     /// Authorizes a [`JobAuthKind::Delegated`] job against `action` and `resource` by reloading
