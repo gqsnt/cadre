@@ -245,6 +245,30 @@ impl ServiceGraph {
         self.declarations.contains_key(&id) || overrides.values.contains_key(&id)
     }
 
+    pub(crate) fn descriptions(&self) -> Vec<crate::ServiceDescription> {
+        let mut services: Vec<_> = self
+            .declarations
+            .values()
+            .map(|d| {
+                let mut dependencies: Vec<_> = d
+                    .dependencies
+                    .iter()
+                    .chain(&d.databases)
+                    .map(|&(_, name)| name)
+                    .chain(d.sections.iter().copied())
+                    .collect();
+                dependencies.sort_unstable();
+                dependencies.dedup();
+                crate::ServiceDescription {
+                    name: d.name,
+                    dependencies,
+                }
+            })
+            .collect();
+        services.sort_by_key(|s| s.name);
+        services
+    }
+
     pub(crate) fn database_inputs(
         &self,
         overrides: &ServiceOverrides,

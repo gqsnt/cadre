@@ -215,6 +215,19 @@ async fn describe_reads_materialized_route_and_service_metadata() {
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(json, serde_json::to_value(&description).unwrap());
+    assert_eq!(json["primary_database"], "main");
+    assert_eq!(
+        json["auth"],
+        serde_json::json!({"mode":"managed","delegated":true})
+    );
+    assert_eq!(
+        json["services"][0]["name"],
+        std::any::type_name::<WebhookKey>()
+    );
+    assert_eq!(json["crons"][0]["job"], PurgeExpiredFlash::NAME);
+    assert_eq!(json["crons"][0]["version"], PurgeExpiredFlash::VERSION);
+    assert_eq!(json["crons"][0]["expression"]["kind"], "every");
+    assert_eq!(json["crons"][0]["missed_tick_policy"]["kind"], "run_latest");
     assert!(
         !String::from_utf8(output)
             .unwrap()
@@ -252,16 +265,16 @@ async fn describe_reads_materialized_route_and_service_metadata() {
 #[tokio::test]
 async fn check_and_worker_use_the_builtin_runner() {
     let dir = TestDir::new();
-    let config = dir.write("cadre.toml", TEST_CONFIG);
+    let config = dir.write(
+        "cadre.toml",
+        &TEST_CONFIG.replace(
+            "memory = true",
+            &format!("path = '{}'", dir.path().join("check.db").display()),
+        ),
+    );
     let args = ["app", "--config", config.to_str().unwrap()];
     let declare = || App::new().primary(cadre::Schema::default());
     let mut output = Vec::new();
-    declare()
-        .run_with(args.into_iter().chain(["check"]), &mut output)
-        .await
-        .unwrap();
-    assert_eq!(output, b"OK\n");
-
     let error = declare()
         .queue::<DefaultQueue>(|queue| queue)
         .run_with(
@@ -272,6 +285,35 @@ async fn check_and_worker_use_the_builtin_runner() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("undeclared queue `unknown`"));
+    assert!(!dir.path().join("check.db").exists());
+    declare()
+        .run_with(args.into_iter().chain(["check"]), Vec::new())
+        .await
+        .unwrap_err();
+    assert!(!dir.path().join("check.db").exists());
+    std::fs::write(dir.path().join("check.db"), []).unwrap();
+    let error = declare()
+        .run_with(args.into_iter().chain(["check"]), Vec::new())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("unapplied migrations"));
+    assert!(
+        std::fs::read(dir.path().join("check.db"))
+            .unwrap()
+            .is_empty()
+    );
+    declare()
+        .run_with(args.into_iter().chain(["migrate"]), Vec::new())
+        .await
+        .unwrap();
+    let before = std::fs::read(dir.path().join("check.db")).unwrap();
+    declare()
+        .run_with(args.into_iter().chain(["check"]), &mut output)
+        .await
+        .unwrap();
+    assert_eq!(output, b"OK\n");
+
+    assert_eq!(std::fs::read(dir.path().join("check.db")).unwrap(), before);
 }
 
 #[tokio::test]
@@ -441,4 +483,36 @@ path = '{}'
     verify_migrations_applied(&app.db().db(), &MIGRATIONS)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn production_describe_loads_the_overlay_without_secrets_or_database_files() {
+    let dir = TestDir::new();
+    let path = dir.path().join("missing.sqlite");
+    let config = dir.write("cadre.toml", &format!("[app]\nprofile='production'\n[databases.main]\npath='{}'\n[secrets]\nmaster_key='${{secret:missing}}'", path.display()));
+    dir.write(
+        "cadre.production.toml",
+        "[jobs.queues.default]\nconcurrency=3",
+    );
+    dir.write("cadre.secrets.toml", "invalid TOML [[[");
+    let mut output = Vec::new();
+    App::new()
+        .primary(cadre::Schema::default())
+        .queue::<DefaultQueue>(|q| q)
+        .run_with(
+            [
+                "app",
+                "--config",
+                config.to_str().unwrap(),
+                "describe",
+                "--json",
+            ],
+            &mut output,
+        )
+        .await
+        .unwrap();
+    let plan: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(plan["profile"], "production");
+    assert_eq!(plan["queues"][0]["concurrency"], 3);
+    assert!(!path.exists());
 }

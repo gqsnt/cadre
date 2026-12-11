@@ -42,7 +42,7 @@ pub struct ConfigLocation {
 }
 
 /// A configuration error with diagnostics that omit input values.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ConfigError {
     path: String,
     problem: &'static str,
@@ -739,8 +739,33 @@ memory = true
 pub struct ConfigDocument<'env> {
     profile: Profile,
     values: Table,
-    secrets: Table,
+    secrets: SecretSource,
     env_lookup: Box<EnvLookup<'env>>,
+}
+
+enum SecretSource {
+    Loaded(Table),
+    File {
+        path: PathBuf,
+        optional: bool,
+        cache: std::cell::OnceCell<Result<Table, ConfigError>>,
+    },
+}
+
+impl SecretSource {
+    fn table(&self) -> Result<&Table, ConfigError> {
+        match self {
+            Self::Loaded(table) => Ok(table),
+            Self::File {
+                path,
+                optional,
+                cache,
+            } => cache
+                .get_or_init(|| read_table(path, "secrets file", *optional))
+                .as_ref()
+                .map_err(Clone::clone),
+        }
+    }
 }
 
 type EnvLookup<'env> = dyn Fn(&str) -> Option<String> + 'env;
@@ -762,19 +787,53 @@ impl ConfigDocument<'static> {
         config_path: impl AsRef<Path>,
         secrets_path_override: Option<&Path>,
     ) -> Result<Self, ConfigError> {
-        Self::load_files_with_env(config_path.as_ref(), secrets_path_override, process_env)
+        let document = Self::load_scoped(config_path.as_ref(), secrets_path_override)?;
+        document.secrets.table()?;
+        Ok(document)
+    }
+
+    pub(crate) fn load_scoped(
+        config_path: &Path,
+        secrets_path_override: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        let (values, profile) = Self::base_and_overlay(config_path, &process_env)?;
+        let env_path = process_env("CADRE_SECRETS_FILE");
+        let explicit = secrets_path_override.or_else(|| env_path.as_deref().map(Path::new));
+        let path = explicit.map_or_else(
+            || config_path.with_file_name("cadre.secrets.toml"),
+            Path::to_owned,
+        );
+        Ok(Self::new(
+            values,
+            SecretSource::File {
+                path,
+                optional: explicit.is_none(),
+                cache: Default::default(),
+            },
+            profile,
+            process_env,
+        ))
     }
 }
 
 impl<'env> ConfigDocument<'env> {
-    fn load_files_with_env(
+    pub(crate) fn load_plan(path: &Path) -> Result<Self, ConfigError> {
+        let (values, profile) = Self::base_and_overlay(path, &process_env)?;
+        Ok(Self::new(
+            values,
+            SecretSource::Loaded(Table::new()),
+            profile,
+            |_| None,
+        ))
+    }
+
+    fn base_and_overlay(
         config_path: &Path,
-        secrets_path_override: Option<&Path>,
-        env_lookup: impl Fn(&str) -> Option<String> + 'env,
-    ) -> Result<Self, ConfigError> {
+        env_lookup: &impl Fn(&str) -> Option<String>,
+    ) -> Result<(Table, Profile), ConfigError> {
         let mut values = read_table(config_path, "base configuration file", false)?;
         let (profile, suffixes) =
-            select_profile(&values, &config_path.display().to_string(), &env_lookup)?;
+            select_profile(&values, &config_path.display().to_string(), env_lookup)?;
         for suffix in suffixes {
             let overlay_path = config_path.with_extension(format!("{suffix}.toml"));
             if let Some(overlay) = read_optional_table(&overlay_path, "profile overlay file")? {
@@ -789,15 +848,7 @@ impl<'env> ConfigDocument<'env> {
                 break;
             }
         }
-        let env_path = env_lookup("CADRE_SECRETS_FILE");
-        let explicit = secrets_path_override.or_else(|| env_path.as_deref().map(Path::new));
-        let default_path = config_path.with_file_name("cadre.secrets.toml");
-        let secrets = read_table(
-            explicit.unwrap_or(&default_path),
-            "secrets file",
-            explicit.is_none(),
-        )?;
-        Ok(Self::new(values, secrets, profile, env_lookup))
+        Ok((values, profile))
     }
 
     /// Parses TOML strings with an injected environment lookup for profile and secrets.
@@ -809,12 +860,17 @@ impl<'env> ConfigDocument<'env> {
         let values = parse_table(base, "base configuration")?;
         let (profile, _) = select_profile(&values, "base configuration", &env_lookup)?;
         let secrets = parse_table(secrets.into().unwrap_or_default(), "secrets")?;
-        Ok(Self::new(values, secrets, profile, env_lookup))
+        Ok(Self::new(
+            values,
+            SecretSource::Loaded(secrets),
+            profile,
+            env_lookup,
+        ))
     }
 
     fn new(
         mut values: Table,
-        secrets: Table,
+        secrets: SecretSource,
         profile: Profile,
         env_lookup: impl Fn(&str) -> Option<String> + 'env,
     ) -> Self {
@@ -883,11 +939,20 @@ impl<'env> ConfigDocument<'env> {
             .transpose()
     }
 
-    pub(crate) fn jobs_config(&self) -> Result<JobsConfig, ConfigError> {
+    pub(crate) fn jobs_config(
+        &self,
+        selected: impl Fn(&str) -> bool,
+    ) -> Result<JobsConfig, ConfigError> {
         let mut jobs = self
             .values
             .get("jobs")
-            .map(|value| self.decode::<JobsConfig>(value, "jobs"))
+            .map(|value| {
+                let mut value = value.clone();
+                if let Some(queues) = value.get_mut("queues").and_then(Value::as_table_mut) {
+                    queues.retain(|name, _| selected(name));
+                }
+                self.decode::<JobsConfig>(&value, "jobs")
+            })
             .transpose()?
             .unwrap_or_default();
         if let Some(value) = self.values.get("queue") {
@@ -897,18 +962,27 @@ impl<'env> ConfigDocument<'env> {
                     "cannot be combined with [jobs.queues.*]",
                 ));
             }
-            jobs.queues
-                .insert("default".into(), self.decode(value, "queue")?);
+            if selected("default") {
+                jobs.queues
+                    .insert("default".into(), self.decode(value, "queue")?);
+            }
         }
         Ok(jobs)
     }
 
     pub(crate) fn flash_enabled(&self) -> Result<bool, ConfigError> {
-        self.values
-            .get("flash")
-            .map(|value| self.decode::<FlashConfig>(value, "flash"))
+        self.setting("flash.enabled", FlashConfig::default().enabled)
+    }
+
+    pub(crate) fn setting<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        default: T,
+    ) -> Result<T, ConfigError> {
+        find_value(&self.values, path)
+            .map(|value| self.decode(value, path))
             .transpose()
-            .map(|flash| flash.unwrap_or_default().enabled)
+            .map(|value| value.unwrap_or(default))
     }
 
     /// Resolves the secrets section and derives the application keys.
@@ -1225,7 +1299,7 @@ fn find_value<'a>(table: &'a Table, path: &str) -> Option<&'a Value> {
 fn resolve(
     value: &mut Value,
     path: &str,
-    secrets: &Table,
+    secrets: &SecretSource,
     env_lookup: &EnvLookup<'_>,
     secret_paths: &mut HashSet<String>,
     skip: &dyn Fn(&str) -> bool,
@@ -1261,7 +1335,7 @@ fn resolve(
                 .and_then(|s| s.strip_suffix('}'))
                 .filter(|s| s.split('.').all(bare_key))
                 .ok_or_else(|| ConfigError::new(path, "contains a malformed secret reference"))?;
-            let resolved = match find_value(secrets, reference) {
+            let resolved = match find_value(secrets.table()?, reference) {
                 Some(Value::String(secret)) => Some(secret.clone()),
                 Some(_) => {
                     return Err(ConfigError::new(

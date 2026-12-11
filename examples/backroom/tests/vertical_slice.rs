@@ -133,6 +133,7 @@ async fn cli_checks_describes_and_seeds_backroom() {
     let cwd = directory.path();
     std::fs::write(cwd.join("backroom.toml"), include_str!("../cadre.toml")).unwrap();
 
+    backroom_command(cwd, ["--config", "backroom.toml", "migrate"]);
     assert_eq!(
         backroom_command(cwd, ["--config", "backroom.toml", "check"]),
         "OK\n"

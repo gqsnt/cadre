@@ -393,14 +393,29 @@ where
     })
 }
 
-/// Summary returned by [`Supervisor::serve_until`] / [`Supervisor::run_until`] after shutdown completes.
+/// Whether the supervisor finished draining before forced cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainOutcome {
+    Drained,
+    Cutoff,
+}
+
+/// Result and duration of the coordinated shutdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShutdownReport {
-    /// `true` if HTTP connections, tracked sockets, workers, and cron all finished inside the
-    /// drain window; `false` if cutoff cancellation was triggered.
-    pub drained_cleanly: bool,
-    /// `true` if `drain_timeout` expired and cutoff cancellation fired.
-    pub hit_cutoff: bool,
+    pub outcome: DrainOutcome,
+    pub elapsed: Duration,
+    pub failed_background_tasks: usize,
+}
+
+impl ShutdownReport {
+    pub fn drained_cleanly(&self) -> bool {
+        self.outcome == DrainOutcome::Drained && self.failed_background_tasks == 0
+    }
+
+    pub fn hit_cutoff(&self) -> bool {
+        self.outcome == DrainOutcome::Cutoff
+    }
 }
 
 /// Internal hyper `Service` adapter wrapping `Router::handle` + `RemoteAddr` + `SupervisorHandle`
@@ -631,11 +646,11 @@ impl Supervisor {
         let mut accept_err: Option<io::Error> = None;
 
         // Serve until `signal` resolves.
-        let mut signal_fired = false;
+        let mut started = None;
         let mut grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
         loop {
-            if !signal_fired {
+            if started.is_none() {
                 tokio::select! {
                     accepted = accept_with_retry(&mut listener) => {
                         match accepted {
@@ -658,7 +673,7 @@ impl Supervisor {
                         // Phase 1: Fail readiness immediately (`/readyz` -> 503, `/livez` -> 200).
                         info!("shutdown signal received: failing readiness");
                         self.handle.mark_draining();
-                        signal_fired = true;
+                        started = Some(std::time::Instant::now());
                         if self.readiness_grace.is_zero() {
                             break;
                         }
@@ -695,6 +710,9 @@ impl Supervisor {
             }
         }
 
+        let started = started.unwrap_or_else(std::time::Instant::now);
+        let mut failed_background_tasks = 0;
+
         // Ensure draining flag is set even if we exited due to accept error.
         self.handle.mark_draining();
 
@@ -712,16 +730,20 @@ impl Supervisor {
                 http_done_tx.closed().await;
                 self.handle.sockets.wait_until_zero().await;
             };
-            tokio::join!(http_and_sockets, join_background(&mut background));
+            tokio::join!(
+                http_and_sockets,
+                join_background(&mut background, &mut failed_background_tasks)
+            );
         };
 
-        let drained_cleanly = tokio::select! {
-            () = drain_all => true,
-            () = tokio::time::sleep(self.drain_timeout) => false,
+        let outcome = tokio::select! {
+            biased;
+            () = drain_all => DrainOutcome::Drained,
+            () = tokio::time::sleep(self.drain_timeout) => DrainOutcome::Cutoff,
         };
 
         // Phase 4: Cutoff if drain window elapsed.
-        if !drained_cleanly {
+        if outcome == DrainOutcome::Cutoff {
             warn!(
                 drain_timeout = ?self.drain_timeout,
                 "shutdown drain cutoff reached; cancelling remaining work for persisted fence recovery"
@@ -731,7 +753,7 @@ impl Supervisor {
             drop(http_cutoff_tx);
             http_done_tx.closed().await;
             self.handle.sockets.wait_until_zero().await;
-            join_background(&mut background).await;
+            join_background(&mut background, &mut failed_background_tasks).await;
         } else {
             drop(http_cutoff_rx);
             drop(http_cutoff_tx);
@@ -742,8 +764,9 @@ impl Supervisor {
         }
 
         Ok(ShutdownReport {
-            drained_cleanly,
-            hit_cutoff: !drained_cleanly,
+            outcome,
+            elapsed: started.elapsed(),
+            failed_background_tasks,
         })
     }
 
@@ -753,22 +776,26 @@ impl Supervisor {
         let mut background = spawn_background(&self.handle, self.worker_pools, self.cron);
 
         signal.await;
+        let started = std::time::Instant::now();
+        let mut failed_background_tasks = 0;
         self.handle.mark_draining();
         self.handle.cancel_drain();
 
-        let drained_cleanly = tokio::select! {
-            () = join_background(&mut background) => true,
-            () = tokio::time::sleep(self.drain_timeout) => false,
+        let outcome = tokio::select! {
+            biased;
+            () = join_background(&mut background, &mut failed_background_tasks) => DrainOutcome::Drained,
+            () = tokio::time::sleep(self.drain_timeout) => DrainOutcome::Cutoff,
         };
 
-        if !drained_cleanly {
+        if outcome == DrainOutcome::Cutoff {
             self.handle.cancel_cutoff();
-            join_background(&mut background).await;
+            join_background(&mut background, &mut failed_background_tasks).await;
         }
 
         ShutdownReport {
-            drained_cleanly,
-            hit_cutoff: !drained_cleanly,
+            outcome,
+            elapsed: started.elapsed(),
+            failed_background_tasks,
         }
     }
 
@@ -830,15 +857,18 @@ fn spawn_background(
     handle: &SupervisorHandle,
     pools: Vec<WorkerPool>,
     cron: Option<CronScheduler>,
-) -> JoinSet<()> {
+) -> JoinSet<usize> {
     let mut tasks = JoinSet::new();
     for pool in pools {
         let stop = handle.drain_token();
         let cutoff = handle.cutoff_token();
         tasks.spawn(async move {
-            if let Err(err) = pool.run(stop, cutoff).await {
-                warn!("worker pool exited with error: {err}");
-            }
+            pool.run_supervised(stop, cutoff)
+                .await
+                .unwrap_or_else(|err| {
+                    warn!("worker pool exited with error: {err}");
+                    1
+                })
         });
     }
     if let Some(scheduler) = cron {
@@ -847,17 +877,20 @@ fn spawn_background(
         tasks.spawn(async move {
             if let Err(err) = scheduler.run(stop, cutoff).await {
                 warn!("cron scheduler exited with error: {err}");
+                return 1;
             }
+            0
         });
     }
     tasks
 }
 
-async fn join_background(tasks: &mut JoinSet<()>) {
+async fn join_background(tasks: &mut JoinSet<usize>, failures: &mut usize) {
     while let Some(joined) = tasks.join_next().await {
-        if let Err(err) = joined {
+        *failures += joined.unwrap_or_else(|err| {
             warn!("supervised background task failed: {err}");
-        }
+            1
+        });
     }
 }
 

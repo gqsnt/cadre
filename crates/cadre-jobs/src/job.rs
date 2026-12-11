@@ -421,8 +421,36 @@ impl Queue for DefaultQueue {
     const NAME: &'static str = cadre_data::DEFAULT_QUEUE;
 }
 
+/// Delivery-time resources required by jobs on a selected worker queue.
+#[derive(Default, Debug)]
+pub struct JobNeeds {
+    pub services: Vec<(TypeId, &'static str)>,
+    pub databases: Vec<(TypeId, &'static str)>,
+    pub delegated_auth: bool,
+}
+
+impl JobNeeds {
+    pub fn service<S: Send + Sync + 'static>(&mut self) -> &mut Self {
+        self.services.push((TypeId::of::<S>(), type_name::<S>()));
+        self
+    }
+
+    pub fn database<D: Database>(&mut self) -> &mut Self {
+        self.databases.push((TypeId::of::<D>(), D::NAME));
+        self
+    }
+
+    pub fn delegated_auth(&mut self) -> &mut Self {
+        self.delegated_auth = true;
+        self
+    }
+}
+
 /// Frozen typed background job contract (`docs/5-system.md` §5.4, K24).
 pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
+    /// Declares resources needed to execute this job.
+    fn needs(_needs: &mut JobNeeds) {}
+
     /// Queue polled by workers handling this job.
     type Queue: Queue;
 

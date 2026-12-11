@@ -66,7 +66,8 @@ pub use database::{
     verify_migrations_applied,
 };
 pub use describe::{
-    AppDescription, CronDescription, JobDescription, QueueDescription, RouteDescription,
+    AppDescription, AuthDescription, CronDescription, JobDescription, PolicyDescription,
+    QueueDescription, RouteDescription, ScheduleDescription, ServiceDescription,
 };
 pub use forms::{
     BindingFormatExt, ErrorMapper, ErrorObserver, Flash, FlashPayload, FlashView,
@@ -80,11 +81,11 @@ pub use http::{
 };
 pub use jobs::{
     ActorId, CancellationToken, CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler,
-    DefaultQueue, DelegatedAction, DelegatedAuthBackend, Delivery, Job, JobCx, JobEnqueueOptions,
-    JobError, JobId, JobRegistry, JobRegistryBuilder, MissedTickPolicy, PurgeExpiredFlash,
-    PurgeExpiredIdempotency, Queue, ScheduleExpr, ShutdownReport, Supervisor, SupervisorHandle,
-    WorkerConfig, WorkerPool, enqueue_in, livez, readyz, shutdown_signal, shutdown_token,
-    tracked_upgrade,
+    DefaultQueue, DelegatedAction, DelegatedAuthBackend, Delivery, DrainOutcome, Job, JobCx,
+    JobEnqueueOptions, JobError, JobId, JobNeeds, JobRegistry, JobRegistryBuilder,
+    MissedTickPolicy, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, ScheduleExpr,
+    ShutdownReport, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool, enqueue_in, livez,
+    readyz, shutdown_signal, shutdown_token, tracked_upgrade,
 };
 pub use managed_auth::{IdentityRecentAuth, clear_stale_session_response};
 pub use route::{

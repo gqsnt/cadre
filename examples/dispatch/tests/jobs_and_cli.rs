@@ -745,3 +745,120 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
     assert_eq!(OutboxEntry::all().count().exec(&mut main).await?, 4);
     Ok(())
 }
+
+#[tokio::test]
+async fn filtered_analytics_worker_delivers_without_payment_secrets() -> Result<()> {
+    struct UnrelatedDb;
+    impl cadre::Database for UnrelatedDb {
+        const NAME: &'static str = "unrelated";
+        fn models() -> toasty::ModelSet {
+            toasty::ModelSet::new()
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let scope = open_ops(&temp, TestClock::new(cadre::SystemClock.now_utc())).await?;
+    let mut main = scope.db()?;
+    Tenant::create()
+        .name("analytics tenant")
+        .exec(&mut main)
+        .await?;
+    let mut tx = main.begin().await?;
+    let id = scope
+        .jobs()?
+        .enqueue_in(&mut tx, RollupDailyMetrics, Default::default())
+        .await?;
+    tx.commit().await?;
+
+    let source = CONFIG
+        .replace(
+            "dispatch_main.db",
+            temp.path().join("main.db").to_str().unwrap(),
+        )
+        .replace(
+            "dispatch_analytics.db",
+            temp.path().join("analytics.db").to_str().unwrap(),
+        )
+        .replace("dev-payments-key", "${secret:unused_payment_key}");
+    let unrelated = temp.path().join("unrelated.db");
+    let config = temp.path().join("cadre.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{source}\n[databases.unrelated]\npath='{}'\n",
+            unrelated.display()
+        ),
+    )?;
+    std::fs::write(temp.path().join("cadre.secrets.toml"), "invalid TOML [[[")?;
+    let worker = app().database::<UnrelatedDb>().run_with(
+        [
+            "dispatch",
+            "--config",
+            config.to_str().unwrap(),
+            "worker",
+            "--queues",
+            "analytics",
+        ],
+        Vec::new(),
+    );
+    let delivery = async {
+        while OutboxEntry::get_by_id(&mut main, id).await?.state != OutboxState::Done {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<(), cadre::Error>(())
+    };
+    tokio::select! {
+        result = worker => panic!("worker exited before delivery: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(10), delivery) => result??,
+    }
+    assert!(!unrelated.exists());
+    assert_eq!(
+        DailyMetric::all()
+            .count()
+            .exec(&mut scope.database::<AnalyticsDb>()?)
+            .await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cron_records_a_cursor_with_only_the_primary_database() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let analytics = temp.path().join("analytics.db");
+    let source = CONFIG
+        .replace(
+            "dispatch_main.db",
+            temp.path().join("main.db").to_str().unwrap(),
+        )
+        .replace("dispatch_analytics.db", analytics.to_str().unwrap())
+        .replace("dev-payments-key", "${secret:unused_payment_key}");
+    let config = temp.path().join("cadre.toml");
+    std::fs::write(&config, source)?;
+    std::fs::write(temp.path().join("cadre.secrets.toml"), "invalid TOML [[[")?;
+    let document =
+        ConfigDocument::from_toml_str_with_env(&std::fs::read_to_string(&config)?, None, |_| None)?;
+    let scope = app()
+        .runtime()
+        .config_document(document)
+        .database::<PrimaryDb>()
+        .open()
+        .await?;
+    let mut db = scope.db()?;
+    let cron = app().run_with(
+        ["dispatch", "--config", config.to_str().unwrap(), "cron"],
+        Vec::new(),
+    );
+    let first_cursor = async {
+        while cadre::data::CronCursor::all().count().exec(&mut db).await? == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<(), cadre::Error>(())
+    };
+    tokio::select! {
+        result = cron => panic!("cron exited before persisting a cursor: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(10), first_cursor) => result??,
+    }
+    assert!(!analytics.exists());
+    Ok(())
+}

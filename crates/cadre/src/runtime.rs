@@ -181,7 +181,10 @@ impl<'env> RuntimeLoader<'env> {
         } = self;
         let document = match document {
             Some(document) => document,
-            None => blueprint.load_document(config_path, secrets_path)?,
+            None => ConfigDocument::load_files(
+                blueprint.config_path(config_path)?,
+                secrets_path.as_deref(),
+            )?,
         };
         let profile = document.profile();
         let overrides = ServiceOverrides::new();
@@ -469,24 +472,35 @@ impl App {
             }
             Err(error) => return Err(Error::msg(error.to_string())),
         };
-        let document = self.load_document(args.config, args.secrets)?;
+        let mut app = self;
+        let path = app.config_path(args.config)?;
+        let document = match mode {
+            Mode::Describe { .. } => ConfigDocument::load_plan(&path)?,
+            Mode::Worker { .. } | Mode::Cron => {
+                ConfigDocument::load_scoped(&path, args.secrets.as_deref())?
+            }
+            _ => ConfigDocument::load_files(&path, args.secrets.as_deref())?,
+        };
+        match &mode {
+            Mode::Describe { json } => return app.describe_plan(&document)?.write_to(*json, out),
+            Mode::Worker { queues } => return app.background(&document, Some(queues)).await,
+            Mode::Cron => return app.background(&document, None).await,
+            Mode::Check => app.read_only = true,
+            _ => {}
+        }
         if let Mode::Migrate { database } = mode {
-            return self
+            return app
                 .migrate_document(&document, database.as_deref(), out)
                 .await;
         }
-        let runtime = self
+        let runtime = app
             .build_with_document(&document, ServiceOverrides::new(), Arc::new(SystemClock))
             .await?;
         drop(document);
         runtime.run_mode(mode, out).await
     }
 
-    fn load_document(
-        &self,
-        config_path: Option<PathBuf>,
-        secrets_path: Option<PathBuf>,
-    ) -> Result<ConfigDocument<'static>> {
+    fn config_path(&self, config_path: Option<PathBuf>) -> Result<PathBuf> {
         let config_path =
             match config_path.or_else(|| std::env::var_os("CADRE_CONFIG").map(PathBuf::from)) {
                 Some(path) => path,
@@ -502,13 +516,10 @@ impl App {
                     }
                 }
             };
-        Ok(ConfigDocument::load_files(
-            config_path,
-            secrets_path.as_deref(),
-        )?)
+        Ok(config_path)
     }
 
-    fn validate_database_declarations(&self) -> Result<()> {
+    pub(crate) fn validate_database_declarations(&self) -> Result<()> {
         let mut names = HashSet::new();
         for declaration in &self.databases {
             if !names.insert(declaration.name) {
@@ -531,7 +542,7 @@ impl App {
         Ok(())
     }
 
-    async fn open_selected(
+    pub(crate) async fn open_selected(
         &self,
         document: &ConfigDocument<'_>,
         schema_profile: Option<Profile>,
@@ -541,7 +552,7 @@ impl App {
         for declaration in self.databases.iter().filter(|db| select(db)) {
             let config = document.database(declaration.name)?;
             let (database, activation) = declaration
-                .prepare(config)
+                .prepare(config, false)
                 .await
                 .map_err(|error| error.context(format!("database `{}`", declaration.name)))?;
             prepared.push((declaration, database, activation));
@@ -652,15 +663,8 @@ impl Runtime {
         Ok(())
     }
 
-    fn write_description(&self, json: bool, mut out: impl Write) -> Result<()> {
-        let description = self.describe();
-        if json {
-            serde_json::to_writer_pretty(&mut out, &description)?;
-            writeln!(out)?;
-        } else {
-            write!(out, "{description}")?;
-        }
-        Ok(())
+    fn write_description(&self, json: bool, out: impl Write) -> Result<()> {
+        self.describe().write_to(json, out)
     }
 }
 

@@ -1106,6 +1106,16 @@ impl WorkerPool {
         stop_claiming: CancellationToken,
         force_cancel: CancellationToken,
     ) -> Result<()> {
+        self.run_supervised(stop_claiming, force_cancel)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn run_supervised(
+        &self,
+        stop_claiming: CancellationToken,
+        force_cancel: CancellationToken,
+    ) -> Result<usize> {
         self.config.validate()?;
         let mut tasks = JoinSet::new();
         for worker_idx in 0..self.config.concurrency {
@@ -1116,12 +1126,14 @@ impl WorkerPool {
                 pool.worker_loop(worker_idx, stop, cutoff).await;
             });
         }
+        let mut failures = 0;
         while let Some(joined) = tasks.join_next().await {
             if let Err(err) = joined {
+                failures += 1;
                 warn!("worker task panicked: {err}");
             }
         }
-        Ok(())
+        Ok(failures)
     }
 
     async fn worker_loop(

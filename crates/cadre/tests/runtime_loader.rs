@@ -180,22 +180,26 @@ async fn cli_arguments_in_child() {
 }
 
 #[tokio::test]
-async fn check_and_describe_build_the_full_runtime() {
+async fn check_validates_the_runtime_and_describe_reads_declarations() {
     let dir = TestDir::new();
     let config = dir.write(
         "app.toml",
-        r#"
+        &format!(
+            r#"
 [app]
 profile = "development"
 [databases.main]
-memory = true
+path = '{}'
 auto_schema = true
 [databases.analytics]
-memory = true
+path = '{}'
 auto_schema = true
 [services.mailer]
-key = '${secret:mailer_key}'
+key = '${{secret:mailer_key}}'
 "#,
+            dir.path().join("main.db").display(),
+            dir.path().join("analytics.db").display()
+        ),
     );
     let secrets = dir.write("secrets.toml", "mailer_key = 'test mailer'");
     let args = [
@@ -205,7 +209,7 @@ key = '${secret:mailer_key}'
         "--secrets",
         secrets.to_str().unwrap(),
     ];
-    let blueprint = || {
+    let declare = || {
         blueprint()
             .queue::<DefaultQueue>(|queue| queue.job::<ReportJob>())
             .routes(|boot| {
@@ -218,14 +222,18 @@ key = '${secret:mailer_key}'
     };
 
     let mut output = Vec::new();
-    blueprint()
+    declare()
+        .run_with(args.into_iter().chain(["migrate"]), Vec::new())
+        .await
+        .unwrap();
+    declare()
         .run_with(args.into_iter().chain(["check"]), &mut output)
         .await
         .unwrap();
     assert_eq!(output, b"OK\n");
 
     let mut output = Vec::new();
-    blueprint()
+    declare()
         .run_with(args.into_iter().chain(["describe", "--json"]), &mut output)
         .await
         .unwrap();
@@ -235,6 +243,10 @@ key = '${secret:mailer_key}'
         cadre::serde_json::json!(["analytics", "main"])
     );
     assert_eq!(description["jobs"][0]["name"], ReportJob::NAME);
+    assert_eq!(
+        description["runtime_route_trees"][0],
+        std::any::type_name::<EmptyRoutes>()
+    );
 }
 
 const PRODUCTION_CONFIG: &str = r#"

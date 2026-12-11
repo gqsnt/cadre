@@ -89,13 +89,17 @@ impl DatabaseDeclaration {
 
     pub(crate) async fn prepare(
         &self,
-        config: DatabaseConfig,
+        mut config: DatabaseConfig,
+        read_only: bool,
     ) -> crate::Result<(OpenDatabase, cadre_data::DatabaseActivation)> {
         let mut models = (self.schema.models)();
         if self.is_primary {
             models = with_framework_models(models)?;
         }
-        let (db, activation) = prepare_database_handle(&config, models).await?;
+        let (db, activation) = prepare_database_handle(&config, models, read_only).await?;
+        if read_only {
+            config.auto_schema = false;
+        }
         let migrations = (self.schema.migrations)(config.driver);
         Ok((
             OpenDatabase {
@@ -148,6 +152,7 @@ impl OpenDatabase {
 /// Configures the HTTP router and the background runtime before startup.
 #[must_use]
 pub struct RuntimeBuilder<const OPEN_DATABASES: bool = false> {
+    metadata: crate::describe::Metadata,
     http: HttpAssembly,
     databases: Vec<DatabaseDeclaration>,
     config: Option<Config>,
@@ -172,6 +177,7 @@ pub type ConfigRuntimeBuilder = RuntimeBuilder<true>;
 impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
     fn new(http: HttpAssembly) -> Self {
         Self {
+            metadata: Default::default(),
             http,
             databases: Vec::new(),
             config: None,
@@ -219,6 +225,10 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
     pub fn service<T: Clone + Send + Sync + 'static>(mut self, service: T) -> Self {
         match self.services.entry(TypeId::of::<T>()) {
             hash_map::Entry::Vacant(entry) => {
+                self.metadata.services.push(crate::ServiceDescription {
+                    name: type_name::<T>(),
+                    dependencies: vec![],
+                });
                 entry.insert(Arc::new(service.clone()));
                 return self.configure_http(move |http| http.with(service));
             }
@@ -276,6 +286,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
         B: AuthBackend,
         D: DelegatedAuthBackend<B>,
     {
+        self.metadata.auth.delegated = true;
         self.jobs = self.jobs.with_delegated_auth::<B, D>(backend);
         self
     }
@@ -437,6 +448,8 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
         } else {
             self.auth(make_backend, "cadre_session")
         };
+        builder.metadata.auth.mode = "managed";
+        builder.metadata.auth.delegated = true;
         builder.db_job_steps.push(Box::new(move |jobs, db| {
             jobs.with_delegated_auth::<ManagedAuth<L>, _>(make_backend(db))
         }));
@@ -454,6 +467,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
         B: AuthBackend,
         F: FnOnce(Db) -> B + 'static,
     {
+        self.metadata.auth.mode = "custom";
         let signed_urls = self.configured_signed_urls.take();
         let cookie_base_name = cookie_base_name.to_owned();
         self.configure_http(move |mut http| {
@@ -615,6 +629,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
 
     fn finish(self, mut http: HttpApp) -> Result<Runtime, StartupErrors> {
         let Self {
+            mut metadata,
             policy_owner: _,
             singleton_owners: _,
             http: _,
@@ -738,7 +753,9 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
             .with(handle.clone())
             .with_startup_check(move |_, startup_errors| startup_errors.extend(errors))
             .build()?;
+        metadata.services.sort_by_key(|s| s.name);
         Ok(Runtime {
+            metadata,
             router,
             config,
             handles: DatabaseMap::new(db),
@@ -784,6 +801,7 @@ impl ConfigRuntimeBuilder {
         D: DelegatedAuthBackend<B>,
         F: FnOnce(Db) -> D + 'static,
     {
+        self.metadata.auth.delegated = true;
         self.db_job_steps.push(Box::new(move |jobs, db| {
             jobs.with_delegated_auth::<B, D>(make_backend(db))
         }));
@@ -811,11 +829,12 @@ impl ConfigRuntimeBuilder {
 
     /// Opens the declared databases and builds the application.
     pub async fn build(self) -> Result<Runtime, StartupErrors> {
-        self.build_with_setup(|builder, _| Ok(builder)).await
+        self.build_with_setup(false, |builder, _| Ok(builder)).await
     }
 
     pub(crate) async fn build_with_setup(
         mut self,
+        read_only: bool,
         setup: impl FnOnce(Self, DatabaseMap) -> Result<Self, StartupErrors>,
     ) -> Result<Runtime, StartupErrors> {
         let config = self
@@ -878,7 +897,7 @@ impl ConfigRuntimeBuilder {
         for declaration in &self.databases {
             let name = declaration.name;
             let (database, activation) = declaration
-                .prepare(config.databases[name].clone())
+                .prepare(config.databases[name].clone(), read_only)
                 .await
                 .map_err(|error| {
                     StartupErrors::from(vec![format!("database `{name}`: {error}")])
@@ -933,6 +952,7 @@ impl ConfigRuntimeBuilder {
 ///
 /// Each serving mode consumes the application because supervisor shutdown is one-shot.
 pub struct Runtime {
+    pub(crate) metadata: crate::describe::Metadata,
     router: Router,
     config: Option<Config>,
     handles: DatabaseMap,

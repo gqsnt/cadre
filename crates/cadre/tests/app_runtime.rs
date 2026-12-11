@@ -311,8 +311,10 @@ async fn serve_until_drains_both_worker_pools() {
         activity.mail_release.notify_one();
 
         let report = serving.await.unwrap().unwrap();
-        assert!(report.drained_cleanly);
-        assert!(!report.hit_cutoff);
+        assert_eq!(report.outcome, cadre::DrainOutcome::Drained);
+        assert_eq!(report.failed_background_tasks, 0);
+        assert!(report.drained_cleanly());
+        assert!(!report.hit_cutoff());
     })
     .await
     .unwrap();

@@ -139,6 +139,10 @@ impl Job for NotifyRefund {
     const MAX_ATTEMPTS: u32 = 5;
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
 
+    fn needs(needs: &mut cadre::JobNeeds) {
+        needs.service::<MailProvider>();
+    }
+
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
         let mut db = cx.db();
         let Some(refund) = Refund::filter(Refund::fields().id().eq(self.refund_id))
@@ -185,6 +189,10 @@ impl Job for SendWelcomeEmail {
     const MAX_ATTEMPTS: u32 = 5;
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(48));
 
+    fn needs(needs: &mut cadre::JobNeeds) {
+        needs.service::<BrandService>().service::<MailProvider>();
+    }
+
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
         let mut db = cx.db();
         let Some(user) = User::filter(User::fields().id().eq(self.user_id))
@@ -222,6 +230,10 @@ impl Job for ArchiveOrder {
     const NAME: &'static str = "backroom.archive_order";
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 3;
+
+    fn needs(needs: &mut cadre::JobNeeds) {
+        needs.delegated_auth();
+    }
 
     async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
         let mut db = cx.db();

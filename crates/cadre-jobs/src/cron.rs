@@ -59,6 +59,35 @@ pub struct CronPattern {
     dow_wildcard: bool,
 }
 
+impl std::fmt::Display for CronPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, (values, wildcard)) in [
+            (&self.minutes, self.minutes.len() == 60),
+            (&self.hours, self.hours.len() == 24),
+            (&self.doms, self.dom_wildcard),
+            (&self.months, self.months.len() == 12),
+            (&self.dows, self.dow_wildcard),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                write!(f, " ")?;
+            }
+            if wildcard {
+                write!(f, "*")?;
+            } else {
+                for (n, v) in values.iter().enumerate() {
+                    if n > 0 {
+                        write!(f, ",")?;
+                    }
+                    write!(f, "{v}")?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
 impl CronPattern {
     /// Parses a standard 5-field cron expression: `minute hour day-of-month month day-of-week`.
     ///

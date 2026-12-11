@@ -48,7 +48,7 @@ const APP_HISTORY: &str = "SELECT id, name FROM __toasty_migrations";
 /// Opens a database with the configured models, pool size, and table name prefix.
 /// SQLite uses the URL first, then in-memory mode, then the configured file path.
 pub async fn connect_database(cfg: &DatabaseConfig, models: ModelSet) -> Result<Db> {
-    let (db, activation) = prepare_database_handle(cfg, models).await?;
+    let (db, activation) = prepare_database_handle(cfg, models, false).await?;
     activation.activate().await?;
     Ok(db)
 }
@@ -56,6 +56,7 @@ pub async fn connect_database(cfg: &DatabaseConfig, models: ModelSet) -> Result<
 pub(crate) async fn prepare_database_handle(
     cfg: &DatabaseConfig,
     models: ModelSet,
+    read_only: bool,
 ) -> Result<(Db, cadre_data::DatabaseActivation)> {
     let mut builder = Db::builder();
     builder.models(models);
@@ -81,6 +82,28 @@ pub(crate) async fn prepare_database_handle(
                 return Err(Error::msg(
                     "SQLite database requires a url, memory, or path",
                 ));
+            };
+            // SQLite enforces mode=ro on every pooled connection, including the first.
+            let driver = match driver {
+                Sqlite::File(path) if read_only => {
+                    let path = path.canonicalize().map_err(|e| {
+                        Error::msg(format!("cannot open existing SQLite database: {e}"))
+                    })?;
+                    let mut uri = String::from("file:");
+                    use std::fmt::Write;
+                    for &byte in path.as_os_str().as_encoded_bytes() {
+                        if byte.is_ascii_alphanumeric()
+                            || matches!(byte, b'/' | b':' | b'-' | b'.' | b'_')
+                        {
+                            uri.push(char::from(byte));
+                        } else {
+                            write!(uri, "%{byte:02X}").unwrap();
+                        }
+                    }
+                    uri.push_str("?mode=ro");
+                    Sqlite::open(uri)
+                }
+                driver => driver,
             };
             cadre_data::DatabaseActivation::prepare(&mut builder, driver).await
         }

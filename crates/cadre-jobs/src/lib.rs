@@ -133,11 +133,11 @@ pub use flash::PurgeExpiredFlash;
 pub use idempotency::PurgeExpiredIdempotency;
 pub use job::{
     DefaultQueue, Delivery, EnqueueAuthority, Job, JobAuth, JobAuthKind, JobCx, JobEnqueueOptions,
-    JobError, JobId, JobRegistry, JobRegistryBuilder, Queue, enqueue_in,
+    JobError, JobId, JobNeeds, JobRegistry, JobRegistryBuilder, Queue, enqueue_in,
 };
 pub use supervisor::{
-    DEFAULT_DRAIN_TIMEOUT, DEFAULT_READINESS_PROBE_TIMEOUT, ResponseFinalizer, ShutdownReport,
-    Supervisor, SupervisorHandle, TrackedWebSocket, default_response_finalizer, livez, readyz,
-    shutdown_signal, shutdown_token, tracked_upgrade, try_supervisor_handle,
+    DEFAULT_DRAIN_TIMEOUT, DEFAULT_READINESS_PROBE_TIMEOUT, DrainOutcome, ResponseFinalizer,
+    ShutdownReport, Supervisor, SupervisorHandle, TrackedWebSocket, default_response_finalizer,
+    livez, readyz, shutdown_signal, shutdown_token, tracked_upgrade, try_supervisor_handle,
 };
 pub use tokio_util::sync::CancellationToken;

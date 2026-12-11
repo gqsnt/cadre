@@ -287,7 +287,9 @@ async fn serving_supervisor_overrides_app_handle_and_joins_cron_before_worker_cu
         .unwrap()
         .expect("cutoff must not poll the completed cron handle again")
         .unwrap();
-    assert!(report.hit_cutoff);
+    assert_eq!(report.outcome, cadre_jobs::DrainOutcome::Cutoff);
+    assert!(report.elapsed >= Duration::from_millis(100));
+    assert!(report.hit_cutoff());
 }
 
 #[tokio::test]
@@ -494,7 +496,7 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
         .expect("supervisor must return within bounded drain timeout")
         .unwrap()
         .unwrap();
-    assert!(report.hit_cutoff, "Job B should trigger cutoff");
+    assert!(report.hit_cutoff(), "Job B should trigger cutoff");
     assert!(handle.cutoff_token().is_cancelled());
     assert_eq!(handle.active_sockets(), 0, "all tracked sockets joined");
 
@@ -687,7 +689,7 @@ async fn supervisor_enforces_signed_response_headers_after_the_custom_hook() {
                 .unwrap()
                 .unwrap()
                 .unwrap()
-                .drained_cleanly
+                .drained_cleanly()
         );
     }
 }
@@ -901,11 +903,40 @@ async fn assert_drains_two_worker_pools(serve_http: bool) {
     default_signals.finish_job_release.notify_one();
     bulk_signals.release.notify_one();
     let report = tokio::time::timeout(timeout, task).await.unwrap().unwrap();
-    assert!(report.drained_cleanly);
-    assert!(!report.hit_cutoff);
+    assert_eq!(report.outcome, cadre_jobs::DrainOutcome::Drained);
+    assert_eq!(report.failed_background_tasks, 0);
+    assert!(report.drained_cleanly());
+    assert!(!report.hit_cutoff());
     drop(connections);
 
     let rows = OutboxEntry::all().exec(&mut db).await.unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row.state == OutboxState::Done));
+}
+
+#[tokio::test]
+async fn shutdown_reports_failed_background_joins() {
+    struct FailingClock(Arc<Notify>);
+    impl cadre_jobs::Clock for FailingClock {
+        fn now_utc(&self) -> jiff::Timestamp {
+            self.0.notify_one();
+            panic!("simulated scheduler failure");
+        }
+    }
+    let started = Arc::new(Notify::new());
+    let cron = CronScheduler::new(
+        multi_queue_db().await,
+        FailingClock(started.clone()),
+        JobRegistry::builder().build().unwrap(),
+        vec![],
+        CronConfig::default(),
+    )
+    .unwrap();
+    let report = Supervisor::background_only(SupervisorHandle::new())
+        .cron(cron)
+        .run_until(started.notified())
+        .await;
+    assert_eq!(report.outcome, cadre_jobs::DrainOutcome::Drained);
+    assert_eq!(report.failed_background_tasks, 1);
+    assert!(!report.drained_cleanly());
 }

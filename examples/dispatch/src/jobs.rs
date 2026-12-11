@@ -45,6 +45,10 @@ impl Job for ChargeInvoice {
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
     const MAX_ATTEMPTS: u32 = 5;
 
+    fn needs(needs: &mut cadre::JobNeeds) {
+        needs.service::<PaymentGateway>();
+    }
+
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
         let invoice = load_invoice(cx, self.invoice_id).await?;
         let payments = cx.service::<PaymentGateway>()?;
@@ -65,6 +69,10 @@ impl Job for ProcessPaymentWebhook {
     const NAME: &'static str = "dispatch.process_payment_webhook";
     const VERSION: u32 = 2;
     const MAX_ATTEMPTS: u32 = 8;
+
+    fn needs(needs: &mut cadre::JobNeeds) {
+        needs.service::<AuditSink>();
+    }
 
     async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
         let audit = cx.service::<AuditSink>()?;
@@ -98,6 +106,10 @@ impl Job for IssueRefund {
     type Queue = CriticalQueue;
     const NAME: &'static str = "dispatch.issue_refund";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
+
+    fn needs(needs: &mut cadre::JobNeeds) {
+        needs.service::<PaymentGateway>().delegated_auth();
+    }
 
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
         let invoice = load_invoice(cx, self.invoice_id).await?;
@@ -141,6 +153,10 @@ impl Job for CreateShippingLabel {
     const NAME: &'static str = "dispatch.create_shipping_label";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(12));
 
+    fn needs(needs: &mut cadre::JobNeeds) {
+        needs.service::<CarrierClient>();
+    }
+
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
         let mut shipment = load_shipment(cx, self.shipment_id).await?;
         if shipment.status != ShipmentStatus::Pending {
@@ -169,6 +185,10 @@ pub struct SyncCarrierTracking {
 impl Job for SyncCarrierTracking {
     type Queue = DefaultQueue;
     const NAME: &'static str = "dispatch.sync_carrier_tracking";
+
+    fn needs(needs: &mut cadre::JobNeeds) {
+        needs.service::<CarrierClient>().service::<AuditSink>();
+    }
 
     async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
         let carrier = cx.service::<CarrierClient>()?;
@@ -210,6 +230,10 @@ impl Job for CancelShipment {
     const NAME: &'static str = "dispatch.cancel_shipment";
     const MAX_ATTEMPTS: u32 = 3;
 
+    fn needs(needs: &mut cadre::JobNeeds) {
+        needs.delegated_auth();
+    }
+
     async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
         let shipment = load_shipment(cx, self.shipment_id).await?;
         let proof = cx.authorize_action(CancelShipmentAction, &shipment).await?;
@@ -248,6 +272,10 @@ impl Job for SendInvoiceEmail {
     const NAME: &'static str = "dispatch.send_invoice_email";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
 
+    fn needs(needs: &mut cadre::JobNeeds) {
+        needs.service::<MailerService>();
+    }
+
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
         let invoice = load_invoice(cx, self.invoice_id).await?;
         cx.service::<MailerService>()?
@@ -273,6 +301,10 @@ impl Job for SendShipmentAlert {
     const NAME: &'static str = "dispatch.send_shipment_alert";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(6));
 
+    fn needs(needs: &mut cadre::JobNeeds) {
+        needs.service::<MailerService>();
+    }
+
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
         let shipment = load_shipment(cx, self.shipment_id).await?;
         cx.service::<MailerService>()?
@@ -293,6 +325,10 @@ pub struct RollupDailyMetrics;
 impl Job for RollupDailyMetrics {
     type Queue = AnalyticsQueue;
     const NAME: &'static str = "dispatch.rollup_daily_metrics";
+
+    fn needs(needs: &mut cadre::JobNeeds) {
+        needs.service::<AuditSink>().database::<AnalyticsDb>();
+    }
 
     async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
         let audit = cx.service::<AuditSink>()?;
@@ -336,6 +372,10 @@ impl Job for PruneAuditTrail {
     type Queue = AnalyticsQueue;
     const NAME: &'static str = "dispatch.prune_audit_trail";
     const MAX_PAYLOAD_BYTES: usize = 4096;
+
+    fn needs(needs: &mut cadre::JobNeeds) {
+        needs.service::<AuditSink>();
+    }
 
     async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
         let audit = cx.service::<AuditSink>()?;

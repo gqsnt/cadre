@@ -11,11 +11,47 @@ use cadre_http::{
 use serde::Serialize;
 use topcoat::router::{Methods, RegisteredRoute};
 
-use crate::Runtime;
+use crate::{CronSchedule, JobRegistry, MissedTickPolicy, Profile, Runtime, ScheduleExpr};
+
+#[derive(Serialize, Debug, Clone)]
+pub struct ServiceDescription {
+    pub name: &'static str,
+    pub dependencies: Vec<&'static str>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct AuthDescription {
+    pub mode: &'static str,
+    pub delegated: bool,
+}
+
+impl Default for AuthDescription {
+    fn default() -> Self {
+        Self {
+            mode: "none",
+            delegated: false,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Metadata {
+    pub services: Vec<ServiceDescription>,
+    pub auth: AuthDescription,
+    pub extensions: Vec<&'static str>,
+}
 
 /// A snapshot of the routes and services registered on an application.
 #[derive(Serialize, Debug, Clone)]
 pub struct AppDescription {
+    pub profile: &'static str,
+    pub primary_database: &'static str,
+    pub services: Vec<ServiceDescription>,
+    pub auth: AuthDescription,
+    pub extensions: Vec<&'static str>,
+    /// Route trees whose factory needs a service and can only run during application startup.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub runtime_route_trees: Vec<&'static str>,
     pub routes: Vec<RouteDescription>,
     pub databases: Vec<String>,
     pub queues: Vec<QueueDescription>,
@@ -58,41 +94,153 @@ pub struct JobDescription {
 #[derive(Serialize, Debug, Clone)]
 pub struct CronDescription {
     pub id: String,
-    pub expression: String,
-    pub missed_tick_policy: String,
+    pub job: &'static str,
+    pub version: u32,
+    pub expression: ScheduleDescription,
+    pub missed_tick_policy: PolicyDescription,
 }
 
-impl Runtime {
-    /// Reads the app's registered routes and services without performing I/O.
-    pub fn describe(&self) -> AppDescription {
-        AppDescription {
-            routes: self.router().routes().map(RouteDescription::from).collect(),
-            databases: self
-                .database_names()
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            queues: self.queue_descriptions.clone(),
-            jobs: self
-                .jobs()
+#[derive(Serialize, Debug, Clone)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleDescription {
+    Every {
+        interval: String,
+        anchor_utc: String,
+    },
+    DailyAt {
+        hour: u8,
+        minute: u8,
+        second: u8,
+        timezone: String,
+    },
+    Cron {
+        pattern: String,
+        timezone: String,
+    },
+}
+
+#[derive(Serialize, Debug, Clone)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PolicyDescription {
+    Skip,
+    RunLatest,
+    CatchUp { max: u32 },
+}
+
+impl From<&CronSchedule> for CronDescription {
+    fn from(schedule: &CronSchedule) -> Self {
+        let (_, job, version) = schedule.target();
+        let expression = match schedule.expr() {
+            ScheduleExpr::Every {
+                interval,
+                anchor_utc,
+            } => ScheduleDescription::Every {
+                interval: interval.to_string(),
+                anchor_utc: anchor_utc.to_string(),
+            },
+            ScheduleExpr::DailyAt {
+                hour,
+                minute,
+                second,
+                tz,
+            } => ScheduleDescription::DailyAt {
+                hour: *hour,
+                minute: *minute,
+                second: *second,
+                timezone: jiff::fmt::temporal::DateTimePrinter::new()
+                    .time_zone_to_string(tz)
+                    .unwrap_or_else(|_| "unnamed".into()),
+            },
+            ScheduleExpr::Cron { pattern, tz } => ScheduleDescription::Cron {
+                pattern: pattern.to_string(),
+                timezone: jiff::fmt::temporal::DateTimePrinter::new()
+                    .time_zone_to_string(tz)
+                    .unwrap_or_else(|_| "unnamed".into()),
+            },
+        };
+        let missed_tick_policy = match schedule.policy() {
+            MissedTickPolicy::Skip => PolicyDescription::Skip,
+            MissedTickPolicy::RunLatest => PolicyDescription::RunLatest,
+            MissedTickPolicy::CatchUp { max } => PolicyDescription::CatchUp { max: max.get() },
+        };
+        Self {
+            id: schedule.id().into(),
+            job,
+            version,
+            expression,
+            missed_tick_policy,
+        }
+    }
+}
+
+impl AppDescription {
+    pub(crate) fn assemble(
+        profile: Profile,
+        metadata: Metadata,
+        router: &crate::Router,
+        mut databases: Vec<String>,
+        mut queues: Vec<QueueDescription>,
+        jobs: &JobRegistry,
+        schedules: &[CronSchedule],
+    ) -> Self {
+        let mut routes: Vec<_> = router.routes().map(RouteDescription::from).collect();
+        routes.sort_by(|a, b| (&a.path, &a.method).cmp(&(&b.path, &b.method)));
+        databases.sort();
+        queues.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut crons: Vec<_> = schedules.iter().map(CronDescription::from).collect();
+        crons.sort_by(|a, b| a.id.cmp(&b.id));
+        Self {
+            profile: match profile {
+                Profile::Development => "development",
+                Profile::Test => "test",
+                Profile::Production => "production",
+            },
+            primary_database: "main",
+            auth: metadata.auth,
+            extensions: metadata.extensions,
+            services: metadata.services,
+            runtime_route_trees: Vec::new(),
+            routes,
+            databases,
+            queues,
+            crons,
+            jobs: jobs
                 .registered_jobs()
                 .into_iter()
                 .map(|(name, version, queue)| JobDescription {
-                    name: name.to_owned(),
+                    name: name.into(),
                     version,
-                    queue: queue.to_owned(),
-                })
-                .collect(),
-            crons: self
-                .cron_schedules
-                .iter()
-                .map(|schedule| CronDescription {
-                    id: schedule.id().to_owned(),
-                    expression: format!("{:?}", schedule.expr()),
-                    missed_tick_policy: format!("{:?}", schedule.policy()),
+                    queue: queue.into(),
                 })
                 .collect(),
         }
+    }
+
+    pub(crate) fn write_to(&self, json: bool, mut out: impl std::io::Write) -> crate::Result<()> {
+        if json {
+            serde_json::to_writer_pretty(&mut out, self)?;
+            writeln!(out)?;
+        } else {
+            write!(out, "{self}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Runtime {
+    pub fn describe(&self) -> AppDescription {
+        AppDescription::assemble(
+            self.profile(),
+            self.metadata.clone(),
+            self.router(),
+            self.database_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            self.queue_descriptions.clone(),
+            self.jobs(),
+            &self.cron_schedules,
+        )
     }
 }
 
@@ -220,6 +368,27 @@ impl fmt::Display for AppDescription {
             }
         }
 
+        for name in &self.runtime_route_trees {
+            writeln!(f, "Routes available at runtime: {name}")?;
+        }
+        writeln!(f, "\nProfile: {}", self.profile)?;
+        writeln!(f, "Primary database: {}", self.primary_database)?;
+        writeln!(
+            f,
+            "Auth: {} (delegated: {})",
+            self.auth.mode, self.auth.delegated
+        )?;
+        for service in &self.services {
+            writeln!(
+                f,
+                "Service: {} (dependencies: {})",
+                service.name,
+                service.dependencies.join(", ")
+            )?;
+        }
+        for extension in &self.extensions {
+            writeln!(f, "Extension: {extension}")?;
+        }
         writeln!(f, "\nDatabases ({})", self.databases.len())?;
         for database in &self.databases {
             writeln!(f, "  {database}")?;
@@ -236,8 +405,12 @@ impl fmt::Display for AppDescription {
         for cron in &self.crons {
             writeln!(
                 f,
-                "  {}  {} ({})",
-                cron.id, cron.expression, cron.missed_tick_policy
+                "  {}  {}@v{} {} ({})",
+                cron.id,
+                cron.job,
+                cron.version,
+                serde_json::to_value(&cron.expression).map_err(|_| fmt::Error)?,
+                serde_json::to_value(&cron.missed_tick_policy).map_err(|_| fmt::Error)?
             )?;
         }
         Ok(())
