@@ -1,0 +1,420 @@
+use cadre::{
+    App, BindingFormatExt, BindingPolicyExt, Cli, Config, Cx, Format, Guard, Result, Scope,
+    TestClock, auth::Access, data::OutboxEntry,
+};
+use dispatch::{
+    Account, AnalyticsDb, CarrierGatewayError, DailyMetric, DispatchAuth, DispatchCli,
+    DispatchScopes, DispatchServices, Invoice, Shipment, Tenant, app_builder_from_config,
+};
+use http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use jiff::Timestamp;
+use serde_json::Value;
+use topcoat::router::{Body, RemoteAddr, response::Response};
+
+const ORIGIN: &str = "http://127.0.0.1:4000";
+const PORTAL: &str = "https://portal.dispatch.example";
+
+fn now() -> Timestamp {
+    "2026-03-05T12:00:00Z".parse().unwrap()
+}
+
+async fn fixture() -> Result<(tempfile::TempDir, App, DispatchServices)> {
+    let mut config = Config::from_toml_str_with_env(include_str!("../cadre.toml"), None, |_| None)?;
+    let dir = tempfile::tempdir()?;
+    for database in config.databases.values_mut() {
+        database.path = Some(dir.path().join(database.path.as_ref().unwrap()));
+    }
+    let services = DispatchServices::from_config(&config)?;
+    let app = app_builder_from_config(config, services.clone())?
+        .clock(TestClock::new(now()))
+        .mount(
+            Scope::root()
+                .lit("carrier-probe")
+                .get()
+                .route(async |_: &Cx| -> Result<()> { Err(CarrierGatewayError.into()) })
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .build()
+        .await?;
+    Ok((dir, app, services))
+}
+
+async fn seed(app: &App) -> Result<()> {
+    app.run_with_output(
+        Cli::<DispatchCli>::try_parse_from(["dispatch", "seed"])?,
+        Vec::new(),
+    )
+    .await
+}
+
+fn request(method: &str, path: &str) -> http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(format!("{ORIGIN}{path}"))
+        .extension(RemoteAddr("127.0.0.1:33777".parse().unwrap()))
+}
+
+fn cookie(response: &Response, name: &str) -> String {
+    response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok()?.split(';').next())
+        .find(|pair| pair.starts_with(&format!("{name}=")))
+        .expect("expected Set-Cookie")
+        .to_owned()
+}
+
+async fn body(response: Response) -> String {
+    String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+fn attribute_after<'a>(html: &'a str, marker: &str) -> &'a str {
+    html.split_once(marker)
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn seeded_browser_flow_handles_guest_csrf_flash_cursors_and_signed_labels() -> Result<()> {
+    let (_dir, app, _) = fixture().await?;
+    seed(&app).await?;
+    seed(&app).await?;
+
+    let mut db = app.db();
+    let tenant = Tenant::all().first().exec(&mut db).await?.unwrap();
+    assert_eq!(Shipment::all().count().exec(&mut db).await?, 1);
+    assert_eq!(Invoice::all().count().exec(&mut db).await?, 1);
+    assert_eq!(
+        DailyMetric::all()
+            .count()
+            .exec(&mut app.db_for::<AnalyticsDb>()?)
+            .await?,
+        1
+    );
+
+    let router = app.router();
+    for path in ["/livez", "/readyz"] {
+        let response = router
+            .handle(request("GET", path).body(Body::empty())?)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let index = format!("/tenants/{}/shipments", tenant.id);
+    let response = router
+        .handle(request("GET", &index).body(Body::empty())?)
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/login");
+
+    let response = router
+        .handle(request("GET", "/login").body(Body::empty())?)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let guest = cookie(&response, "cadre_dev_guest_csrf");
+    let html = body(response).await;
+    let csrf = attribute_after(&html, "name=\"_csrf\" value=\"");
+    let response = router
+        .handle(request("POST", "/login")
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, guest)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("email=admin%40dispatch.example&password=dispatch-demo&_csrf={csrf}&next=https%3A%2F%2Fother.example")))?)
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], index);
+    let session = cookie(&response, &app.profile().cookie_name("dispatch_session"));
+
+    let response = router
+        .handle(
+            request("GET", &index)
+                .header(header::COOKIE, &session)
+                .body(Body::empty())?,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    let csrf = attribute_after(&html, "name=\"_csrf\" value=\"");
+    let submit = |reference, score| {
+        request("POST", &index)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, &session)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "reference={reference}&risk_score={score}&_csrf={csrf}"
+            )))
+    };
+    let response = router.handle(submit("BLOCKED", "100")?).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let flash = cookie(&response, &app.profile().cookie_name("cadre_flash"));
+    let response = router
+        .handle(
+            request("GET", &index)
+                .header(header::COOKIE, format!("{session}; {flash}"))
+                .body(Body::empty())?,
+        )
+        .await;
+    assert!(
+        body(response)
+            .await
+            .contains("Shipment declined by fraud policy")
+    );
+    assert_eq!(Shipment::all().count().exec(&mut db).await?, 1);
+
+    let response = router.handle(submit("BROWSER-SHIPMENT", "")?).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let flash = cookie(&response, &app.profile().cookie_name("cadre_flash"));
+    let response = router
+        .handle(
+            request("GET", &format!("{index}?per_page=1"))
+                .header(header::COOKIE, format!("{session}; {flash}"))
+                .body(Body::empty())?,
+        )
+        .await;
+    let html = body(response).await;
+    assert!(html.contains("Shipment created."));
+    assert!(html.contains("BROWSER-SHIPMENT"));
+    let next = attribute_after(&html, "rel=\"next\" href=\"").replace("&amp;", "&");
+    let response = router
+        .handle(
+            request("GET", &next)
+                .header(header::COOKIE, &session)
+                .body(Body::empty())?,
+        )
+        .await;
+    let html = body(response).await;
+    assert!(html.contains("DEMO-SHIPMENT"));
+    let label = attribute_after(&html, "href=\"").replace("&amp;", "&");
+    let response = router
+        .handle(request("GET", &label).body(Body::empty())?)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body(response).await.contains("DSP-DEMO"));
+    let unsigned = label.split_once('?').unwrap().0;
+    let response = router
+        .handle(request("GET", unsigned).body(Body::empty())?)
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = router
+        .handle(request("GET", "/tenants/0/shipments").body(Body::empty())?)
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = router
+        .handle(
+            request("POST", "/logout")
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, &session)
+                .header("x-csrf-token", csrf)
+                .body(Body::empty())?,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let response = router
+        .handle(
+            request("GET", &index)
+                .header(header::COOKIE, &session)
+                .body(Body::empty())?,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bearer_routes_enforce_policies_and_enqueue_once_per_idempotency_scope() -> Result<()> {
+    let (_dir, app, services) = fixture().await?;
+    seed(&app).await?;
+    let mut db = app.db();
+    let tenant = Tenant::all().first().exec(&mut db).await?.unwrap();
+    let owner = Account::all().first().exec(&mut db).await?.unwrap();
+    let invoice = Invoice::all().first().exec(&mut db).await?.unwrap();
+    let token = DispatchAuth::new(db.clone())
+        .create_api_key(
+            &mut db,
+            &owner,
+            "http test",
+            DispatchScopes {
+                shipments_write: true,
+                billing_refund: true,
+                analytics_read: true,
+            },
+            None,
+            now(),
+        )
+        .await?;
+    let router = app.router();
+    let root = format!("/api/v1/tenants/{}", tenant.id);
+    let shipments = format!("{root}/shipments");
+    let refunds = format!("{root}/invoices/{}/refunds", invoice.id);
+
+    for path in [&shipments, &refunds] {
+        let response = router
+            .handle(
+                request("OPTIONS", path)
+                    .header(header::ORIGIN, PORTAL)
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "authorization,content-type,idempotency-key",
+                    )
+                    .body(Body::empty())?,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            PORTAL
+        );
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_MAX_AGE], "600");
+    }
+    let post = |path, key| {
+        request("POST", path)
+            .header(header::ORIGIN, PORTAL)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", key)
+    };
+    let oversized = post(&shipments, "oversized").body(Body::from(" ".repeat(32 * 1024 + 1)))?;
+    assert_eq!(
+        router.handle(oversized).await.status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    let payload = r#"{"reference":"API-SHIPMENT","risk_score":4}"#;
+    let response = router
+        .handle(post(&shipments, "same-key").body(Body::from(payload))?)
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let first = body(response).await;
+    let response = router
+        .handle(post(&shipments, "same-key").body(Body::from(payload))?)
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(body(response).await, first);
+
+    let response = router
+        .handle(post(&shipments, "same-key").body(Body::from(r#"{"reference":"DIFFERENT"}"#))?)
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = router
+        .handle(
+            post(&shipments, "fraud")
+                .body(Body::from(r#"{"reference":"FRAUD","risk_score":100}"#))?,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(body(response).await.contains("fraud_blocked"));
+
+    for _ in 0..2 {
+        let response = router
+            .handle(post(&refunds, "same-key").body(Body::from("{}"))?)
+            .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+
+    let response = router
+        .handle(
+            request("GET", &format!("{root}/analytics"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())?,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let metrics: Value = serde_json::from_str(&body(response).await)?;
+    assert_eq!(metrics[0]["shipment_count"], 1);
+
+    let payload = format!(r#"{{"invoice_id":{}}}"#, invoice.id);
+    let verifier = services.payments.webhook_verifier();
+    let timestamp = now().as_second();
+    let webhook = |signature: String| {
+        request("POST", "/webhooks/payments")
+            .header(header::ORIGIN, "https://payments.example")
+            .header("x-webhook-timestamp", timestamp)
+            .header("x-webhook-signature", format!("sha256={signature}"))
+            .body(Body::from(payload.clone()))
+    };
+    let response = router
+        .handle(webhook(verifier.sign(timestamp, b"other"))?)
+        .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = router
+        .handle(webhook(verifier.sign(timestamp, payload.as_bytes()))?)
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+    let outbox = OutboxEntry::all().exec(&mut db).await?;
+    assert_eq!(outbox.len(), 3);
+    assert!(
+        outbox.iter().any(
+            |entry| entry.job_name == "dispatch.issue_refund" && entry.auth_kind == "delegated"
+        )
+    );
+    assert_eq!(Shipment::all().count().exec(&mut db).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn extension_hooks_report_rate_denials_and_correlated_gateway_errors() -> Result<()> {
+    let (_dir, app, services) = fixture().await?;
+    let router = app.router();
+    for _ in 0..5 {
+        let response = router
+            .handle(
+                request("POST", "/login")
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("email=invalid&password=example"))?,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let response = router
+        .handle(
+            request("POST", "/login")
+                .header(header::ORIGIN, ORIGIN)
+                .body(Body::empty())?,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(response.headers().contains_key(header::RETRY_AFTER));
+    assert!(body(response).await.contains("Dispatch"));
+
+    let response = router
+        .handle(request("GET", "/carrier-probe").body(Body::empty())?)
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let correlation_id = response.headers()["x-correlation-id"].to_str()?.to_owned();
+    let request_id = response.headers()["x-request-id"].to_str()?.to_owned();
+    assert!(body(response).await.contains(&request_id));
+
+    let events = services.audit.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.action == "rate_limit_check")
+            .count(),
+        6
+    );
+    assert!(events.iter().any(|event| event.detail["denied"] == true));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.is_error && event.detail["correlation_id"] == correlation_id)
+    );
+    Ok(())
+}

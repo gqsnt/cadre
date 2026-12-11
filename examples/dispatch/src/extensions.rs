@@ -1,0 +1,230 @@
+//! Dispatch-specific HTTP policies and observability hooks.
+
+use std::{
+    error::Error as StdError,
+    fmt::{self, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use cadre::{
+    Clock, Cx, CxExt, Error, ErrorMapper, ErrorObserver, HtmlErrorRenderer, IdempotencyScope,
+    IntoProblem, Problem, SystemClock,
+    forms::{FlashErrorObserver, escape_html},
+    http::{BucketCheck, LimitDecision, LocalRateLimiter, RateLimiter, RateLimiterError},
+    now_utc,
+};
+use http::StatusCode;
+use serde_json::{Value, json};
+
+use crate::{AuditEvent, AuditSink};
+
+/// Preserves the local limiter's atomic admission decision and audits each check.
+pub struct ObservingRateLimiter {
+    local: LocalRateLimiter,
+    audit: AuditSink,
+    checks: AtomicU64,
+    denials: AtomicU64,
+}
+
+impl ObservingRateLimiter {
+    pub fn new(audit: AuditSink) -> Self {
+        Self {
+            local: LocalRateLimiter::new(Arc::new(SystemClock)),
+            audit,
+            checks: AtomicU64::new(0),
+            denials: AtomicU64::new(0),
+        }
+    }
+
+    pub fn total_checks(&self) -> u64 {
+        self.checks.load(Ordering::Relaxed)
+    }
+
+    pub fn total_denials(&self) -> u64 {
+        self.denials.load(Ordering::Relaxed)
+    }
+}
+
+#[async_trait::async_trait]
+impl RateLimiter for ObservingRateLimiter {
+    async fn check_many(&self, checks: &[BucketCheck]) -> Result<LimitDecision, RateLimiterError> {
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        let decision = self.local.check_many(checks).await;
+        let denied = matches!(decision, Ok(LimitDecision::Denied { .. }));
+        if denied {
+            self.denials.fetch_add(1, Ordering::Relaxed);
+        }
+        let outcome = match decision {
+            Ok(LimitDecision::Allowed) => "allowed",
+            Ok(LimitDecision::Denied { .. }) => "denied",
+            Err(_) => "unavailable",
+        };
+        // Bucket keys can contain request identity. Audit only the outcome and quota count.
+        self.audit.record(AuditEvent {
+            tenant_id: None,
+            action: "rate_limit_check".into(),
+            detail: json!({ "outcome": outcome, "denied": denied, "quotas": checks.len() }),
+            occurred_at: SystemClock.now_utc(),
+            is_error: decision.is_err(),
+        });
+        decision
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DispatchError {
+    InvalidCredentials,
+    FraudBlocked,
+    ShipmentConflict,
+    InvoiceNotRefundable,
+}
+
+impl fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidCredentials => "Email or password is incorrect",
+            Self::FraudBlocked => "Shipment declined by fraud policy",
+            Self::ShipmentConflict => "A shipment with this reference already exists",
+            Self::InvoiceNotRefundable => "Invoice is not refundable",
+        })
+    }
+}
+
+impl StdError for DispatchError {}
+
+impl IntoProblem for DispatchError {
+    fn into_problem(&self) -> Problem {
+        let detail = self.to_string();
+        match self {
+            Self::InvalidCredentials => Problem::unprocessable("invalid_credentials", detail),
+            Self::FraudBlocked => Problem::forbidden("fraud_blocked", detail),
+            Self::ShipmentConflict => Problem::conflict("shipment_conflict", detail),
+            Self::InvoiceNotRefundable => Problem::conflict("invoice_not_refundable", detail),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CarrierGatewayError;
+
+impl fmt::Display for CarrierGatewayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Carrier gateway unavailable")
+    }
+}
+
+impl StdError for CarrierGatewayError {}
+
+pub struct CarrierErrorMapper;
+
+impl ErrorMapper for CarrierErrorMapper {
+    fn map(&self, cx: &Cx, error: &Error) -> Option<Problem> {
+        let error = error.downcast_ref::<CarrierGatewayError>()?;
+        let detail = match cx.request_id() {
+            Some(id) => format!("{error} (request_id: {id})"),
+            None => error.to_string(),
+        };
+        Some(
+            Problem::new(
+                StatusCode::BAD_GATEWAY,
+                "carrier_gateway_error",
+                error.to_string(),
+            )
+            .with_detail(detail),
+        )
+    }
+}
+
+pub struct BrandedHtmlErrorRenderer;
+
+impl HtmlErrorRenderer for BrandedHtmlErrorRenderer {
+    fn render(&self, _: &Cx, problem: &Problem) -> String {
+        let title = escape_html(problem.title());
+        let mut html = format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+             <title>{title} | Dispatch</title></head><body><header>Dispatch</header>\
+             <main><h1>{title}</h1>"
+        );
+        if let Some(detail) = problem.detail() {
+            let _ = write!(html, "<p>{}</p>", escape_html(detail));
+        }
+        if !problem.errors().is_empty() {
+            html.push_str("<ul>");
+            for error in problem.errors() {
+                let _ = write!(
+                    html,
+                    "<li>{}: {}</li>",
+                    escape_html(&error.field),
+                    escape_html(&error.message),
+                );
+            }
+            html.push_str("</ul>");
+        }
+        if let Some(id) = problem.correlation_id() {
+            let _ = write!(html, "<p>Reference: {}</p>", escape_html(id));
+        }
+        html.push_str("</main></body></html>");
+        html
+    }
+}
+
+pub struct AuditErrorObserver(AuditSink);
+
+impl AuditErrorObserver {
+    pub fn new(audit: AuditSink) -> Self {
+        Self(audit)
+    }
+}
+
+impl ErrorObserver for AuditErrorObserver {
+    fn on_server_error(&self, cx: &Cx, correlation_id: &str, error: &Error) {
+        record_error(
+            &self.0,
+            cx,
+            "http_server_error",
+            json!({ "correlation_id": correlation_id, "error": diagnostic(error) }),
+        );
+    }
+}
+
+pub struct AuditFlashObserver(AuditSink);
+
+impl AuditFlashObserver {
+    pub fn new(audit: AuditSink) -> Self {
+        Self(audit)
+    }
+}
+
+impl FlashErrorObserver for AuditFlashObserver {
+    fn on_consume_error(&self, cx: &Cx, error: &Error) {
+        record_error(
+            &self.0,
+            cx,
+            "flash_consume_error",
+            json!({ "request_id": cx.request_id().map(|id| id.as_str()), "error": diagnostic(error) }),
+        );
+    }
+}
+
+fn diagnostic(error: &Error) -> String {
+    cadre::core::redact_diagnostic(&error.to_string(), 1024)
+}
+
+fn record_error(audit: &AuditSink, cx: &Cx, action: &str, detail: Value) {
+    audit.record(AuditEvent {
+        tenant_id: None,
+        action: action.to_owned(),
+        detail,
+        occurred_at: now_utc(cx).unwrap_or_else(|_| SystemClock.now_utc()),
+        is_error: true,
+    });
+}
+
+pub struct BillingRefundScope;
+
+impl IdempotencyScope for BillingRefundScope {
+    const NAME: &'static str = "dispatch.billing.refund";
+}

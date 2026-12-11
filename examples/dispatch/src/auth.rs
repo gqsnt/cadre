@@ -514,13 +514,32 @@ impl Action<DispatchAuth, Invoice> for ApproveRefund {
         grant: CredentialGrant<'_, DispatchScopes>,
         invoice: &Invoice,
     ) -> Decision {
+        match RefundAccess.decide(user, membership, grant, invoice) {
+            Decision::Allow => allowed_if(invoice.status == InvoiceStatus::Paid),
+            decision => decision,
+        }
+    }
+}
+
+/// The live authority required to retrieve a refund receipt, even after the job ran.
+#[derive(Clone, Copy)]
+pub(crate) struct RefundAccess;
+
+impl Action<DispatchAuth, Invoice> for RefundAccess {
+    type Kind = Write;
+
+    fn decide(
+        self,
+        user: &Account,
+        membership: Option<&Membership>,
+        grant: CredentialGrant<'_, DispatchScopes>,
+        invoice: &Invoice,
+    ) -> Decision {
         let Some(membership) = membership_for(user, membership, invoice.tenant_id) else {
             return Decision::Hide;
         };
         allowed_if(
-            membership.role == Role::Owner
-                && invoice.status == InvoiceStatus::Paid
-                && scope_allows(grant, |scopes| scopes.billing_refund),
+            membership.role == Role::Owner && scope_allows(grant, |scopes| scopes.billing_refund),
         )
     }
 }
