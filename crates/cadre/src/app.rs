@@ -36,7 +36,7 @@ use crate::{
     config::{Config, DEFAULT_BIND_ADDR, DatabaseConfig},
     database::{
         MigrationReport, MigrationSet, connect_database, migrate_database_locked,
-        prepare_database_schema,
+        migrate_primary_database_locked, prepare_database_schema, prepare_primary_database_schema,
     },
     describe::QueueDescription,
 };
@@ -61,13 +61,14 @@ struct DatabaseDeclaration {
     name: &'static str,
     marker: TypeId,
     models: fn() -> ModelSet,
-    migrations: fn(DatabaseDriver) -> MigrationSet,
+    migrations_for: fn(DatabaseDriver) -> MigrationSet,
     register_jobs: fn(JobRegistryBuilder, Db) -> JobRegistryBuilder,
     register: fn(HttpApp, Db) -> HttpApp,
 }
 
 struct OpenDatabase {
     marker: TypeId,
+    is_primary: bool,
     db: Db,
     config: DatabaseConfig,
     migrations: MigrationSet,
@@ -691,7 +692,7 @@ impl ConfigAppBuilder {
             name: D::NAME,
             marker: TypeId::of::<D>(),
             models: D::models,
-            migrations: D::migrations_for,
+            migrations_for: D::migrations_for,
             register_jobs: JobRegistryBuilder::with_database::<D>,
             register: HttpApp::with_database::<D>,
         });
@@ -754,11 +755,12 @@ impl ConfigAppBuilder {
 
         let mut opened = BTreeMap::new();
         let mut http = None;
-        for declaration in &self.databases {
+        for (index, declaration) in self.databases.iter().enumerate() {
             let name = declaration.name;
             let db_config = &config.databases[name];
+            let is_primary = index == 0;
             let mut models = (declaration.models)();
-            if http.is_none() {
+            if is_primary {
                 models = with_framework_models(models).map_err(|error| {
                     StartupErrors::from(vec![format!("database `{name}`: {error}")])
                 })?;
@@ -766,13 +768,17 @@ impl ConfigAppBuilder {
             let db = connect_database(db_config, models).await.map_err(|error| {
                 StartupErrors::from(vec![format!("database `{name}`: {error}")])
             })?;
-            let migrations = (declaration.migrations)(db_config.driver);
+            let migrations = (declaration.migrations_for)(db_config.driver);
             if check_schema {
-                prepare_database_schema(&db, db_config, config.profile, &migrations)
-                    .await
-                    .map_err(|error| {
-                        StartupErrors::from(vec![format!("database `{name}`: {error}")])
-                    })?;
+                let result = if is_primary {
+                    prepare_primary_database_schema(&db, db_config, config.profile, &migrations)
+                        .await
+                } else {
+                    prepare_database_schema(&db, db_config, config.profile, &migrations).await
+                };
+                result.map_err(|error| {
+                    StartupErrors::from(vec![format!("database `{name}`: {error}")])
+                })?;
             }
             let http_app = http.take().unwrap_or_else(|| {
                 CadreApp::new(db.clone(), config.profile)
@@ -784,6 +790,7 @@ impl ConfigAppBuilder {
                 name,
                 OpenDatabase {
                     marker: declaration.marker,
+                    is_primary,
                     db,
                     config: db_config.clone(),
                     migrations,
@@ -909,13 +916,19 @@ impl App {
     pub async fn migrate_all(&self) -> crate::Result<BTreeMap<String, MigrationReport>> {
         let mut reports = BTreeMap::new();
         for (&name, database) in &self.databases {
-            let report = if database.migrations.migrations().is_empty() {
-                MigrationReport::default()
+            let report = if database.is_primary {
+                migrate_primary_database_locked(
+                    &database.config,
+                    &database.db,
+                    &database.migrations,
+                )
+                .await
+            } else if database.migrations.migrations().is_empty() {
+                Ok(MigrationReport::default())
             } else {
-                migrate_database_locked(&database.config, &database.db, &database.migrations)
-                    .await
-                    .map_err(|error| error.context(format!("database `{name}`")))?
-            };
+                migrate_database_locked(&database.config, &database.db, &database.migrations).await
+            }
+            .map_err(|error| error.context(format!("database `{name}`")))?;
             reports.insert(name.to_owned(), report);
         }
         Ok(reports)

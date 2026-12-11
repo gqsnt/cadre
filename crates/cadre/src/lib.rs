@@ -50,7 +50,9 @@ pub use data::{
 };
 pub use database::{
     MigrationFile, MigrationReport, MigrationSet, connect_database, migrate_database,
-    migrate_database_locked, prepare_database_schema, verify_migrations_applied,
+    migrate_database_locked, migrate_framework_migrations, migrate_primary_database_locked,
+    prepare_database_schema, prepare_primary_database_schema, verify_framework_migrations_applied,
+    verify_migrations_applied,
 };
 pub use describe::{
     AppDescription, CronDescription, JobDescription, QueueDescription, RouteDescription,

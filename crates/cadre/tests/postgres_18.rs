@@ -29,7 +29,15 @@ use cadre::{
 };
 use http_body_util::BodyExt;
 
+#[path = "support/framework_migrations.rs"]
+mod framework_migrations;
+
 const PG_BIN: &str = "/usr/lib/postgresql/18/bin";
+const ACCOUNTS: MigrationSet = MigrationSet::new(&[MigrationFile::new(
+    1,
+    "create_accounts",
+    "CREATE TABLE accounts (id BIGINT PRIMARY KEY);",
+)]);
 
 struct Cluster(PathBuf);
 
@@ -124,16 +132,32 @@ async fn postgres_18() -> Result<()> {
     let main = cluster.database(&mut admin, "app_main").await?;
     let analytics = cluster.database(&mut admin, "app_analytics").await?;
     multidb(main, analytics).await?;
+    let push = cluster.database(&mut admin, "app_push").await?;
+    let mut db = connect_database(&push, with_framework_models(toasty::models!(Account))?).await?;
+    for _ in 0..2 {
+        prepare_primary_database_schema(&db, &push, Profile::Test, &MigrationSet::default())
+            .await?;
+    }
+    verify_framework_migrations_applied(&db).await?;
+    Account::create().id(1).exec(&mut db).await?;
     cas(&cluster.database(&mut admin, "cas").await?).await?;
-    flash(framework_db(&cluster.database(&mut admin, "flash").await?).await?).await?;
+    let flash_db = framework_db(&cluster.database(&mut admin, "flash").await?).await?;
+    let expiry = epoch().checked_add(SignedDuration::from_secs(30))?;
+    framework_migrations::managed_auth(flash_db.clone(), epoch(), expiry).await?;
+    flash(flash_db).await?;
     outbox(framework_db(&cluster.database(&mut admin, "outbox").await?).await?).await?;
     cron(framework_db(&cluster.database(&mut admin, "cron").await?).await?).await?;
     migrations(&cluster.database(&mut admin, "migrations").await?).await
 }
 
 async fn framework_db(config: &DatabaseConfig) -> Result<Db> {
-    let db = connect_database(config, with_framework_models(ModelSet::new())?).await?;
-    db.push_schema().await?;
+    let mut db = connect_database(config, with_framework_models(toasty::models!(Account))?).await?;
+    let report = migrate_primary_database_locked(config, &db, &ACCOUNTS).await?;
+    assert_eq!(report.applied(), 1);
+    verify_framework_migrations_applied(&db).await?;
+    verify_migrations_applied(&db, &ACCOUNTS).await?;
+    framework_migrations::assert_framework_tables(&db).await?;
+    Account::create().id(1).exec(&mut db).await?;
     Ok(db)
 }
 
@@ -156,6 +180,10 @@ impl Database for PgMainDb {
     const NAME: &'static str = "main";
     fn models() -> ModelSet {
         toasty::models!(Account)
+    }
+    fn migrations_for(driver: DatabaseDriver) -> MigrationSet {
+        assert_eq!(driver, DatabaseDriver::Postgres);
+        ACCOUNTS
     }
 }
 
@@ -187,6 +215,14 @@ async fn multidb(main: DatabaseConfig, analytics: DatabaseConfig) -> Result<()> 
     assert_eq!(app.database_names(), ["analytics", "main"]);
     let mut main = app.db_for::<PgMainDb>()?;
     let mut analytics = app.db_for::<PgAnalyticsDb>()?;
+    verify_framework_migrations_applied(&main).await?;
+    verify_migrations_applied(&main, &ACCOUNTS).await?;
+    assert!(
+        verify_framework_migrations_applied(&analytics)
+            .await
+            .is_err()
+    );
+    assert_eq!(app.migrate_all().await?["main"].skipped(), 1);
     let tables = "SELECT tablename::text FROM pg_tables WHERE tablename IN ('accounts', 'visits') AND schemaname = 'public'";
     for (db, table) in [(&mut main, "accounts"), (&mut analytics, "visits")] {
         let rows = sql::query(tables).exec(db).await?;
@@ -470,7 +506,8 @@ async fn migrations(config: &DatabaseConfig) -> Result<()> {
     const SECOND: MigrationFile = MigrationFile::new(2, "add_label", ADD);
     let initial = MigrationSet::new(&[FIRST]);
     let latest = MigrationSet::new(&[FIRST, SECOND]);
-    let mut db = connect_database(config, ModelSet::new()).await?;
+    let mut db = connect_database(config, with_framework_models(ModelSet::new())?).await?;
+    db.push_schema().await?;
     let report = migrate_database_locked(config, &db, &initial).await?;
     assert_eq!(report.applied(), 1);
     let pending = verify_migrations_applied(&db, &latest).await;
@@ -479,6 +516,19 @@ async fn migrations(config: &DatabaseConfig) -> Result<()> {
     let report = migrate_database_locked(config, &db, &latest).await?;
     assert_eq!((report.applied(), report.skipped()), (1, 1));
     verify_migrations_applied(&db, &latest).await?;
+    let mut production = config.clone();
+    production.auto_schema = false;
+    let prepare =
+        || prepare_primary_database_schema(&db, &production, Profile::Production, &latest);
+    let missing = prepare().await.unwrap_err().to_string();
+    assert!(missing.contains("__cadre_migrations"), "{missing}");
+    let migrate = || migrate_primary_database_locked(&production, &db, &latest);
+    let (a, b) = tokio::try_join!(migrate(), migrate())?;
+    for report in [a, b] {
+        assert_eq!((report.applied(), report.skipped()), (0, 2));
+    }
+    prepare().await?;
+    framework_migrations::assert_framework_tables(&db).await?;
     let insert = sql::statement("INSERT INTO ledger (id, label) VALUES (1, 'live')");
     insert.exec(&mut db).await?;
     Ok(())

@@ -62,6 +62,7 @@ pub async fn connect_file(path: &Path) -> toasty::Result<Db> {
 pub async fn connect_file_with_auto_schema(path: &Path, auto_schema: bool) -> toasty::Result<Db> {
     let db = connect(&format!("sqlite://{}", path.display())).await?;
     if auto_schema {
+        migrate_framework_migrations(&db, DatabaseDriver::Sqlite).await?;
         MainDb::migrations().apply(&db).await?;
     }
     Ok(db)

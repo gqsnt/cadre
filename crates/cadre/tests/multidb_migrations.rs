@@ -4,11 +4,19 @@ use std::{
 };
 
 use cadre::{
+    CronConfig, CronSchedule, CronScheduler, JobRegistry, PurgeExpiredFlash, ScheduleExpr,
+    TestClock,
+    data::{CronTick, OutboxEntry, ToastyFlashStore},
+    forms::{FlashStore, NewFlashEntry},
+    jiff::{SignedDuration, Timestamp},
     prelude::*,
     toasty::{self, ModelSet, sql, stmt::Value},
     topcoat::router::{Body, StatusCode, request::Request},
 };
 use http_body_util::BodyExt;
+
+#[path = "support/framework_migrations.rs"]
+mod framework_migrations;
 
 #[derive(Debug, toasty::Model)]
 #[table = "accounts"]
@@ -49,6 +57,7 @@ fn config() -> Config {
 [app]
 name = "multidb"
 profile = "test"
+public_origin = "https://app.test"
 
 [databases.main]
 memory = true
@@ -114,6 +123,18 @@ async fn configured_databases_are_isolated_and_available_in_http() {
     let mut main = app.db_for::<MainDb>().unwrap();
     let mut analytics = app.db_for::<AnalyticsDb>().unwrap();
     let primary = app.db_for::<PrimaryDb>().unwrap();
+    verify_framework_migrations_applied(&primary).await.unwrap();
+    assert!(
+        verify_framework_migrations_applied(&analytics)
+            .await
+            .is_err()
+    );
+    assert!(
+        sql::query("SELECT id FROM cadre_outbox")
+            .exec(&mut analytics)
+            .await
+            .is_err()
+    );
     assert!(
         primary
             .schema()
@@ -361,7 +382,8 @@ async fn startup_rejects_missing_migration_history_and_pending_migrations() {
         path: Some(file.0.clone()),
         ..DatabaseConfig::default()
     };
-    let settings = config().with_database("main", cfg.clone());
+    let mut settings = config().with_database("main", cfg.clone());
+    settings.profile = Profile::Production;
     let start = || {
         App::from_config(settings.clone())
             .database::<LedgerDb>()
@@ -370,6 +392,7 @@ async fn startup_rejects_missing_migration_history_and_pending_migrations() {
     let db = connect_database(&cfg, LedgerDb::models()).await.unwrap();
 
     let err = start().await.unwrap_err().to_string();
+    assert!(err.contains("__cadre_migrations"), "{err}");
     assert!(
         err.contains("1 (create_ledger)") && err.contains("2 (add_category)"),
         "{err}"
@@ -387,6 +410,15 @@ async fn startup_rejects_missing_migration_history_and_pending_migrations() {
     assert!(!err.contains("1 (create_ledger)"), "{err}");
 
     migrate_database(&db, &V2).await.unwrap();
+    verify_migrations_applied(&db, &V2).await.unwrap();
+    let err = start().await.unwrap_err().to_string();
+    assert!(err.contains("__cadre_migrations"), "{err}");
+
+    let report = migrate_primary_database_locked(&cfg, &db, &V2)
+        .await
+        .unwrap();
+    assert_eq!((report.applied(), report.skipped()), (0, 2));
+    verify_framework_migrations_applied(&db).await.unwrap();
     let app = start().await.unwrap();
     let report = app.migrate_all().await.unwrap()["main"];
     assert_eq!((report.applied(), report.skipped()), (0, 2));
@@ -400,6 +432,7 @@ async fn auto_schema_applies_migrations_and_is_rejected_in_production() {
         .await
         .unwrap();
     let db = app.db_for::<LedgerDb>().unwrap();
+    verify_framework_migrations_applied(&db).await.unwrap();
     verify_migrations_applied(&db, &V2).await.unwrap();
 
     let err = prepare_database_schema(&db, &config().databases["main"], Profile::Production, &V2)
@@ -409,4 +442,111 @@ async fn auto_schema_applies_migrations_and_is_rejected_in_production() {
         err.to_string()
             .contains("auto_schema must be false in Production")
     );
+}
+
+#[tokio::test]
+async fn domain_only_migrations_support_framework_writes() -> Result<()> {
+    let cfg = &config().databases["main"];
+    let mut db = connect_database(cfg, with_framework_models(ModelSet::new())?).await?;
+    let report = migrate_primary_database_locked(cfg, &db, &V1).await?;
+    assert_eq!((report.applied(), report.skipped()), (1, 0));
+    verify_framework_migrations_applied(&db).await?;
+    verify_migrations_applied(&db, &V1).await?;
+    framework_migrations::assert_framework_tables(&db).await?;
+    sql::statement("INSERT INTO ledger (id, title) VALUES (7, 'domain')")
+        .exec(&mut db)
+        .await?;
+
+    let now: Timestamp = "2026-06-01T12:00:00Z".parse()?;
+    let interval = SignedDuration::from_mins(1);
+    let expiry = now.checked_add(interval)?;
+    let store = ToastyFlashStore::new(db.clone());
+    store
+        .put(NewFlashEntry {
+            nonce_hash: "once".into(),
+            recipient_hash: "guest".into(),
+            destination: "/".into(),
+            payload_json: "{}".into(),
+            created_at: now,
+            expires_at: expiry,
+        })
+        .await?;
+    assert_eq!(
+        store.consume("once", "guest", "/", now).await?.as_deref(),
+        Some("{}")
+    );
+    framework_migrations::managed_auth(db.clone(), now, expiry).await?;
+
+    let jobs = JobRegistry::builder()
+        .register::<PurgeExpiredFlash>()
+        .build()?;
+    let clock = TestClock::new(now);
+    let schedule = CronSchedule::new("flash", ScheduleExpr::every(interval)?, |_| {
+        PurgeExpiredFlash
+    });
+    let cron = CronScheduler::new(
+        db.clone(),
+        clock.clone(),
+        jobs,
+        vec![schedule],
+        CronConfig::default(),
+    )?;
+    cron.seed_cursor("flash", now).await?;
+    clock.advance(interval);
+    assert_eq!(cron.tick_once().await?.committed.len(), 1);
+    let ticks = CronTick::all().exec(&mut db).await?;
+    let outbox = OutboxEntry::all().exec(&mut db).await?;
+    assert_eq!(ticks.len(), 1);
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(ticks[0].outbox_id, outbox[0].id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn adopts_existing_framework_tables_and_pushes_missing_domain_schema() -> Result<()> {
+    let cfg = &config().databases["main"];
+    let mut db = connect_database(cfg, with_framework_models(MainDb::models())?).await?;
+    sql::statement(
+        "CREATE TABLE cadre_cron_cursors (schedule_id TEXT PRIMARY KEY, last_scheduled_for_utc TEXT,
+         lease_owner TEXT, lease_until TEXT, updated_at TEXT NOT NULL)",
+    )
+    .exec(&mut db)
+    .await?;
+    sql::statement("INSERT INTO cadre_cron_cursors VALUES ('legacy', NULL, NULL, NULL, '2026-06-01T12:00:00Z')")
+        .exec(&mut db)
+        .await?;
+    assert!(verify_framework_migrations_applied(&db).await.is_err());
+    migrate_framework_migrations(&db, DatabaseDriver::Sqlite).await?;
+    migrate_framework_migrations(&db, DatabaseDriver::Sqlite).await?;
+    for _ in 0..2 {
+        prepare_primary_database_schema(&db, cfg, Profile::Test, &MigrationSet::default()).await?;
+    }
+    verify_framework_migrations_applied(&db).await?;
+    let cursor = sql::query("SELECT schedule_id FROM cadre_cron_cursors")
+        .exec(&mut db)
+        .await?;
+    assert!(matches!(&cursor[..], [Value::Record(row)] if row[..] == [Value::from("legacy")]));
+    Account::create().id(13).exec(&mut db).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn production_migrate_records_framework_history_without_app_migrations() -> Result<()> {
+    let file = TempDb::new();
+    let cfg = DatabaseConfig {
+        path: Some(file.0.clone()),
+        ..DatabaseConfig::default()
+    };
+    let mut settings = config().with_database("main", cfg);
+    settings.profile = Profile::Production;
+    let builder = || App::from_config(settings.clone()).database::<PrimaryDb>();
+    let error = builder().build().await.unwrap_err();
+    assert!(error.to_string().contains("__cadre_migrations"), "{error}");
+    let cli = <Cli<NoCliCommands> as cadre::clap::Parser>::try_parse_from(["app", "migrate"])?;
+    builder().run(cli).await?;
+    let app = builder().build().await?;
+    verify_framework_migrations_applied(&app.db()).await?;
+    framework_migrations::assert_framework_tables(&app.db()).await?;
+    assert_eq!(app.migrate_all().await?["main"], MigrationReport::default());
+    Ok(())
 }

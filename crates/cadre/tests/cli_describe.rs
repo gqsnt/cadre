@@ -343,6 +343,7 @@ async fn queue_must_use_the_primary_database() {
         ReportsDb::NAME,
         DatabaseConfig {
             memory: true,
+            auto_schema: true,
             ..DatabaseConfig::default()
         },
     );
@@ -405,6 +406,9 @@ master_key = "${secret:master}"
     assert!(error.to_string().contains("create_ledger"));
     builder().run(parse(["app", "migrate"])).await.unwrap();
     let app = builder().build().await.unwrap();
+    verify_framework_migrations_applied(&app.db())
+        .await
+        .unwrap();
     verify_migrations_applied(&app.db(), &MIGRATIONS)
         .await
         .unwrap();
