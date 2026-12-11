@@ -15,7 +15,7 @@ use cadre_auth::{AuthBackend, PasswordHasher, PasswordHasherConfig, SignedUrlCon
 use cadre_core::{Clock, Profile, PublicOrigin, SharedClock, SystemClock};
 pub use cadre_data::StartupErrors;
 use cadre_data::{
-    CadreApp, Database, DatabaseDriver, IdentityLoader, ManagedAuth, PrimaryDb,
+    CadreApp, Database, DatabaseDriver, DatabaseMap, IdentityLoader, ManagedAuth, PrimaryDb,
     with_framework_models,
 };
 use cadre_forms::{ErrorMapper, ErrorObserver, FlashErrorObserver, HtmlErrorRenderer, IntoProblem};
@@ -64,6 +64,7 @@ struct DatabaseDeclaration {
     migrations_for: fn(DatabaseDriver) -> MigrationSet,
     register_jobs: fn(JobRegistryBuilder, Db) -> JobRegistryBuilder,
     register: fn(HttpApp, Db) -> HttpApp,
+    register_map: fn(DatabaseMap, Db) -> DatabaseMap,
 }
 
 struct OpenDatabase {
@@ -175,11 +176,15 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
     }
 
     /// Declares a queue with custom worker settings. The queue type supplies its name.
-    pub fn queue_with<Q: Queue>(mut self, mut config: WorkerConfig) -> Self {
+    pub fn queue_with<Q: Queue>(self, config: WorkerConfig) -> Self {
+        self.queue_on::<Q>(Q::Db::NAME, config)
+    }
+
+    fn queue_on<Q: Queue>(mut self, database: &'static str, mut config: WorkerConfig) -> Self {
         match self.queues.entry(Q::NAME) {
             btree_map::Entry::Vacant(entry) => {
                 config.queue = Q::NAME.to_owned();
-                entry.insert((Q::Db::NAME, config));
+                entry.insert((database, config));
             }
             btree_map::Entry::Occupied(_) => self
                 .errors
@@ -673,6 +678,15 @@ impl AppBuilder {
 }
 
 impl ConfigAppBuilder {
+    pub(crate) fn blueprint_queue<Q: Queue>(self, config: WorkerConfig) -> Self {
+        let database = if TypeId::of::<Q::Db>() == TypeId::of::<PrimaryDb>() {
+            self.databases.first().map_or(PrimaryDb::NAME, |db| db.name)
+        } else {
+            Q::Db::NAME
+        };
+        self.queue_on::<Q>(database, config)
+    }
+
     /// Registers a delegated job auth backend built from the primary database at startup.
     pub fn delegated_auth_from_db<B, D, F>(mut self, make_backend: F) -> Self
     where
@@ -695,6 +709,7 @@ impl ConfigAppBuilder {
             migrations_for: D::migrations_for,
             register_jobs: JobRegistryBuilder::with_database::<D>,
             register: HttpApp::with_database::<D>,
+            register_map: DatabaseMap::with_database::<D>,
         });
         self
     }
@@ -716,7 +731,16 @@ impl ConfigAppBuilder {
             .await
     }
 
-    async fn build_with_schema_check(mut self, check_schema: bool) -> Result<App, StartupErrors> {
+    async fn build_with_schema_check(self, check_schema: bool) -> Result<App, StartupErrors> {
+        self.build_with_setup(check_schema, |builder, _| Ok(builder))
+            .await
+    }
+
+    pub(crate) async fn build_with_setup(
+        mut self,
+        check_schema: bool,
+        setup: impl FnOnce(Self, DatabaseMap) -> Result<Self, StartupErrors>,
+    ) -> Result<App, StartupErrors> {
         let config = self
             .config
             .as_ref()
@@ -798,6 +822,13 @@ impl ConfigAppBuilder {
             );
         }
         let mut http = http.expect("database mirror validation requires a primary database");
+        let databases = self
+            .databases
+            .iter()
+            .fold(DatabaseMap::new(http.db()), |map, declaration| {
+                (declaration.register_map)(map, opened[declaration.name].db.clone())
+            });
+        self = setup(self, databases)?;
         let HttpAssembly::Deferred(steps) =
             std::mem::replace(&mut self.http, HttpAssembly::Deferred(Vec::new()))
         else {

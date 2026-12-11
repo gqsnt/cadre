@@ -1,6 +1,7 @@
 //! Cadre's application runtime and public framework surface.
 
 pub mod app;
+pub mod blueprint;
 pub mod cli;
 pub mod config;
 pub mod cx_ext;
@@ -8,8 +9,13 @@ pub mod database;
 pub mod describe;
 mod managed_auth;
 pub mod prelude;
+pub mod service;
 
 pub use app::{App, AppBuilder, ConfigAppBuilder};
+pub use blueprint::{
+    AuthSpec, Blueprint, Boot, Cron, HttpExtension, HttpPolicies, QueueSpec, SchedulePolicy,
+    Schedules,
+};
 pub use cadre_auth as auth;
 pub use cadre_core as core;
 pub use cadre_data as data;
@@ -86,6 +92,10 @@ pub use managed_auth::{IdentityRecentAuth, clear_stale_session_response};
 pub use route::{
     Delete, Endpoint, Get, Head, Mountable, Options, Patch, Post, Put, RouteTree, RouteUrl,
     RouterBuilderExt, SafeRedirect, Scope,
+};
+pub use service::{
+    AppClock, DatabaseInput, OptionalSection, Section, Service, ServiceGraph, ServiceInputs,
+    ServiceOverrides, ServiceResolver, Shared,
 };
 pub use toasty::Db;
 pub use topcoat::{Error, Result, context::Cx, router::Router};

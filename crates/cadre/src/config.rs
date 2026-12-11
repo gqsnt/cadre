@@ -778,6 +778,19 @@ impl<'env> ConfigDocument<'env> {
         Config::from_resolved(values, self.profile, secret_paths)
     }
 
+    /// Resolves the framework settings while leaving application services in this document.
+    pub(crate) fn framework_config(&self) -> Result<Config, ConfigError> {
+        let mut values = self.values.clone();
+        if values
+            .remove("services")
+            .is_some_and(|value| !value.is_table())
+        {
+            return Err(ConfigError::new("services", "must be a table"));
+        }
+        let (values, secret_paths) = self.resolve(Value::Table(values), "")?;
+        Config::from_resolved(values, self.profile, secret_paths)
+    }
+
     fn named_databases(&self) -> Result<Option<&Table>, ConfigError> {
         let databases = self
             .values
