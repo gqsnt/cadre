@@ -1,12 +1,38 @@
 //! Dispatch fulfillment and billing example.
 
 pub mod auth;
+pub mod cli;
+pub mod jobs;
 pub mod models;
 pub mod services;
 
 pub use auth::*;
+pub use cli::*;
+pub use jobs::*;
 pub use models::*;
 pub use services::*;
+
+/// Assembles the Dispatch databases, job services, workers, and durable schedules.
+pub fn app_builder_from_config(
+    config: cadre::Config,
+    services: DispatchServices,
+) -> cadre::Result<cadre::ConfigAppBuilder> {
+    let critical = critical_worker_config(&config)?;
+    Ok(cadre::App::from_config(config)
+        .database::<MainDb>()
+        .database::<AnalyticsDb>()
+        .delegated_auth_from_db::<DispatchAuth, _, _>(DispatchAuth::new)
+        .service(services.mailer)
+        .service(services.payments)
+        .service(services.carrier)
+        .service(services.audit)
+        .queue::<DefaultQueue>()
+        .queue_with::<CriticalQueue>(critical)
+        .queue::<NotificationsQueue>()
+        .queue::<AnalyticsQueue>()
+        .jobs(register_jobs)
+        .cron(register_cron))
+}
 
 #[cfg(test)]
 mod tests {

@@ -143,10 +143,12 @@ pub struct DispatchSessionRow {
 
 #[derive(Clone, Model)]
 #[table = "dispatch_api_keys"]
+#[index(tenant_id, label)]
 pub struct DispatchApiKeyRow {
     #[key]
     #[auto]
     pub id: ApiKeyId,
+    pub tenant_id: Option<TenantId>,
     #[index]
     pub account_id: AccountId,
     pub label: String,
@@ -208,7 +210,12 @@ impl Database for MainDb {
             "initial",
             include_str!("../migrations/main/0001_initial.sql"),
         );
-        MigrationSet::new(&[INITIAL])
+        const API_KEY_TENANT: MigrationFile = MigrationFile::new(
+            2,
+            "api_key_tenant",
+            include_str!("../migrations/main/0002_api_key_tenant.sql"),
+        );
+        MigrationSet::new(&[INITIAL, API_KEY_TENANT])
     }
 }
 
