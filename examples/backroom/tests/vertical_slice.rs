@@ -45,8 +45,26 @@ const SESSION_COOKIE: &str = "__Host-backroom_session";
 const GUEST_CSRF_COOKIE: &str = "__Host-cadre_guest_csrf";
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000);
 
+fn backroom_bin() -> PathBuf {
+    let compiled = PathBuf::from(env!("CARGO_BIN_EXE_backroom"));
+    if compiled.is_file() {
+        return compiled;
+    }
+
+    // A cached test binary may still point to a deleted worktree.
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("Backroom manifest directory");
+    let fallback = PathBuf::from(manifest).join("../../target/debug/backroom");
+    assert!(
+        fallback.is_file(),
+        "Backroom executable missing at {} and {}",
+        compiled.display(),
+        fallback.display()
+    );
+    fallback
+}
+
 fn backroom_command<const N: usize>(directory: &Path, args: [&str; N]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_backroom"))
+    let output = Command::new(backroom_bin())
         .current_dir(directory)
         .args(args)
         .output()
@@ -2391,6 +2409,34 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
     let restarted = build_app_from_config(config, None, mail).await.unwrap();
     let orders = Order::all().exec(&mut restarted.db()).await.unwrap();
     assert!(orders.iter().any(|order| order.id == seeded.order.id));
+}
+
+#[tokio::test]
+async fn committed_branding_config_renders_on_the_home_page() {
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let mut config = Config::load_from_dir(manifest).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    config.databases.get_mut(MainDb::NAME).unwrap().path =
+        Some(directory.path().join("backroom.db"));
+    let origin = config.public_origin().unwrap().to_owned();
+    let mail = MailProvider::from_config(config.require::<MailConfig>().unwrap());
+    let app = build_app_from_config(config, None, mail).await.unwrap();
+
+    let response = app
+        .router()
+        .handle(
+            AppRoutes::new()
+                .home
+                .url_static()
+                .request(&origin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_string(response).await;
+    assert!(html.contains("<h1>Backroom</h1>"));
+    assert!(html.contains("href=\"mailto:support@backroom.example\""));
 }
 
 #[tokio::test]

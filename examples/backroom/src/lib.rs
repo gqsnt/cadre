@@ -1,6 +1,7 @@
 //! Backroom reference app built on the Cadre facade.
 //!
 pub mod auth;
+pub mod branding;
 pub mod cli;
 pub mod handlers;
 pub mod jobs;
@@ -11,6 +12,7 @@ pub use auth::{
     AppAuth, ArchiveOrderAction, BackroomAuth, BackroomIdentity, BearerScopes, RefundOrder,
     SessionMeta,
 };
+pub use branding::{BrandConfig, BrandService};
 pub use cli::BackroomCli;
 pub use handlers::{BackroomError, login_page, order_receipt, session_reset};
 pub use jobs::{ArchiveOrder, MailConfig, MailProvider, MailQueue};
@@ -100,9 +102,14 @@ pub fn build_app_with(
     config.app.name = "backroom".into();
     config.app.public_origin = Some(origin.into());
     config.auth.cookie_base = Some(SESSION_COOKIE_BASE.into());
-    configure_app(App::from_config_with_db(config, db), profile, mail)
-        .shared_clock(clock.unwrap_or_else(|| Arc::new(SystemClock)))
-        .build_or_panic()
+    configure_app(
+        App::from_config_with_db(config, db),
+        profile,
+        mail,
+        BrandService::new(),
+    )
+    .shared_clock(clock.unwrap_or_else(|| Arc::new(SystemClock)))
+    .build_or_panic()
 }
 
 /// Configures Backroom for startup or CLI dispatch with an optional clock override.
@@ -112,7 +119,17 @@ pub fn app_builder_from_config(
     mail: MailProvider,
 ) -> ConfigAppBuilder {
     let profile = config.profile;
-    configure_app(App::from_config(config).database::<MainDb>(), profile, mail)
+    let branding = config.optional::<BrandConfig>();
+    let app = App::from_config(config).database::<MainDb>();
+    let (app, branding) = match branding {
+        Ok(Some(branding)) => (app, BrandService::from_config(branding)),
+        Ok(None) => (app, BrandService::new()),
+        Err(error) => (
+            app.startup_check(move |_, errors| errors.push(error.to_string())),
+            BrandService::new(),
+        ),
+    };
+    configure_app(app, profile, mail, branding)
         .shared_clock(clock.unwrap_or_else(|| Arc::new(SystemClock)))
 }
 
@@ -132,11 +149,13 @@ fn configure_app<const OPEN_DATABASES: bool>(
     app: AppBuilder<OPEN_DATABASES>,
     profile: Profile,
     mail: MailProvider,
+    branding: BrandService,
 ) -> AppBuilder<OPEN_DATABASES> {
     app.auth_managed::<BackroomIdentity>()
         .error_type::<BackroomError>()
         .seeder(|app| seed_demo(app.db(), app.clock().now_utc()))
         .service(mail)
+        .service(branding)
         .queue::<DefaultQueue>()
         .queue::<MailQueue>()
         .jobs(|jobs| {

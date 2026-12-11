@@ -38,3 +38,7 @@ lease_duration_secs = 60
 [services.mail]
 from = 'receipts@backroom.example'
 api_key = 'dev-local-mail-key'
+
+[services.branding]
+company_name = 'Backroom'
+support_email = 'support@backroom.example'

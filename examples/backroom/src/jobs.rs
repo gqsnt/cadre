@@ -10,6 +10,7 @@ use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    BrandService,
     auth::ArchiveOrderAction,
     models::{Order, OrderId, OrderStatus, OrgId, Refund, RefundId, User, UserId},
 };
@@ -185,12 +186,17 @@ impl Job for SendWelcomeEmail {
         else {
             return Err(JobError::dead_letter("user_not_found").into());
         };
+        let branding = cx.service::<BrandService>()?;
         let mail = cx.service::<MailProvider>()?;
         mail.send_idempotent(
             cx,
             &delivery,
-            format!("Welcome to Backroom, {}!", user.name),
-            format!("Your organization #{} is ready.", self.org_id),
+            format!("Welcome to {}, {}!", branding.company_name(), user.name),
+            format!(
+                "Your organization #{} is ready. For help, contact {}.",
+                self.org_id,
+                branding.support_email()
+            ),
         )
         .await
     }

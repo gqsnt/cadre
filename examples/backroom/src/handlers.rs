@@ -25,6 +25,7 @@ use topcoat::{
 };
 
 use crate::{
+    BrandService,
     auth::{AppAuth, BackroomIdentity, RefundAccess, RefundOrder, SessionMeta},
     jobs::{NotifyRefund, SendWelcomeEmail},
     models::{
@@ -163,16 +164,18 @@ pub fn hash_secret(raw: &str) -> String {
 
 pub fn home(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
     view! {
+        let branding = cx.service::<BrandService>()?;
         let identity = cx.try_identity::<BackroomIdentity>()?;
         <html>
             <body>
-                <h1>"Backroom (Module 4: cadre-data)"</h1>
+                <h1>(branding.company_name())</h1>
                 if let Some(identity) = identity {
                     <p>"Signed in as " (identity.user().name.as_str())</p>
                 } else {
                     <p>"Guest"</p>
                     <a href=(routes.login.url_static())>"Sign in or create an account"</a>
                 }
+                <p><a href=(format!("mailto:{}", branding.support_email()))>"Contact support"</a></p>
             </body>
         </html>
     }
