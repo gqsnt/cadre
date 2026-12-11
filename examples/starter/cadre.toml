@@ -1,0 +1,12 @@
+[app]
+name = "starter"
+profile = "development"
+public_origin = "http://127.0.0.1:3000"
+
+[server]
+bind = "127.0.0.1:3000"
+
+[databases.main]
+driver = "sqlite"
+path = "starter.db"
+auto_schema = true
