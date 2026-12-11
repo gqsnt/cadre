@@ -20,10 +20,10 @@ use cadre_auth::{
     Action, ActorId, AuthBackend, DelegatedAction, DelegatedAuthBackend, DelegatedAuthError,
     DelegatedGrant, DelegatedProof, Resource,
 };
-use cadre_core::{Clock, RequestId, redact_diagnostic};
+use cadre_core::{Clock, RequestId, SharedClock, redact_diagnostic};
 use cadre_data::{
-    __internal_outbox::NewOutboxEntry, AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, Database, OutboxId,
-    PrimaryDb, Tx,
+    __internal_outbox::NewOutboxEntry, AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, Database,
+    DatabaseHandle, DatabaseMap, OutboxId, PrimaryDb, Tx,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Serialize, de::DeserializeOwned};
@@ -507,7 +507,7 @@ impl JobEnqueueOptions {
 /// bearer token, or request tenant, so request-bound `cadre_auth::Auth::authorize*` functions
 /// fail to compile if called inside a job.
 pub struct JobCx {
-    db: toasty::Db,
+    databases: DatabaseMap,
     clock: Arc<dyn Clock>,
     registry: JobRegistry,
     services: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
@@ -528,7 +528,7 @@ impl fmt::Debug for JobCx {
 
 impl JobCx {
     pub(crate) fn new(
-        db: toasty::Db,
+        databases: DatabaseMap,
         clock: Arc<dyn Clock>,
         registry: JobRegistry,
         auth: JobAuth,
@@ -537,7 +537,7 @@ impl JobCx {
         shutdown: CancellationToken,
     ) -> Self {
         Self {
-            db,
+            databases,
             clock,
             services: registry.services(),
             registry,
@@ -548,10 +548,24 @@ impl JobCx {
         }
     }
 
-    /// Returns a clone of the shared `toasty::Db` handle.
+    /// Returns a clone of the primary database handle.
     #[must_use]
     pub fn db(&self) -> toasty::Db {
-        self.db.clone()
+        self.databases.primary()
+    }
+
+    /// Returns the database registered for marker `D`.
+    pub fn db_for<D: Database>(&self) -> Result<toasty::Db> {
+        self.databases
+            .db_for::<D>()
+            .ok_or_else(missing_database::<D>)
+    }
+
+    /// Returns a typed handle for the database registered for marker `D`.
+    pub fn database<D: Database>(&self) -> Result<DatabaseHandle<D>> {
+        self.databases
+            .handle_for::<D>()
+            .ok_or_else(missing_database::<D>)
     }
 
     /// Returns the injected [`Clock`].
@@ -623,7 +637,7 @@ impl JobCx {
         &self,
         db: &'a mut toasty::Db,
     ) -> Result<Tx<'a, D>> {
-        let clock = ArcClock(Arc::clone(&self.clock));
+        let clock = SharedClock(Arc::clone(&self.clock));
         Ok(Tx::begin_write_detached(db, clock).await?)
     }
 
@@ -706,17 +720,11 @@ impl JobCx {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct ArcClock(pub(crate) Arc<dyn Clock>);
-
-impl Clock for ArcClock {
-    fn now_utc(&self) -> Timestamp {
-        self.0.now_utc()
-    }
-
-    fn monotonic(&self) -> Duration {
-        self.0.monotonic()
-    }
+fn missing_database<D: Database>() -> Error {
+    Error::msg(format!(
+        "database `{}` is not registered on JobRegistry",
+        D::NAME
+    ))
 }
 
 type JobDispatchFn = Arc<
@@ -737,10 +745,13 @@ pub(crate) struct RegisteredJob {
     pub(crate) dispatch: JobDispatchFn,
 }
 
-#[derive(Clone)]
+type DatabaseRegistration = Box<dyn Fn(DatabaseMap) -> DatabaseMap + Send + Sync>;
+
 struct JobRegistryInner {
     by_key: HashMap<(&'static str, u32), RegisteredJob>,
     services: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+    databases: Option<DatabaseMap>,
+    database_registrations: Vec<DatabaseRegistration>,
 }
 
 /// Immutable registry of typed [`Job`] handlers and worker services (`K24`).
@@ -823,6 +834,18 @@ impl JobRegistry {
 
     pub(crate) fn services(&self) -> Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>> {
         Arc::clone(&self.inner.services)
+    }
+
+    pub(crate) fn databases(&self, primary: toasty::Db) -> DatabaseMap {
+        let map = self
+            .inner
+            .databases
+            .clone()
+            .unwrap_or_else(|| DatabaseMap::new(primary));
+        self.inner
+            .database_registrations
+            .iter()
+            .fold(map, |map, register| register(map))
     }
 
     /// Atomically enqueues a registered [`Job`] inside the caller's open transaction `tx`.
@@ -946,6 +969,8 @@ pub struct JobRegistryBuilder {
     by_key: HashMap<(&'static str, u32), RegisteredJob>,
     services: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
     errors: Vec<String>,
+    databases: Option<DatabaseMap>,
+    database_registrations: Vec<DatabaseRegistration>,
 }
 
 impl JobRegistryBuilder {
@@ -1023,6 +1048,24 @@ impl JobRegistryBuilder {
         self
     }
 
+    /// Replaces the database map used by jobs.
+    #[must_use]
+    pub fn with_databases(mut self, databases: DatabaseMap) -> Self {
+        self.databases = Some(databases);
+        self.database_registrations.clear();
+        self
+    }
+
+    /// Registers or replaces a job database for marker `D`.
+    ///
+    /// Without an explicit map, the worker pool supplies the primary database.
+    #[must_use]
+    pub fn with_database<D: Database>(mut self, db: toasty::Db) -> Self {
+        self.database_registrations
+            .push(Box::new(move |map| map.with_database::<D>(db.clone())));
+        self
+    }
+
     /// Registers a shared service accessible from workers via [`JobCx::service::<T>()`].
     ///
     /// Registering the same concrete type `T` twice is reported as a build error.
@@ -1091,6 +1134,8 @@ impl JobRegistryBuilder {
             inner: Arc::new(JobRegistryInner {
                 by_key: self.by_key,
                 services: self.services,
+                databases: self.databases,
+                database_registrations: self.database_registrations,
             }),
         })
     }

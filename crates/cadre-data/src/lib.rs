@@ -124,7 +124,7 @@ pub use cadre_http::{
     RateLimiterError, RouteLimitExt, check_rate_limit,
 };
 pub use cursor::{Paged, PerPage, next_cursor, open_cursor};
-pub use database::{Database, PrimaryDb};
+pub use database::{Database, DatabaseDriver, DatabaseHandle, DatabaseMap, PrimaryDb};
 pub use error::{
     ConstraintKind, DataErrorMapper, ToastyErrorExt, classify_constraint, find_toasty_error,
     is_busy_or_locked, is_condition_failed, is_foreign_key_violation, is_record_not_found,

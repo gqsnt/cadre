@@ -12,10 +12,11 @@ use std::{
 };
 
 use cadre_auth::{AuthBackend, PasswordHasher, PasswordHasherConfig, SignedUrlConfig};
-use cadre_core::{Clock, Profile, PublicOrigin, SystemClock};
+use cadre_core::{Clock, Profile, PublicOrigin, SharedClock, SystemClock};
 pub use cadre_data::StartupErrors;
 use cadre_data::{
-    CadreApp, Database, IdentityLoader, ManagedAuth, PrimaryDb, with_framework_models,
+    CadreApp, Database, DatabaseDriver, IdentityLoader, ManagedAuth, PrimaryDb,
+    with_framework_models,
 };
 use cadre_forms::{ErrorMapper, ErrorObserver, FlashErrorObserver, HtmlErrorRenderer, IntoProblem};
 use cadre_http::{HstsPolicy, RateLimiter};
@@ -25,7 +26,7 @@ use cadre_jobs::{
     SupervisorHandle, WorkerConfig, WorkerPool,
 };
 use cadre_route::{Get, Mountable, Params, RouteTree, RouteUrl, Scope};
-use jiff::{SignedDuration, Timestamp};
+use jiff::SignedDuration;
 use toasty::{Db, ModelSet};
 use topcoat::router::{Listener, Router, RouterBuilder, TrustedProxies};
 
@@ -45,19 +46,6 @@ fn positive_seconds(seconds: u64) -> Option<SignedDuration> {
     Some(SignedDuration::from_secs(seconds))
 }
 
-#[derive(Clone)]
-struct SharedClock(Arc<dyn Clock>);
-
-impl Clock for SharedClock {
-    fn now_utc(&self) -> Timestamp {
-        self.0.now_utc()
-    }
-
-    fn monotonic(&self) -> Duration {
-        self.0.monotonic()
-    }
-}
-
 type HttpApp = CadreApp<SharedClock>;
 type HttpStep = Box<dyn FnOnce(HttpApp) -> HttpApp>;
 type DbJobStep = Box<dyn FnOnce(JobRegistryBuilder, Db) -> JobRegistryBuilder>;
@@ -73,7 +61,8 @@ struct DatabaseDeclaration {
     name: &'static str,
     marker: TypeId,
     models: fn() -> ModelSet,
-    migrations: fn() -> MigrationSet,
+    migrations: fn(DatabaseDriver) -> MigrationSet,
+    register_jobs: fn(JobRegistryBuilder, Db) -> JobRegistryBuilder,
     register: fn(HttpApp, Db) -> HttpApp,
 }
 
@@ -702,7 +691,8 @@ impl ConfigAppBuilder {
             name: D::NAME,
             marker: TypeId::of::<D>(),
             models: D::models,
-            migrations: D::migrations,
+            migrations: D::migrations_for,
+            register_jobs: JobRegistryBuilder::with_database::<D>,
             register: HttpApp::with_database::<D>,
         });
         self
@@ -776,7 +766,7 @@ impl ConfigAppBuilder {
             let db = connect_database(db_config, models).await.map_err(|error| {
                 StartupErrors::from(vec![format!("database `{name}`: {error}")])
             })?;
-            let migrations = (declaration.migrations)();
+            let migrations = (declaration.migrations)(db_config.driver);
             if check_schema {
                 prepare_database_schema(&db, db_config, config.profile, &migrations)
                     .await
@@ -789,6 +779,7 @@ impl ConfigAppBuilder {
                     .with_clock(SharedClock(Arc::new(SystemClock)))
             });
             http = Some((declaration.register)(http_app, db.clone()));
+            self.jobs = (declaration.register_jobs)(self.jobs, db.clone());
             opened.insert(
                 name,
                 OpenDatabase {

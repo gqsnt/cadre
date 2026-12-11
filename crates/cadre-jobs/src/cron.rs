@@ -6,7 +6,7 @@ use std::{
     collections::BTreeSet, future::Future, num::NonZeroU32, pin::Pin, sync::Arc, time::Duration,
 };
 
-use cadre_core::Clock;
+use cadre_core::{Clock, SharedClock};
 use cadre_data::{
     CRON_CURSORS_TABLE_NAME, CronCursor, CronTick, PrimaryDb, Tx, find_toasty_error,
     is_busy_or_locked, is_unique_violation, timestamp_bind_value,
@@ -26,7 +26,7 @@ use crate::{
     flash::PurgeExpiredFlash,
     idempotency::PurgeExpiredIdempotency,
     job::{
-        ArcClock, Job, JobEnqueueOptions, JobId, JobRegistry, JobRegistryBuilder, Queue,
+        Job, JobEnqueueOptions, JobId, JobRegistry, JobRegistryBuilder, Queue,
         redacted_error_string,
     },
 };
@@ -1068,7 +1068,7 @@ impl CronScheduler {
         Fut: Future<Output = Result<()>>,
     {
         let mut db = self.db.clone();
-        let clock = ArcClock(Arc::clone(&self.clock));
+        let clock = SharedClock(Arc::clone(&self.clock));
         let mut tx = Tx::<PrimaryDb>::begin_write_detached(&mut db, clock).await?;
 
         // 0. Inside the write transaction, re-read the cursor: a stale/delayed scheduler must

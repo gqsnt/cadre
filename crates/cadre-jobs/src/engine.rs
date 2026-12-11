@@ -1030,6 +1030,7 @@ impl Drop for ClaimedJobTasks {
 /// the shutdown drain window, and cancelling un-acked work cleanly at drain cutoff.
 #[derive(Clone)]
 pub struct WorkerPool {
+    databases: cadre_data::DatabaseMap,
     engine: OutboxEngine,
     registry: JobRegistry,
     config: WorkerConfig,
@@ -1052,12 +1053,7 @@ impl WorkerPool {
         registry: JobRegistry,
         config: WorkerConfig,
     ) -> Result<Self> {
-        config.validate()?;
-        Ok(Self {
-            engine: OutboxEngine::new(db, clock),
-            registry,
-            config,
-        })
+        Self::from_shared_clock(db, Arc::new(clock), registry, config)
     }
 
     /// Creates a new [`WorkerPool`] sharing an existing `Arc<dyn Clock>`.
@@ -1069,6 +1065,7 @@ impl WorkerPool {
     ) -> Result<Self> {
         config.validate()?;
         Ok(Self {
+            databases: registry.databases(db.clone()),
             engine: OutboxEngine::from_shared_clock(db, clock),
             registry,
             config,
@@ -1251,7 +1248,7 @@ impl WorkerPool {
             claimed.claimed_monotonic,
         ));
         let job_cx = JobCx::new(
-            self.engine.db.clone(),
+            self.databases.clone(),
             Arc::clone(&self.engine.clock),
             self.registry.clone(),
             auth,

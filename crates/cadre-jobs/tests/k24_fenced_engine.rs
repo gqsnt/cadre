@@ -1352,3 +1352,96 @@ async fn jobcx_service_and_delegated_authority_reloads_fresh_grants() {
         ProcessOutcome::DeadLettered { id: demoted_id }
     );
 }
+
+struct AnalyticsDb;
+
+impl cadre_data::Database for AnalyticsDb {
+    const NAME: &'static str = "analytics";
+
+    fn models() -> toasty::ModelSet {
+        toasty::ModelSet::new()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecordAnalytics;
+
+impl Job for RecordAnalytics {
+    type Queue = DefaultQueue;
+    const NAME: &'static str = "test.record_analytics";
+
+    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
+        let mut db = cx.db_for::<AnalyticsDb>()?;
+        let mut tx = cx.begin_write_for::<AnalyticsDb>(&mut db).await?;
+        assert_eq!(tx.now_utc(), t0());
+        toasty::sql::statement("INSERT INTO visits (id) VALUES (7)")
+            .exec(&mut tx)
+            .await?;
+        tx.commit().await?;
+
+        let mut analytics = cx.database::<AnalyticsDb>()?;
+        let clock = cadre_core::SharedClock(Arc::new(TestClock::new(t0())));
+        let mut tx = analytics.begin_write(clock).await?;
+        let rows = toasty::sql::query("SELECT id FROM visits WHERE id = 7")
+            .exec(&mut tx)
+            .await?;
+        assert_eq!(rows.len(), 1);
+        toasty::sql::statement("INSERT INTO visits (id) VALUES (8)")
+            .exec(&mut tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn worker_reads_and_writes_the_registered_secondary_database() {
+    for explicit_map in [false, true] {
+        let mut main = fresh_db().await;
+        let mut analytics = toasty::Db::builder()
+            .models(toasty::ModelSet::new())
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        toasty::sql::statement("CREATE TABLE visits (id INTEGER PRIMARY KEY)")
+            .exec(&mut analytics)
+            .await
+            .unwrap();
+
+        let clock = TestClock::new(t0());
+        let registry = JobRegistry::builder().register::<RecordAnalytics>();
+        let registry = if explicit_map {
+            registry.with_databases(
+                cadre_data::DatabaseMap::new(main.clone())
+                    .with_database::<AnalyticsDb>(analytics.clone()),
+            )
+        } else {
+            registry.with_database::<AnalyticsDb>(analytics.clone())
+        }
+        .build()
+        .unwrap();
+
+        let mut tx = Tx::begin_write_detached(&mut main, clock.clone())
+            .await
+            .unwrap();
+        let id = registry
+            .enqueue_in(&mut tx, RecordAnalytics, JobEnqueueOptions::default())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let pool = WorkerPool::new(main, clock, registry, WorkerConfig::default()).unwrap();
+        assert_eq!(
+            pool.process_one(CancellationToken::new()).await.unwrap(),
+            ProcessOutcome::Acked { id }
+        );
+        assert_eq!(
+            toasty::sql::query("SELECT id FROM visits WHERE id IN (7, 8)")
+                .exec(&mut analytics)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}

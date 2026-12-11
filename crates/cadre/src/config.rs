@@ -10,6 +10,7 @@ use std::{
 
 use cadre_auth::SignedUrlKeyRing;
 use cadre_core::{Profile, SECRET_SERDE_NEWTYPE, Secret, with_secret_serde_check};
+pub use cadre_data::DatabaseDriver;
 use cadre_http::HstsPolicy;
 use cadre_jobs::WorkerConfig;
 use hkdf::Hkdf;
@@ -28,6 +29,7 @@ pub(crate) const DEFAULT_BIND_ADDR: &str = "127.0.0.1:3000";
 pub struct ConfigError {
     path: String,
     problem: &'static str,
+    unknown_field: Option<String>,
 }
 
 impl ConfigError {
@@ -35,11 +37,14 @@ impl ConfigError {
         Self {
             path: path.into(),
             problem,
+            unknown_field: None,
         }
     }
 
     fn at(mut self, path: &str) -> Self {
-        if self.path.is_empty() {
+        if let Some(field) = self.unknown_field.take() {
+            self.path = child_path(path, &field);
+        } else if self.path.is_empty() {
             self.path = path.to_owned();
         }
         self
@@ -62,8 +67,10 @@ impl de::Error for ConfigError {
         Self::new("", "has an invalid value or type")
     }
 
-    fn unknown_field(_: &str, _: &'static [&'static str]) -> Self {
-        Self::new("", "contains an unknown field")
+    fn unknown_field(field: &str, _: &'static [&'static str]) -> Self {
+        let mut error = Self::new("", "is an unknown field");
+        error.unknown_field = Some(field.to_owned());
+        error
     }
 
     fn missing_field(field: &'static str) -> Self {
@@ -77,29 +84,6 @@ impl de::Error for ConfigError {
 /// and replay secret fields (such as untagged enums) cannot prove their provenance.
 pub trait ConfigSection: DeserializeOwned + Send + Sync + 'static {
     const PATH: &'static str;
-}
-
-/// Database backend selected by the application.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "String")]
-pub enum DatabaseDriver {
-    #[default]
-    Sqlite,
-    Postgres,
-    Mysql,
-}
-
-impl TryFrom<String> for DatabaseDriver {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        match value.as_str() {
-            "sqlite" => Ok(Self::Sqlite),
-            "postgres" => Ok(Self::Postgres),
-            "mysql" => Ok(Self::Mysql),
-            _ => Err("invalid database driver"),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -121,6 +105,8 @@ pub struct QueueConfig {
     pub lease_duration_secs: u64,
     pub renew_interval_secs: u64,
     pub poll_interval_ms: u64,
+    pub backoff_base_secs: Option<u64>,
+    pub backoff_max_secs: Option<u64>,
 }
 
 impl Default for QueueConfig {
@@ -130,6 +116,8 @@ impl Default for QueueConfig {
             lease_duration_secs: 30,
             renew_interval_secs: 10,
             poll_interval_ms: 50,
+            backoff_base_secs: None,
+            backoff_max_secs: None,
         }
     }
 }
@@ -147,13 +135,41 @@ impl QueueConfig {
                 "is out of range",
             )
         })?;
+        let mut backoff = cadre_jobs::BackoffPolicy::default();
+        for (field, seconds, duration) in [
+            (
+                "backoff_base_secs",
+                self.backoff_base_secs,
+                &mut backoff.base,
+            ),
+            ("backoff_max_secs", self.backoff_max_secs, &mut backoff.max),
+        ] {
+            if let Some(seconds) = seconds {
+                *duration = i64::try_from(seconds)
+                    .ok()
+                    .filter(|&seconds| seconds > 0)
+                    .map(SignedDuration::from_secs)
+                    .ok_or_else(|| {
+                        ConfigError::new(
+                            child_path(&child_path("jobs.queues", &queue), field),
+                            "must be a positive signed duration in seconds",
+                        )
+                    })?;
+            }
+        }
+        if backoff.base > backoff.max {
+            return Err(ConfigError::new(
+                child_path(&child_path("jobs.queues", &queue), "backoff_base_secs"),
+                "must be less than or equal to backoff_max_secs",
+            ));
+        }
         Ok(WorkerConfig {
             queue,
             concurrency: self.concurrency,
             lease_duration,
             renew_interval: Duration::from_secs(self.renew_interval_secs),
             poll_interval: Duration::from_millis(self.poll_interval_ms),
-            ..WorkerConfig::default()
+            backoff,
         })
     }
 }
@@ -440,41 +456,7 @@ impl Config {
         config_path: impl AsRef<Path>,
         secrets_path_override: Option<&Path>,
     ) -> Result<Self, ConfigError> {
-        Self::load_files_with_env(config_path.as_ref(), secrets_path_override, |name| {
-            std::env::var(name).ok()
-        })
-    }
-
-    fn load_files_with_env(
-        config_path: &Path,
-        secrets_path_override: Option<&Path>,
-        env_lookup: impl Fn(&str) -> Option<String>,
-    ) -> Result<Self, ConfigError> {
-        let mut values = read_table(config_path, "base configuration file", false)?;
-        let (profile, suffixes) = select_profile(&values, &env_lookup)?;
-        for suffix in suffixes {
-            let overlay_path = config_path.with_extension(format!("{suffix}.toml"));
-            if let Some(overlay) = read_optional_table(&overlay_path, "profile overlay file")? {
-                for path in ["profile", "app.profile"] {
-                    if let Some(value) = find_value(&overlay, path)
-                        && value.as_str().and_then(parse_profile) != Some(profile)
-                    {
-                        return Err(ConfigError::new(path, "must match the selected overlay"));
-                    }
-                }
-                merge(&mut values, overlay);
-                break;
-            }
-        }
-        let env_path = env_lookup("CADRE_SECRETS_FILE");
-        let explicit = secrets_path_override.or_else(|| env_path.as_deref().map(Path::new));
-        let default_path = config_path.with_file_name("cadre.secrets.toml");
-        let secrets = read_table(
-            explicit.unwrap_or(&default_path),
-            "secrets file",
-            explicit.is_none(),
-        )?;
-        Self::finish(values, &secrets, profile, env_lookup)
+        ConfigDocument::load_files(config_path, secrets_path_override)?.into_config()
     }
 
     /// Loads TOML strings with the process environment as the secret fallback.
@@ -491,10 +473,7 @@ impl Config {
         secrets: impl Into<Option<&'a str>>,
         env_lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
-        let values = parse_table(base, "base configuration")?;
-        let (profile, _) = select_profile(&values, &env_lookup)?;
-        let secrets = parse_table(secrets.into().unwrap_or_default(), "secrets")?;
-        Self::finish(values, &secrets, profile, env_lookup)
+        ConfigDocument::from_toml_str_with_env(base, secrets, env_lookup)?.into_config()
     }
 
     /// Builds default configuration with a fresh ephemeral master key for tests.
@@ -563,16 +542,11 @@ memory = true
         .transpose()
     }
 
-    fn finish(
-        mut table: Table,
-        secrets: &Table,
+    fn from_resolved(
+        values: Value,
         profile: Profile,
-        env_lookup: impl Fn(&str) -> Option<String>,
+        secret_paths: HashSet<String>,
     ) -> Result<Self, ConfigError> {
-        table.remove("profile");
-        let mut values = Value::Table(table);
-        let mut secret_paths = HashSet::new();
-        resolve(&mut values, "", secrets, &env_lookup, &mut secret_paths)?;
         let mut config: FileConfig = CheckedValueDeserializer {
             value: &values,
             path: String::new(),
@@ -592,21 +566,15 @@ memory = true
                 "cannot be combined with [jobs.queues.*]",
             ));
         }
-        if profile == Profile::Production {
-            if config.database.as_ref().is_some_and(|db| db.auto_schema) {
-                return Err(ConfigError::new(
-                    "database.auto_schema",
-                    "must be false in Production",
-                ));
-            }
-            for (name, db) in &config.databases {
-                if db.auto_schema {
-                    return Err(ConfigError::new(
-                        child_path(&child_path("databases", name), "auto_schema"),
-                        "must be false in Production",
-                    ));
-                }
-            }
+        if let Some(database) = &config.database {
+            validate_auto_schema(profile, "database", database.auto_schema)?;
+        }
+        for (name, database) in &config.databases {
+            validate_auto_schema(
+                profile,
+                &child_path("databases", name),
+                database.auto_schema,
+            )?;
         }
         if let Some(database) = &config.database {
             config
@@ -639,6 +607,276 @@ memory = true
             secret_paths,
         })
     }
+}
+
+/// Parsed configuration with its profile overlay applied and secret references unresolved.
+pub struct ConfigDocument<'env> {
+    profile: Profile,
+    values: Table,
+    secrets: Table,
+    env_lookup: Box<EnvLookup<'env>>,
+}
+
+type EnvLookup<'env> = dyn Fn(&str) -> Option<String> + 'env;
+
+impl fmt::Debug for ConfigDocument<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigDocument")
+            .field("profile", &self.profile)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConfigDocument<'static> {
+    /// Loads the base file, the selected profile overlay, and the secrets file.
+    ///
+    /// The explicit secrets path takes precedence over `CADRE_SECRETS_FILE` and the sibling
+    /// `cadre.secrets.toml`. An explicit or environment-selected file must exist.
+    pub fn load_files(
+        config_path: impl AsRef<Path>,
+        secrets_path_override: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        Self::load_files_with_env(config_path.as_ref(), secrets_path_override, |name| {
+            std::env::var(name).ok()
+        })
+    }
+}
+
+impl<'env> ConfigDocument<'env> {
+    fn load_files_with_env(
+        config_path: &Path,
+        secrets_path_override: Option<&Path>,
+        env_lookup: impl Fn(&str) -> Option<String> + 'env,
+    ) -> Result<Self, ConfigError> {
+        let mut values = read_table(config_path, "base configuration file", false)?;
+        let (profile, suffixes) = select_profile(&values, &env_lookup)?;
+        for suffix in suffixes {
+            let overlay_path = config_path.with_extension(format!("{suffix}.toml"));
+            if let Some(overlay) = read_optional_table(&overlay_path, "profile overlay file")? {
+                for path in ["profile", "app.profile"] {
+                    if let Some(value) = find_value(&overlay, path)
+                        && value.as_str().and_then(parse_profile) != Some(profile)
+                    {
+                        return Err(ConfigError::new(path, "must match the selected overlay"));
+                    }
+                }
+                merge(&mut values, overlay);
+                break;
+            }
+        }
+        let env_path = env_lookup("CADRE_SECRETS_FILE");
+        let explicit = secrets_path_override.or_else(|| env_path.as_deref().map(Path::new));
+        let default_path = config_path.with_file_name("cadre.secrets.toml");
+        let secrets = read_table(
+            explicit.unwrap_or(&default_path),
+            "secrets file",
+            explicit.is_none(),
+        )?;
+        Ok(Self::new(values, secrets, profile, env_lookup))
+    }
+
+    /// Parses TOML strings with an injected environment lookup for profile and secrets.
+    pub fn from_toml_str_with_env<'a>(
+        base: &str,
+        secrets: impl Into<Option<&'a str>>,
+        env_lookup: impl Fn(&str) -> Option<String> + 'env,
+    ) -> Result<Self, ConfigError> {
+        let values = parse_table(base, "base configuration")?;
+        let (profile, _) = select_profile(&values, &env_lookup)?;
+        let secrets = parse_table(secrets.into().unwrap_or_default(), "secrets")?;
+        Ok(Self::new(values, secrets, profile, env_lookup))
+    }
+
+    fn new(
+        mut values: Table,
+        secrets: Table,
+        profile: Profile,
+        env_lookup: impl Fn(&str) -> Option<String> + 'env,
+    ) -> Self {
+        values.remove("profile");
+        Self {
+            profile,
+            values,
+            secrets,
+            env_lookup: Box::new(env_lookup),
+        }
+    }
+
+    /// Returns the selected deployment profile.
+    pub fn profile(&self) -> Profile {
+        self.profile
+    }
+
+    /// Lists configured database names without resolving secrets.
+    pub fn database_names(&self) -> Result<Vec<String>, ConfigError> {
+        let databases = self.named_databases()?;
+        if self.values.contains_key("database") {
+            return Ok(vec!["main".to_owned()]);
+        }
+        let mut names: Vec<_> = databases
+            .into_iter()
+            .flat_map(Table::keys)
+            .cloned()
+            .collect();
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    /// Resolves and validates the settings for one database.
+    pub fn database(&self, name: &str) -> Result<DatabaseConfig, ConfigError> {
+        let databases = self.named_databases()?;
+        let (value, path) = match (name, self.values.get("database")) {
+            ("main", Some(value)) => (Some(value), "database".to_owned()),
+            _ => (
+                databases.and_then(|table| table.get(name)),
+                child_path("databases", name),
+            ),
+        };
+        let value =
+            value.ok_or_else(|| ConfigError::new(&path, "is a required configuration section"))?;
+        let database: DatabaseConfig = self.decode(value, &path)?;
+        validate_auto_schema(self.profile, &path, database.auto_schema)?;
+        Ok(database)
+    }
+
+    /// Resolves a required typed section.
+    pub fn require<S: ConfigSection>(&self) -> Result<S, ConfigError> {
+        self.optional()?
+            .ok_or_else(|| ConfigError::new(S::PATH, "is a required configuration section"))
+    }
+
+    /// Resolves a typed section when present.
+    pub fn optional<S: ConfigSection>(&self) -> Result<Option<S>, ConfigError> {
+        find_value(&self.values, S::PATH)
+            .map(|value| {
+                let segments: Vec<_> = S::PATH.split('.').collect();
+                let path = segments
+                    .iter()
+                    .fold(String::new(), |parent, key| child_path(&parent, key));
+                let (value, secret_paths) = self.resolve(value.clone(), &path)?;
+                self.validate_section_auto_schema(&value, &path, &segments)?;
+                self.deserialize(&value, &path, &secret_paths)
+            })
+            .transpose()
+    }
+
+    /// Resolves the secrets section and derives the application keys.
+    pub fn derived_keys(&self) -> Result<DerivedKeys, ConfigError> {
+        let secrets: SecretsConfig = self
+            .values
+            .get("secrets")
+            .map(|value| self.decode(value, "secrets"))
+            .transpose()?
+            .unwrap_or_default();
+        secrets.derive(self.profile)
+    }
+
+    /// Resolves the full document and validates all built-in configuration.
+    pub fn into_config(mut self) -> Result<Config, ConfigError> {
+        let values = Value::Table(std::mem::take(&mut self.values));
+        let (values, secret_paths) = self.resolve(values, "")?;
+        Config::from_resolved(values, self.profile, secret_paths)
+    }
+
+    fn named_databases(&self) -> Result<Option<&Table>, ConfigError> {
+        let databases = self
+            .values
+            .get("databases")
+            .map(|value| {
+                value
+                    .as_table()
+                    .ok_or_else(|| ConfigError::new("databases", "must be a table"))
+            })
+            .transpose()?;
+        if self.values.contains_key("database") && databases.is_some_and(|table| !table.is_empty())
+        {
+            return Err(ConfigError::new(
+                "database",
+                "cannot be combined with [databases.*]",
+            ));
+        }
+        Ok(databases)
+    }
+
+    fn validate_section_auto_schema(
+        &self,
+        value: &Value,
+        path: &str,
+        segments: &[&str],
+    ) -> Result<(), ConfigError> {
+        match segments {
+            ["database"] | ["databases", _] => {
+                let enabled = value.get("auto_schema").and_then(Value::as_bool) == Some(true);
+                validate_auto_schema(self.profile, path, enabled)
+            }
+            ["databases"] => {
+                if let Some(table) = value.as_table() {
+                    for (name, database) in table {
+                        let enabled =
+                            database.get("auto_schema").and_then(Value::as_bool) == Some(true);
+                        validate_auto_schema(self.profile, &child_path(path, name), enabled)?;
+                    }
+                }
+                Ok(())
+            }
+            ["database", "auto_schema"] | ["databases", _, "auto_schema"]
+                if self.profile == Profile::Production && value.as_bool() == Some(true) =>
+            {
+                Err(ConfigError::new(path, "must be false in Production"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn decode<T: DeserializeOwned>(&self, value: &Value, path: &str) -> Result<T, ConfigError> {
+        let (value, secret_paths) = self.resolve(value.clone(), path)?;
+        self.deserialize(&value, path, &secret_paths)
+    }
+
+    fn deserialize<T: DeserializeOwned>(
+        &self,
+        value: &Value,
+        path: &str,
+        secret_paths: &HashSet<String>,
+    ) -> Result<T, ConfigError> {
+        CheckedValueDeserializer {
+            value,
+            path: path.to_owned(),
+            profile: self.profile,
+            secret_paths,
+        }
+        .decode()
+    }
+
+    fn resolve(
+        &self,
+        mut value: Value,
+        path: &str,
+    ) -> Result<(Value, HashSet<String>), ConfigError> {
+        let mut secret_paths = HashSet::new();
+        resolve(
+            &mut value,
+            path,
+            &self.secrets,
+            &*self.env_lookup,
+            &mut secret_paths,
+        )?;
+        Ok((value, secret_paths))
+    }
+}
+
+fn validate_auto_schema(
+    profile: Profile,
+    database_path: &str,
+    enabled: bool,
+) -> Result<(), ConfigError> {
+    if profile == Profile::Production && enabled {
+        return Err(ConfigError::new(
+            child_path(database_path, "auto_schema"),
+            "must be false in Production",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_profile(name: &str) -> Option<Profile> {
@@ -740,7 +978,7 @@ fn resolve(
     value: &mut Value,
     path: &str,
     secrets: &Table,
-    env_lookup: &impl Fn(&str) -> Option<String>,
+    env_lookup: &EnvLookup<'_>,
     secret_paths: &mut HashSet<String>,
 ) -> Result<(), ConfigError> {
     match value {

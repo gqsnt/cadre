@@ -1,9 +1,10 @@
-use std::{fs, path::PathBuf, time::Duration};
+use std::{cell::RefCell, fs, path::PathBuf, time::Duration};
 
 use cadre::{
-    Access, App, Auth, AuthBackend, BindingFormatExt, BindingPolicyExt, Cx, DatabaseConfig,
-    DatabaseDriver, Db, DefaultQueue, Format, Get, Guard, HstsPolicy, Queue, QueueConfig, Result,
-    RouteUrl, Scope, Secret, SignedUrlConfig, SystemClock, TestClock, WorkerConfig,
+    Access, App, Auth, AuthBackend, BindingFormatExt, BindingPolicyExt, ConfigDocument, Cx,
+    DatabaseConfig, DatabaseDriver, Db, DefaultQueue, Format, Get, Guard, HstsPolicy, Queue,
+    QueueConfig, Result, RouteUrl, Scope, Secret, SignedUrlConfig, SystemClock, TestClock,
+    WorkerConfig,
     auth::{
         BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, sign_url,
         verify_signed_request,
@@ -273,6 +274,173 @@ fn unknown_fields_and_production_auto_schema_are_rejected() {
 
     let missing = Config::from_toml_str_with_env("", None, |_| None).unwrap_err();
     assert!(missing.to_string().contains("secrets.master_key"));
+}
+
+#[derive(Debug, Deserialize)]
+struct ScopedMailer {
+    token: Secret<String>,
+}
+
+impl ConfigSection for ScopedMailer {
+    const PATH: &'static str = "services.mailer";
+}
+
+#[test]
+fn production_document_resolves_only_the_requested_secrets() {
+    let source = r#"
+[databases.main]
+driver = "postgres"
+url = "${secret:db.main}"
+[databases.analytics]
+driver = "postgres"
+url = "${secret:db.analytics}"
+[secrets]
+master_key = "${secret:master}"
+[services.mailer]
+token = "${secret:mail}"
+"#;
+    let lookups = RefCell::new(Vec::new());
+    let document =
+        ConfigDocument::from_toml_str_with_env(source, "[db]\nmain = 'main-db-url'", |name| {
+            match name {
+                "CADRE_PROFILE" => None,
+                _ => {
+                    lookups.borrow_mut().push(name.to_owned());
+                    (name == "CADRE_SECRET_DB__ANALYTICS").then(|| "analytics-db-url".to_owned())
+                }
+            }
+        })
+        .unwrap();
+
+    assert_eq!(document.profile(), Profile::Production);
+    assert_eq!(document.database_names().unwrap(), ["analytics", "main"]);
+    assert!(lookups.borrow().is_empty());
+    assert_eq!(
+        document.database("main").unwrap().url.unwrap().expose(),
+        "main-db-url"
+    );
+    assert!(lookups.borrow().is_empty());
+    let analytics = document.database("analytics").unwrap();
+    assert_eq!(analytics.driver, DatabaseDriver::Postgres);
+    assert_eq!(analytics.url.unwrap().expose(), "analytics-db-url");
+    assert_eq!(*lookups.borrow(), ["CADRE_SECRET_DB__ANALYTICS"]);
+
+    let error = document.require::<ScopedMailer>().unwrap_err();
+    assert!(error.to_string().contains("services.mailer.token"));
+    assert!(error.to_string().contains("missing secret"));
+    let error = document.derived_keys().unwrap_err();
+    assert!(error.to_string().contains("secrets.master_key"));
+    assert!(error.to_string().contains("missing secret"));
+    assert!(document.into_config().is_err());
+    let document =
+        ConfigDocument::from_toml_str_with_env(source, "mail = 'resolved-token'", |_| None)
+            .unwrap();
+    assert_eq!(
+        document.require::<ScopedMailer>().unwrap().token.expose(),
+        "resolved-token"
+    );
+
+    let source = source
+        .replace("${secret:master}", "literal-master")
+        .replace("${secret:mail}", "literal-token");
+    let document = ConfigDocument::from_toml_str_with_env(&source, None, |_| None).unwrap();
+    let mail_error = document.require::<ScopedMailer>().unwrap_err();
+    let key_error = document.derived_keys().unwrap_err();
+    for (error, path) in [
+        (mail_error, "services.mailer.token"),
+        (key_error, "secrets.master_key"),
+    ] {
+        assert!(error.to_string().contains(path));
+        assert!(error.to_string().contains("must use a secret reference"));
+        assert!(!format!("{error} {error:?}").contains("literal-"));
+    }
+}
+
+#[test]
+fn scoped_database_checks_production_rules_and_supports_the_legacy_name() {
+    let source = "[database]\nauto_schema = true";
+    let document = ConfigDocument::from_toml_str_with_env(source, None, |_| None).unwrap();
+    assert_eq!(document.database_names().unwrap(), ["main"]);
+    assert!(document.optional::<ScopedMailer>().unwrap().is_none());
+    assert!(
+        document
+            .derived_keys()
+            .unwrap_err()
+            .to_string()
+            .contains("secrets.master_key")
+    );
+    let error = document.database("main").unwrap_err().to_string();
+    assert!(error.contains("database.auto_schema") && error.contains("Production"));
+
+    let source = r#"
+[databases.main]
+memory = true
+[databases.analytics]
+url = "literal-url"
+"#;
+    let document = ConfigDocument::from_toml_str_with_env(source, None, |_| None).unwrap();
+    assert!(document.database("main").unwrap().memory);
+    let error = document.database("analytics").unwrap_err();
+    assert!(error.to_string().contains("databases.analytics.url"));
+    assert!(!format!("{error} {error:?}").contains("literal-url"));
+}
+
+#[test]
+fn unknown_field_diagnostics_include_the_path_without_the_value() {
+    let error = Config::from_toml_str_with_env(
+        "profile = 'test'\n[databases.analytics]\nauto_shema = 'private-value'",
+        None,
+        |_| None,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("databases.analytics.auto_shema"));
+    assert!(!format!("{error} {error:?}").contains("private-value"));
+}
+
+#[test]
+fn queue_backoff_applies_overrides_and_validates_effective_durations() {
+    let config = load(
+        r#"
+profile = "test"
+[jobs.queues.mail]
+backoff_base_secs = 2
+backoff_max_secs = 12
+[jobs.queues.default]
+backoff_max_secs = 15
+"#,
+        "",
+    );
+    let mail = &config.jobs.queues["mail"];
+    assert_eq!(mail.backoff_base_secs, Some(2));
+    assert_eq!(mail.backoff_max_secs, Some(12));
+    let backoff = mail.to_worker_config("mail").unwrap().backoff;
+    assert_eq!(backoff.base, SignedDuration::from_secs(2));
+    assert_eq!(backoff.max, SignedDuration::from_secs(12));
+    let backoff = config.jobs.queues["default"]
+        .to_worker_config("default")
+        .unwrap()
+        .backoff;
+    assert_eq!(backoff.base, WorkerConfig::default().backoff.base);
+    assert_eq!(backoff.max, SignedDuration::from_secs(15));
+
+    for (base, max, field) in [
+        (Some(0), None, "backoff_base_secs"),
+        (None, Some(0), "backoff_max_secs"),
+        (Some(u64::MAX), None, "backoff_base_secs"),
+        (Some(13), Some(12), "backoff_base_secs"),
+        (Some(301), None, "backoff_base_secs"),
+    ] {
+        let config = QueueConfig {
+            backoff_base_secs: base,
+            backoff_max_secs: max,
+            ..QueueConfig::default()
+        };
+        let error = config.to_worker_config("mail").unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("jobs.queues.mail.{field}")),
+            "{error}"
+        );
+    }
 }
 
 #[test]

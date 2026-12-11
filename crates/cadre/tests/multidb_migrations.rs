@@ -173,6 +173,61 @@ async fn configured_databases_are_isolated_and_available_in_http() {
     );
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecordVisit;
+
+impl Job for RecordVisit {
+    type Queue = DefaultQueue;
+    const NAME: &'static str = "test.record_visit";
+
+    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
+        let mut analytics = cx.db_for::<AnalyticsDb>()?;
+        let mut tx = cx.begin_write_for::<AnalyticsDb>(&mut analytics).await?;
+        sql::statement("INSERT INTO stats_visits (id) VALUES (9)")
+            .exec(&mut tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn configured_app_workers_use_the_open_secondary_database() {
+    let settings = config()
+        .with_database("analytics", analytics_config())
+        .with_queue("default", QueueConfig::default());
+    let app = App::from_config(settings)
+        .database::<MainDb>()
+        .database::<AnalyticsDb>()
+        .queue::<DefaultQueue>()
+        .jobs(|jobs| jobs.register::<RecordVisit>())
+        .build()
+        .await
+        .unwrap();
+
+    let mut db = app.db();
+    let mut tx = Tx::begin_write_detached(&mut db, cadre::SystemClock)
+        .await
+        .unwrap();
+    let id = app
+        .jobs()
+        .enqueue_in(&mut tx, RecordVisit, JobEnqueueOptions::default())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let outcome = app
+        .worker_pool_for::<DefaultQueue>()
+        .unwrap()
+        .process_one(cadre::CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome, cadre::jobs::ProcessOutcome::Acked { id });
+
+    let mut analytics = app.db_for::<AnalyticsDb>().unwrap();
+    assert_eq!(Visit::get_by_id(&mut analytics, 9).await.unwrap().id, 9);
+}
+
 #[tokio::test]
 async fn database_mirror_rejects_configuration_without_a_declaration() {
     let settings = config().with_database("analytics", analytics_config());

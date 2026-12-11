@@ -2,8 +2,6 @@
 //! and guarded `Tx<'a>` handle implementing `toasty::Executor`.
 
 use std::{
-    any::TypeId,
-    collections::HashMap,
     future::Future,
     marker::PhantomData,
     ops::{Deref, DerefMut},
@@ -34,7 +32,7 @@ use topcoat::{
 };
 
 use crate::{
-    database::{Database, PrimaryDb},
+    database::{Database, DatabaseMap, PrimaryDb},
     models::{MissingFrameworkModelsError, verify_db_models},
 };
 
@@ -53,7 +51,7 @@ impl<C: Clock> DynClock for C {
 
 #[derive(Clone)]
 struct DataConfig {
-    databases: HashMap<TypeId, toasty::Db>,
+    databases: DatabaseMap,
     clock: Arc<dyn DynClock>,
     cursor_key: [u8; 32],
     explicit_cursor_key: bool,
@@ -121,7 +119,7 @@ impl Data {
         getrandom::fill(&mut cursor_key).expect("OS CSPRNG failed for cursor key");
         Self {
             config: Arc::new(DataConfig {
-                databases: HashMap::from([(TypeId::of::<PrimaryDb>(), db)]),
+                databases: DatabaseMap::new(db),
                 clock: Arc::new(SystemClock),
                 cursor_key,
                 explicit_cursor_key: false,
@@ -132,9 +130,8 @@ impl Data {
     /// Registers or replaces the handle for the database marker `D`.
     #[must_use]
     pub fn with_database<D: Database>(mut self, db: toasty::Db) -> Self {
-        Arc::make_mut(&mut self.config)
-            .databases
-            .insert(TypeId::of::<D>(), db);
+        let config = Arc::make_mut(&mut self.config);
+        config.databases.register::<D>(db);
         self
     }
 
@@ -166,7 +163,7 @@ impl Data {
     /// Returns a clone of the primary database handle.
     #[must_use]
     pub fn db(&self) -> toasty::Db {
-        self.config.databases[&TypeId::of::<PrimaryDb>()].clone()
+        self.config.databases.primary()
     }
 
     /// Verifies that every `cadre-data` framework model (such as `cadre_outbox` and `cadre_flash`)
@@ -281,8 +278,7 @@ pub fn db_for<D: Database>(cx: &Cx) -> Result<toasty::Db> {
     frame
         .config
         .databases
-        .get(&TypeId::of::<D>())
-        .cloned()
+        .db_for::<D>()
         .ok_or_else(|| Error::msg(format!("database `{}` is not registered on Data", D::NAME)))
 }
 

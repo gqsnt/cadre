@@ -38,7 +38,7 @@ mod secret;
 mod signed_query;
 mod tx_tracker;
 
-pub use clock::{Clock, SystemClock, TestClock};
+pub use clock::{Clock, SharedClock, SystemClock, TestClock};
 pub use format::Format;
 pub use jiff;
 pub use origin::{PublicOrigin, PublicOriginError};

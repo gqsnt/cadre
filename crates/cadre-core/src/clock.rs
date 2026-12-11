@@ -3,6 +3,7 @@
 //! Expiry everywhere in Cadre uses `clock.now_utc() >= expires_at`.
 
 use std::{
+    fmt,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -24,6 +25,26 @@ pub trait Clock: Send + Sync + 'static {
     /// Returns a monotonically non-decreasing process-local duration (for elapsed lease intervals).
     fn monotonic(&self) -> Duration {
         process_monotonic()
+    }
+}
+
+/// A shareable clock that preserves the underlying wall and monotonic time sources.
+#[derive(Clone)]
+pub struct SharedClock(pub Arc<dyn Clock>);
+
+impl Clock for SharedClock {
+    fn now_utc(&self) -> Timestamp {
+        self.0.now_utc()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.0.monotonic()
+    }
+}
+
+impl fmt::Debug for SharedClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedClock").finish_non_exhaustive()
     }
 }
 

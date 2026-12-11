@@ -32,20 +32,21 @@ pub use auth::{
 };
 pub use cli::{CadreCommand, Cli, CliCommands, NoCliCommands};
 pub use config::{
-    AppConfig, AuthConfig, Config, ConfigError, ConfigSection, CronSectionConfig, DatabaseConfig,
-    DatabaseDriver, DerivedKeys, FlashConfig, JobsConfig, QueueConfig, SecretsConfig, ServerConfig,
+    AppConfig, AuthConfig, Config, ConfigDocument, ConfigError, ConfigSection, CronSectionConfig,
+    DatabaseConfig, DerivedKeys, FlashConfig, JobsConfig, QueueConfig, SecretsConfig, ServerConfig,
 };
 pub use core::{
-    AfterCommit, Clock, Format, Profile, PublicOrigin, RequestId, Secret, SystemClock, TestClock,
+    AfterCommit, Clock, Format, Profile, PublicOrigin, RequestId, Secret, SharedClock, SystemClock,
+    TestClock,
 };
 pub use cx_ext::CxExt;
 pub use data::{
-    AuthUser, CadreApp, ClearStaleDecision, Data, Database, IdempotencyConflictError,
-    IdempotencyEntry, IdempotencyKey, IdempotencyScope, IdentityLoader, ManagedAuth, Paged,
-    PerPage, PrimaryDb, StartupErrors, Tx, begin, begin_for, begin_immediate, begin_write,
-    begin_write_for, begin_write_raw, db, db_for, framework_models, idempotency_key, now_utc,
-    password_hasher, public_origin, purge_expired_idempotency, rate_limiter, sql, sql_query,
-    try_idempotency_key, with_framework_models,
+    AuthUser, CadreApp, ClearStaleDecision, Data, Database, DatabaseDriver, DatabaseHandle,
+    DatabaseMap, IdempotencyConflictError, IdempotencyEntry, IdempotencyKey, IdempotencyScope,
+    IdentityLoader, ManagedAuth, Paged, PerPage, PrimaryDb, StartupErrors, Tx, begin, begin_for,
+    begin_immediate, begin_write, begin_write_for, begin_write_raw, db, db_for, framework_models,
+    idempotency_key, now_utc, password_hasher, public_origin, purge_expired_idempotency,
+    rate_limiter, sql, sql_query, try_idempotency_key, with_framework_models,
 };
 pub use database::{
     MigrationFile, MigrationReport, MigrationSet, connect_database, migrate_database,
