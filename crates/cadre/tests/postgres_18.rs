@@ -140,6 +140,39 @@ async fn postgres_18() -> Result<()> {
     }
     verify_framework_migrations_applied(&db).await?;
     Account::create().id(1).exec(&mut db).await?;
+    sql::statement("ALTER TABLE accounts RENAME COLUMN id TO old_id")
+        .exec(&mut db)
+        .await?;
+    let error =
+        prepare_primary_database_schema(&db, &push, Profile::Test, &MigrationSet::default())
+            .await
+            .unwrap_err()
+            .to_string();
+    assert!(error.contains("table accounts drifted"), "{error}");
+    let cfg = cluster.database(&mut admin, "enums").await?;
+    let mut db = connect_database(&cfg, toasty::models!(Parcel)).await?;
+    prepare_database_schema(&db, &cfg, Profile::Test, &MigrationSet::default()).await?;
+    // The independently existing enum must be reused when the table is recreated.
+    sql::statement("DROP TABLE parcels").exec(&mut db).await?;
+    for _ in 0..2 {
+        prepare_database_schema(&db, &cfg, Profile::Test, &MigrationSet::default()).await?;
+    }
+    Parcel::create()
+        .id(1)
+        .state(ParcelState::Ready)
+        .exec(&mut db)
+        .await?;
+    sql::statement("ALTER TYPE parcel_state RENAME VALUE 'sent' TO 'old_sent'")
+        .exec(&mut db)
+        .await?;
+    let error = prepare_database_schema(&db, &cfg, Profile::Test, &MigrationSet::default())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("enum parcel_state drifted") && error.contains("sent"),
+        "{error}"
+    );
     cas(&cluster.database(&mut admin, "cas").await?).await?;
     let flash_db = framework_db(&cluster.database(&mut admin, "flash").await?).await?;
     let expiry = epoch().checked_add(SignedDuration::from_secs(30))?;
@@ -173,6 +206,21 @@ struct Account {
 struct Visit {
     #[key]
     id: i64,
+}
+
+#[derive(Debug, Clone, Copy, toasty::Embed)]
+enum ParcelState {
+    Ready,
+    Sent,
+}
+
+#[derive(Debug, toasty::Model)]
+#[table = "parcels"]
+struct Parcel {
+    #[key]
+    id: i64,
+    #[index]
+    state: ParcelState,
 }
 
 const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {

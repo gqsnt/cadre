@@ -1,5 +1,5 @@
 # Select this overlay with CADRE_PROFILE=production.
-# The bundled migrations target SQLite. Provision PostgreSQL schemas separately.
+# Run dispatch migrate against both PostgreSQL targets before starting Dispatch.
 
 [app]
 profile = 'production'

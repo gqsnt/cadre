@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use cadre::{Database, MigrationFile, MigrationSet};
+use cadre::{Database, DatabaseDriver, MigrationFile, MigrationSet};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use toasty::{Embed, Model};
@@ -199,18 +199,10 @@ pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
             DispatchApiKeyRow
         )
     },
-    migrations: |_| {
-        const INITIAL: MigrationFile = MigrationFile::new(
-            1,
-            "initial",
-            include_str!("../migrations/main/0001_initial.sql"),
-        );
-        const API_KEY_TENANT: MigrationFile = MigrationFile::new(
-            2,
-            "api_key_tenant",
-            include_str!("../migrations/main/0002_api_key_tenant.sql"),
-        );
-        MigrationSet::new(&[INITIAL, API_KEY_TENANT])
+    migrations: |driver| match driver {
+        DatabaseDriver::Sqlite => MAIN_SQLITE,
+        DatabaseDriver::Postgres => MAIN_POSTGRES,
+        DatabaseDriver::Mysql => MigrationSet::default(),
     },
 };
 
@@ -223,12 +215,49 @@ impl Database for AnalyticsDb {
         toasty::models!(TelemetryEvent, DailyMetric)
     }
 
-    fn migrations(_: cadre::DatabaseDriver) -> MigrationSet {
-        const INITIAL: MigrationFile = MigrationFile::new(
-            1,
-            "initial",
-            include_str!("../migrations/analytics/0001_initial.sql"),
-        );
-        MigrationSet::new(&[INITIAL])
+    fn migrations(driver: DatabaseDriver) -> MigrationSet {
+        match driver {
+            DatabaseDriver::Sqlite => ANALYTICS_SQLITE,
+            DatabaseDriver::Postgres => ANALYTICS_POSTGRES,
+            DatabaseDriver::Mysql => MigrationSet::default(),
+        }
     }
 }
+
+const MAIN_SQLITE: MigrationSet = MigrationSet::new(&[
+    MigrationFile::new(
+        1,
+        "initial",
+        include_str!("../migrations/main/0001_initial.sql"),
+    ),
+    MigrationFile::new(
+        2,
+        "api_key_tenant",
+        include_str!("../migrations/main/0002_api_key_tenant.sql"),
+    ),
+]);
+
+const MAIN_POSTGRES: MigrationSet = MigrationSet::new(&[
+    MigrationFile::new(
+        1,
+        "initial",
+        include_str!("../migrations/main_postgres/0001_initial.sql"),
+    ),
+    MigrationFile::new(
+        2,
+        "api_key_tenant",
+        include_str!("../migrations/main_postgres/0002_api_key_tenant.sql"),
+    ),
+]);
+
+const ANALYTICS_SQLITE: MigrationSet = MigrationSet::new(&[MigrationFile::new(
+    1,
+    "initial",
+    include_str!("../migrations/analytics/0001_initial.sql"),
+)]);
+
+const ANALYTICS_POSTGRES: MigrationSet = MigrationSet::new(&[MigrationFile::new(
+    1,
+    "initial",
+    include_str!("../migrations/analytics_postgres/0001_initial.sql"),
+)]);

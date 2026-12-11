@@ -141,8 +141,6 @@ impl OpenDatabase {
     pub(crate) async fn migrate(&self) -> crate::Result<MigrationReport> {
         if self.is_primary {
             migrate_primary_database_locked(&self.config, &self.db, &self.migrations).await
-        } else if self.migrations.migrations().is_empty() {
-            Ok(MigrationReport::default())
         } else {
             migrate_database_locked(&self.config, &self.db, &self.migrations).await
         }
@@ -890,6 +888,13 @@ impl ConfigRuntimeBuilder {
             return Err(self.errors.into());
         }
 
+        crate::database::validate_database_targets(
+            config
+                .databases
+                .iter()
+                .map(|(name, cfg)| (name.as_str(), cfg)),
+        )
+        .map_err(|error| StartupErrors::from(vec![error.to_string()]))?;
         let profile = config.profile();
         let mut activations = Vec::new();
         let mut opened = BTreeMap::new();

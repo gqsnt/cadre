@@ -548,9 +548,16 @@ impl App {
         schema_profile: Option<Profile>,
         select: impl Fn(&crate::app::DatabaseDeclaration) -> bool,
     ) -> Result<Vec<(&crate::app::DatabaseDeclaration, crate::app::OpenDatabase)>> {
-        let mut prepared = Vec::new();
+        let mut selected = Vec::new();
         for declaration in self.databases.iter().filter(|db| select(db)) {
             let config = document.database(declaration.name)?;
+            selected.push((declaration, config));
+        }
+        crate::database::validate_database_targets(
+            selected.iter().map(|(db, cfg)| (db.name, cfg)),
+        )?;
+        let mut prepared = Vec::new();
+        for (declaration, config) in selected {
             let (database, activation) = declaration
                 .prepare(config, false)
                 .await

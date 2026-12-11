@@ -329,6 +329,13 @@ async fn migration_verification_rejects_a_renamed_applied_id() {
         .await
         .unwrap_err()
         .to_string();
+    assert_eq!(
+        error,
+        migrate_database(&db, &RENAMED)
+            .await
+            .unwrap_err()
+            .to_string()
+    );
     assert!(error.contains("name mismatch for ID 1"), "{error}");
     assert!(
         error.contains("create_records") && error.contains("create_ledger"),
@@ -639,4 +646,111 @@ async fn bearer_metadata_migration_preserves_existing_v1_rows() -> Result<()> {
         (None, None)
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn secondary_auto_schema_reopens_and_detects_drift() -> Result<()> {
+    let dir = TestDir::new();
+    let cfg = DatabaseConfig {
+        path: Some(dir.path().join("analytics.sqlite")),
+        memory: false,
+        ..analytics_config()
+    };
+    let start = || {
+        Runtime::from_config(config().with_database("analytics", cfg.clone()))
+            .primary(PRIMARY_SCHEMA)
+            .database::<AnalyticsDb>()
+            .build()
+    };
+    for boot in 0..3 {
+        let runtime = start().await?;
+        let mut db = runtime.db_for::<AnalyticsDb>()?.db();
+        if boot == 0 {
+            Visit::create().id(7).exec(&mut db).await?;
+        } else {
+            assert_eq!(Visit::get_by_id(&mut db, 7).await?.id, 7);
+        }
+        if boot == 2 {
+            sql::statement("ALTER TABLE stats_visits RENAME COLUMN id TO legacy_id")
+                .exec(&mut db)
+                .await?;
+        }
+    }
+    let error = start().await.unwrap_err().to_string();
+    assert!(
+        error.contains("table stats_visits drifted") && error.contains("missing id"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_applied_ids_fail_verification_and_migrate() -> Result<()> {
+    let db = connect_database(&config().databases()["main"], ModelSet::new()).await?;
+    migrate_database(&db, &V2).await?;
+    for set in [&V1, &MigrationSet::default()] {
+        let error = verify_migrations_applied(&db, set)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown applied migration ID"), "{error}");
+        assert!(
+            migrate_database(&db, set)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unknown applied migration ID")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn primary_prefix_and_duplicate_targets_fail_before_opening() {
+    let dir = TestDir::new();
+    for cfg in [
+        DatabaseConfig {
+            path: Some(dir.path().join("new.sqlite")),
+            ..Default::default()
+        },
+        DatabaseConfig {
+            driver: DatabaseDriver::Postgres,
+            url: Some(String::from("postgres://unused.invalid/test").into()),
+            ..Default::default()
+        },
+    ] {
+        let mut secondary = cfg.clone();
+        if let Some(path) = &mut secondary.path {
+            *path = dir.path().join("./new.sqlite");
+        }
+        let err = Runtime::from_config(
+            config()
+                .with_database("main", cfg.clone())
+                .with_database("analytics", secondary),
+        )
+        .primary(PRIMARY_SCHEMA)
+        .database::<AnalyticsDb>()
+        .build()
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("same database target")
+                && err.contains("analytics")
+                && err.contains("main"),
+            "{err}"
+        );
+        let primary = DatabaseConfig {
+            table_name_prefix: Some("bad_".into()),
+            ..cfg
+        };
+        let err = Runtime::from_config(config().with_database("main", primary))
+            .primary(PRIMARY_SCHEMA)
+            .build()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("table_name_prefix"), "{err}");
+    }
+    assert!(!dir.path().join("new.sqlite").exists());
 }

@@ -146,11 +146,30 @@ pub trait ConfigSection: DeserializeOwned + Send + Sync + 'static {
 pub struct DatabaseConfig {
     pub driver: DatabaseDriver,
     pub url: Option<Secret<String>>,
+    /// SQLite filename as supplied by the configuration.
     pub path: Option<PathBuf>,
+    /// Absolute base for relative filenames, captured when loading a configuration file.
+    #[serde(skip)]
+    pub config_dir: Option<PathBuf>,
     pub memory: bool,
     pub max_pool_size: Option<usize>,
     pub table_name_prefix: Option<String>,
     pub auto_schema: bool,
+}
+
+impl DatabaseConfig {
+    /// Returns the SQLite filename anchored to the loaded configuration file.
+    pub fn sqlite_path(&self) -> Option<Cow<'_, Path>> {
+        let path = self.path.as_deref()?;
+        if path.is_relative()
+            && path != Path::new(":memory:")
+            && let Some(base) = &self.config_dir
+        {
+            Some(Cow::Owned(base.join(path)))
+        } else {
+            Some(Cow::Borrowed(path))
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -671,6 +690,7 @@ memory = true
         values: Value,
         profile: Profile,
         secret_paths: HashSet<String>,
+        config_dir: Option<&Path>,
     ) -> Result<Self, ConfigError> {
         let mut config: FileConfig = CheckedValueDeserializer {
             value: &values,
@@ -691,10 +711,12 @@ memory = true
                 "cannot be combined with [jobs.queues.*]",
             ));
         }
-        if let Some(database) = &config.database {
+        if let Some(database) = &mut config.database {
+            prepare_database_config("main", "database", database, config_dir)?;
             validate_auto_schema(profile, "database", database.auto_schema)?;
         }
-        for (name, database) in &config.databases {
+        for (name, database) in &mut config.databases {
+            prepare_database_config(name, &child_path("databases", name), database, config_dir)?;
             validate_auto_schema(
                 profile,
                 &child_path("databases", name),
@@ -737,6 +759,7 @@ memory = true
 
 /// Parsed configuration with its profile overlay applied and secret references unresolved.
 pub struct ConfigDocument<'env> {
+    config_dir: Option<PathBuf>,
     profile: Profile,
     values: Table,
     secrets: SecretSource,
@@ -803,7 +826,7 @@ impl ConfigDocument<'static> {
             || config_path.with_file_name("cadre.secrets.toml"),
             Path::to_owned,
         );
-        Ok(Self::new(
+        let mut document = Self::new(
             values,
             SecretSource::File {
                 path,
@@ -812,7 +835,16 @@ impl ConfigDocument<'static> {
             },
             profile,
             process_env,
-        ))
+        );
+        let absolute = std::path::absolute(config_path).map_err(|_| {
+            ConfigError::file_error(
+                "base configuration file",
+                config_path,
+                "cannot resolve file path",
+            )
+        })?;
+        document.config_dir = absolute.parent().map(Path::to_owned);
+        Ok(document)
     }
 }
 
@@ -879,6 +911,7 @@ impl<'env> ConfigDocument<'env> {
             profile,
             values,
             secrets,
+            config_dir: None,
             env_lookup: Box::new(env_lookup),
         }
     }
@@ -915,7 +948,8 @@ impl<'env> ConfigDocument<'env> {
         };
         let value =
             value.ok_or_else(|| ConfigError::new(&path, "is a required configuration section"))?;
-        let database: DatabaseConfig = self.decode(value, &path)?;
+        let mut database: DatabaseConfig = self.decode(value, &path)?;
+        prepare_database_config(name, &path, &mut database, self.config_dir.as_deref())?;
         validate_auto_schema(self.profile, &path, database.auto_schema)?;
         Ok(database)
     }
@@ -1000,7 +1034,12 @@ impl<'env> ConfigDocument<'env> {
     pub fn into_config(mut self) -> Result<Config, ConfigError> {
         let values = Value::Table(std::mem::take(&mut self.values));
         let (values, secret_paths) = self.resolve(values, "")?;
-        Config::from_resolved(values, self.profile, secret_paths)
+        Config::from_resolved(
+            values,
+            self.profile,
+            secret_paths,
+            self.config_dir.as_deref(),
+        )
     }
 
     pub(crate) fn framework_config(
@@ -1037,7 +1076,12 @@ impl<'env> ConfigDocument<'env> {
                 )?;
             }
         }
-        let mut config = Config::from_resolved(Value::Table(values), self.profile, secret_paths)?;
+        let mut config = Config::from_resolved(
+            Value::Table(values),
+            self.profile,
+            secret_paths,
+            self.config_dir.as_deref(),
+        )?;
         if let Some(services) = config.values.get_mut("services") {
             resolve(
                 services,
@@ -1158,6 +1202,22 @@ impl<'env> ConfigDocument<'env> {
         )?;
         Ok((value, secret_paths))
     }
+}
+
+fn prepare_database_config(
+    name: &str,
+    section: &str,
+    database: &mut DatabaseConfig,
+    config_dir: Option<&Path>,
+) -> Result<(), ConfigError> {
+    if name == "main" && database.table_name_prefix.is_some() {
+        return Err(ConfigError::new(
+            child_path(section, "table_name_prefix"),
+            "is unsupported on the primary database",
+        ));
+    }
+    database.config_dir = config_dir.map(Path::to_owned);
+    Ok(())
 }
 
 pub(crate) fn validate_auto_schema(

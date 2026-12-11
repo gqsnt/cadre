@@ -363,3 +363,33 @@ async fn production_migrate_only_resolves_database_secrets() -> Result<()> {
     verify_framework_migrations_applied(&runtime.db()?.db()).await?;
     Ok(())
 }
+
+#[test]
+fn migrate_uses_the_config_directory_from_different_working_directories() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("cadre.toml");
+    std::fs::write(&config, include_str!("../cadre.toml"))?;
+    for (cwd, expected) in [
+        ("first", "2 app migrations applied"),
+        ("second", "0 app migrations applied"),
+    ] {
+        let cwd = dir.path().join(cwd);
+        std::fs::create_dir(&cwd)?;
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_dispatch"))
+            .current_dir(&cwd)
+            .env("CADRE_PROFILE", "development")
+            .args(["--config", "../cadre.toml", "migrate"])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8(output.stdout)?.contains(&format!("main: {expected}")));
+        for file in ["dispatch_main.db", "dispatch_analytics.db"] {
+            assert!(dir.path().join(file).is_file());
+            assert!(!cwd.join(file).exists());
+        }
+    }
+    Ok(())
+}
