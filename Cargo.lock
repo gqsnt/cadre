@@ -1092,6 +1092,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "dispatch"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cadre",
+ "clap",
+ "garde",
+ "http",
+ "http-body-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tempfile",
+ "toasty",
+ "toasty-core",
+ "tokio",
+ "topcoat",
+]
+
+[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

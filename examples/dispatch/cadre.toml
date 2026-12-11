@@ -1,0 +1,71 @@
+[app]
+name = 'dispatch'
+profile = 'development'
+public_origin = 'http://127.0.0.1:4000'
+
+[server]
+bind = '127.0.0.1:4000'
+drain_timeout_secs = 30
+readiness_grace_secs = 2
+
+[databases.main]
+driver = 'sqlite'
+path = 'dispatch_main.db'
+auto_schema = true
+
+[databases.analytics]
+driver = 'sqlite'
+path = 'dispatch_analytics.db'
+auto_schema = true
+
+[auth]
+cookie_base = 'dispatch_session'
+session_ttl_secs = 86400
+signed_url_audience = 'dispatch-web'
+signed_url_max_ttl_secs = 1800
+
+[flash]
+enabled = true
+ttl_secs = 120
+max_payload_bytes = 16384
+
+[cron]
+enabled = true
+lease_duration_secs = 45
+poll_interval_ms = 250
+
+[jobs.queues.default]
+concurrency = 4
+
+[jobs.queues.critical]
+concurrency = 2
+lease_duration_secs = 60
+
+[jobs.queues.notifications]
+concurrency = 2
+lease_duration_secs = 60
+
+[jobs.queues.analytics]
+concurrency = 1
+lease_duration_secs = 90
+
+[services.mailer]
+from = 'dispatch@dispatch.example'
+api_key = 'dev-mailer-key'
+
+[services.payments]
+endpoint = 'https://sandbox.payments.example'
+api_key = 'dev-payments-key'
+webhook_secret = 'dev-payments-webhook-secret'
+
+[services.carrier]
+base_url = 'https://sandbox.carrier.example'
+token = 'dev-carrier-token'
+
+[services.fraud]
+max_risk_score = 70
+strict_mode = false
+
+[services.audit]
+retention_days = 30
+environment = 'development'

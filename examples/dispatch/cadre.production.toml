@@ -1,0 +1,42 @@
+# Select this overlay with CADRE_PROFILE=production.
+# The bundled migrations target SQLite. Provision PostgreSQL schemas separately.
+
+[app]
+profile = 'production'
+public_origin = 'https://dispatch.example'
+
+[server]
+bind = '0.0.0.0:4000'
+
+[databases.main]
+driver = 'postgres'
+url = '${secret:main_db_url}'
+auto_schema = false
+
+[databases.analytics]
+driver = 'postgres'
+url = '${secret:analytics_db_url}'
+auto_schema = false
+
+[secrets]
+master_key = '${secret:dispatch_master}'
+
+[services.mailer]
+api_key = '${secret:mailer_api_key}'
+
+[services.payments]
+endpoint = 'https://api.payments.example'
+api_key = '${secret:payments_api_key}'
+webhook_secret = '${secret:payments_webhook_secret}'
+
+[services.carrier]
+base_url = 'https://api.carrier.example'
+token = '${secret:carrier_api_key}'
+
+[services.fraud]
+max_risk_score = 60
+strict_mode = true
+
+[services.audit]
+retention_days = 365
+environment = 'production'

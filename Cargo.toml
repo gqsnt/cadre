@@ -11,5 +11,6 @@ members = [
     "crates/cadre-route",
     "examples/backroom",
     "examples/backroom-raw",
+    "examples/dispatch",
     "examples/starter",
 ]
