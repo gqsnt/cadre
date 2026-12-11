@@ -16,5 +16,12 @@ fn main() -> Result<()> {
     dispatch::app()
         .runtime()
         .database::<PrimaryDb>()
-        .run(async move |runtime| dispatch::reconcile_dead(&runtime, queue, limit).await)
+        .run(async move |runtime| {
+            if let Some(limit) = std::num::NonZeroUsize::new(limit) {
+                runtime
+                    .requeue_dead(cadre::DeadFilter { queue, limit })
+                    .await?;
+            }
+            Ok(())
+        })
 }

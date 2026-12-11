@@ -20,5 +20,12 @@ fn main() -> Result<()> {
     backroom::app()
         .runtime()
         .database::<PrimaryDb>()
-        .run(async |rt| backroom::reconcile_dead(rt.db()?.db(), rt.clock().now_utc(), limit).await)
+        .run(async move |runtime| {
+            if let Some(limit) = std::num::NonZeroUsize::new(limit) {
+                runtime
+                    .requeue_dead(cadre::DeadFilter { queue: None, limit })
+                    .await?;
+            }
+            Ok(())
+        })
 }

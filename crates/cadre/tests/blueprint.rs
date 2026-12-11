@@ -708,9 +708,9 @@ impl Mountable for WebhookRoutes {
             .lit("hook")
             .post()
             .route(check_auth)
-            .webhook_from::<Mailer>(|_| WebhookVerifier::new(vec![1]));
+            .webhook_from::<Mailer>(|_| WebhookVerifier::new(vec![1; 32]).unwrap());
         builder.mount(if self.static_verifier {
-            hook.webhook(WebhookVerifier::new(vec![2]))
+            hook.webhook(WebhookVerifier::new(vec![2; 32]).unwrap())
         } else {
             hook
         })

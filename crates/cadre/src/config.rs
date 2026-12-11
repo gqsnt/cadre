@@ -178,9 +178,14 @@ pub struct QueueConfig {
     pub concurrency: usize,
     pub lease_duration_secs: u64,
     pub renew_interval_secs: u64,
+    #[serde(deserialize_with = "positive_poll_interval")]
     pub poll_interval_ms: u64,
     pub backoff_base_secs: Option<u64>,
     pub backoff_max_secs: Option<u64>,
+}
+
+fn positive_poll_interval<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    std::num::NonZeroU64::deserialize(deserializer).map(std::num::NonZeroU64::get)
 }
 
 impl Default for QueueConfig {
@@ -351,6 +356,7 @@ impl Default for FlashConfig {
 pub struct CronSectionConfig {
     pub enabled: bool,
     pub lease_duration_secs: u64,
+    #[serde(deserialize_with = "positive_poll_interval")]
     pub poll_interval_ms: u64,
 }
 

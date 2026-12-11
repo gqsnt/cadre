@@ -1875,6 +1875,11 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
                 return Err(unauthorized().into());
             }
 
+            if !policy.is_safe() && try_context::<crate::GuestCsrf>(cx).is_some() {
+                let cookie = crate::guest_csrf::incoming_guest_cookie(cx)?;
+                body = verify_csrf_and_restore_body(cx, body, cookie.value()).await?;
+            }
+
             // Step 6: Enforce session-bound CSRF on unsafe Guard::Session routes.
             if !policy.is_safe() && policy.guard() == Guard::Session {
                 let expected_csrf = match resolved.as_ref().map(|r| &r.credential) {

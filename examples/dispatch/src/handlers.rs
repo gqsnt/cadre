@@ -38,9 +38,6 @@ struct LoginQuery {
 
 #[derive(Deserialize, Validate)]
 pub struct LoginForm {
-    #[serde(rename = "_csrf", default)]
-    #[garde(skip)]
-    csrf: String,
     #[garde(email)]
     email: String,
     #[garde(length(min = 1, max = 200))]
@@ -52,7 +49,7 @@ pub struct LoginForm {
 pub fn login_page(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
     view! {
         let query = Validated::<LoginQuery>::from_query(cx)?.into_inner();
-        let csrf = guest_csrf_token(cx, routes.profile)?;
+        let csrf = guest_csrf_token(cx)?;
         <html lang="en">
             <head><title>"Sign in | Dispatch"</title></head>
             <body>
@@ -78,7 +75,6 @@ pub async fn login_submit(
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
-    verify_guest_csrf(cx, routes.profile, &input.csrf)?;
 
     let mut db = cx.db()?;
     let user = Account::filter(Account::fields().email().eq(input.email))
@@ -489,12 +485,21 @@ pub async fn api_tenant_analytics(
 }
 
 pub async fn payment_webhook(cx: &Cx, body: Body) -> Result<(StatusCode, Json<serde_json::Value>)> {
-    let bytes = verify_webhook_body(cx, body, now_utc(cx)?).await?;
-    let job: ProcessPaymentWebhook = serde_json::from_slice(&bytes)
+    let verified = verify_webhook_body(cx, body, now_utc(cx)?).await?;
+    let job: ProcessPaymentWebhook = serde_json::from_slice(&verified.body)
         .map_err(|_| bad_request("invalid payment webhook payload"))?;
     let mut db = cx.db()?;
     let mut tx = db.begin().await?;
-    enqueue_in(cx, &mut tx, job, JobEnqueueOptions::default()).await?;
+    tx.idempotent(
+        cx,
+        IdempotencyKey::new(verified.replay_key)?,
+        &(),
+        async move |tx| {
+            enqueue_in(cx, tx, job, JobEnqueueOptions::default()).await?;
+            Ok(())
+        },
+    )
+    .await?;
     tx.commit().await?;
     Ok((
         StatusCode::ACCEPTED,

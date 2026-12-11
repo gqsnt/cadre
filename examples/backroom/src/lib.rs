@@ -15,12 +15,7 @@ pub use branding::{BrandConfig, BrandService};
 pub use handlers::{BackroomError, login_page, order_receipt, session_reset};
 pub use jobs::{ArchiveOrder, MailConfig, MailProvider, MailQueue};
 
-use cadre::{
-    Cron, PasswordHasher,
-    auth::PasswordHasherConfig,
-    data::{OutboxEntry, OutboxState},
-    prelude::*,
-};
+use cadre::{Cron, PasswordHasher, auth::PasswordHasherConfig, prelude::*};
 
 use crate::{
     jobs::{NotifyRefund, SendWelcomeEmail},
@@ -51,7 +46,7 @@ pub fn app() -> cadre::App {
         .cron(Cron::housekeeping())
         .auth_managed::<BackroomIdentity>()
         .error_type::<BackroomError>()
-        .routes(|boot| Ok(AppRoutes::for_profile(boot.profile())))
+        .routes(|_| Ok(AppRoutes::new()))
 }
 
 /// Installs the demo organization, administrator, and order once.
@@ -107,40 +102,6 @@ pub async fn seed_demo(mut db: Db, now: jiff::Timestamp) -> Result<()> {
             .total_cents(1_000)
             .version(1)
             .created_at(now)
-            .exec(&mut tx)
-            .await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-/// Requeues dead jobs whose original delivery deadlines still permit another attempt.
-pub async fn reconcile_dead(mut db: Db, now: jiff::Timestamp, limit: usize) -> Result<()> {
-    if limit == 0 {
-        return Ok(());
-    }
-
-    let mut tx = begin_write_raw(&mut db).await?;
-    let fields = OutboxEntry::fields();
-    let rows = OutboxEntry::filter(fields.state().eq(OutboxState::Dead))
-        .filter(
-            fields
-                .deadline_utc()
-                .is_none()
-                .or(fields.deadline_utc().gt(Some(now))),
-        )
-        .order_by(fields.id().asc())
-        .limit(limit.min(i64::MAX as usize))
-        .exec(&mut tx)
-        .await?;
-
-    for mut row in rows {
-        row.update()
-            .state(OutboxState::Ready)
-            .attempt(1)
-            .run_at(now)
-            .lease_until(None)
-            .last_error(None)
             .exec(&mut tx)
             .await?;
     }

@@ -90,10 +90,11 @@ async fn echo(_: &Cx, Json(message): Json<Message>) -> Result<String> {
 async fn webhook_authenticates_the_raw_body_from_a_foreign_origin() {
     const NOW: i64 = 1_700_000_000;
     const PAYLOAD: &str = r#"{ "kind": "event" }"#;
-    let verifier = WebhookVerifier::new(Secret::new(b"webhook-key".to_vec()));
+    let verifier =
+        WebhookVerifier::new(Secret::new(b"test-webhook-key-at-least-32-bytes".to_vec())).unwrap();
     assert_eq!(
         verifier.sign(NOW, PAYLOAD.as_bytes()),
-        "09391036320797683fb2f7ac72cb44119d1594c3a3414984b0fea06119aa1a10"
+        "160825ba428719cff69b21d07e4ae1605a7880718691056074d3fec932be8492"
     );
     let app = Runtime::builder(database().await, Profile::Test)
         .public_origin(PublicOrigin::parse(APP_ORIGIN).unwrap())
@@ -104,7 +105,7 @@ async fn webhook_authenticates_the_raw_body_from_a_foreign_origin() {
                 .route(async |cx: &Cx, body: Body| -> Result<&'static str> {
                     let bytes =
                         verify_webhook_body(cx, body, Timestamp::from_second(NOW).unwrap()).await?;
-                    assert_eq!(bytes.as_ref(), PAYLOAD.as_bytes());
+                    assert_eq!(bytes.body.as_ref(), PAYLOAD.as_bytes());
                     Ok("ok")
                 })
                 .body_limit(PAYLOAD.len())

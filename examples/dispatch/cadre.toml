@@ -58,7 +58,7 @@ api_key = 'dev-mailer-key'
 [services.payments]
 endpoint = 'https://sandbox.payments.example'
 api_key = 'dev-payments-key'
-webhook_secret = 'dev-payments-webhook-secret'
+webhook_secret = 'dev-payments-webhook-secret-32-bytes'
 
 [services.carrier]
 base_url = 'https://sandbox.carrier.example'

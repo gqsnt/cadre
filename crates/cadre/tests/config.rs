@@ -2,9 +2,9 @@ use std::{cell::RefCell, fs, path::PathBuf, time::Duration};
 
 use cadre::{
     Access, Auth, AuthBackend, BindingFormatExt, BindingPolicyExt, ConfigDocument, Cx,
-    DatabaseConfig, DatabaseDriver, Db, DefaultQueue, Format, Get, Guard, HstsPolicy, Queue,
-    QueueConfig, Result, RouteUrl, Runtime, Scope, Secret, SignedUrlConfig, SystemClock, TestClock,
-    WorkerConfig,
+    DatabaseConfig, DatabaseDriver, Db, DefaultQueue, Format, Get, Guard, GuestCsrfExt, HstsPolicy,
+    Queue, QueueConfig, Result, RouteUrl, Runtime, Scope, Secret, SignedUrlConfig, SystemClock,
+    TestClock, WorkerConfig,
     auth::{
         BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, sign_url,
         verify_signed_request,
@@ -812,6 +812,7 @@ enabled = false
                     .lit("mint")
                     .post()
                     .route_with(download_url, mint)
+                    .csrf_exempt()
                     .protected(Guard::None, Access::Public)
                     .format(Format::Html),
             )
@@ -954,4 +955,34 @@ fn enum_payloads_preserve_nested_secret_provenance() {
         .require::<Channel>()
         .unwrap_err();
     assert_eq!(error.path(), "services.channel.Mail.token");
+}
+
+#[test]
+fn zero_poll_interval_is_rejected_by_config_loader() {
+    for section in ["cron", "jobs.queues.default"] {
+        let input = format!("profile = 'test'\n[{section}]\npoll_interval_ms = 0");
+        assert!(Config::from_toml_str_with_env(&input, "", |_| None).is_err());
+        assert!(Config::from_toml_str_with_env(&input.replace("= 0", "= 1"), "", |_| None).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn unsafe_guest_html_route_requires_a_csrf_declaration_at_boot() {
+    let error = Runtime::builder(test_db().await, Profile::Test)
+        .auth(|_| TestBackend, "auth")
+        .mount(
+            Scope::root()
+                .lit("guest")
+                .post()
+                .route(async |_: &Cx| -> Result<()> { Ok(()) })
+                .protected(Guard::None, Access::Public)
+                .format(Format::Html),
+        )
+        .build()
+        .expect_err("unprotected guest route must fail boot");
+    assert!(
+        error
+            .to_string()
+            .contains("unsafe guest HTML route `/guest`")
+    );
 }

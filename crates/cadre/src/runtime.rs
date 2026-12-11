@@ -40,6 +40,10 @@ impl fmt::Debug for RuntimeScope {
 }
 
 impl RuntimeScope {
+    pub async fn requeue_dead(&self, filter: crate::DeadFilter) -> Result<crate::RequeueReport> {
+        crate::requeue_dead(&mut self.primary_db()?, filter, self.clock().now_utc()).await
+    }
+
     pub fn profile(&self) -> Profile {
         self.profile
     }

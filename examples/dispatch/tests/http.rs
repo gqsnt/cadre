@@ -49,7 +49,7 @@ async fn fixture(
 ) -> Result<(tempfile::TempDir, Runtime, PaymentGateway, AuditSink)> {
     let dir = tempfile::tempdir()?;
     let config = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None)?;
-    let payments = PaymentGateway::new(config.require()?);
+    let payments = PaymentGateway::new(config.require()?)?;
     let audit = AuditSink::new(config.require()?);
     let app = app()
         .routes(|_| Ok(CarrierProbe(Scope::root())))
@@ -415,13 +415,22 @@ async fn bearer_routes_enforce_policies_and_enqueue_once_per_idempotency_scope()
         .handle(webhook(verifier.sign(timestamp, b"other"))?)
         .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let response = router
-        .handle(webhook(verifier.sign(timestamp, payload.as_bytes()))?)
-        .await;
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    for _ in 0..2 {
+        let response = router
+            .handle(webhook(verifier.sign(timestamp, payload.as_bytes()))?)
+            .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
 
     let outbox = OutboxEntry::all().exec(&mut db).await?;
     assert_eq!(outbox.len(), 3);
+    assert_eq!(
+        outbox
+            .iter()
+            .filter(|row| row.job_name == "dispatch.process_payment_webhook")
+            .count(),
+        1
+    );
     assert!(
         outbox.iter().any(
             |entry| entry.job_name == "dispatch.issue_refund" && entry.auth_kind == "delegated"
@@ -436,13 +445,21 @@ async fn extension_hooks_report_rate_denials_and_correlated_gateway_errors() -> 
     let clock = TestClock::new(now());
     let (_dir, app, _, audit) = fixture(clock.clone()).await?;
     let router = app.router();
+    let response = router
+        .handle(request("GET", "/login").body(Body::empty())?)
+        .await;
+    let guest = cookie(&response, "cadre_dev_guest_csrf");
+    let csrf = attribute_after(&body(response).await, "name=\"_csrf\" value=\"").to_owned();
     for _ in 0..5 {
         let response = router
             .handle(
                 request("POST", "/login")
                     .header(header::ORIGIN, ORIGIN)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("email=invalid&password=example"))?,
+                    .header(header::COOKIE, &guest)
+                    .body(Body::from(format!(
+                        "email=invalid&password=example&_csrf={csrf}"
+                    )))?,
             )
             .await;
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -488,7 +505,10 @@ async fn extension_hooks_report_rate_denials_and_correlated_gateway_errors() -> 
             request("POST", "/login")
                 .header(header::ORIGIN, ORIGIN)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from("email=invalid&password=example"))?,
+                .header(header::COOKIE, &guest)
+                .body(Body::from(format!(
+                    "email=invalid&password=example&_csrf={csrf}"
+                )))?,
         )
         .await;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);

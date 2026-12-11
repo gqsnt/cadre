@@ -33,21 +33,31 @@ pub struct WebhookVerifier {
 
 impl WebhookVerifier {
     /// Creates a verifier with a five-minute tolerance in either direction.
-    #[must_use]
-    pub fn new(secret: impl Into<Secret<Vec<u8>>>) -> Self {
-        Self {
-            secret: secret.into(),
+    pub fn new(secret: impl Into<Secret<Vec<u8>>>) -> Result<Self> {
+        let secret = secret.into();
+        if secret.expose().len() < 32 {
+            return Err(topcoat::Error::msg(
+                "webhook secret requires at least 32 bytes",
+            ));
+        }
+        Ok(Self {
+            secret,
             max_age: SignedDuration::from_mins(5),
             signature_header: HeaderName::from_static("x-webhook-signature"),
             timestamp_header: HeaderName::from_static("x-webhook-timestamp"),
-        }
+        })
     }
 
     /// Sets the maximum absolute difference between the timestamp and the current time.
-    #[must_use]
-    pub fn max_age(mut self, max_age: SignedDuration) -> Self {
+    /// The tolerance must be positive and at most one hour.
+    pub fn max_age(mut self, max_age: SignedDuration) -> Result<Self> {
+        if max_age <= SignedDuration::ZERO || max_age > SignedDuration::from_hours(1) {
+            return Err(topcoat::Error::msg(
+                "webhook max_age must be positive and at most one hour",
+            ));
+        }
         self.max_age = max_age;
-        self
+        Ok(self)
     }
 
     /// Sets the header containing the hex-encoded signature.
@@ -203,10 +213,17 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteWebhookE
     }
 }
 
+/// Authenticated payload and canonical route-scoped replay identifier.
+#[derive(Clone, Debug)]
+pub struct VerifiedWebhook {
+    pub body: Bytes,
+    pub replay_key: String,
+}
+
 /// Buffers the webhook body up to the configured body limit and authenticates its raw bytes.
 ///
 /// Returns 401 for missing verifier configuration or missing, invalid, or stale credentials.
-pub async fn verify_webhook_body(cx: &Cx, body: Body, now: Timestamp) -> Result<Bytes> {
+pub async fn verify_webhook_body(cx: &Cx, body: Body, now: Timestamp) -> Result<VerifiedWebhook> {
     let verifier = try_context::<WebhookVerifier>(cx)
         .map(Cow::Borrowed)
         .or_else(|| {
@@ -224,7 +241,17 @@ pub async fn verify_webhook_body(cx: &Cx, body: Body, now: Timestamp) -> Result<
     verifier
         .verify_tag(timestamp, &signature, &bytes)
         .map_err(|_| unauthorized())?;
-    Ok(bytes)
+    use sha2::Digest;
+    let route = topcoat::router::try_route(cx).ok_or_else(unauthorized)?;
+    let replay_key = Sha256::new()
+        .chain_update(route.path().as_str())
+        .chain_update(timestamp.to_be_bytes())
+        .chain_update(signature)
+        .finalize();
+    Ok(VerifiedWebhook {
+        body: bytes,
+        replay_key: hex::encode(replay_key),
+    })
 }
 
 fn single_header<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {

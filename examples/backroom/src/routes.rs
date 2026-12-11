@@ -8,7 +8,7 @@
 use std::num::NonZeroU32;
 
 use cadre::{
-    Guard, PolicyGroup, Profile, RateLimit,
+    Guard, GuestCsrfExt, PolicyGroup, RateLimit,
     auth::{Access, TenantScope},
     http::LimitKey,
     livez,
@@ -91,7 +91,6 @@ impl Mountable for &OrdersRoutes {
 #[derive(Clone, Debug)]
 pub struct AppRoutes {
     root: Scope,
-    pub(crate) profile: Profile,
     api_tenant: TenantScope,
     pub home: Endpoint<Get>,
     pub livez: Endpoint<Get>,
@@ -115,10 +114,6 @@ impl Default for AppRoutes {
 impl AppRoutes {
     #[must_use]
     pub fn new() -> Self {
-        Self::for_profile(Profile::Test)
-    }
-
-    pub(crate) fn for_profile(profile: Profile) -> Self {
         let root = Scope::root();
         let orgs = root.lit("orgs").param::<OrgId>(ORG_ID_PARAM);
         let legacy_orgs = root.lit("legacy").lit("orgs").param::<OrgId>(ORG_ID_PARAM);
@@ -130,7 +125,6 @@ impl AppRoutes {
         let api_order = api_orgs.lit("orders").param::<OrderId>(ORDER_ID_PARAM);
 
         Self {
-            profile,
             home: root.get(),
             livez: root.lit("livez").get(),
             readyz: root.lit("readyz").get(),
@@ -198,6 +192,7 @@ impl Mountable for &AppRoutes {
             .mount(
                 self.signup
                     .route_with(self.clone(), handlers::signup)
+                    .guest_csrf()
                     .protected(Guard::None, Access::Public)
                     .format(Format::Html)
                     .pre_auth_rate_limited(
@@ -216,12 +211,14 @@ impl Mountable for &AppRoutes {
             .mount(
                 self.session_reset
                     .route_with(self.clone(), handlers::session_reset)
+                    .csrf_exempt()
                     .protected(Guard::None, Access::Public)
                     .format(Format::Html),
             )
             .mount(
                 self.login_submit
                     .route_with(self.clone(), handlers::login)
+                    .guest_csrf()
                     .protected(Guard::None, Access::Public)
                     .format(Format::Html)
                     .pre_auth_rate_limited(

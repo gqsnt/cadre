@@ -423,8 +423,13 @@ impl Mountable for PolicyGroup {
 pub enum PolicyError {
     /// `AuthLayer` was never mounted onto this `Router` (`.mount(&auth)` missing).
     AuthLayerNotMounted,
+    MissingGuestCsrf {
+        path: String,
+    },
     /// A registered route has no `RoutePolicy` attached (deny-by-default).
-    MissingPolicy { path: String },
+    MissingPolicy {
+        path: String,
+    },
     /// A route carries a `RoutePolicy` constructed for a different `RouteId`.
     RouteIdMismatch {
         path: String,
@@ -432,16 +437,26 @@ pub enum PolicyError {
         found: RouteId,
     },
     /// `Guard::None` was paired with `Access::Authenticated` or `Access::Tenant`.
-    GuardNoneRequiresPublic { path: String },
+    GuardNoneRequiresPublic {
+        path: String,
+    },
     /// Signed URL access must not be combined with a session or bearer guard.
-    SignedUrlRequiresGuardNone { path: String },
+    SignedUrlRequiresGuardNone {
+        path: String,
+    },
     /// Signed URL access can only be mounted on GET or HEAD.
-    SignedUrlRequiresGetOrHead { path: String },
+    SignedUrlRequiresGetOrHead {
+        path: String,
+    },
     /// Signed URL access was mounted without a signed URL configuration.
-    SignedUrlConfigMissing { path: String },
+    SignedUrlConfigMissing {
+        path: String,
+    },
     /// `Guard::Session` + `Access::Public` was mounted on an unsafe HTTP method
     /// (`POST`/`PUT`/`PATCH`/`DELETE`), where guests cannot hold a session CSRF token.
-    UnsafePublicSessionRoute { path: String },
+    UnsafePublicSessionRoute {
+        path: String,
+    },
     /// A `TenantScope` was built with a capture type other than `B::TenantId`.
     TenantTypeMismatch {
         path: String,
@@ -449,7 +464,10 @@ pub enum PolicyError {
         expected: &'static str,
     },
     /// A route with `Access::Tenant(scope)` is not mounted under `scope`'s path prefix.
-    TenantPrefixMismatch { path: String, scope_prefix: String },
+    TenantPrefixMismatch {
+        path: String,
+        scope_prefix: String,
+    },
 }
 
 impl fmt::Display for PolicyError {
@@ -457,6 +475,10 @@ impl fmt::Display for PolicyError {
         match self {
             Self::AuthLayerNotMounted => f.write_str(
                 "AuthLayer is not mounted on this Router (call `.mount(&auth)` on RouterBuilder)",
+            ),
+            Self::MissingGuestCsrf { path } => write!(
+                f,
+                "unsafe guest HTML route `{path}` requires GuestCsrf or csrf_exempt()"
             ),
             Self::MissingPolicy { path } => {
                 write!(
@@ -533,6 +555,57 @@ impl fmt::Display for PolicyErrors {
 }
 
 impl std::error::Error for PolicyErrors {}
+
+/// Requires guest double-submit CSRF validation before running the handler.
+#[derive(Clone, Copy, Debug)]
+pub struct GuestCsrf;
+
+#[derive(Clone, Copy)]
+struct CsrfExempt;
+
+/// Declares how an unsafe guest form route handles CSRF protection.
+pub trait GuestCsrfExt: Sized {
+    /// Check the guest cookie against the submitted token before handler extraction.
+    #[must_use]
+    fn guest_csrf(self) -> Self;
+    /// Explicitly allow a guest request without a CSRF token on this route.
+    #[must_use]
+    fn csrf_exempt(self) -> Self;
+}
+impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> GuestCsrfExt
+    for RouteBinding<M, P, S>
+{
+    fn guest_csrf(self) -> Self {
+        self.with(GuestCsrf)
+    }
+    fn csrf_exempt(self) -> Self {
+        self.with(CsrfExempt)
+    }
+}
+
+/// Verifies the guest HTML form declarations during auth-enabled CadreApp startup.
+pub fn verify_guest_csrf_routes(router: &Router) -> std::result::Result<(), PolicyErrors> {
+    let mut errors = Vec::new();
+    for route in router.routes() {
+        let context = route.context();
+        if context
+            .get::<RoutePolicy>()
+            .is_some_and(|p| !p.is_safe() && p.guard() == Guard::None)
+            && matches!(context.get::<Format>(), Some(Format::Html))
+            && context.get::<GuestCsrf>().is_none()
+            && context.get::<CsrfExempt>().is_none()
+        {
+            errors.push(PolicyError::MissingGuestCsrf {
+                path: route.path().to_string(),
+            });
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(PolicyErrors { errors })
+    }
+}
 
 pub(crate) fn verify_router_policies<TenantId: 'static>(
     router: &Router,

@@ -5,7 +5,7 @@ use std::io::Write;
 use cadre::{
     BearerLabel, Error, JobEnqueueOptions, ManagedAuth, PasswordHasher, Result, RuntimeScope,
     auth::PasswordHasherConfig,
-    data::{CadreBearerToken, OutboxEntry, OutboxState},
+    data::{CadreBearerToken, OutboxEntry},
 };
 use jiff::{SignedDuration, tz::TimeZone};
 
@@ -126,48 +126,6 @@ pub async fn seed_demo(runtime: &RuntimeScope) -> Result<()> {
             .day(day)
             .shipment_count(1)
             .revenue_cents(invoice.total_cents)
-            .exec(&mut tx)
-            .await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-pub async fn reconcile_dead(
-    runtime: &RuntimeScope,
-    queue: Option<String>,
-    limit: usize,
-) -> Result<()> {
-    if limit == 0 {
-        return Ok(());
-    }
-
-    let mut db = runtime.db()?;
-    let mut tx = db.begin().await?;
-    let now = runtime.clock().now_utc();
-    let fields = OutboxEntry::fields();
-    let mut jobs = OutboxEntry::filter(fields.state().eq(OutboxState::Dead)).filter(
-        fields
-            .deadline_utc()
-            .is_none()
-            .or(fields.deadline_utc().gt(Some(now))),
-    );
-    if let Some(queue) = queue {
-        jobs = jobs.filter(fields.queue().eq(queue));
-    }
-
-    for mut job in jobs
-        .order_by(fields.id().asc())
-        .limit(limit.min(i64::MAX as usize))
-        .exec(&mut tx)
-        .await?
-    {
-        job.update()
-            .state(OutboxState::Ready)
-            .attempt(1)
-            .run_at(now)
-            .lease_until(None)
-            .last_error(None)
             .exec(&mut tx)
             .await?;
     }

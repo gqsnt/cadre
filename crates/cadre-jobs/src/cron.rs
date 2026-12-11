@@ -117,6 +117,32 @@ impl CronPattern {
         })
     }
 
+    /// Bit zero represents the first of the month. At most 31 DOM values and seven
+    /// weekdays determine the whole month, independently of the number of due ticks.
+    fn matching_days_in_month(&self, first: Date) -> u32 {
+        if self.months.binary_search(&(first.month() as u8)).is_err() {
+            return 0;
+        }
+        let all = (1_u32 << first.days_in_month()) - 1;
+        if self.dom_wildcard && self.dow_wildcard {
+            return all;
+        }
+        let mut mask = 0;
+        if !self.dom_wildcard {
+            for &day in &self.doms {
+                mask |= 1 << (day - 1);
+            }
+        }
+        if !self.dow_wildcard {
+            const EVERY_SEVENTH_DAY: u32 = (1 << 28) | (1 << 21) | (1 << 14) | (1 << 7) | 1;
+            let weekday = first.weekday().to_sunday_zero_offset() as u8;
+            for &dow in &self.dows {
+                mask |= EVERY_SEVENTH_DAY << ((dow + 7 - weekday) % 7);
+            }
+        }
+        mask & all
+    }
+
     fn matches_date(&self, date: Date) -> bool {
         let month = u8::try_from(date.month()).unwrap_or(0);
         if self.months.binary_search(&month).is_err() {
@@ -368,6 +394,92 @@ impl ScheduleExpr {
         }
     }
 
+    /// Counts calendar ticks and finds the latest, walking constant-offset periods backwards.
+    /// Folds run on their first occurrence. All matches in a gap collapse onto the transition.
+    fn calendar_due_summary(
+        &self,
+        after: Timestamp,
+        end: Timestamp,
+    ) -> Result<(usize, Vec<Timestamp>)> {
+        if end <= after {
+            return Ok((0, Vec::new()));
+        }
+        let (hours, minutes, second, pattern, tz) = match self {
+            Self::DailyAt {
+                hour,
+                minute,
+                second,
+                tz,
+            } => (
+                std::slice::from_ref(hour),
+                std::slice::from_ref(minute),
+                *second,
+                None,
+                tz,
+            ),
+            Self::Cron { pattern, tz } => (
+                pattern.hours.as_slice(),
+                pattern.minutes.as_slice(),
+                0,
+                Some(pattern),
+                tz,
+            ),
+            Self::Every { .. } => unreachable!("fixed intervals use every_due_summary"),
+        };
+        let calendar = CalendarSlots {
+            hours,
+            minutes,
+            second,
+            pattern,
+        };
+        let ns = SignedDuration::from_nanos(1);
+        let start = after.checked_add(ns)?;
+        let mut upper = end;
+        let mut latest = None;
+        let mut total = 0;
+        // Jiff's preceding iterator is exclusive. Include a transition at the upper bound.
+        let mut changes = tz.preceding(end.checked_add(ns).unwrap_or(end));
+        loop {
+            let change = changes.next().map(|change| change.timestamp());
+            let offset = tz.to_offset(upper);
+            let mut lower = offset.to_datetime(start);
+            let mut gap = None;
+            if let Some(t) = change {
+                let previous = tz.to_offset(t.checked_sub(ns)?).to_datetime(t);
+                let current = offset.to_datetime(t);
+                if previous > current {
+                    // Ignore the repeated wall times after the clock turns back.
+                    lower = lower.max(previous);
+                } else {
+                    lower = lower.max(current);
+                    if previous < current && t >= start {
+                        // Include the first real wall time in the collapsed group too.
+                        gap = Some((previous, current, t));
+                        lower = current.checked_add(ns)?;
+                    }
+                }
+            }
+            let (count, last) = calendar.summary(lower, offset.to_datetime(upper))?;
+            total += count;
+            if latest.is_none()
+                && let Some(last) = last
+            {
+                latest = Some(offset.to_timestamp(last)?);
+            }
+            if let Some((from, to, t)) = gap
+                && calendar.summary(from, to)?.0 != 0
+            {
+                total += 1;
+                latest.get_or_insert(t);
+            }
+            let Some(t) = change.filter(|t| *t > start) else {
+                break;
+            };
+            upper = t.checked_sub(ns)?;
+        }
+        Ok((total, latest.into_iter().collect()))
+    }
+
     /// O(1) summary of a [`Self::Every`] schedule's due instants in `(after_utc, up_to_utc]`:
     /// the exact total count plus up to `keep` trailing (most recent) instants, ascending.
     /// Returns `None` for non-`Every` schedules.
@@ -411,6 +523,89 @@ impl ScheduleExpr {
             .unwrap_or(Timestamp::MIN);
         let due = self.due_instants_between(just_before, now)?;
         Ok(due.contains(&now))
+    }
+}
+
+/// Ordered wall-clock slots in a single civil day.
+struct CalendarSlots<'a> {
+    hours: &'a [u8],
+    minutes: &'a [u8],
+    second: u8,
+    pattern: Option<&'a CronPattern>,
+}
+
+impl CalendarSlots<'_> {
+    fn slot(&self, date: Date, index: usize) -> DateTime {
+        date.at(
+            self.hours[index / self.minutes.len()] as i8,
+            self.minutes[index % self.minutes.len()] as i8,
+            self.second as i8,
+            0,
+        )
+    }
+
+    /// Binary search the sorted Cartesian product without materializing it.
+    fn rank(&self, date: Date, bound: DateTime, inclusive: bool) -> usize {
+        let (mut lo, mut hi) = (0, self.hours.len() * self.minutes.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let dt = self.slot(date, mid);
+            if dt < bound || (inclusive && dt == bound) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Count all slots in a closed civil interval. Only its endpoint days need time filtering.
+    fn summary(&self, from: DateTime, to: DateTime) -> Result<(usize, Option<DateTime>)> {
+        if from > to {
+            return Ok((0, None));
+        }
+        let per_day = self.hours.len() * self.minutes.len();
+        let mut last = None;
+        let mut count = 0;
+        let mut end = to.date();
+        loop {
+            let full_days = end < to.date() && end > from.date();
+            if full_days {
+                if let Some(pattern) = self.pattern {
+                    let month_start = end.first_of_month();
+                    let first = month_start.max(from.date().tomorrow()?);
+                    let mask = pattern.matching_days_in_month(month_start)
+                        & ((1_u32 << end.day()) - 1)
+                        & (u32::MAX << (first.day() - 1));
+                    count += mask.count_ones() as usize * per_day;
+                    if mask != 0 && last.is_none() {
+                        let latest_day = (u32::BITS - mask.leading_zeros()) as i8;
+                        let date = Date::new(end.year(), end.month(), latest_day)?;
+                        last = Some(self.slot(date, per_day - 1));
+                    }
+                    end = first.yesterday()?;
+                } else {
+                    let days = from.date().duration_until(end).as_secs() / 86400;
+                    count += usize::try_from(days)? * per_day;
+                    last.get_or_insert_with(|| self.slot(end, per_day - 1));
+                    end = from.date();
+                }
+                continue;
+            }
+            if self.pattern.is_none_or(|p| p.matches_date(end)) {
+                let first = self.rank(end, from, false);
+                let past = self.rank(end, to, true);
+                count += past - first;
+                if past > first {
+                    last.get_or_insert_with(|| self.slot(end, past - 1));
+                }
+            }
+            if end == from.date() {
+                break;
+            }
+            end = end.yesterday()?;
+        }
+        Ok((count, last))
     }
 }
 
@@ -817,6 +1012,9 @@ impl CronScheduler {
         schedules: Vec<CronSchedule>,
         config: CronConfig,
     ) -> Result<Self> {
+        if config.poll_interval.is_zero() {
+            return Err(Error::msg("CronConfig::poll_interval must be positive"));
+        }
         if config.lease_duration <= SignedDuration::ZERO {
             return Err(Error::msg("CronConfig::lease_duration must be positive"));
         }
@@ -992,6 +1190,9 @@ impl CronScheduler {
         };
         let (total, due) = match schedule.expr.every_due_summary(last_scheduled, now, keep)? {
             Some(summary) => summary,
+            None if !matches!(schedule.missed_policy, MissedTickPolicy::CatchUp { .. }) => {
+                schedule.expr.calendar_due_summary(last_scheduled, now)?
+            }
             None => {
                 let all = schedule.expr.due_instants_between(last_scheduled, now)?;
                 (all.len(), all)
@@ -1084,7 +1285,8 @@ impl CronScheduler {
         Ok(())
     }
 
-    async fn advance_cursor_skip(
+    /// Advances a skipped schedule while acquiring or renewing its lease.
+    pub async fn advance_cursor_skip(
         &self,
         schedule_id: &str,
         horizon_utc: Timestamp,
@@ -1200,6 +1402,17 @@ impl CronScheduler {
     }
 }
 
+/// An active peer owns the durable schedule lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseLost;
+
+impl std::fmt::Display for LeaseLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cron schedule lease lost")
+    }
+}
+impl std::error::Error for LeaseLost {}
+
 async fn upsert_cursor(
     tx: &mut toasty::Transaction<'_>,
     schedule_id: &str,
@@ -1238,10 +1451,14 @@ async fn upsert_cursor(
                last_scheduled_for_utc = {cursor_update}, \
                lease_owner = excluded.lease_owner, \
                lease_until = excluded.lease_until, \
-               updated_at = excluded.updated_at"
+               updated_at = excluded.updated_at \
+             WHERE {CRON_CURSORS_TABLE_NAME}.lease_owner = excluded.lease_owner \
+                OR {CRON_CURSORS_TABLE_NAME}.lease_owner IS NULL \
+                OR {CRON_CURSORS_TABLE_NAME}.lease_until IS NULL \
+                OR {CRON_CURSORS_TABLE_NAME}.lease_until <= excluded.updated_at"
         ),
     )?;
-    let _ = toasty::sql::statement(sql)
+    let affected = toasty::sql::statement(sql)
         .bind(schedule_id.to_owned())
         .bind(timestamp_bind_value(
             cap.native_timestamp,
@@ -1252,5 +1469,8 @@ async fn upsert_cursor(
         .bind(timestamp_bind_value(cap.native_timestamp, now))
         .exec(tx)
         .await?;
+    if affected == 0 {
+        return Err(LeaseLost.into());
+    }
     Ok(())
 }

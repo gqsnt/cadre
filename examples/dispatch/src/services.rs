@@ -117,6 +117,7 @@ pub struct PaymentReceipt {
 
 #[derive(Clone)]
 pub struct PaymentGateway {
+    verifier: WebhookVerifier,
     config: PaymentsConfig,
     #[cfg(test)]
     on_refund: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -127,18 +128,19 @@ impl Service for PaymentGateway {
     type Inputs = Section<PaymentsConfig>;
 
     fn boot(config: PaymentsConfig) -> Result<Self> {
-        Ok(Self::new(config))
+        Self::new(config)
     }
 }
 
 impl PaymentGateway {
-    pub fn new(config: PaymentsConfig) -> Self {
-        Self {
+    pub fn new(config: PaymentsConfig) -> Result<Self> {
+        Ok(Self {
+            verifier: WebhookVerifier::new(config.webhook_secret.expose().as_bytes().to_vec())?,
             config,
             #[cfg(test)]
             on_refund: None,
             receipts: Arc::default(),
-        }
+        })
     }
 
     pub fn config(&self) -> &PaymentsConfig {
@@ -146,7 +148,7 @@ impl PaymentGateway {
     }
 
     pub fn webhook_verifier(&self) -> WebhookVerifier {
-        WebhookVerifier::new(self.config.webhook_secret.expose().as_bytes().to_vec())
+        self.verifier.clone()
     }
 
     pub fn charge_idempotent(
@@ -442,7 +444,7 @@ mod tests {
         let path = temp.path().join("main.db");
         let probe_path = path.clone();
         let handle = tokio::runtime::Handle::current();
-        let mut gateway = PaymentGateway::new(config.require()?);
+        let mut gateway = PaymentGateway::new(config.require()?)?;
         gateway.on_refund = Some(Arc::new(move || {
             // BEGIN IMMEDIATE on an independent connection requires an available writer lock.
             tokio::task::block_in_place(|| {

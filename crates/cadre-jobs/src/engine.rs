@@ -42,6 +42,56 @@ impl SqlDialect {
     }
 }
 
+/// Queue and batch size for dead-letter recovery.
+#[derive(Clone, Debug)]
+pub struct DeadFilter {
+    pub queue: Option<String>,
+    pub limit: std::num::NonZeroUsize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequeueReport {
+    pub requeued: usize,
+}
+
+/// Resets eligible dead letters in one statement on the caller's executor.
+pub async fn requeue_dead(
+    exec: &mut dyn Executor,
+    filter: DeadFilter,
+    now: Timestamp,
+) -> Result<RequeueReport> {
+    let cap = SqlDialect::from_capability(exec.capability());
+    let (queue_clause, batch_limit) = if filter.queue.is_some() {
+        ("AND queue = {3}", "{4}")
+    } else {
+        ("", "{3}")
+    };
+    let lock = if cap.is_postgres {
+        " FOR UPDATE SKIP LOCKED"
+    } else {
+        ""
+    };
+    let sql = render_sql(
+        &cap,
+        &format!(
+            "UPDATE {OUTBOX_TABLE_NAME} SET state = 'ready', attempt = 1, run_at = {{1}},
+         lease_until = NULL, last_error = NULL WHERE state = 'dead' AND id IN (
+         SELECT id FROM {OUTBOX_TABLE_NAME} WHERE state = 'dead'
+         AND (deadline_utc IS NULL OR deadline_utc > {{2}})
+         {queue_clause} ORDER BY id LIMIT {batch_limit}{lock})"
+        ),
+    )?;
+    let time = timestamp_bind_value(cap.native_timestamp, now);
+    let mut statement = toasty::sql::statement(sql).bind(time.clone()).bind(time);
+    if let Some(queue) = filter.queue {
+        statement = statement.bind(queue);
+    }
+    let statement = statement.bind(i64::try_from(filter.limit.get()).unwrap_or(i64::MAX));
+    Ok(RequeueReport {
+        requeued: usize::try_from(statement.exec(exec).await?)?,
+    })
+}
+
 /// Result of a fenced single-row transition on `cadre_outbox`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FencedOutcome<T = ()> {
@@ -979,6 +1029,9 @@ impl Default for WorkerConfig {
 impl WorkerConfig {
     /// Validates configuration invariants before starting the worker pool.
     pub fn validate(&self) -> Result<()> {
+        if self.poll_interval.is_zero() {
+            return Err(Error::msg("WorkerConfig::poll_interval must be positive"));
+        }
         if self.queue.trim().is_empty() {
             return Err(Error::msg("WorkerConfig::queue must not be empty"));
         }

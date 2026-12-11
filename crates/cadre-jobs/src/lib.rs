@@ -122,12 +122,12 @@ pub use cadre_core::{Clock, Secret, SystemClock, TestClock, jiff, redact_diagnos
 pub use cadre_http::HstsPolicy;
 pub use cron::{
     CommitPhase, CronConfig, CronPattern, CronSchedule, CronScheduleBuilder, CronScheduler,
-    CronTickReport, MissedTickPolicy, ScheduleExpr, SingleTickOutcome, cron_tick_key,
+    CronTickReport, LeaseLost, MissedTickPolicy, ScheduleExpr, SingleTickOutcome, cron_tick_key,
     resolve_civil_in_tz,
 };
 pub use engine::{
-    BackoffPolicy, ClaimOutcome, ClaimedJob, FailOutcome, FencedOutcome, OutboxEngine,
-    ProcessOutcome, WorkerConfig, WorkerPool,
+    BackoffPolicy, ClaimOutcome, ClaimedJob, DeadFilter, FailOutcome, FencedOutcome, OutboxEngine,
+    ProcessOutcome, RequeueReport, WorkerConfig, WorkerPool, requeue_dead,
 };
 pub use flash::PurgeExpiredFlash;
 pub use idempotency::PurgeExpiredIdempotency;

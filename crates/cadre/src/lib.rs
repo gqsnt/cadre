@@ -36,9 +36,9 @@ pub use topcoat;
 
 pub use auth::{
     Access, Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BearerBinding, BearerLabel,
-    BindingPolicyExt, CredentialGrant, Decision, Guard, Identity, PasswordHasher, PolicyGroup,
-    Proof, Read, ReadProof, Resource, SessionCookie, SignedHref, SignedUrlConfig, Write,
-    guest_csrf_token, verify_guest_csrf,
+    BindingPolicyExt, CredentialGrant, Decision, Guard, GuestCsrf, GuestCsrfExt, Identity,
+    PasswordHasher, PolicyGroup, Proof, Read, ReadProof, Resource, SessionCookie, SignedHref,
+    SignedUrlConfig, Write, guest_csrf_token, verify_guest_csrf, verify_guest_csrf_routes,
 };
 pub use config::{
     AppConfig, AuthConfig, Config, ConfigDocument, ConfigError, ConfigErrorKind, ConfigLocation,
@@ -77,16 +77,16 @@ pub use forms::{
 };
 pub use http::{
     BodyLimit, BodyLimitBytes, CorsPolicy, HstsPolicy, LimitFuture, RateLimit, RateLimiter,
-    RouteBodyLimitExt, RouteCorsExt, RouteLimitExt, RouteWebhookExt, TraceLayer, WebhookError,
-    WebhookResolver, WebhookVerifier, request_id, verify_webhook_body,
+    RouteBodyLimitExt, RouteCorsExt, RouteLimitExt, RouteWebhookExt, TraceLayer, VerifiedWebhook,
+    WebhookError, WebhookResolver, WebhookVerifier, request_id, verify_webhook_body,
 };
 pub use jobs::{
     ActorId, CancellationToken, CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler,
-    DefaultQueue, DelegatedAction, DelegatedAuthBackend, Delivery, DrainOutcome, Job, JobCx,
-    JobEnqueueOptions, JobError, JobId, JobNeeds, JobRegistry, JobRegistryBuilder,
-    MissedTickPolicy, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, ScheduleExpr,
-    ShutdownReport, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool, enqueue_in, livez,
-    readyz, shutdown_signal, shutdown_token, tracked_upgrade,
+    DeadFilter, DefaultQueue, DelegatedAction, DelegatedAuthBackend, Delivery, DrainOutcome, Job,
+    JobCx, JobEnqueueOptions, JobError, JobId, JobNeeds, JobRegistry, JobRegistryBuilder,
+    LeaseLost, MissedTickPolicy, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, RequeueReport,
+    ScheduleExpr, ShutdownReport, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool,
+    enqueue_in, livez, readyz, requeue_dead, shutdown_signal, shutdown_token, tracked_upgrade,
 };
 pub use managed_auth::{IdentityRecentAuth, clear_stale_session_response};
 pub use route::{

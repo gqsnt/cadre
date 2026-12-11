@@ -136,9 +136,12 @@ impl Mountable for Routes {
                     .route(ok)
                     .protected(Guard::None, Access::Public)
                     .format(Format::Json)
-                    .webhook(WebhookVerifier::new(Secret::new(
-                        b"private-hook-key".to_vec(),
-                    ))),
+                    .webhook(
+                        WebhookVerifier::new(Secret::new(
+                            b"private-hook-key-at-least-32-bytes".to_vec(),
+                        ))
+                        .unwrap(),
+                    ),
             )
             .mount(
                 self.0

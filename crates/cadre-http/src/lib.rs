@@ -19,5 +19,6 @@ pub use limit::{
 pub use runtime_origin::RuntimeUpgradeOriginLayer;
 pub use trace::{TraceLayer, request_id};
 pub use webhook::{
-    RouteWebhookExt, WebhookError, WebhookResolver, WebhookVerifier, verify_webhook_body,
+    RouteWebhookExt, VerifiedWebhook, WebhookError, WebhookResolver, WebhookVerifier,
+    verify_webhook_body,
 };

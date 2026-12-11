@@ -147,7 +147,7 @@ async fn migrate_and_boot(dir: &Path, main: &str, analytics: &str) -> Result<()>
         format!(
             "main_db_url = {main:?}\nanalytics_db_url = {analytics:?}\n\
         dispatch_master = '0123456789abcdef0123456789abcdef'\nmailer_api_key = 'test'\n\
-        payments_api_key = 'test'\npayments_webhook_secret = 'test'\ncarrier_api_key = 'test'\n"
+        payments_api_key = 'test'\npayments_webhook_secret = 'testing-payments-webhook-key-32-bytes'\ncarrier_api_key = 'test'\n"
         ),
     )?;
     let document = ConfigDocument::load_files(&base, Some(&secrets))?;

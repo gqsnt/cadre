@@ -3,7 +3,7 @@
 use std::{num::NonZeroU32, time::Duration};
 
 use cadre::{
-    Guard, PolicyGroup, Profile, RateLimit,
+    Guard, GuestCsrfExt, PolicyGroup, RateLimit,
     auth::{Access, TenantScope},
     http::LimitKey,
     livez,
@@ -76,7 +76,6 @@ impl Mountable for &TenantsRoutes {
 #[derive(Clone)]
 pub struct AppRoutes {
     root: Scope,
-    pub(crate) profile: Profile,
     api_tenant: TenantScope,
     pub livez: Endpoint<Get>,
     pub readyz: Endpoint<Get>,
@@ -90,6 +89,12 @@ pub struct AppRoutes {
     pub payment_webhook: Endpoint<Post>,
 }
 
+impl Default for AppRoutes {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AppRoutes {
     fn login_endpoint(root: &Scope) -> Endpoint<Get> {
         root.lit("login").get()
@@ -99,7 +104,7 @@ impl AppRoutes {
         Self::login_endpoint(&Scope::root()).url_static()
     }
 
-    pub fn for_profile(profile: Profile) -> Self {
+    pub fn new() -> Self {
         let root = Scope::root();
         let tenant = root.lit("tenants").param::<TenantId>(TENANT_ID);
         let api_tenant = root
@@ -120,7 +125,6 @@ impl AppRoutes {
             api_tenant_analytics: api_tenant.lit("analytics").get(),
             payment_webhook: root.lit("webhooks").lit("payments").post(),
             api_tenant: TenantScope::new(&api_tenant),
-            profile,
             root,
         }
     }
@@ -165,6 +169,7 @@ impl Mountable for &AppRoutes {
             .mount(
                 self.login_submit
                     .route_with(self.clone(), handlers::login_submit)
+                    .guest_csrf()
                     .protected(Guard::None, Access::Public)
                     .format(Format::Html)
                     .pre_auth_rate_limited("dispatch.login", quota(5, 5, LimitKey::Ip)),

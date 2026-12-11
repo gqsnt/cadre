@@ -78,9 +78,6 @@ impl IntoProblem for BackroomError {
 #[derive(Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct SignupForm {
-    #[serde(default, rename = "_csrf")]
-    #[garde(skip)]
-    pub csrf: String,
     #[garde(email)]
     pub email: String,
     #[garde(length(min = 1, max = 120))]
@@ -93,9 +90,6 @@ pub struct SignupForm {
 
 #[derive(Deserialize, Validate)]
 pub struct LoginForm {
-    #[serde(default, rename = "_csrf")]
-    #[garde(skip)]
-    pub csrf: String,
     #[garde(email)]
     pub email: String,
     #[garde(length(min = 1, max = 200))]
@@ -184,7 +178,7 @@ pub fn home(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
 
 pub fn login_page(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
     view! {
-        let csrf = guest_csrf_token(cx, routes.profile)?;
+        let csrf = guest_csrf_token(cx)?;
         <html>
             <body>
                 <h1>"Sign in"</h1>
@@ -237,7 +231,6 @@ pub async fn signup(
     ValidatedForm(input): ValidatedForm<SignupForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
-    verify_guest_csrf(cx, routes.profile, &input.csrf)?;
     let user_agent = request_user_agent(cx);
     let password_hash = cx
         .password_hasher()?
@@ -319,7 +312,6 @@ pub async fn login(
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
-    verify_guest_csrf(cx, routes.profile, &input.csrf)?;
     let user_agent = request_user_agent(cx);
 
     let mut db = cx.db()?;

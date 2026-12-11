@@ -18,7 +18,8 @@ fn cookie_name(profile: Profile) -> &'static str {
 
 /// Issues or reuses the guest CSRF token for a form on a route with no credential guard.
 /// The request must run through Topcoat's cookie layer.
-pub fn guest_csrf_token(cx: &Cx, profile: Profile) -> Result<String> {
+pub fn guest_csrf_token(cx: &Cx) -> Result<String> {
+    let profile = request_profile(cx)?;
     let jar = try_cookies(cx).ok_or_else(|| Error::msg("guest CSRF requires CookieLayer"))?;
     let name = cookie_name(profile);
     if let Some(cookie) = jar.get(name)
@@ -41,12 +42,34 @@ pub fn guest_csrf_token(cx: &Cx, profile: Profile) -> Result<String> {
 
 /// Checks a submitted guest CSRF token against the incoming cookie.
 /// A missing, malformed, or mismatched token returns `403 Forbidden`.
-pub fn verify_guest_csrf(cx: &Cx, profile: Profile, submitted: &str) -> Result<()> {
+/// ```compile_fail,E0061
+/// use cadre_auth::{verify_guest_csrf, Profile};
+/// fn old(cx: &topcoat::context::Cx) {
+///     verify_guest_csrf(cx, Profile::Development, "token");
+/// }
+/// ```
+pub fn verify_guest_csrf(cx: &Cx, submitted: &str) -> Result<()> {
+    let cookie = incoming_guest_cookie(cx)?;
+    if constant_time_eq(cookie.value(), submitted) {
+        Ok(())
+    } else {
+        Err(forbidden().into())
+    }
+}
+
+fn request_profile(cx: &Cx) -> Result<Profile> {
+    topcoat::context::try_context::<Profile>(cx)
+        .copied()
+        .ok_or_else(|| Error::msg("missing request Profile"))
+}
+
+pub(crate) fn incoming_guest_cookie(cx: &Cx) -> Result<Cookie<'_>> {
+    let profile = request_profile(cx)?;
     let cookie = raw_request_cookie(cx, cookie_name(profile))
         .map_err(|_| forbidden())?
         .ok_or_else(forbidden)?;
-    if Token::decode(cookie.value()).is_ok() && constant_time_eq(cookie.value(), submitted) {
-        return Ok(());
+    if Token::decode(cookie.value()).is_ok() {
+        return Ok(cookie);
     }
     Err(forbidden().into())
 }

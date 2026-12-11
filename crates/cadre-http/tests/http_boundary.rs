@@ -872,8 +872,8 @@ async fn webhook_from_resolves_the_verifier_from_request_context() {
 
     const NOW: i64 = 1_700_000_000;
     const PAYLOAD: &str = "event body";
-    let service = Service(Secret::new(b"service key".to_vec()));
-    let signer = WebhookVerifier::new(service.0.clone());
+    let service = Service(Secret::new(b"service key at least 32 bytes long".to_vec()));
+    let signer = WebhookVerifier::new(service.0.clone()).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let build = |service: Option<Service>| {
         let calls = Arc::clone(&calls);
@@ -883,12 +883,12 @@ async fn webhook_from_resolves_the_verifier_from_request_context() {
             .route(async |cx: &Cx, body: Body| -> Result<&'static str> {
                 let bytes =
                     verify_webhook_body(cx, body, Timestamp::from_second(NOW).unwrap()).await?;
-                assert_eq!(bytes.as_ref(), PAYLOAD.as_bytes());
+                assert_eq!(bytes.body.as_ref(), PAYLOAD.as_bytes());
                 Ok("ok")
             })
             .webhook_from::<Service>(move |service| {
                 calls.fetch_add(1, Ordering::SeqCst);
-                WebhookVerifier::new(service.0.clone())
+                WebhookVerifier::new(service.0.clone()).unwrap()
             });
         let mut builder = Router::builder().mount(binding);
         if let Some(service) = service {
@@ -925,4 +925,22 @@ async fn webhook_from_resolves_the_verifier_from_request_context() {
         assert_eq!(response.status(), status);
     }
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn webhook_rejects_short_secrets_and_invalid_tolerances() {
+    use cadre_http::WebhookVerifier;
+    use jiff::SignedDuration;
+    for len in [0, 31] {
+        assert!(WebhookVerifier::new(vec![1; len]).is_err());
+    }
+    let verifier = WebhookVerifier::new(vec![1; 32]).unwrap();
+    for age in [-1, 0, 3601] {
+        assert!(
+            verifier
+                .clone()
+                .max_age(SignedDuration::from_secs(age))
+                .is_err()
+        );
+    }
 }

@@ -59,6 +59,7 @@ impl Clock for SharedClock {
 type ServiceInserter = Box<dyn Fn(&mut ContextMap) + Send + Sync>;
 
 struct AppServicesLayer {
+    profile: Profile,
     inserters: Vec<ServiceInserter>,
     limiter: Arc<dyn RateLimiter>,
 }
@@ -73,6 +74,7 @@ impl Layer for AppServicesLayer {
         for insert in &self.inserters {
             insert(&mut map);
         }
+        map.insert(self.profile);
         map.insert(self.limiter.clone());
         map
     }
@@ -494,7 +496,13 @@ impl<C: Clock + Clone> CadreApp<C> {
             let auth_for_mount = auth.clone();
             let mount: MountStep = Box::new(move |builder| builder.layer(auth_for_mount.layer()));
             let verify: VerifyStep = Box::new(move |router, errors| {
-                if let Err(err) = auth.verify_policies(router) {
+                for err in [
+                    auth.verify_policies(router),
+                    cadre_auth::verify_guest_csrf_routes(router),
+                ]
+                .into_iter()
+                .filter_map(std::result::Result::err)
+                {
                     for e in err.errors() {
                         errors.push(e.to_string());
                     }
@@ -638,6 +646,7 @@ impl<C: Clock + Clone> CadreApp<C> {
         // 4. Mount layers in guaranteed canonical Topcoat LIFO order:
         builder = builder
             .layer(AppServicesLayer {
+                profile,
                 inserters: self.service_inserters,
                 limiter: limiter.clone(),
             })

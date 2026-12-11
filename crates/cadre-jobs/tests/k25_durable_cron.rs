@@ -557,6 +557,11 @@ async fn stale_scheduler_below_advanced_cursor_is_already_committed_and_seed_res
 
     let t2 = t0.checked_add(SignedDuration::from_mins(2)).unwrap();
     peer.seed_cursor("s.stale", t2).await.unwrap();
+    let lost = stale
+        .advance_cursor_skip("s.stale", t2, t0)
+        .await
+        .unwrap_err();
+    assert!(lost.is::<cadre_jobs::LeaseLost>());
     let before = peer.load_cursor("s.stale").await.unwrap().unwrap();
 
     for target in [t0.checked_add(SignedDuration::from_mins(1)).unwrap(), t2] {
@@ -733,4 +738,107 @@ async fn idempotency_purge_cron_runs_on_default_queue() {
     let remaining = IdempotencyEntry::all().exec(&mut db).await.unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].scope_key, "live");
+}
+
+#[tokio::test]
+async fn ten_year_calendar_outage_counts_ticks_in_bounded_time() {
+    let start: Timestamp = "2010-01-01T00:00:00Z".parse().unwrap();
+    let end: Timestamp = "2020-01-01T00:00:00Z".parse().unwrap();
+    let days = end.duration_since(start).as_secs() as usize / 86400;
+    let clock = TestClock::new(end);
+    for (expr, count) in [
+        (
+            ScheduleExpr::daily_at(12, 0, 0, "America/New_York").unwrap(),
+            days,
+        ),
+        (ScheduleExpr::cron("* * * * *", "UTC").unwrap(), days * 1440),
+    ] {
+        for policy in [MissedTickPolicy::RunLatest, MissedTickPolicy::Skip] {
+            let schedule = CronSchedule::new("outage", expr.clone(), |t| ScheduledPing {
+                scheduled_for: t.to_string(),
+            })
+            .missed_policy(policy);
+            let scheduler = CronScheduler::new(
+                fresh_memory_db().await,
+                clock.clone(),
+                registry(),
+                vec![schedule],
+                CronConfig::default(),
+            )
+            .unwrap();
+            scheduler.seed_cursor("outage", start).await.unwrap();
+            let begin = std::time::Instant::now();
+            let report = scheduler.tick_once().await.unwrap();
+            assert!(begin.elapsed() < Duration::from_millis(50));
+            assert_eq!(report.skipped_count + report.committed.len(), count);
+            assert_eq!(
+                report.committed.len(),
+                usize::from(policy == MissedTickPolicy::RunLatest)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn scheduler_and_worker_reject_zero_poll_intervals() {
+    let config = CronConfig {
+        poll_interval: Duration::ZERO,
+        ..CronConfig::default()
+    };
+    assert!(
+        CronScheduler::new(
+            fresh_memory_db().await,
+            TestClock::new(Timestamp::UNIX_EPOCH),
+            registry(),
+            vec![],
+            config
+        )
+        .is_err()
+    );
+    let config = cadre_jobs::WorkerConfig {
+        poll_interval: Duration::ZERO,
+        ..Default::default()
+    };
+    assert!(config.validate().is_err());
+}
+
+#[tokio::test]
+async fn latest_calendar_summary_matches_distinct_scheduled_instants() {
+    for (spec, start, end) in [
+        (
+            "*/15 1-3 * * *",
+            "2026-03-08T05:01:00Z",
+            "2026-03-08T07:00:00Z",
+        ),
+        (
+            "*/15 1-3 * * *",
+            "2026-10-31T23:00:00Z",
+            "2026-11-01T06:35:00Z",
+        ),
+        (
+            "30 12 1,29 2,3 5",
+            "2023-02-01T17:00:00Z",
+            "2024-03-31T04:30:00Z",
+        ),
+    ] {
+        let start = start.parse().unwrap();
+        let end = end.parse().unwrap();
+        let expr = ScheduleExpr::cron(spec, "America/New_York").unwrap();
+        let expected = expr.due_instants_between(start, end).unwrap();
+        let schedule = CronSchedule::new("latest", expr, |t| ScheduledPing {
+            scheduled_for: t.to_string(),
+        });
+        let scheduler = CronScheduler::new(
+            fresh_memory_db().await,
+            TestClock::new(end),
+            registry(),
+            vec![schedule],
+            CronConfig::default(),
+        )
+        .unwrap();
+        scheduler.seed_cursor("latest", start).await.unwrap();
+        let report = scheduler.tick_once().await.unwrap();
+        assert_eq!(report.committed[0].1, *expected.last().unwrap());
+        assert_eq!(report.skipped_count + 1, expected.len());
+    }
 }

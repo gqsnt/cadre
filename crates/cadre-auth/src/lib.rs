@@ -370,8 +370,8 @@ pub use layer::{
 };
 pub use password::{PasswordHashError, PasswordHasher, PasswordHasherConfig, VerifyOutcome};
 pub use policy::{
-    Access, BindingPolicyExt, Guard, PolicyError, PolicyErrors, PolicyGroup, RoutePolicy,
-    TenantScope,
+    Access, BindingPolicyExt, Guard, GuestCsrf, GuestCsrfExt, PolicyError, PolicyErrors,
+    PolicyGroup, RoutePolicy, TenantScope, verify_guest_csrf_routes,
 };
 pub use signed::{
     SignedHref, SignedUrlConfig, SignedUrlError, SignedUrlKeyRing, sign_url, verify_signed_request,

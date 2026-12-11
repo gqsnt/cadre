@@ -21,7 +21,7 @@ use dispatch::{
     Membership, PaymentGateway, PaymentOperation, ProcessPaymentWebhook, PruneAuditTrail, Role,
     RollupDailyMetrics, SendInvoiceEmail, SendShipmentAlert, Shipment, ShipmentStatus,
     SyncCarrierTracking, Tenant, TrackingStatus, app, audit_summary, backfill_metrics,
-    enqueue_sync, reconcile_dead, rotate_api_key,
+    enqueue_sync, rotate_api_key,
 };
 use jiff::{SignedDuration, Timestamp};
 
@@ -226,7 +226,7 @@ async fn outbox(app: &Runtime, id: JobId) -> Result<OutboxEntry> {
 #[tokio::test]
 async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
     let config = config()?;
-    let payments = PaymentGateway::new(config.require()?);
+    let payments = PaymentGateway::new(config.require()?)?;
     let carrier = CarrierClient::new(config.require()?);
     let mailer = MailerService::new(config.require()?);
     let audit = AuditSink::new(config.require()?);
@@ -488,7 +488,7 @@ impl Clock for DeadlineClock {
 async fn jobs_crossing_delivery_deadline_do_not_call_providers() -> Result<()> {
     let clock = DeadlineClock::default();
     let config = config()?;
-    let payments = PaymentGateway::new(config.require()?);
+    let payments = PaymentGateway::new(config.require()?)?;
     let mailer = MailerService::new(config.require()?);
     let app = fixture(clock)?
         .replace(payments.clone())
@@ -732,14 +732,24 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
             .await?;
     }
     clock.advance(SignedDuration::from_secs(1));
-    reconcile_dead(&runtime, Some("critical".to_owned()), 1).await?;
+    runtime
+        .requeue_dead(cadre::DeadFilter {
+            queue: Some("critical".to_owned()),
+            limit: 1.try_into()?,
+        })
+        .await?;
     let requeued = outbox(&app, live_dead).await?;
     assert_eq!(requeued.state, OutboxState::Ready);
     assert_eq!(requeued.attempt, 1);
     assert!(requeued.last_error.is_none());
     assert_eq!(outbox(&app, expired).await?.state, OutboxState::Dead);
     assert_eq!(outbox(&app, other_queue).await?.state, OutboxState::Dead);
-    reconcile_dead(&runtime, None, 50).await?;
+    runtime
+        .requeue_dead(cadre::DeadFilter {
+            queue: None,
+            limit: 50.try_into()?,
+        })
+        .await?;
     assert_eq!(outbox(&app, other_queue).await?.state, OutboxState::Ready);
 
     for _ in 0..2 {

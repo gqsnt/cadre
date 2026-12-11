@@ -46,5 +46,5 @@ pub fn app() -> cadre::App {
         .cron(Cron::housekeeping().with(jobs::schedules))
         .auth_managed::<DispatchIdentity>()
         .extend::<DispatchHttp>()
-        .routes(|boot| Ok(AppRoutes::for_profile(boot.profile())))
+        .routes(|_| Ok(AppRoutes::new()))
 }

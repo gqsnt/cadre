@@ -8,17 +8,15 @@ use cadre::{
     jobs::ProcessOutcome,
     prelude::{
         Auth, BindingFormatExt, BindingPolicyExt, Config, Cx, Db, DefaultQueue, DelegatedAction,
-        Delivery, Format, IdentityLoader, IdentityRecentAuth, Job, JobCx, JobEnqueueOptions,
-        ManagedAuth, Profile, PublicOrigin, Result, Runtime, RuntimeBuilder, Scope,
-        clear_stale_session_response, db, enqueue_in, guest_csrf_token, verify_guest_csrf,
+        Delivery, Format, GuestCsrfExt, IdentityLoader, IdentityRecentAuth, Job, JobCx,
+        JobEnqueueOptions, ManagedAuth, Profile, PublicOrigin, Result, Runtime, RuntimeBuilder,
+        Scope, clear_stale_session_response, db, enqueue_in, guest_csrf_token,
         with_framework_models,
     },
     toasty::{self, Executor},
     topcoat::{
         cookie::Cookie,
-        router::{
-            Body, Method, StatusCode, content::Form, header, request::Request, response::Response,
-        },
+        router::{Body, Method, StatusCode, header, request::Request, response::Response},
     },
 };
 use http_body_util::BodyExt;
@@ -134,17 +132,10 @@ impl Job for RecordJob {
 
 async fn login_form(cx: &Cx) -> Result<String> {
     assert!(TestAuth::try_identity(cx)?.is_none());
-    guest_csrf_token(cx, Profile::Test)
+    guest_csrf_token(cx)
 }
 
-#[derive(Deserialize)]
-struct LoginForm {
-    #[serde(rename = "_csrf", default)]
-    csrf: String,
-}
-
-async fn login(cx: &Cx, Form(form): Form<LoginForm>) -> Result<String> {
-    verify_guest_csrf(cx, Profile::Test, &form.csrf)?;
+async fn login(cx: &Cx) -> Result<String> {
     let mut db = db(cx)?;
     let user = Account::get_by_id(&mut db, 1).await?;
     let mut tx = db.begin().await?;
@@ -219,6 +210,7 @@ fn routes<const CONFIGURED: bool>(
             root.lit("login")
                 .post()
                 .route(login)
+                .guest_csrf()
                 .protected(Guard::None, Access::Public)
                 .format(Format::Html),
         )
@@ -247,6 +239,7 @@ fn routes<const CONFIGURED: bool>(
             root.lit("reset")
                 .post()
                 .route(reset)
+                .csrf_exempt()
                 .protected(Guard::None, Access::Public)
                 .format(Format::Html),
         )

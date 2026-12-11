@@ -290,7 +290,20 @@ async fn reconcile_dead_requeues_only_the_requested_batch() {
             .await
             .unwrap();
     }
-    backroom::reconcile_dead(db.db(), now, 10).await.unwrap();
+    let filter = cadre::DeadFilter {
+        queue: None,
+        limit: 10.try_into().unwrap(),
+    };
+    let mut tx = db.begin().await.unwrap();
+    let report = cadre::requeue_dead(&mut tx, filter.clone(), now)
+        .await
+        .unwrap();
+    assert_eq!(report.requeued, 10);
+    tx.rollback().await.unwrap();
+    let report = cadre::requeue_dead(&mut db.db(), filter, now)
+        .await
+        .unwrap();
+    assert_eq!(report.requeued, 10);
 
     let rows = OutboxEntry::all()
         .order_by(OutboxEntry::fields().id().asc())
