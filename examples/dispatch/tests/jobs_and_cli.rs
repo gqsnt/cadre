@@ -363,6 +363,144 @@ async fn run_cli(app: &App, args: &[&str]) -> Result<()> {
 }
 
 #[tokio::test]
+async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
+    use cadre::{Action, AuthBackend, CredentialGrant, Decision, auth::TenantAction};
+    use dispatch::{
+        ApproveRefund, CancelShipmentAction, CreateShipmentAction, DailyMetricId, DispatchAuth,
+        DispatchScopes, ReadAnalyticsAction,
+    };
+
+    let (_temp, app, _) = fixture(TestClock::new(now())).await?;
+    let (tenant_a, owner, mut shipment, mut invoice) = records(&app).await?;
+    invoice.status = InvoiceStatus::Paid;
+    let mut db = app.db();
+    let tenant_b = Tenant::create().name("Other tenant").exec(&mut db).await?;
+    Membership::create()
+        .tenant_id(tenant_b.id)
+        .account_id(owner.id)
+        .role(Role::Owner)
+        .exec(&mut db)
+        .await?;
+    let hash = BearerHash::from_raw("tenant-binding-test-fixture");
+    DispatchApiKeyRow::create()
+        .tenant_id(Some(tenant_a.id))
+        .account_id(owner.id)
+        .label("test")
+        .token_hash(hash.to_hex())
+        .scopes_json(serde_json::to_string(&DispatchScopes {
+            shipments_write: true,
+            billing_refund: true,
+            analytics_read: true,
+        })?)
+        .created_at(now())
+        .exec(&mut db)
+        .await?;
+
+    let auth = DispatchAuth::new(db);
+    let bearer = auth.load_bearer(&hash).await?.unwrap();
+    let grant = CredentialGrant::Bearer(&bearer.grant);
+    for (tenant_id, expected) in [
+        (tenant_a.id, Decision::Allow),
+        (tenant_b.id, Decision::Hide),
+    ] {
+        let member = auth
+            .load_membership(&tenant_id, &bearer.user)
+            .await?
+            .unwrap();
+        shipment.tenant_id = tenant_id;
+        invoice.tenant_id = tenant_id;
+        let metric = DailyMetric {
+            id: DailyMetricId(1),
+            tenant_id,
+            day: "2026-03-05".into(),
+            shipment_count: 1,
+            revenue_cents: 0,
+        };
+        let decisions = [
+            Action::decide(
+                CreateShipmentAction,
+                &bearer.user,
+                Some(&member),
+                grant,
+                &shipment,
+            ),
+            CancelShipmentAction.decide(&bearer.user, Some(&member), grant, &shipment),
+            ApproveRefund.decide(&bearer.user, Some(&member), grant, &invoice),
+            Action::decide(
+                ReadAnalyticsAction,
+                &bearer.user,
+                Some(&member),
+                grant,
+                &metric,
+            ),
+            TenantAction::decide(CreateShipmentAction, &bearer.user, &member, grant),
+            TenantAction::decide(ReadAnalyticsAction, &bearer.user, &member, grant),
+        ];
+        assert_eq!(decisions, [expected; 6], "tenant {tenant_id}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn api_key_rotation_preserves_scopes_from_latest_active_key() -> Result<()> {
+    use dispatch::DispatchScopes;
+
+    let (_temp, app, _) = fixture(TestClock::new(now())).await?;
+    let (tenant, owner, _, _) = records(&app).await?;
+    let mut db = app.db();
+    let default_scopes = serde_json::to_string(&DispatchScopes::default())?;
+    let latest_scopes = serde_json::to_string(&DispatchScopes {
+        shipments_write: true,
+        analytics_read: true,
+        ..DispatchScopes::default()
+    })?;
+    let mut prior_ids = Vec::new();
+    for (fixture_token, scopes_json, revoked_at) in [
+        ("older-active", &default_scopes, None),
+        ("latest-active", &latest_scopes, None),
+        ("already-revoked", &default_scopes, Some(now())),
+    ] {
+        let key = DispatchApiKeyRow::create()
+            .tenant_id(Some(tenant.id))
+            .account_id(owner.id)
+            .label("ops")
+            .token_hash(BearerHash::from_raw(fixture_token).to_hex())
+            .scopes_json(scopes_json.as_str())
+            .revoked_at(revoked_at)
+            .created_at(now())
+            .exec(&mut db)
+            .await?;
+        prior_ids.push(key.id);
+    }
+
+    run_cli(
+        &app,
+        &[
+            "rotate-api-key",
+            "--tenant-id",
+            &tenant.id.to_string(),
+            "--label",
+            "ops",
+        ],
+    )
+    .await?;
+
+    let fields = DispatchApiKeyRow::fields();
+    let keys = DispatchApiKeyRow::filter(fields.tenant_id().eq(Some(tenant.id)))
+        .filter(fields.label().eq("ops"))
+        .exec(&mut db)
+        .await?;
+    assert_eq!(keys.len(), prior_ids.len() + 1);
+    for id in prior_ids {
+        let key = keys.iter().find(|key| key.id == id).unwrap();
+        assert_eq!(key.revoked_at, Some(now()));
+    }
+    let replacement = keys.iter().find(|key| key.revoked_at.is_none()).unwrap();
+    assert_eq!(replacement.scopes_json, latest_scopes);
+    Ok(())
+}
+
+#[tokio::test]
 async fn dispatch_cli_commands_operate_on_the_configured_databases() -> Result<()> {
     let clock = TestClock::new(now());
     let (_temp, app, _) = fixture(clock.clone()).await?;

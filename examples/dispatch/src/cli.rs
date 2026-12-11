@@ -245,12 +245,17 @@ async fn rotate_api_key(app: &App, tenant_id: TenantId, label: String) -> Result
 
     let now = app.clock().now_utc();
     let keys = DispatchApiKeyRow::fields();
-    for mut key in DispatchApiKeyRow::filter(keys.tenant_id().eq(Some(tenant_id)))
+    let active_keys = DispatchApiKeyRow::filter(keys.tenant_id().eq(Some(tenant_id)))
         .filter(keys.label().eq(label.as_str()))
         .filter(keys.revoked_at().is_none())
+        .order_by(keys.id().desc())
         .exec(&mut tx)
-        .await?
-    {
+        .await?;
+    let scopes_json = match active_keys.first() {
+        Some(key) => key.scopes_json.clone(),
+        None => serde_json::to_string(&DispatchScopes::default())?,
+    };
+    for mut key in active_keys {
         key.update().revoked_at(Some(now)).exec(&mut tx).await?;
     }
 
@@ -260,7 +265,7 @@ async fn rotate_api_key(app: &App, tenant_id: TenantId, label: String) -> Result
         .account_id(owner.id)
         .label(label)
         .token_hash(BearerHash::from_raw(&raw).to_hex())
-        .scopes_json(serde_json::to_string(&DispatchScopes::default())?)
+        .scopes_json(scopes_json)
         .created_at(now)
         .exec(&mut tx)
         .await?;

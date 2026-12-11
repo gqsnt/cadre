@@ -36,6 +36,12 @@ pub struct DispatchScopes {
     pub analytics_read: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchBearerGrant {
+    pub tenant_id: Option<TenantId>,
+    pub scopes: DispatchScopes,
+}
+
 #[derive(Clone)]
 pub struct DispatchAuth {
     db: Db,
@@ -131,7 +137,7 @@ async fn load_session(
 async fn load_bearer(
     exec: &mut dyn Executor,
     token_hash: &BearerHash,
-) -> Result<Option<BearerRecord<Account, DispatchScopes>>> {
+) -> Result<Option<BearerRecord<Account, DispatchBearerGrant>>> {
     let Some(row) = DispatchApiKeyRow::filter(
         DispatchApiKeyRow::fields()
             .token_hash()
@@ -148,7 +154,10 @@ async fn load_bearer(
     };
     Ok(Some(BearerRecord {
         user,
-        grant: serde_json::from_str(&row.scopes_json)?,
+        grant: DispatchBearerGrant {
+            tenant_id: row.tenant_id,
+            scopes: serde_json::from_str(&row.scopes_json)?,
+        },
         expires_at: row.expires_at,
         revoked_at: row.revoked_at,
     }))
@@ -243,7 +252,7 @@ impl AuthBackend for DispatchAuth {
     type User = Account;
     type TenantId = TenantId;
     type Membership = Membership;
-    type BearerGrant = DispatchScopes;
+    type BearerGrant = DispatchBearerGrant;
     type SessionMeta = DispatchSessionMeta;
 
     fn rate_limit_user_key(&self, user: &Account) -> Option<String> {
@@ -257,7 +266,7 @@ impl AuthBackend for DispatchAuth {
     async fn load_bearer(
         &self,
         token_hash: &BearerHash,
-    ) -> Result<Option<BearerRecord<Account, DispatchScopes>>> {
+    ) -> Result<Option<BearerRecord<Account, DispatchBearerGrant>>> {
         load_bearer(&mut self.db.clone(), token_hash).await
     }
 
@@ -350,7 +359,7 @@ impl<D: DispatchMainDatabase> AuthRecheck<Tx<'_, D>> for DispatchAuth {
         &self,
         tx: &mut Tx<'_, D>,
         token_hash: &BearerHash,
-    ) -> Result<Option<BearerRecord<Account, DispatchScopes>>> {
+    ) -> Result<Option<BearerRecord<Account, DispatchBearerGrant>>> {
         load_bearer(tx, token_hash).await
     }
 
@@ -431,13 +440,24 @@ fn allowed_if(condition: bool) -> Decision {
 }
 
 fn scope_allows(
-    grant: CredentialGrant<'_, DispatchScopes>,
+    grant: CredentialGrant<'_, DispatchBearerGrant>,
     scope: impl FnOnce(&DispatchScopes) -> bool,
 ) -> bool {
     match grant {
         CredentialGrant::Session => true,
-        CredentialGrant::Bearer(scopes) => scope(scopes),
+        CredentialGrant::Bearer(grant) => scope(&grant.scopes),
     }
+}
+
+fn bearer_tenant_mismatch(
+    grant: CredentialGrant<'_, DispatchBearerGrant>,
+    tenant_id: Option<&TenantId>,
+) -> bool {
+    matches!(
+        grant,
+        CredentialGrant::Bearer(grant)
+            if grant.tenant_id.as_ref().is_some_and(|bound| Some(bound) != tenant_id)
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -450,8 +470,11 @@ impl TenantAction<DispatchAuth> for CreateShipmentAction {
         self,
         user: &Account,
         membership: &Membership,
-        grant: CredentialGrant<'_, DispatchScopes>,
+        grant: CredentialGrant<'_, DispatchBearerGrant>,
     ) -> Decision {
+        if bearer_tenant_mismatch(grant, Some(&membership.tenant_id)) {
+            return Decision::Hide;
+        }
         allowed_if(
             membership.account_id == user.id
                 && matches!(membership.role, Role::Owner | Role::Ops)
@@ -467,7 +490,7 @@ impl Action<DispatchAuth, Shipment> for CreateShipmentAction {
         self,
         user: &Account,
         membership: Option<&Membership>,
-        grant: CredentialGrant<'_, DispatchScopes>,
+        grant: CredentialGrant<'_, DispatchBearerGrant>,
         shipment: &Shipment,
     ) -> Decision {
         match membership_for(user, membership, shipment.tenant_id) {
@@ -487,7 +510,7 @@ impl Action<DispatchAuth, Shipment> for CancelShipmentAction {
         self,
         user: &Account,
         membership: Option<&Membership>,
-        grant: CredentialGrant<'_, DispatchScopes>,
+        grant: CredentialGrant<'_, DispatchBearerGrant>,
         shipment: &Shipment,
     ) -> Decision {
         match Action::decide(CreateShipmentAction, user, membership, grant, shipment) {
@@ -511,7 +534,7 @@ impl Action<DispatchAuth, Invoice> for ApproveRefund {
         self,
         user: &Account,
         membership: Option<&Membership>,
-        grant: CredentialGrant<'_, DispatchScopes>,
+        grant: CredentialGrant<'_, DispatchBearerGrant>,
         invoice: &Invoice,
     ) -> Decision {
         match RefundAccess.decide(user, membership, grant, invoice) {
@@ -532,9 +555,12 @@ impl Action<DispatchAuth, Invoice> for RefundAccess {
         self,
         user: &Account,
         membership: Option<&Membership>,
-        grant: CredentialGrant<'_, DispatchScopes>,
+        grant: CredentialGrant<'_, DispatchBearerGrant>,
         invoice: &Invoice,
     ) -> Decision {
+        if bearer_tenant_mismatch(grant, invoice.tenant_id()) {
+            return Decision::Hide;
+        }
         let Some(membership) = membership_for(user, membership, invoice.tenant_id) else {
             return Decision::Hide;
         };
@@ -558,8 +584,11 @@ impl TenantAction<DispatchAuth> for ReadAnalyticsAction {
         self,
         user: &Account,
         membership: &Membership,
-        grant: CredentialGrant<'_, DispatchScopes>,
+        grant: CredentialGrant<'_, DispatchBearerGrant>,
     ) -> Decision {
+        if bearer_tenant_mismatch(grant, Some(&membership.tenant_id)) {
+            return Decision::Hide;
+        }
         allowed_if(
             membership.account_id == user.id && scope_allows(grant, |scopes| scopes.analytics_read),
         )
@@ -573,7 +602,7 @@ impl Action<DispatchAuth, DailyMetric> for ReadAnalyticsAction {
         self,
         user: &Account,
         membership: Option<&Membership>,
-        grant: CredentialGrant<'_, DispatchScopes>,
+        grant: CredentialGrant<'_, DispatchBearerGrant>,
         metric: &DailyMetric,
     ) -> Decision {
         match membership_for(user, membership, metric.tenant_id) {
