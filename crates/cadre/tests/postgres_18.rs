@@ -491,7 +491,7 @@ async fn flash(db: Db) -> Result<()> {
 
 fn registry() -> Result<JobRegistry> {
     JobRegistry::builder()
-        .register::<PurgeExpiredFlash>()
+        .register_on::<cadre::DefaultQueue, PurgeExpiredFlash>()
         .build()
 }
 

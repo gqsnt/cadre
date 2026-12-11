@@ -117,12 +117,17 @@ impl DelegatedAction<Record> for Inspect {
 struct RecordJob(u64);
 
 impl Job for RecordJob {
-    type Queue = DefaultQueue;
+    type Inputs = cadre::Delegated<ManagedAuth<TestIdentity>>;
     const NAME: &'static str = "managed_auth.record";
 
-    async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
+    async fn run(
+        self,
+        _: &JobCx,
+        _: Delivery,
+        auth: cadre::DelegatedFor<ManagedAuth<TestIdentity>>,
+    ) -> Result<()> {
         let record = Record(self.0);
-        let proof = cx.authorize_action(Inspect, &record).await?;
+        let proof = auth.authorize_action(Inspect, &record).await?;
         assert_eq!(proof.user().id, self.0);
         Ok(())
     }
@@ -196,7 +201,7 @@ fn routes<const CONFIGURED: bool>(
     builder
         .auth_managed::<TestIdentity>()
         .queue::<DefaultQueue>()
-        .jobs(|jobs| jobs.register::<RecordJob>())
+        .jobs(|jobs| jobs.register_on::<DefaultQueue, RecordJob>())
         .mount(
             root.lit("login")
                 .get()

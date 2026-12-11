@@ -28,9 +28,9 @@ struct ScheduledPing {
 }
 
 impl Job for ScheduledPing {
-    type Queue = DefaultQueue;
+    type Inputs = ();
     const NAME: &'static str = "test.scheduled_ping";
-    async fn run(self, _cx: &JobCx, _delivery: Delivery) -> Result<()> {
+    async fn run(self, _cx: &JobCx, _delivery: Delivery, _: ()) -> Result<()> {
         Ok(())
     }
 }
@@ -48,7 +48,7 @@ async fn fresh_memory_db() -> toasty::Db {
 
 fn registry() -> JobRegistry {
     JobRegistry::builder()
-        .register::<ScheduledPing>()
+        .register_on::<DefaultQueue, ScheduledPing>()
         .build()
         .unwrap()
 }

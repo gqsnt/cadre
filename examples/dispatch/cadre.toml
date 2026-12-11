@@ -28,12 +28,7 @@ ttl_secs = 120
 max_payload_bytes = 16384
 
 [cron]
-enabled = true
 lease_duration_secs = 45
-poll_interval_ms = 250
-
-[jobs.queues.default]
-concurrency = 4
 
 [jobs.queues.critical]
 concurrency = 2

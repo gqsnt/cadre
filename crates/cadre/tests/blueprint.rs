@@ -6,7 +6,7 @@ use std::sync::{
 use cadre::{
     Access, Action, ActorId, App, AppClock, Auth, AuthSpec, AuthUser, BindingFormatExt,
     BindingPolicyExt, CancellationToken, Clock, Config, ConfigDocument, ConfigSection,
-    CredentialGrant, Cron, Cx, Database, DatabaseHandle, DatabaseInput, Db, Decision, DefaultQueue,
+    CredentialGrant, Cx, Database, DatabaseHandle, DatabaseInput, Db, Decision, DefaultQueue,
     DelegatedAction, Delivery, Error, Format, Guard, Housekeeping, HttpExtension, HttpPolicies,
     IdentityLoader, Job, JobCx, JobEnqueueOptions, JobError, JobSchedules, ManagedAuth,
     MissedTickPolicy, Mountable, On, OptionalSection, PrimaryDb, Profile, PurgeExpiredFlash,
@@ -318,10 +318,18 @@ impl Queue for MailQueue {
 struct RetryMail;
 
 impl Job for RetryMail {
-    type Queue = MailQueue;
+    type Inputs = ();
     const NAME: &'static str = "blueprint.retry_mail";
 
-    async fn run(self, _: &JobCx, _: Delivery) -> Result<()> {
+    fn schedules(schedules: &mut JobSchedules<Self>) {
+        schedules
+            .every_minutes("mail_retry", 5, |_| RetryMail)
+            .skip_missed();
+        schedules
+            .cron("mail_digest", "0 9 * * *", "UTC", |_| RetryMail)
+            .catch_up(3);
+    }
+    async fn run(self, _: &JobCx, _: Delivery, _: ()) -> Result<()> {
         Err(JobError::retryable("test backoff").into())
     }
 }
@@ -332,7 +340,7 @@ struct ScheduledMail;
 type ScheduledWork = (On<MailQueue, (ScheduledMail,)>,);
 
 impl Job for ScheduledMail {
-    type Queue = DefaultQueue;
+    type Inputs = ();
     const NAME: &'static str = "scheduled_mail";
 
     fn schedules(s: &mut JobSchedules<Self>) {
@@ -342,7 +350,7 @@ impl Job for ScheduledMail {
         s.cron("weekly", "0 9 * * 1", "UTC", |_| Self);
     }
 
-    async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
+    async fn run(self, cx: &JobCx, _: Delivery, _: ()) -> Result<()> {
         cx.jobs::<ScheduledWork>()?;
         Ok(())
     }
@@ -407,11 +415,12 @@ async fn work_catalog_places_scheduled_jobs_and_installs_only_its_producer() {
 #[tokio::test]
 async fn lowers_typed_queues_and_applies_retry_backoff() {
     let clock = test_clock();
-    let doc = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None).unwrap();
-    let delay = SignedDuration::from_millis(750);
+    let source = format!("{CONFIG}\n[jobs.queues.mail]\nbackoff_base_secs=2\nbackoff_max_secs=2");
+    let doc = ConfigDocument::from_toml_str_with_env(&source, None, |_| None).unwrap();
+    let delay = SignedDuration::from_secs(2);
     let app = app!()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
-        .queue::<MailQueue>(|queue| queue.job::<RetryMail>().backoff(delay, delay))
+        .work::<(cadre::On<MailQueue, (RetryMail,)>,)>(cadre::Housekeeping::Disabled)
         .build_with_document(&doc, ServiceOverrides::new(), clock.clone())
         .await
         .unwrap();
@@ -472,17 +481,11 @@ async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
     let config = Config::from_toml_str(CONFIG, None).unwrap();
     let app = app!()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
-        .queue::<DefaultQueue>(|queue| queue.job::<PurgeExpiredIdempotency>())
-        .queue::<MailQueue>(|queue| queue.job::<RetryMail>())
-        .cron(Cron::housekeeping().with(|schedules| {
-            schedules
-                .every_minutes("mail_retry", 5, |_| RetryMail)
-                .skip_missed();
-            schedules
-                .cron("mail_digest", "0 9 * * *", "UTC", |_| RetryMail)
-                .catch_up(3);
-        }))
-        .cron(Cron::housekeeping())
+        .work::<(cadre::On<DefaultQueue, (PurgeExpiredIdempotency,)>,)>(
+            cadre::Housekeeping::Disabled,
+        )
+        .work::<(cadre::On<MailQueue, (RetryMail,)>,)>(cadre::Housekeeping::Disabled)
+        .work::<()>(cadre::Housekeeping::Enabled)
         .build_with_config(config, ServiceOverrides::new())
         .await
         .unwrap();
@@ -519,7 +522,7 @@ async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
         Config::from_toml_str(&format!("{CONFIG}\n[flash]\nenabled = false"), None).unwrap();
     let app = app!()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
-        .cron(Cron::housekeeping())
+        .work::<()>(cadre::Housekeeping::Enabled)
         .build_with_config(config, ServiceOverrides::new())
         .await
         .unwrap();
@@ -529,19 +532,30 @@ async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
     assert_eq!(schedules[0].id(), PurgeExpiredIdempotency::NAME);
 }
 
+#[derive(Deserialize, Serialize)]
+struct InvalidSchedules;
+impl Job for InvalidSchedules {
+    type Inputs = ();
+    const NAME: &'static str = "invalid";
+    async fn run(self, _: &JobCx, _: Delivery, _: ()) -> Result<()> {
+        Ok(())
+    }
+    fn schedules(schedules: &mut JobSchedules<Self>) {
+        schedules
+            .every_minutes("bad_interval", 0, |_| Self)
+            .run_latest();
+        schedules
+            .cron("bad_expression", "incorrect", "Unknown/Zone", |_| Self)
+            .catch_up(0);
+    }
+}
+
 #[tokio::test]
 async fn invalid_schedules_report_all_errors_without_panicking() {
     let config = Config::from_toml_str(CONFIG, None).unwrap();
     let error = app!()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
-        .cron(Cron::custom(|schedules| {
-            schedules
-                .every_minutes("bad_interval", 0, |_| RetryMail)
-                .run_latest();
-            schedules
-                .cron("bad_expression", "incorrect", "Unknown/Zone", |_| RetryMail)
-                .catch_up(0);
-        }))
+        .work::<(On<MailQueue, (InvalidSchedules,)>,)>(Housekeeping::Disabled)
         .build_with_config(config, ServiceOverrides::new())
         .await
         .unwrap_err();
@@ -569,9 +583,9 @@ impl AuthUser for User {
 }
 
 #[derive(Clone, Default)]
-struct Loader;
+struct Loader<const ID: u8 = 0>;
 
-impl IdentityLoader for Loader {
+impl<const ID: u8> IdentityLoader for Loader<ID> {
     type User = User;
     type TenantId = u64;
     type Membership = ();
@@ -638,13 +652,18 @@ impl DelegatedAction<Record> for Inspect {
 struct Review;
 
 impl Job for Review {
-    type Queue = DefaultQueue;
+    type Inputs = (cadre::Shared<Audit>, cadre::Delegated<Backend>);
     const NAME: &'static str = "blueprint.review";
 
-    async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
-        let proof = cx.authorize_action(Inspect, &Record).await?;
+    async fn run(
+        self,
+        _: &JobCx,
+        _: Delivery,
+        (audit, auth): (Audit, cadre::DelegatedFor<Backend>),
+    ) -> Result<()> {
+        let proof = auth.authorize_action(Inspect, &Record).await?;
         assert_eq!(proof.user().id(), 7);
-        assert_eq!(&*cx.service::<Audit>()?.label, "http");
+        assert_eq!(&*audit.label, "http");
         Ok(())
     }
 }
@@ -673,6 +692,23 @@ impl HttpExtension for Extension {
 }
 
 #[tokio::test]
+async fn delegated_input_requires_the_declared_backend() {
+    let error = App::new()
+        .database::<PrimaryDb>(EMPTY_SCHEMA)
+        .auth_managed::<Loader<1>>()
+        .service::<Audit>()
+        .work::<(On<DefaultQueue, (Review,)>,)>(Housekeeping::Disabled)
+        .test()
+        .open()
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains(std::any::type_name::<Backend>()),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn custom_auth_infers_backend_and_extension_receives_injected_inputs() {
     let source =
         format!("{CONFIG}\n[services.audit]\nlabel = 'http'\n[services.options]\nenabled = true");
@@ -695,7 +731,7 @@ async fn custom_auth_infers_backend_and_extension_receives_injected_inputs() {
         let app = blueprint
             .database::<PrimaryDb>(EMPTY_SCHEMA)
             .service::<Audit>()
-            .queue::<DefaultQueue>(|queue| queue.job::<Review>())
+            .work::<(cadre::On<DefaultQueue, (Review,)>,)>(cadre::Housekeeping::Disabled)
             .extend::<Extension>()
             .routes(|_| Ok(Routes(Scope::root())))
             .build_with_document(&doc, ServiceOverrides::new(), clock.clone())
@@ -764,11 +800,11 @@ async fn both_full_builds_require_inputs_for_unreferenced_services() {
 struct OtherRetryMail;
 
 impl Job for OtherRetryMail {
-    type Queue = MailQueue;
+    type Inputs = ();
     const NAME: &'static str = RetryMail::NAME;
     const VERSION: u32 = RetryMail::VERSION;
 
-    async fn run(self, _: &JobCx, _: Delivery) -> Result<()> {
+    async fn run(self, _: &JobCx, _: Delivery, _: ()) -> Result<()> {
         Ok(())
     }
 }
@@ -829,11 +865,7 @@ async fn bad_declarations_leave_the_database_directory_empty() {
         &format!("path = '{}'", dir.join("main.sqlite").display()),
     );
     let base = || App::new().database::<PrimaryDb>(EMPTY_SCHEMA);
-    let backoff = || {
-        base().queue::<MailQueue>(|queue| {
-            queue.backoff(SignedDuration::from_secs(2), SignedDuration::from_secs(4))
-        })
-    };
+    let backoff = || base().work::<(On<MailQueue, (RetryMail,)>,)>(Housekeeping::Disabled);
     let webhook = |both| {
         base().routes(move |_| {
             Ok(WebhookRoutes {
@@ -897,24 +929,6 @@ async fn bad_declarations_leave_the_database_directory_empty() {
             "jobs.queues.mail.backoff_base_secs",
         ),
         (
-            base()
-                .queue::<MailQueue>(|queue| queue)
-                .cron(Cron::custom(|s| {
-                    s.every_minutes("mail", 1, |_| RetryMail);
-                })),
-            "",
-            "cron schedule `mail` targets unregistered job `blueprint.retry_mail@v1`",
-        ),
-        (
-            base()
-                .queue::<MailQueue>(|queue| queue.job::<OtherRetryMail>())
-                .cron(Cron::custom(|s| {
-                    s.every_minutes("mail", 1, |_| RetryMail);
-                })),
-            "",
-            "cron schedule `mail` targets unregistered job `blueprint.retry_mail@v1`",
-        ),
-        (
             base().routes(|_| Ok(Routes(Scope::root()))),
             "",
             "protected route `/check` requires authentication",
@@ -949,6 +963,27 @@ async fn bad_declarations_leave_the_database_directory_empty() {
     }
 }
 
+#[test]
+fn low_level_schedules_reject_missing_and_mismatched_target_types() {
+    for registry in [
+        cadre::JobRegistryBuilder::default(),
+        cadre::JobRegistryBuilder::default().register_on::<MailQueue, OtherRetryMail>(),
+    ] {
+        let expr = ScheduleExpr::every(SignedDuration::from_secs(60)).unwrap();
+        let schedules = cadre::CronScheduleBuilder::new().schedule(cadre::CronSchedule::new(
+            "mail",
+            expr,
+            |_| RetryMail,
+        ));
+        let error = schedules.validate_targets(&registry).unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "cron schedule `mail` targets unregistered job `blueprint.retry_mail@v1`"
+            )
+        );
+    }
+}
+
 #[tokio::test]
 async fn script_and_worker_housekeeping_follow_flash_configuration() {
     for enabled in [false, true] {
@@ -956,7 +991,7 @@ async fn script_and_worker_housekeeping_follow_flash_configuration() {
         let blueprint = || {
             App::new()
                 .database::<PrimaryDb>(EMPTY_SCHEMA)
-                .cron(Cron::housekeeping())
+                .work::<()>(cadre::Housekeeping::Enabled)
         };
         let doc = ConfigDocument::from_toml_str_with_env(&source, None, |_| None).unwrap();
         let script = blueprint()

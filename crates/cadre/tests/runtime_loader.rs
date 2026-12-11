@@ -9,10 +9,10 @@ use std::{
 };
 
 use cadre::{
-    App, AppClock, Clock, ConfigDocument, ConfigSection, Cron, Database, DatabaseHandle,
-    DatabaseInput, DefaultQueue, Delivery, Job, JobCx, JobEnqueueOptions, MigrationFile,
-    MigrationSet, Mountable, PrimaryDb, Profile, Result, RouteTree, RuntimeLoader, RuntimeScope,
-    Scope, Secret, Section, Service, Shared, TestClock, TestLoader,
+    App, AppClock, Clock, ConfigDocument, ConfigSection, Database, DatabaseHandle, DatabaseInput,
+    DefaultQueue, Delivery, Job, JobCx, JobEnqueueOptions, MigrationFile, MigrationSet, Mountable,
+    PrimaryDb, Profile, Result, RouteTree, RuntimeLoader, RuntimeScope, Scope, Secret, Section,
+    Service, Shared, TestClock, TestLoader,
     toasty::{ModelSet, sql},
     topcoat::router::RouterBuilder,
     verify_framework_migrations_applied,
@@ -203,7 +203,7 @@ key = '${{secret:mailer_key}}'
     ];
     let declare = || {
         blueprint()
-            .queue::<DefaultQueue>(|queue| queue.job::<ReportJob>())
+            .work::<(cadre::On<DefaultQueue, (ReportJob,)>,)>(cadre::Housekeeping::Disabled)
             .routes(|boot| {
                 assert_eq!(
                     boot.service::<Reporting>()?.mailer.0.expose(),
@@ -440,10 +440,10 @@ async fn requested_service_opens_transitive_database_and_peer_inputs() {
 struct ReportJob;
 
 impl Job for ReportJob {
-    type Queue = DefaultQueue;
+    type Inputs = ();
     const NAME: &'static str = "runtime.report";
 
-    async fn run(self, _: &JobCx, _: Delivery) -> Result<()> {
+    async fn run(self, _: &JobCx, _: Delivery, _: ()) -> Result<()> {
         panic!("enqueue startup must not start a worker");
     }
 }
@@ -460,7 +460,7 @@ auto_schema = true
     let document = ConfigDocument::from_toml_str_with_env(settings, None, |_| None).unwrap();
     let clock = clock();
     let rt = blueprint()
-        .queue::<DefaultQueue>(|queue| queue.job::<ReportJob>())
+        .work::<(cadre::On<DefaultQueue, (ReportJob,)>,)>(cadre::Housekeeping::Disabled)
         .routes(|_| -> Result<EmptyRoutes> { panic!("scoped startup built HTTP routes") })
         .runtime()
         .database::<PrimaryDb>()
@@ -548,7 +548,7 @@ async fn test_loader_synthesizes_databases_and_queues_and_injects_dependencies()
     let analytics = dir.path().join("analytics.db");
     let bind = "127.0.0.1:0".to_owned();
     let loader: TestLoader<'_> = blueprint()
-        .cron(Cron::housekeeping())
+        .work::<()>(cadre::Housekeeping::Enabled)
         .routes(move |boot| {
             assert_eq!(boot.profile(), Profile::Test);
             assert_eq!(boot.clock().now_utc(), route_clock.now_utc());

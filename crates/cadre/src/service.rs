@@ -54,10 +54,7 @@ pub trait ServiceInputs {
 pub struct Section<C: ConfigSection>(PhantomData<C>);
 /// A configuration section that can be absent.
 pub struct OptionalSection<C: ConfigSection>(PhantomData<C>);
-/// A handle to a declared database.
-pub struct DatabaseInput<D: Database>(PhantomData<D>);
-/// A shared value from the service graph or its overrides.
-pub struct Shared<S: Clone + Send + Sync + 'static>(PhantomData<S>);
+pub use cadre_jobs::{DatabaseInput, Shared};
 /// The clock shared by the runtime.
 pub struct AppClock;
 

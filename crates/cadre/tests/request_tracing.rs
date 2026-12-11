@@ -179,10 +179,10 @@ struct RecordRequest {
 }
 
 impl Job for RecordRequest {
-    type Queue = DefaultQueue;
+    type Inputs = ();
     const NAME: &'static str = "test.record_request";
 
-    async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
+    async fn run(self, cx: &JobCx, _: Delivery, _: ()) -> Result<()> {
         assert_eq!(cx.caused_by_request_id(), Some(self.expected_id.as_str()));
         if self.enqueue_follow_up {
             let mut db = cx.db();
@@ -228,7 +228,7 @@ async fn assert_acked(pool: &WorkerPool) {
 async fn persists_the_request_id_and_delivers_it_to_jobs_and_follow_ups() {
     let app = Runtime::builder(fixture_db().await, Profile::Test)
         .queue::<DefaultQueue>()
-        .jobs(|jobs| jobs.register::<RecordRequest>())
+        .jobs(|jobs| jobs.register_on::<DefaultQueue, RecordRequest>())
         .mount(
             Scope::root()
                 .lit("enqueue")

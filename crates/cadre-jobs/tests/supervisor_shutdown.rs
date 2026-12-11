@@ -130,12 +130,11 @@ struct JobSignals {
 }
 
 impl Job for DrainTestJob {
-    type Queue = DefaultQueue;
+    type Inputs = cadre_jobs::Shared<JobSignals>;
     const NAME: &'static str = "test.drain_job";
     const MAX_ATTEMPTS: u32 = 3;
 
-    async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
-        let sig = cx.service::<JobSignals>()?;
+    async fn run(self, _: &JobCx, delivery: Delivery, sig: JobSignals) -> Result<()> {
         match self.kind.as_str() {
             "finish_in_drain" => {
                 sig.finish_job_started.notify_one();
@@ -215,7 +214,7 @@ async fn serving_supervisor_overrides_app_handle_and_joins_cron_before_worker_cu
 
     let signals = JobSignals::default();
     let registry = JobRegistry::builder()
-        .register::<DrainTestJob>()
+        .register_on::<DefaultQueue, DrainTestJob>()
         .with_service(signals.clone())
         .build()
         .unwrap();
@@ -308,7 +307,7 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
 
     let sig = JobSignals::default();
     let registry = JobRegistry::builder()
-        .register::<DrainTestJob>()
+        .register_on::<DefaultQueue, DrainTestJob>()
         .with_service(sig.clone())
         .build()
         .unwrap();
@@ -705,18 +704,17 @@ impl Queue for BulkQueue {
 #[derive(Serialize, Deserialize)]
 struct BulkDrainJob;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct BulkSignals {
-    started: Notify,
-    release: Notify,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
 }
 
 impl Job for BulkDrainJob {
-    type Queue = BulkQueue;
+    type Inputs = cadre_jobs::Shared<BulkSignals>;
     const NAME: &'static str = "test.bulk_drain";
 
-    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
-        let signals = cx.service::<BulkSignals>()?;
+    async fn run(self, _: &JobCx, _delivery: Delivery, signals: BulkSignals) -> Result<()> {
         signals.started.notify_one();
         signals.release.notified().await;
         Ok(())
@@ -735,11 +733,11 @@ async fn multi_queue_db() -> toasty::Db {
 }
 
 #[tokio::test]
-async fn typed_queue_routes_enqueues_and_rejects_mismatches() {
+async fn typed_queue_routes_enqueues_and_rejects_duplicate_placements() {
     let mut db = multi_queue_db().await;
     let registry = JobRegistry::builder()
-        .register::<DrainTestJob>()
-        .register::<BulkDrainJob>()
+        .register_on::<DefaultQueue, DrainTestJob>()
+        .register_on::<BulkQueue, BulkDrainJob>()
         .build()
         .unwrap();
     assert_eq!(
@@ -761,25 +759,21 @@ async fn typed_queue_routes_enqueues_and_rejects_mismatches() {
     let mut database =
         DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(SystemClock)));
     let mut tx = database.begin().await.unwrap();
-    let err = registry
-        .enqueue_in(
-            &mut tx,
-            BulkDrainJob,
-            JobEnqueueOptions::default().queue(DefaultQueue::NAME),
-        )
-        .await
+    let error = JobRegistry::builder()
+        .register_on::<BulkQueue, BulkDrainJob>()
+        .register_on::<DefaultQueue, BulkDrainJob>()
+        .build()
         .unwrap_err();
-    assert!(err.to_string().contains("queue mismatch"), "{err}");
-    let implicit = registry
+    assert!(
+        error.to_string().contains("duplicate job registration"),
+        "{error}"
+    );
+    let first = registry
         .enqueue_in(&mut tx, BulkDrainJob, JobEnqueueOptions::default())
         .await
         .unwrap();
-    let explicit = registry
-        .enqueue_in(
-            &mut tx,
-            BulkDrainJob,
-            JobEnqueueOptions::default().queue(BulkQueue::NAME),
-        )
+    let second = registry
+        .enqueue_in(&mut tx, BulkDrainJob, JobEnqueueOptions::default())
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -788,7 +782,7 @@ async fn typed_queue_routes_enqueues_and_rejects_mismatches() {
     assert_eq!(rows.len(), 2);
     assert_eq!(
         rows.iter().map(|row| row.id).collect::<HashSet<_>>(),
-        HashSet::from([implicit, explicit])
+        HashSet::from([first, second])
     );
     assert!(rows.iter().all(|row| row.queue == BulkQueue::NAME));
 }
@@ -817,8 +811,8 @@ async fn assert_drains_two_worker_pools(serve_http: bool) {
         Arc::clone(&bulk_signals) as Arc<dyn Any + Send + Sync>,
     )]));
     let registry = JobRegistry::builder()
-        .register::<DrainTestJob>()
-        .register::<BulkDrainJob>()
+        .register_on::<DefaultQueue, DrainTestJob>()
+        .register_on::<BulkQueue, BulkDrainJob>()
         .with_shared_services(services)
         .with_service(default_signals.clone())
         .build()

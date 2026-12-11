@@ -250,8 +250,11 @@ pub async fn rotate_api_key(
 }
 
 /// Enqueues a carrier tracking sync using the runtime clock.
-pub async fn enqueue_sync(runtime: &RuntimeScope, shipment_id: ShipmentId) -> Result<()> {
-    let mut db = runtime.db()?;
+pub async fn enqueue_sync(
+    mut db: cadre::DatabaseHandle,
+    jobs: cadre::Jobs<crate::DispatchWork>,
+    shipment_id: ShipmentId,
+) -> Result<()> {
     let mut tx = db.begin().await?;
     let tenant_id = Shipment::filter(Shipment::fields().id().eq(shipment_id))
         .select(Shipment::fields().tenant_id())
@@ -259,17 +262,15 @@ pub async fn enqueue_sync(runtime: &RuntimeScope, shipment_id: ShipmentId) -> Re
         .exec(&mut tx)
         .await?
         .ok_or_else(|| Error::msg("shipment not found"))?;
-    runtime
-        .jobs()?
-        .enqueue_in(
-            &mut tx,
-            SyncCarrierTracking {
-                tenant_id: Some(tenant_id),
-                shipment_id: Some(shipment_id),
-            },
-            JobEnqueueOptions::default(),
-        )
-        .await?;
+    jobs.enqueue_in(
+        &mut tx,
+        SyncCarrierTracking {
+            tenant_id: Some(tenant_id),
+            shipment_id: Some(shipment_id),
+        },
+        JobEnqueueOptions::default(),
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }

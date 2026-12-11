@@ -1,9 +1,9 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use cadre::{
-    Access, AuthUser, Config, ConfigDocument, CorsPolicy, Cron, Database, DatabaseConfig, Db,
-    Guard, MigrationFile, MigrationSet, PurgeExpiredFlash, RateLimit, Runtime, ScheduleExpr,
-    Secret, SystemClock, WebhookVerifier,
+    Access, AuthUser, Config, ConfigDocument, CorsPolicy, Database, DatabaseConfig, Db, Guard,
+    MigrationFile, MigrationSet, PurgeExpiredFlash, RateLimit, Runtime, ScheduleExpr, Secret,
+    SystemClock, WebhookVerifier,
     jiff::SignedDuration,
     prelude::*,
     toasty::{Executor, ModelSet},
@@ -173,10 +173,7 @@ async fn describe_reads_materialized_route_and_service_metadata() {
             .database::<PrimaryDb>(EMPTY_SCHEMA)
             .auth_managed::<Users>()
             .service::<WebhookKey>()
-            .queue::<DefaultQueue>(|queue| queue.job::<PurgeExpiredFlash>())
-            .cron(Cron::custom(|schedules| {
-                schedules.every_minutes(PurgeExpiredFlash::NAME, 1, |_| PurgeExpiredFlash);
-            }))
+            .work::<()>(Housekeeping::Enabled)
             .routes(|_| Ok(Routes(Scope::root())))
     };
     let document = ConfigDocument::load_files(&config, None).unwrap();
@@ -285,7 +282,7 @@ async fn check_and_worker_use_the_builtin_runner() {
     let declare = || App::new().database::<PrimaryDb>(EMPTY_SCHEMA);
     let mut output = Vec::new();
     let error = declare()
-        .queue::<DefaultQueue>(|queue| queue)
+        .work::<(On<DefaultQueue, (PurgeExpiredFlash,)>,)>(Housekeeping::Disabled)
         .run_with(
             args.into_iter()
                 .chain(["worker", "--queues", "default,unknown"]),
@@ -453,7 +450,7 @@ path = '{}'
     let declare = || {
         App::new()
             .database::<PrimaryDb>(PRIMARY_SCHEMA)
-            .queue::<DefaultQueue>(|queue| queue)
+            .work::<(On<DefaultQueue, (PurgeExpiredFlash,)>,)>(Housekeeping::Disabled)
     };
     let document = ConfigDocument::load_files(&config, Some(&secrets)).unwrap();
     let build =
@@ -500,7 +497,7 @@ async fn production_describe_loads_the_overlay_without_secrets_or_database_files
     let mut output = Vec::new();
     App::new()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
-        .queue::<DefaultQueue>(|q| q)
+        .work::<(On<DefaultQueue, (PurgeExpiredFlash,)>,)>(Housekeeping::Disabled)
         .run_with(
             [
                 "app",

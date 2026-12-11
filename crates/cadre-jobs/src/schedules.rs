@@ -1,7 +1,6 @@
 use std::{marker::PhantomData, num::NonZeroU32};
 
-use crate::{CronPattern, CronSchedule, Job, MissedTickPolicy, Queue, ScheduleExpr};
-use cadre_data::PrimaryDb;
+use crate::{CronPattern, CronSchedule, Job, MissedTickPolicy, ScheduleExpr};
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use topcoat::{Error, Result};
 
@@ -19,6 +18,16 @@ pub struct JobSchedules<'a, J> {
 }
 
 impl<J: Job> JobSchedules<'_, J> {
+    #[doc(hidden)]
+    pub fn collect() -> (Vec<CronSchedule>, Vec<String>) {
+        let mut schedules = Schedules::default();
+        J::schedules(&mut JobSchedules {
+            schedules: &mut schedules,
+            marker: PhantomData,
+        });
+        (schedules.entries, schedules.errors)
+    }
+
     pub fn every_minutes(
         &mut self,
         id: impl Into<String>,
@@ -70,38 +79,12 @@ impl<J: Job> JobSchedules<'_, J> {
 
 /// Checked schedule declarations. Input errors are collected during startup.
 #[derive(Default)]
-pub struct Schedules {
+struct Schedules {
     entries: Vec<CronSchedule>,
     errors: Vec<String>,
 }
 
 impl Schedules {
-    #[doc(hidden)]
-    pub fn for_job<J: Job>(&mut self) {
-        J::schedules(&mut JobSchedules {
-            schedules: self,
-            marker: PhantomData,
-        });
-    }
-
-    #[doc(hidden)]
-    pub fn into_parts(self) -> (Vec<CronSchedule>, Vec<String>) {
-        (self.entries, self.errors)
-    }
-
-    /// Schedules a job on a positive whole-minute interval.
-    pub fn every_minutes<J>(
-        &mut self,
-        id: impl Into<String>,
-        mins: i64,
-        make_job: impl Fn(Timestamp) -> J + Send + Sync + 'static,
-    ) -> SchedulePolicy<'_>
-    where
-        J: Job<Queue: Queue<Db = PrimaryDb>>,
-    {
-        self.add_minutes(id, mins, make_job)
-    }
-
     fn add_minutes<J: Job>(
         &mut self,
         id: impl Into<String>,
@@ -113,20 +96,6 @@ impl Schedules {
             .ok_or_else(|| Error::msg("minute interval is out of range"))
             .and_then(|seconds| ScheduleExpr::every(SignedDuration::from_secs(seconds)));
         self.add(id, expr, make_job)
-    }
-
-    /// Schedules a job with a five-field cron expression and an IANA timezone.
-    pub fn cron<J>(
-        &mut self,
-        id: impl Into<String>,
-        expr: &str,
-        tz: &str,
-        make_job: impl Fn(Timestamp) -> J + Send + Sync + 'static,
-    ) -> SchedulePolicy<'_>
-    where
-        J: Job<Queue: Queue<Db = PrimaryDb>>,
-    {
-        self.add_cron(id, expr, tz, make_job)
     }
 
     fn add_cron<J: Job>(

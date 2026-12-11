@@ -27,7 +27,7 @@ use crate::{
     flash::PurgeExpiredFlash,
     idempotency::PurgeExpiredIdempotency,
     job::{
-        Job, JobEnqueueOptions, JobId, JobRegistry, JobRegistryBuilder, Queue,
+        DefaultQueue, Job, JobEnqueueOptions, JobId, JobRegistry, JobRegistryBuilder,
         redacted_error_string,
     },
 };
@@ -725,7 +725,7 @@ impl CronSchedule {
     #[must_use]
     pub fn new<J, F>(id: impl Into<String>, expr: ScheduleExpr, make_job: F) -> Self
     where
-        J: Job<Queue: Queue<Db = PrimaryDb>>,
+        J: Job,
         F: Fn(Timestamp) -> J + Send + Sync + 'static,
     {
         Self::new_with_options(id, expr, move |ts| {
@@ -741,7 +741,7 @@ impl CronSchedule {
     #[must_use]
     pub fn new_with_options<J, F>(id: impl Into<String>, expr: ScheduleExpr, make_job: F) -> Self
     where
-        J: Job<Queue: Queue<Db = PrimaryDb>>,
+        J: Job,
         F: Fn(Timestamp) -> (J, JobEnqueueOptions) + Send + Sync + 'static,
     {
         Self::for_registered_job(id, expr, make_job)
@@ -906,12 +906,12 @@ impl CronScheduleBuilder {
     ) -> Result<(Vec<CronSchedule>, JobRegistry)> {
         self.validate_targets(&jobs)?;
         let jobs = if self.flash_purge {
-            jobs.register::<PurgeExpiredFlash>()
+            jobs.register_on::<DefaultQueue, PurgeExpiredFlash>()
         } else {
             jobs
         };
         let jobs = if self.idempotency_purge {
-            jobs.register::<PurgeExpiredIdempotency>()
+            jobs.register_on::<DefaultQueue, PurgeExpiredIdempotency>()
         } else {
             jobs
         };

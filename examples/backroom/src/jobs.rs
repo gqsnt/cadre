@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     BrandService,
-    auth::ArchiveOrderAction,
+    auth::{ArchiveOrderAction, BackroomAuth},
     models::{Order, OrderId, OrderStatus, OrgId, Refund, RefundId, User, UserId},
 };
 
@@ -133,17 +133,13 @@ pub struct NotifyRefund {
 }
 
 impl Job for NotifyRefund {
-    type Queue = MailQueue;
+    type Inputs = Shared<MailProvider>;
     const NAME: &'static str = "backroom.notify_refund";
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 5;
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
 
-    fn needs(needs: &mut cadre::JobNeeds) {
-        needs.service::<MailProvider>();
-    }
-
-    async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
+    async fn run(self, cx: &JobCx, delivery: Delivery, mail: MailProvider) -> Result<()> {
         let mut db = cx.db();
         let Some(refund) = Refund::filter(Refund::fields().id().eq(self.refund_id))
             .first()
@@ -160,7 +156,6 @@ impl Job for NotifyRefund {
             return Err(JobError::dead_letter("order_not_found").into());
         };
 
-        let mail = cx.service::<MailProvider>()?;
         mail.send_idempotent(
             cx,
             &delivery,
@@ -182,17 +177,18 @@ pub struct SendWelcomeEmail {
 }
 
 impl Job for SendWelcomeEmail {
-    type Queue = MailQueue;
+    type Inputs = (Shared<BrandService>, Shared<MailProvider>);
     const NAME: &'static str = "backroom.send_welcome_email";
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 5;
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(48));
 
-    fn needs(needs: &mut cadre::JobNeeds) {
-        needs.service::<BrandService>().service::<MailProvider>();
-    }
-
-    async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
+    async fn run(
+        self,
+        cx: &JobCx,
+        delivery: Delivery,
+        (branding, mail): (BrandService, MailProvider),
+    ) -> Result<()> {
         let mut db = cx.db();
         let Some(user) = User::filter(User::fields().id().eq(self.user_id))
             .first()
@@ -201,8 +197,6 @@ impl Job for SendWelcomeEmail {
         else {
             return Err(JobError::dead_letter("user_not_found").into());
         };
-        let branding = cx.service::<BrandService>()?;
-        let mail = cx.service::<MailProvider>()?;
         mail.send_idempotent(
             cx,
             &delivery,
@@ -225,16 +219,17 @@ pub struct ArchiveOrder {
 }
 
 impl Job for ArchiveOrder {
-    type Queue = DefaultQueue;
+    type Inputs = Delegated<BackroomAuth>;
     const NAME: &'static str = "backroom.archive_order";
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 3;
 
-    fn needs(needs: &mut cadre::JobNeeds) {
-        needs.delegated_auth();
-    }
-
-    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
+    async fn run(
+        self,
+        cx: &JobCx,
+        _delivery: Delivery,
+        auth: DelegatedFor<BackroomAuth>,
+    ) -> Result<()> {
         let mut db = cx.db();
         let mut tx = db.begin().await?;
         let order = Order::in_tenant(self.org_id, self.order_id)
@@ -242,7 +237,7 @@ impl Job for ArchiveOrder {
             .exec(&mut tx)
             .await?
             .ok_or_else(|| JobError::dead_letter("order_not_found"))?;
-        cx.authorize_action_in(&mut tx, ArchiveOrderAction, &order)
+        auth.authorize_action_in(&mut tx, ArchiveOrderAction, &order)
             .await?;
         let next_version = order
             .version

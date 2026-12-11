@@ -14,7 +14,7 @@ use std::{
 use cadre::{
     ActorId, BearerLabel, CancellationToken, Clock, Config, ConfigDocument, Job, JobEnqueueOptions,
     JobId, ManagedAuth, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash, PurgeExpiredIdempotency,
-    Queue, Result, Runtime, RuntimeScope, ScheduleExpr, TestClock, TestLoader,
+    Result, Runtime, RuntimeScope, ScheduleExpr, TestClock, TestLoader,
     auth::BearerHash,
     data::{CadreBearerToken, OutboxEntry, OutboxState},
     jobs::{BackoffPolicy, ProcessOutcome, SingleTickOutcome},
@@ -185,29 +185,39 @@ async fn records(app: &Runtime) -> Result<(Tenant, Account, Shipment, Invoice)> 
     Ok((tenant, owner, shipment, invoice))
 }
 
-async fn enqueue<J>(app: &Runtime, job: J, options: JobEnqueueOptions) -> Result<JobId>
+async fn enqueue<J, P>(app: &Runtime, job: J, options: JobEnqueueOptions) -> Result<JobId>
 where
     J: Job,
-    J::Queue: Queue<Db = PrimaryDb>,
+    dispatch::DispatchWork: cadre::ContainsJob<J, P>,
 {
     let mut main = app.db();
     let mut tx = main.begin().await?;
-    let id = app.jobs().enqueue_in(&mut tx, job, options).await?;
+    let id = app
+        .jobs()
+        .jobs_for::<dispatch::DispatchWork>()?
+        .enqueue_in(&mut tx, job, options)
+        .await?;
     tx.commit().await?;
     Ok(id)
 }
 
 async fn process<J: Job>(app: &Runtime) -> Result<ProcessOutcome> {
-    app.worker_pool_for::<J::Queue>()
+    let (_, _, queue) = app
+        .jobs()
+        .registered_jobs()
+        .into_iter()
+        .find(|&(name, version, _)| (name, version) == (J::NAME, J::VERSION))
+        .unwrap();
+    app.worker_pool(queue)
         .unwrap()
         .process_one(CancellationToken::new())
         .await
 }
 
-async fn execute<J>(app: &Runtime, job: J, options: JobEnqueueOptions) -> Result<()>
+async fn execute<J, P>(app: &Runtime, job: J, options: JobEnqueueOptions) -> Result<()>
 where
     J: Job,
-    J::Queue: Queue<Db = PrimaryDb>,
+    dispatch::DispatchWork: cadre::ContainsJob<J, P>,
 {
     let id = enqueue(app, job, options).await?;
     let outcome = process::<J>(app).await?;
@@ -839,7 +849,12 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
             .is_none()
     );
 
-    enqueue_sync(&runtime, shipment.id).await?;
+    enqueue_sync(
+        runtime.db()?,
+        runtime.jobs_for::<dispatch::DispatchWork>()?,
+        shipment.id,
+    )
+    .await?;
     let sync = OutboxEntry::filter(
         OutboxEntry::fields()
             .job_name()
@@ -893,7 +908,7 @@ async fn filtered_analytics_worker_delivers_without_payment_secrets() -> Result<
         .await?;
     let mut tx = main.begin().await?;
     let id = scope
-        .jobs()?
+        .jobs_for::<dispatch::DispatchWork>()?
         .enqueue_in(&mut tx, RollupDailyMetrics, Default::default())
         .await?;
     tx.commit().await?;

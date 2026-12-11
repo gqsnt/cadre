@@ -284,16 +284,16 @@ async fn insert_shipment(
         })?;
     Auth::<ManagedAuth<DispatchIdentity>>::authorize_in_tx(cx, tx, CreateShipmentAction, &shipment)
         .await?;
-    enqueue_in(
-        cx,
-        tx,
-        CreateShippingLabel {
-            tenant_id: Some(tenant_id),
-            shipment_id: shipment.id,
-        },
-        JobEnqueueOptions::default(),
-    )
-    .await?;
+    Jobs::<crate::DispatchWork>::from_http(cx)?
+        .enqueue_in(
+            tx,
+            CreateShippingLabel {
+                tenant_id: Some(tenant_id),
+                shipment_id: shipment.id,
+            },
+            JobEnqueueOptions::default(),
+        )
+        .await?;
     Ok(ShipmentReceipt {
         shipment_id: shipment.id,
         status: shipment.status,
@@ -436,16 +436,16 @@ pub async fn api_refund_invoice(
                 &invoice,
             )
             .await?;
-            enqueue_in(
-                cx,
-                tx,
-                IssueRefund {
-                    tenant_id: Some(tenant_id),
-                    invoice_id,
-                },
-                JobEnqueueOptions::default().delegated(ActorId::from_display(proof.user().id)),
-            )
-            .await?;
+            Jobs::<crate::DispatchWork>::from_http(cx)?
+                .enqueue_in(
+                    tx,
+                    IssueRefund {
+                        tenant_id: Some(tenant_id),
+                        invoice_id,
+                    },
+                    JobEnqueueOptions::default().delegated(ActorId::from_display(proof.user().id)),
+                )
+                .await?;
             Ok(RefundReceipt {
                 invoice_id,
                 status: "queued".into(),
@@ -496,7 +496,9 @@ pub async fn payment_webhook(cx: &Cx, body: Body) -> Result<(StatusCode, Json<se
         IdempotencyKey::new(verified.replay_key)?,
         &(),
         async move |tx| {
-            enqueue_in(cx, tx, job, JobEnqueueOptions::default()).await?;
+            Jobs::<crate::DispatchWork>::from_http(cx)?
+                .enqueue_in(tx, job, JobEnqueueOptions::default())
+                .await?;
             Ok(())
         },
     )

@@ -198,11 +198,15 @@ async fn configured_databases_are_isolated_and_available_in_http() {
 struct RecordVisit;
 
 impl Job for RecordVisit {
-    type Queue = DefaultQueue;
+    type Inputs = cadre::DatabaseInput<AnalyticsDb>;
     const NAME: &'static str = "test.record_visit";
 
-    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
-        let mut analytics = cx.db_for::<AnalyticsDb>()?;
+    async fn run(
+        self,
+        _: &JobCx,
+        _delivery: Delivery,
+        mut analytics: cadre::DatabaseHandle<AnalyticsDb>,
+    ) -> Result<()> {
         let mut tx = analytics.begin().await?;
         sql::statement("INSERT INTO stats_visits (id) VALUES (9)")
             .exec(&mut tx)
@@ -221,7 +225,7 @@ async fn configured_app_workers_use_the_open_secondary_database() {
         .database::<PrimaryDb>(PRIMARY_SCHEMA)
         .database::<AnalyticsDb>(ANALYTICS_SCHEMA)
         .queue::<DefaultQueue>()
-        .jobs(|jobs| jobs.register::<RecordVisit>())
+        .jobs(|jobs| jobs.register_on::<DefaultQueue, RecordVisit>())
         .build()
         .await
         .unwrap();
@@ -515,7 +519,7 @@ async fn domain_only_migrations_support_framework_writes() -> Result<()> {
     framework_migrations::managed_auth(db.clone(), now, expiry).await?;
 
     let jobs = JobRegistry::builder()
-        .register::<PurgeExpiredFlash>()
+        .register_on::<cadre::DefaultQueue, PurgeExpiredFlash>()
         .build()?;
     let clock = TestClock::new(now);
     let schedule = CronSchedule::new("flash", ScheduleExpr::every(interval)?, |_| {

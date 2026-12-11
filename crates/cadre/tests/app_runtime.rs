@@ -66,11 +66,10 @@ struct RecordDefault {
 }
 
 impl Job for RecordDefault {
-    type Queue = DefaultQueue;
+    type Inputs = cadre::Shared<Arc<Activity>>;
     const NAME: &'static str = "test.record_default";
 
-    async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
-        let activity = cx.service::<Arc<Activity>>()?;
+    async fn run(self, _: &JobCx, _: Delivery, activity: Arc<Activity>) -> Result<()> {
         activity.default_calls.fetch_add(1, Ordering::SeqCst);
         activity.default_started.notify_one();
         if self.wait {
@@ -86,11 +85,10 @@ struct RecordMail {
 }
 
 impl Job for RecordMail {
-    type Queue = MailQueue;
+    type Inputs = cadre::Shared<Arc<Activity>>;
     const NAME: &'static str = "test.record_mail";
 
-    async fn run(self, cx: &JobCx, _: Delivery) -> Result<()> {
-        let activity = cx.service::<Arc<Activity>>()?;
+    async fn run(self, _: &JobCx, _: Delivery, activity: Arc<Activity>) -> Result<()> {
         activity.mail_calls.fetch_add(1, Ordering::SeqCst);
         activity.mail_started.notify_one();
         if self.wait {
@@ -122,7 +120,7 @@ async fn http_and_jobs_share_the_service_and_registry() {
     let app = Runtime::builder(fixture_db().await, Profile::Test)
         .service(activity.clone())
         .queue::<DefaultQueue>()
-        .jobs(|jobs| jobs.register::<RecordDefault>())
+        .jobs(|jobs| jobs.register_on::<DefaultQueue, RecordDefault>())
         .mount(
             Scope::root()
                 .lit("enqueue")
@@ -187,7 +185,7 @@ async fn duplicate_services_and_queue_names_fail_startup() {
 async fn registered_jobs_require_an_explicit_queue() {
     let errors = Runtime::builder(fixture_db().await, Profile::Test)
         .queue::<DefaultQueue>()
-        .jobs(|jobs| jobs.register::<RecordMail>())
+        .jobs(|jobs| jobs.register_on::<MailQueue, RecordMail>())
         .build()
         .unwrap_err();
     assert!(
@@ -206,10 +204,13 @@ fn with_two_queues(db: Db, activity: Arc<Activity>) -> RuntimeBuilder {
             concurrency: 1,
             ..WorkerConfig::default()
         })
-        .jobs(|jobs| jobs.register::<RecordDefault>().register::<RecordMail>())
+        .jobs(|jobs| {
+            jobs.register_on::<DefaultQueue, RecordDefault>()
+                .register_on::<MailQueue, RecordMail>()
+        })
 }
 
-async fn enqueue<J: Job<Queue: Queue<Db = PrimaryDb>>>(app: &Runtime, job: J) -> cadre::JobId {
+async fn enqueue<J: Job>(app: &Runtime, job: J) -> cadre::JobId {
     let mut db = app.db();
     let mut tx = db.begin().await.unwrap();
     let id = app

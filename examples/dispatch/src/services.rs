@@ -493,6 +493,7 @@ mod tests {
             .await?;
         let id = app
             .jobs()
+            .jobs_for::<crate::DispatchWork>()?
             .enqueue_in(
                 &mut tx,
                 IssueRefund {

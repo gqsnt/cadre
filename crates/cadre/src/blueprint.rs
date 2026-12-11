@@ -3,13 +3,12 @@
 use std::{
     any::{TypeId, type_name},
     collections::BTreeSet,
-    marker::PhantomData,
     path::Path,
     sync::Arc,
 };
 
 use crate::RouterBuilderExt;
-pub use cadre_jobs::{SchedulePolicy, Schedules};
+use cadre_jobs::{JobInputs, JobSchedules};
 use jiff::SignedDuration;
 use topcoat::router::TrustedProxies;
 
@@ -22,14 +21,14 @@ use crate::{
     SystemClock,
     app::DatabaseDeclaration,
     forms::FlashErrorObserver,
-    jobs::{BackoffPolicy, Catalog, CatalogVisitor, Housekeeping},
+    jobs::{Catalog, CatalogVisitor, Housekeeping},
     service::{ScopedDatabases, ServiceConfig},
 };
 
 trait AuthSetup {
     fn full(self: Box<Self>, builder: ConfigRuntimeBuilder, db: Db) -> ConfigRuntimeBuilder;
     fn jobs(self: Box<Self>, jobs: JobRegistryBuilder, db: Db) -> JobRegistryBuilder;
-    fn has_delegated(&self) -> bool;
+    fn delegated_backend(&self) -> Option<TypeId>;
 }
 
 type RouteFactory = Box<dyn FnOnce(&Boot<'_>) -> Result<DeclaredRoutes>>;
@@ -73,7 +72,9 @@ pub struct App {
     pub(crate) services: ServiceGraph,
     catalog_jobs: JobRegistryBuilder,
     queues: Vec<QueueDeclaration>,
-    cron: Vec<Cron>,
+    housekeeping: bool,
+    schedules: Vec<crate::CronSchedule>,
+    schedule_errors: Vec<String>,
     auth: Option<Box<dyn AuthSetup>>,
     auth_mode: Option<&'static str>,
     extensions: Vec<&'static str>,
@@ -120,25 +121,13 @@ impl App {
         self
     }
 
-    /// Declares a queue and the jobs it owns.
-    pub fn queue<Q: Queue>(mut self, configure: impl FnOnce(QueueSpec<Q>) -> QueueSpec<Q>) -> Self {
-        self.queues.push(configure(QueueSpec::new()).erase());
-        self
-    }
-
     /// Registers the queues, handlers, producers and schedules of a work catalog.
     pub fn work<C: Catalog>(mut self, housekeeping: Housekeeping) -> Self {
         let registry = std::mem::take(&mut self.catalog_jobs);
         self.catalog_jobs = registry.register_catalog::<C>(&mut WorkVisitor(&mut self));
         if housekeeping == Housekeeping::Enabled {
-            self.cron.push(Cron::housekeeping());
+            self.housekeeping = true;
         }
-        self
-    }
-
-    /// Declares scheduled work.
-    pub fn cron(mut self, cron: Cron) -> Self {
-        self.cron.push(cron);
         self
     }
 
@@ -304,14 +293,14 @@ impl App {
         selected: impl Fn(&str) -> bool,
     ) -> std::result::Result<PreparedJobs, StartupErrors> {
         let mut errors = Vec::new();
-        let housekeeping = self.cron.iter().any(|cron| cron.housekeeping);
+        let housekeeping = self.housekeeping;
         if housekeeping {
             if !self
                 .queues
                 .iter()
                 .any(|queue| queue.name == DefaultQueue::NAME)
             {
-                self.queues.push(QueueSpec::<DefaultQueue>::new().erase());
+                self.queues.push(QueueDeclaration::new::<DefaultQueue>());
             } else if !self
                 .queues
                 .iter()
@@ -331,21 +320,24 @@ impl App {
             housekeeping,
             flash,
         );
-        let mut schedules = Schedules::default();
-        for cron in std::mem::take(&mut self.cron) {
-            for configure in cron.configure {
-                configure(&mut schedules);
-            }
-        }
+        let mut entries = std::mem::take(&mut self.schedules);
+        let mut schedule_errors = std::mem::take(&mut self.schedule_errors);
+        let interval =
+            crate::ScheduleExpr::every(SignedDuration::from_secs(900)).expect("positive interval");
         if flash {
-            schedules.every_minutes(PurgeExpiredFlash::NAME, 15, |_| PurgeExpiredFlash);
+            entries.push(crate::CronSchedule::new(
+                PurgeExpiredFlash::NAME,
+                interval.clone(),
+                |_| PurgeExpiredFlash,
+            ));
         }
         if housekeeping {
-            schedules.every_minutes(PurgeExpiredIdempotency::NAME, 15, |_| {
-                PurgeExpiredIdempotency
-            });
+            entries.push(crate::CronSchedule::new(
+                PurgeExpiredIdempotency::NAME,
+                interval,
+                |_| PurgeExpiredIdempotency,
+            ));
         }
-        let (entries, mut schedule_errors) = schedules.into_parts();
         let mut schedule_ids = BTreeSet::new();
         for schedule in &entries {
             if !schedule_ids.insert(schedule.id()) {
@@ -354,39 +346,35 @@ impl App {
         }
         errors.append(&mut schedule_errors);
 
+        let mut needs = crate::JobNeeds::default();
         let mut worker_steps = Vec::new();
         let mut names = BTreeSet::new();
         for queue in &self.queues {
-            if queue.database != PrimaryDb::NAME {
-                errors.push(format!(
-                    "queue `{}` uses database `{}` but workers require the primary database `main`",
-                    queue.name, queue.database
-                ));
-            }
             if !names.insert(queue.name) {
                 errors.push(format!("duplicate queue name `{}`", queue.name));
             }
             if !selected(queue.name) {
                 continue;
             }
+            for job in &queue.jobs {
+                (job.needs)(&mut needs);
+            }
             let settings = settings.queues.entry(queue.name.to_owned()).or_default();
             match settings.to_worker_config(queue.name) {
-                Ok(mut worker) => {
-                    if let Some(backoff) = queue.backoff {
-                        if backoff.base <= SignedDuration::ZERO || backoff.base > backoff.max {
-                            errors.push(format!(
-                                "queue `{}` backoff must satisfy 0 < base <= max",
-                                queue.name
-                            ));
-                        }
-                        worker.backoff = backoff;
-                    }
+                Ok(worker) => {
                     if let Err(error) = worker.validate() {
                         errors.push(format!("queue `{}`: {error}", queue.name));
                     }
                     worker_steps.push((queue.install, worker));
                 }
                 Err(error) => errors.push(error.to_string()),
+            }
+        }
+        for (id, name) in &needs.delegated_auth {
+            if self.auth.as_ref().and_then(|auth| auth.delegated_backend()) != Some(*id) {
+                errors.push(format!(
+                    "selected jobs require delegated authentication for backend `{name}`"
+                ));
             }
         }
         for name in settings.queues.keys() {
@@ -415,6 +403,7 @@ impl App {
             jobs,
             cron,
             workers: worker_steps,
+            needs,
         })
     }
 
@@ -425,7 +414,10 @@ impl App {
             services: self.services.descriptions(),
             auth: crate::AuthDescription {
                 mode: self.auth_mode.unwrap_or("none"),
-                delegated: self.auth.as_ref().is_some_and(|auth| auth.has_delegated()),
+                delegated: self
+                    .auth
+                    .as_ref()
+                    .is_some_and(|auth| auth.delegated_backend().is_some()),
             },
             extensions,
         }
@@ -436,7 +428,7 @@ impl App {
         document: &ConfigDocument<'_>,
         selected: impl Fn(&str) -> bool,
     ) -> Result<PreparedJobs> {
-        let flash = self.cron.iter().any(|cron| cron.housekeeping) && document.flash_enabled()?;
+        let flash = self.housekeeping && document.flash_enabled()?;
         Ok(self.prepare_jobs(&mut document.jobs_config(&selected)?, flash, selected)?)
     }
 
@@ -501,7 +493,7 @@ impl App {
                 .is_some_and(|filter| filter.is_empty() || filter.iter().any(|queue| queue == name))
         };
         let plan = self.document_jobs(document, selected)?;
-        let mut needs = crate::JobNeeds::default();
+        let mut needs = plan.needs;
         needs.database::<PrimaryDb>();
         if let Some(filter) = queues {
             for name in filter {
@@ -512,14 +504,6 @@ impl App {
             if self.queues.is_empty() {
                 return Err(Error::msg("no worker queues configured"));
             }
-            for queue in self.queues.iter().filter(|q| selected(q.name)) {
-                for job in &queue.jobs {
-                    (job.needs)(&mut needs);
-                }
-            }
-        }
-        if needs.delegated_auth && !self.auth.as_ref().is_some_and(|auth| auth.has_delegated()) {
-            return Err(Error::msg("selected jobs require delegated authentication"));
         }
         self.validate_database_declarations()?;
         let overrides = ServiceOverrides::new();
@@ -560,7 +544,7 @@ impl App {
             .jobs
             .with_databases(databases.clone())
             .with_shared_services(Arc::new(services));
-        if needs.delegated_auth {
+        if !needs.delegated_auth.is_empty() {
             jobs = self
                 .auth
                 .expect("validated delegated authentication")
@@ -705,7 +689,7 @@ impl App {
         for queue in &self.queues {
             config.jobs.queues.entry(queue.name.into()).or_default();
         }
-        if self.cron.iter().any(|cron| cron.housekeeping) {
+        if self.housekeeping {
             config
                 .jobs
                 .queues
@@ -761,7 +745,6 @@ fn register_jobs(
     housekeeping: bool,
     flash: bool,
 ) -> JobRegistryBuilder {
-    let jobs = queues.iter().flat_map(|queue| &queue.jobs);
     let on_default = |id| {
         queues
             .iter()
@@ -770,20 +753,19 @@ fn register_jobs(
             .any(|job| job.marker == id)
     };
     if flash && !on_default(TypeId::of::<PurgeExpiredFlash>()) {
-        registry = registry.register::<PurgeExpiredFlash>();
+        registry = registry.register_on::<DefaultQueue, PurgeExpiredFlash>();
     }
     if housekeeping && !on_default(TypeId::of::<PurgeExpiredIdempotency>()) {
-        registry = registry.register::<PurgeExpiredIdempotency>();
+        registry = registry.register_on::<DefaultQueue, PurgeExpiredIdempotency>();
     }
-    jobs.filter_map(|job| job.register)
-        .fold(registry, |registry, register| register(registry))
+    registry
 }
 
 struct WorkVisitor<'a>(&'a mut App);
 
 impl CatalogVisitor for WorkVisitor<'_> {
     fn queue<Q: Queue<Db = PrimaryDb>>(&mut self) {
-        self.0.queues.push(QueueSpec::<Q>::new().erase());
+        self.0.queues.push(QueueDeclaration::new::<Q>());
     }
 
     fn job<Q: Queue<Db = PrimaryDb>, J: Job>(&mut self) {
@@ -794,10 +776,11 @@ impl CatalogVisitor for WorkVisitor<'_> {
             .expect("queue visited before its members");
         queue.jobs.push(JobDeclaration {
             marker: TypeId::of::<J>(),
-            needs: J::needs,
-            register: None,
+            needs: J::Inputs::describe,
         });
-        self.0.cron.push(Cron::custom(Schedules::for_job::<J>));
+        let (entries, errors) = JobSchedules::<J>::collect();
+        self.0.schedules.extend(entries);
+        self.0.schedule_errors.extend(errors);
     }
 }
 
@@ -807,120 +790,29 @@ pub(crate) struct PreparedJobs {
     jobs: JobRegistryBuilder,
     cron: crate::CronScheduleBuilder,
     workers: Vec<(InstallQueue, crate::WorkerConfig)>,
+    needs: crate::JobNeeds,
 }
 
 struct QueueDeclaration {
     name: &'static str,
     marker: TypeId,
     install: InstallQueue,
-    database: &'static str,
     jobs: Vec<JobDeclaration>,
-    backoff: Option<BackoffPolicy>,
 }
 
 struct JobDeclaration {
     marker: TypeId,
     needs: fn(&mut crate::JobNeeds),
-    register: Option<fn(JobRegistryBuilder) -> JobRegistryBuilder>,
 }
 
-/// Jobs and retry policy for one declared queue.
-#[must_use]
-pub struct QueueSpec<Q: Queue> {
-    jobs: Vec<JobDeclaration>,
-    backoff: Option<BackoffPolicy>,
-    marker: PhantomData<Q>,
-}
-
-impl<Q: Queue> QueueSpec<Q> {
-    fn new() -> Self {
+impl QueueDeclaration {
+    fn new<Q: Queue<Db = PrimaryDb>>() -> Self {
         Self {
-            jobs: Vec::new(),
-            backoff: None,
-            marker: PhantomData,
-        }
-    }
-
-    /// Registers a job whose associated queue is this queue.
-    ///
-    /// ```compile_fail,E0271
-    /// use cadre::{DefaultQueue, Delivery, Job, JobCx, PrimaryDb, Queue, QueueSpec, Result};
-    ///
-    /// struct OtherQueue;
-    /// impl Queue for OtherQueue {
-    ///     type Db = PrimaryDb;
-    ///     const NAME: &'static str = "other";
-    /// }
-    ///
-    /// #[derive(cadre::serde::Serialize, cadre::serde::Deserialize)]
-    /// struct OtherQueueJob;
-    /// impl Job for OtherQueueJob {
-    ///     type Queue = OtherQueue;
-    ///     const NAME: &'static str = "other_job";
-    ///     async fn run(self, _: &JobCx, _: Delivery) -> Result<()> { Ok(()) }
-    /// }
-    ///
-    /// fn wrong_queue(spec: QueueSpec<DefaultQueue>) {
-    ///     spec.job::<OtherQueueJob>();
-    /// }
-    /// ```
-    pub fn job<J: Job<Queue = Q>>(mut self) -> Self {
-        self.jobs.push(JobDeclaration {
-            marker: TypeId::of::<J>(),
-            needs: J::needs,
-            register: Some(JobRegistryBuilder::register::<J>),
-        });
-        self
-    }
-
-    /// Overrides the configured retry backoff with signed durations.
-    pub fn backoff(mut self, base: SignedDuration, max: SignedDuration) -> Self {
-        self.backoff = Some(BackoffPolicy { base, max });
-        self
-    }
-
-    fn erase(self) -> QueueDeclaration {
-        QueueDeclaration {
             name: Q::NAME,
             marker: TypeId::of::<Q>(),
             install: ConfigRuntimeBuilder::queue_with::<Q>,
-            database: Q::Db::NAME,
-            jobs: self.jobs,
-            backoff: self.backoff,
+            jobs: Vec::new(),
         }
-    }
-}
-
-type ConfigureSchedules = Box<dyn FnOnce(&mut Schedules)>;
-
-/// A declaration of framework housekeeping and/or application schedules.
-#[must_use]
-pub struct Cron {
-    housekeeping: bool,
-    configure: Vec<ConfigureSchedules>,
-}
-
-impl Cron {
-    /// Enables the 15-minute framework purge jobs on the default queue.
-    pub fn housekeeping() -> Self {
-        Self {
-            housekeeping: true,
-            configure: Vec::new(),
-        }
-    }
-
-    /// Declares application schedules.
-    pub fn custom(configure: impl FnOnce(&mut Schedules) + 'static) -> Self {
-        Self {
-            housekeeping: false,
-            configure: vec![Box::new(configure)],
-        }
-    }
-
-    /// Adds application schedules to this cron declaration.
-    pub fn with(mut self, configure: impl FnOnce(&mut Schedules) + 'static) -> Self {
-        self.configure.push(Box::new(configure));
-        self
     }
 }
 
@@ -985,8 +877,8 @@ impl<B: AuthBackend> AuthSetup for AuthSpec<B> {
             Delegation::Separate(install) => install(jobs, db),
         }
     }
-    fn has_delegated(&self) -> bool {
-        !matches!(self.delegation, Delegation::None)
+    fn delegated_backend(&self) -> Option<TypeId> {
+        (!matches!(self.delegation, Delegation::None)).then(TypeId::of::<B>)
     }
 }
 

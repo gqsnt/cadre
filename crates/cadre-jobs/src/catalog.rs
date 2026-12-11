@@ -84,7 +84,7 @@ mod sealed {
             impl<$($t: Job),+> Members for ($($t,)+) {
                 fn register<Q: Queue<Db = PrimaryDb>>(registry: JobRegistryBuilder, visitor: &mut impl CatalogVisitor) -> JobRegistryBuilder {
                     $(visitor.job::<Q,$t>();
-                      let registry = registry.register_on::<$t,Q>();)+
+                      let registry = registry.register_on::<Q,$t>();)+
                     registry
                 }
             }
@@ -199,5 +199,11 @@ impl<C: Catalog> Jobs<C> {
         self.registry
             .enqueue_correlated_in(tx, job, options, self.request_id.as_deref())
             .await
+    }
+}
+
+impl sealed::Declaration for () {
+    fn register(registry: JobRegistryBuilder, _: &mut impl CatalogVisitor) -> JobRegistryBuilder {
+        registry
     }
 }

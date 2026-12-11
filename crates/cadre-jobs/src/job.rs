@@ -17,8 +17,8 @@ use std::{
 };
 
 use cadre_auth::{
-    Action, ActorId, AuthBackend, AuthRecheck, CredentialGrant, Decision, DelegatedAction,
-    DelegatedAuthBackend, DelegatedAuthError, DelegatedGrant, DelegatedProof, Resource,
+    ActorId, AuthBackend, CredentialGrant, Decision, DelegatedAction, DelegatedAuthBackend,
+    DelegatedAuthError, DelegatedGrant, DelegatedProof, Resource,
 };
 use cadre_core::{Clock, RequestId, SharedClock, redact_diagnostic};
 use cadre_data::{
@@ -115,7 +115,7 @@ pub enum EnqueueAuthority {
     #[default]
     Service,
     /// Work performed later on behalf of a specific actor whose live grants must be reloaded
-    /// before acting via [`JobCx::authorize_delegated`].
+    /// before acting via [`DelegatedFor::authorize_action`].
     Delegated(ActorId),
 }
 
@@ -432,7 +432,7 @@ impl Queue for DefaultQueue {
 pub struct JobNeeds {
     pub services: Vec<(TypeId, &'static str)>,
     pub databases: Vec<(TypeId, &'static str)>,
-    pub delegated_auth: bool,
+    pub delegated_auth: Vec<(TypeId, &'static str)>,
 }
 
 impl JobNeeds {
@@ -445,23 +445,126 @@ impl JobNeeds {
         self.databases.push((TypeId::of::<D>(), D::NAME));
         self
     }
+}
 
-    pub fn delegated_auth(&mut self) -> &mut Self {
-        self.delegated_auth = true;
-        self
+/// A cloned service from the runtime service graph.
+pub struct Shared<S>(PhantomData<S>);
+/// A handle to the database identified by D.
+pub struct DatabaseInput<D>(PhantomData<D>);
+/// Actor authority for the declared authentication backend.
+pub struct Delegated<B>(PhantomData<B>);
+
+mod sealed {
+    use super::*;
+    pub struct InputsContext<'a>(pub(super) &'a JobCx);
+    pub trait Resolve: Sized {
+        type Output: Send;
+        fn resolve(cx: &InputsContext<'_>) -> Result<Self::Output>;
     }
 }
+use sealed::{InputsContext, Resolve};
+
+/// Resources supplied to a job on each delivery.
+///
+/// Only the dispatcher can resolve an input against a worker context.
+///
+/// ```compile_fail,E0308
+/// use cadre_jobs::{JobCx, JobInputs};
+/// fn undeclared<I: JobInputs>(cx: &JobCx) {
+///     let _ = I::resolve(cx);
+/// }
+/// ```
+pub trait JobInputs: Resolve<Output = Self::Values> {
+    type Values: Send;
+    #[doc(hidden)]
+    fn describe(needs: &mut JobNeeds);
+}
+
+impl Resolve for () {
+    type Output = ();
+    fn resolve(_: &InputsContext<'_>) -> Result<()> {
+        Ok(())
+    }
+}
+impl JobInputs for () {
+    type Values = ();
+    fn describe(_: &mut JobNeeds) {}
+}
+
+impl<S: Clone + Send + Sync + 'static> Resolve for Shared<S> {
+    type Output = S;
+    fn resolve(cx: &InputsContext<'_>) -> Result<S> {
+        cx.0.service::<S>().cloned()
+    }
+}
+impl<S: Clone + Send + Sync + 'static> JobInputs for Shared<S> {
+    type Values = S;
+    fn describe(needs: &mut JobNeeds) {
+        needs.service::<S>();
+    }
+}
+impl<D: Database> Resolve for DatabaseInput<D> {
+    type Output = DatabaseHandle<D>;
+    fn resolve(cx: &InputsContext<'_>) -> Result<Self::Output> {
+        cx.0.database::<D>()
+    }
+}
+impl<D: Database> JobInputs for DatabaseInput<D> {
+    type Values = DatabaseHandle<D>;
+    fn describe(needs: &mut JobNeeds) {
+        needs.database::<D>();
+    }
+}
+impl<B: AuthBackend> Resolve for Delegated<B> {
+    type Output = DelegatedFor<B>;
+    fn resolve(cx: &InputsContext<'_>) -> Result<Self::Output> {
+        Ok(DelegatedFor {
+            auth: cx.0.auth.clone(),
+            slot: cx
+                .0
+                .try_service::<DelegatedAuthSlot<B>>()
+                .cloned()
+                .ok_or_else(|| {
+                    JobError::dead_letter(format!(
+                        "delegated_auth_backend_not_configured for `{}`",
+                        type_name::<B>()
+                    ))
+                })?,
+        })
+    }
+}
+impl<B: AuthBackend> JobInputs for Delegated<B> {
+    type Values = DelegatedFor<B>;
+    fn describe(needs: &mut JobNeeds) {
+        needs
+            .delegated_auth
+            .push((TypeId::of::<B>(), type_name::<B>()));
+    }
+}
+macro_rules! tuple_inputs {
+    ($($T:ident),+) => {
+        impl<$($T: JobInputs),+> Resolve for ($($T,)+) {
+            type Output = ($($T::Values,)+);
+            fn resolve(cx: &InputsContext<'_>) -> Result<Self::Output> { Ok(($($T::resolve(cx)?,)+)) }
+        }
+        impl<$($T: JobInputs),+> JobInputs for ($($T,)+) {
+            type Values = ($($T::Values,)+);
+            fn describe(needs: &mut JobNeeds) { $($T::describe(needs);)+ }
+        }
+    };
+}
+tuple_inputs!(A);
+tuple_inputs!(A, B);
+tuple_inputs!(A, B, C);
+tuple_inputs!(A, B, C, D);
 
 /// Frozen typed background job contract (`docs/5-system.md` §5.4, K24).
 pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
     /// Declares resources needed to execute this job.
-    fn needs(_needs: &mut JobNeeds) {}
+    type Inputs: JobInputs;
 
     /// Declares recurring deliveries of this job.
     fn schedules(_s: &mut crate::JobSchedules<Self>) {}
-
-    /// Queue polled by workers handling this job.
-    type Queue: Queue;
 
     /// Stable machine job name across deployments.
     const NAME: &'static str;
@@ -483,9 +586,21 @@ pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
     const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
     /// Executes one delivery attempt of this job with a worker-only [`JobCx`].
-    fn run(self, cx: &JobCx, delivery: Delivery) -> impl Future<Output = Result<()>> + Send;
+    fn run(
+        self,
+        cx: &JobCx,
+        delivery: Delivery,
+        inputs: <Self::Inputs as JobInputs>::Values,
+    ) -> impl Future<Output = Result<()>> + Send;
 }
 
+/// Queue placement is fixed by the catalog.
+///
+/// ```compile_fail,E0599
+/// use cadre_jobs::JobEnqueueOptions;
+/// let options = JobEnqueueOptions::default().queue("different");
+/// ```
+///
 /// Options supplied to [`enqueue_in`] / [`JobCx::enqueue_in`] / [`JobRegistry::enqueue_in`].
 #[derive(Debug, Clone, Default)]
 pub struct JobEnqueueOptions {
@@ -495,8 +610,6 @@ pub struct JobEnqueueOptions {
     pub max_age: Option<SignedDuration>,
     /// Optional override for `max_attempts` (must be `>= 1`).
     pub max_attempts: Option<u32>,
-    /// Optional explicit queue name, which must match the job's declared queue.
-    pub queue: Option<String>,
     /// Sealed worker authority persisted at enqueue time (default [`EnqueueAuthority::Service`]).
     pub authority: EnqueueAuthority,
 }
@@ -520,13 +633,6 @@ impl JobEnqueueOptions {
     #[must_use]
     pub fn max_attempts(mut self, max_attempts: u32) -> Self {
         self.max_attempts = Some(max_attempts);
-        self
-    }
-
-    /// Requires the job's declared queue to match this name.
-    #[must_use]
-    pub fn queue(mut self, queue: impl Into<String>) -> Self {
-        self.queue = Some(queue.into());
         self
     }
 
@@ -598,13 +704,8 @@ impl JobCx {
         DatabaseHandle::new(self.databases.primary(), SharedClock(self.clock.clone()))
     }
 
-    /// Returns the database registered for marker `D`.
-    pub fn db_for<D: Database>(&self) -> Result<DatabaseHandle<D>> {
-        self.database::<D>()
-    }
-
     /// Returns a typed handle for the database registered for marker `D`.
-    pub fn database<D: Database>(&self) -> Result<DatabaseHandle<D>> {
+    fn database<D: Database>(&self) -> Result<DatabaseHandle<D>> {
         self.databases
             .handle::<D>(SharedClock(self.clock.clone()))
             .ok_or_else(missing_database::<D>)
@@ -647,7 +748,7 @@ impl JobCx {
     }
 
     /// Retrieves a typed service registered via [`JobRegistryBuilder::with_service`].
-    pub fn service<T: Send + Sync + 'static>(&self) -> Result<&T> {
+    fn service<T: Send + Sync + 'static>(&self) -> Result<&T> {
         self.try_service::<T>().ok_or_else(|| {
             Error::msg(format!(
                 "job service `{}` is not registered on JobRegistry (call `.with_service(...)`)",
@@ -658,7 +759,7 @@ impl JobCx {
 
     /// Retrieves an optional typed service registered via [`JobRegistryBuilder::with_service`].
     #[must_use]
-    pub fn try_service<T: Send + Sync + 'static>(&self) -> Option<&T> {
+    fn try_service<T: Send + Sync + 'static>(&self) -> Option<&T> {
         self.services
             .get(&TypeId::of::<T>())
             .and_then(|arc| arc.downcast_ref::<T>())
@@ -667,7 +768,7 @@ impl JobCx {
     /// Enqueues a follow-up registered [`Job`] atomically inside the caller's open transaction `tx`.
     pub async fn enqueue_in<J: Job>(
         &self,
-        tx: &mut Tx<'_, <J::Queue as Queue>::Db>,
+        tx: &mut Tx<'_, PrimaryDb>,
         job: J,
         options: JobEnqueueOptions,
     ) -> Result<JobId> {
@@ -675,19 +776,49 @@ impl JobCx {
             .enqueue_correlated_in(tx, job, options, self.caused_by_request_id())
             .await
     }
+}
 
+/// Delivery authority scoped to the declared backend.
+pub struct DelegatedFor<B: AuthBackend> {
+    auth: JobAuth,
+    slot: DelegatedAuthSlot<B>,
+}
+
+impl<B: AuthBackend> DelegatedFor<B> {
     /// Reloads the actor and membership using the action's declared backend.
     pub async fn authorize_action<'r, R, A>(
         &self,
         action: A,
         resource: &'r R,
-    ) -> Result<DelegatedProof<'r, A::Backend, R, A>>
+    ) -> Result<DelegatedProof<'r, B, R, A>>
     where
-        R: Resource,
-        A: DelegatedAction<R>,
+        R: Resource<TenantId = B::TenantId>,
+        A: DelegatedAction<R, Backend = B>,
     {
-        self.authorize_delegated::<A::Backend, _, _>(action, resource)
+        let actor_id = match self.auth.kind() {
+            JobAuthKind::Delegated(actor_id) => actor_id,
+            JobAuthKind::Service => {
+                return Err(JobError::dead_letter(
+                    "delegated_authority_required: job ran with Service authority",
+                )
+                .into());
+            }
+        };
+
+        cadre_auth::authorize_delegated(&self.slot, actor_id, action, resource)
             .await
+            .map_err(|error| match error {
+                DelegatedAuthError::ActorNotFound => {
+                    JobError::dead_letter("delegated_actor_not_found_or_revoked").into()
+                }
+                DelegatedAuthError::Denied => {
+                    JobError::dead_letter("delegated_authorization_denied").into()
+                }
+                DelegatedAuthError::Hidden => {
+                    JobError::dead_letter("delegated_authorization_hidden").into()
+                }
+                DelegatedAuthError::Backend(error) => error,
+            })
     }
 
     /// Rechecks the registered database backend's actor, membership and action on the
@@ -699,19 +830,16 @@ impl JobCx {
         resource: &R,
     ) -> Result<()>
     where
-        R: Resource,
-        A: DelegatedAction<R>,
-        A::Backend: DelegatedAuthRecheck,
+        R: Resource<TenantId = B::TenantId>,
+        A: DelegatedAction<R, Backend = B>,
+        B: DelegatedAuthRecheck,
     {
         let JobAuthKind::Delegated(actor) = self.auth.kind() else {
             return Err(JobError::dead_letter("delegated_authority_required").into());
         };
-        let backend = self
-            .try_service::<DelegatedAuthSlot<A::Backend>>()
-            .and_then(|slot| slot.0.backend().downcast_ref::<A::Backend>())
-            .ok_or_else(|| {
-                JobError::dead_letter("transactional delegated backend not configured")
-            })?;
+        let backend = self.slot.0.backend().downcast_ref::<B>().ok_or_else(|| {
+            JobError::dead_letter("transactional delegated backend not configured")
+        })?;
         let loaded = backend
             .delegated_actor_on(tx, actor)
             .await?
@@ -733,58 +861,6 @@ impl JobCx {
             Decision::Deny => Err(JobError::dead_letter("delegated_authorization_denied").into()),
             Decision::Hide => Err(JobError::dead_letter("delegated_authorization_hidden").into()),
         }
-    }
-
-    /// Authorizes a [`JobAuthKind::Delegated`] job against `action` and `resource` by reloading
-    /// fresh actor grants and tenant membership (using `resource.tenant_id()`, never trusting a
-    /// payload tenant ID on its own).
-    ///
-    /// Fails closed to [`JobError::dead_letter`] if:
-    /// - this delivery is `JobAuthKind::Service`,
-    /// - no [`DelegatedAuthBackend<B>`] was registered,
-    /// - the actor was deleted/revoked, or
-    /// - `action.decide(...)` returns `Deny` or `Hide`.
-    pub async fn authorize_delegated<'r, B, R, A>(
-        &self,
-        action: A,
-        resource: &'r R,
-    ) -> Result<DelegatedProof<'r, B, R, A>>
-    where
-        B: AuthBackend,
-        R: Resource<TenantId = B::TenantId>,
-        A: Action<B, R>,
-    {
-        let actor_id = match self.auth.kind() {
-            JobAuthKind::Delegated(actor_id) => actor_id,
-            JobAuthKind::Service => {
-                return Err(JobError::dead_letter(
-                    "delegated_authority_required: job ran with Service authority",
-                )
-                .into());
-            }
-        };
-
-        let slot = self.try_service::<DelegatedAuthSlot<B>>().ok_or_else(|| {
-            Error::from(JobError::dead_letter(format!(
-                "delegated_auth_backend_not_configured for `{}`",
-                type_name::<B>()
-            )))
-        })?;
-
-        cadre_auth::authorize_delegated(slot, actor_id, action, resource)
-            .await
-            .map_err(|error| match error {
-                DelegatedAuthError::ActorNotFound => {
-                    JobError::dead_letter("delegated_actor_not_found_or_revoked").into()
-                }
-                DelegatedAuthError::Denied => {
-                    JobError::dead_letter("delegated_authorization_denied").into()
-                }
-                DelegatedAuthError::Hidden => {
-                    JobError::dead_letter("delegated_authorization_hidden").into()
-                }
-                DelegatedAuthError::Backend(error) => error,
-            })
     }
 }
 
@@ -926,10 +1002,10 @@ impl JobRegistry {
     ///
     /// Fails immediately (before any SQL write) if `J` is not registered, if `max_age` tries to
     /// lengthen `J::MAX_AGE`, if `run_at >= deadline_utc`, or if payload serialization exceeds
-    /// `J::MAX_PAYLOAD_BYTES`. An explicit queue must match `J::Queue::NAME`.
+    /// `J::MAX_PAYLOAD_BYTES`.
     pub async fn enqueue_in<J: Job>(
         &self,
-        tx: &mut Tx<'_, <J::Queue as Queue>::Db>,
+        tx: &mut Tx<'_, PrimaryDb>,
         job: J,
         options: JobEnqueueOptions,
     ) -> Result<JobId> {
@@ -945,10 +1021,9 @@ impl JobRegistry {
     ) -> Result<JobId> {
         let Some(spec) = self.inner.by_key.get(&(J::NAME, J::VERSION)) else {
             return Err(Error::msg(format!(
-                "job `{}@v{}` is not registered on JobRegistry (call `.register::<{}>()`)",
+                "job `{}@v{}` is not registered on JobRegistry",
                 J::NAME,
-                J::VERSION,
-                type_name::<J>()
+                J::VERSION
             )));
         };
         if spec.type_id != TypeId::of::<J>() {
@@ -972,15 +1047,6 @@ impl JobRegistry {
         let max_attempts = options.max_attempts.unwrap_or(spec.max_attempts);
         if max_attempts == 0 {
             return Err(Error::msg("job max_attempts must be at least 1"));
-        }
-
-        if let Some(queue) = options.queue.as_deref()
-            && queue != spec.queue
-        {
-            return Err(Error::msg(format!(
-                "job `{}@v{}` queue mismatch: declared `{}`, requested `{queue}`",
-                spec.name, spec.version, spec.queue
-            )));
         }
 
         let payload_json = serde_json::to_string(&job)
@@ -1067,11 +1133,7 @@ impl JobRegistryBuilder {
     /// Registers a typed [`Job`] implementation (reads `J::NAME`, `J::VERSION`, `J::MAX_ATTEMPTS`,
     /// `J::MAX_AGE`, and `J::MAX_PAYLOAD_BYTES`).
     #[must_use]
-    pub fn register<J: Job>(self) -> Self {
-        self.register_on::<J, J::Queue>()
-    }
-
-    pub(crate) fn register_on<J: Job, Q: Queue>(mut self) -> Self {
+    pub fn register_on<Q: Queue<Db = PrimaryDb>, J: Job>(mut self) -> Self {
         if J::NAME.trim().is_empty() {
             self.errors.push(format!(
                 "Job::NAME must not be empty for `{}`",
@@ -1123,7 +1185,8 @@ impl JobRegistryBuilder {
                         J::VERSION
                     )))
                 })?;
-                job.run(&cx, delivery).await
+                let inputs = J::Inputs::resolve(&InputsContext(&cx))?;
+                job.run(&cx, delivery, inputs).await
             })
         });
         self.by_key.insert(
@@ -1161,7 +1224,7 @@ impl JobRegistryBuilder {
         self
     }
 
-    /// Registers a shared service accessible from workers via [`JobCx::service::<T>()`].
+    /// Registers a shared service available to workers via [`Shared<T>`].
     ///
     /// Registering the same concrete type `T` twice is reported as a build error.
     #[must_use]
@@ -1203,7 +1266,7 @@ impl JobRegistryBuilder {
     }
 
     /// Registers a [`DelegatedAuthBackend<B>`] so [`JobAuthKind::Delegated`] jobs can call
-    /// [`JobCx::authorize_delegated::<B, _, _>`] with fresh grant reloads.
+    /// [`DelegatedFor::authorize_action`] with fresh grant reloads.
     #[must_use]
     pub fn with_delegated_auth<B, D>(self, backend: D) -> Self
     where
@@ -1252,10 +1315,10 @@ impl JobRegistryBuilder {
 /// - `options` violates `J::MAX_AGE` / `run_at < deadline_utc`.
 ///
 /// ```compile_fail,E0308
-/// use cadre_data::{Database, PrimaryDb, Tx};
-/// use cadre_jobs::{Job, Queue, enqueue_in};
+/// use cadre_data::{Database, Tx};
+/// use cadre_jobs::{Job, enqueue_in};
 /// use topcoat::context::Cx;
-/// async fn wrong_database<SecondaryDb: Database, J: Job<Queue: Queue<Db = PrimaryDb>>>(
+/// async fn wrong_database<SecondaryDb: Database, J: Job>(
 ///     cx: &Cx, tx: &mut Tx<'_, SecondaryDb>, job: J,
 /// ) {
 ///     enqueue_in(cx, tx, job, Default::default()).await.unwrap();
@@ -1263,7 +1326,7 @@ impl JobRegistryBuilder {
 /// ```
 pub async fn enqueue_in<J: Job>(
     cx: &Cx,
-    tx: &mut Tx<'_, <J::Queue as Queue>::Db>,
+    tx: &mut Tx<'_, PrimaryDb>,
     job: J,
     options: JobEnqueueOptions,
 ) -> Result<JobId> {

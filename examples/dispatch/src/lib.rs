@@ -26,7 +26,7 @@ pub use handlers::{
 pub use jobs::{
     AnalyticsQueue, CancelShipment, ChargeInvoice, CreateShippingLabel, CriticalQueue,
     DefaultQueue, IssueRefund, NotificationsQueue, ProcessPaymentWebhook, PruneAuditTrail,
-    RollupDailyMetrics, SendInvoiceEmail, SendShipmentAlert, SyncCarrierTracking, schedules,
+    RollupDailyMetrics, SendInvoiceEmail, SendShipmentAlert, SyncCarrierTracking,
 };
 pub use models::{
     ANALYTICS_SCHEMA, Account, AccountId, AnalyticsDb, DailyMetric, DailyMetricId, Invoice,
@@ -41,31 +41,31 @@ pub use services::{
     PaymentsConfig, SentMail, TrackingStatus,
 };
 
-use cadre::Cron;
+use cadre::{Housekeeping, On};
+
+/// Queue placement for every Dispatch job.
+pub type DispatchWork = (
+    On<DefaultQueue, (CreateShippingLabel, SyncCarrierTracking, CancelShipment)>,
+    On<CriticalQueue, (ChargeInvoice, ProcessPaymentWebhook, IssueRefund)>,
+    On<NotificationsQueue, (SendInvoiceEmail, SendShipmentAlert)>,
+    On<AnalyticsQueue, (RollupDailyMetrics, PruneAuditTrail)>,
+);
 
 /// Declares Dispatch's databases, services, job queues, schedules, and HTTP application.
 pub fn app() -> cadre::App {
+    app_with_schemas(PRIMARY_SCHEMA, ANALYTICS_SCHEMA)
+}
+
+fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::App {
     cadre::app!()
-        .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
-        .database::<AnalyticsDb>(ANALYTICS_SCHEMA)
+        .database::<cadre::PrimaryDb>(primary)
+        .database::<AnalyticsDb>(analytics)
         .service::<MailerService>()
         .service::<PaymentGateway>()
         .service::<CarrierClient>()
         .service::<FraudScorer>()
         .service::<AuditSink>()
-        .queue::<DefaultQueue>(|q| {
-            q.job::<CreateShippingLabel>()
-                .job::<SyncCarrierTracking>()
-                .job::<CancelShipment>()
-        })
-        .queue::<CriticalQueue>(|q| {
-            q.job::<ChargeInvoice>()
-                .job::<ProcessPaymentWebhook>()
-                .job::<IssueRefund>()
-        })
-        .queue::<NotificationsQueue>(|q| q.job::<SendInvoiceEmail>().job::<SendShipmentAlert>())
-        .queue::<AnalyticsQueue>(|q| q.job::<RollupDailyMetrics>().job::<PruneAuditTrail>())
-        .cron(Cron::housekeeping().with(jobs::schedules))
+        .work::<DispatchWork>(Housekeeping::Enabled)
         .auth_managed::<DispatchIdentity>()
         .error_type::<DispatchError>()
         .extend::<DispatchHttp>()
@@ -75,3 +75,7 @@ pub fn app() -> cadre::App {
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod test_postgres;
+
+#[cfg(test)]
+#[path = "../tests/support/catalog_sqlite.rs"]
+mod catalog_sqlite;

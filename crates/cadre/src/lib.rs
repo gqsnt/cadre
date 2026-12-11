@@ -12,9 +12,7 @@ pub mod runtime;
 pub mod service;
 
 pub use app::{ConfigRuntimeBuilder, Runtime, RuntimeBuilder};
-pub use blueprint::{
-    App, AuthSpec, Boot, Cron, HttpExtension, HttpPolicies, QueueSpec, SchedulePolicy, Schedules,
-};
+pub use blueprint::{App, AuthSpec, Boot, HttpExtension, HttpPolicies};
 pub use cadre_auth as auth;
 pub use cadre_core as core;
 pub use cadre_data as data;
@@ -85,12 +83,13 @@ pub use http::{
 };
 pub use jobs::{
     ActorId, CancellationToken, Catalog, ContainsJob, ContainsQueue, CronConfig, CronSchedule,
-    CronScheduleBuilder, CronScheduler, DeadFilter, DefaultQueue, DelegatedAction,
-    DelegatedAuthBackend, Delivery, DrainOutcome, Housekeeping, Job, JobCx, JobEnqueueOptions,
-    JobError, JobId, JobNeeds, JobRegistry, JobRegistryBuilder, JobSchedules, Jobs, LeaseLost,
-    MissedTickPolicy, On, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, RequeueReport,
-    ScheduleExpr, ShutdownReport, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool,
-    enqueue_in, livez, readyz, requeue_dead, shutdown_signal, shutdown_token, tracked_upgrade,
+    CronScheduleBuilder, CronScheduler, DeadFilter, DefaultQueue, Delegated, DelegatedAction,
+    DelegatedAuthBackend, DelegatedFor, Delivery, DrainOutcome, Housekeeping, Job, JobCx,
+    JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds, JobRegistry, JobRegistryBuilder,
+    JobSchedules, Jobs, LeaseLost, MissedTickPolicy, On, PurgeExpiredFlash,
+    PurgeExpiredIdempotency, Queue, RequeueReport, ScheduleExpr, SchedulePolicy, ShutdownReport,
+    Supervisor, SupervisorHandle, WorkerConfig, WorkerPool, enqueue_in, livez, readyz,
+    requeue_dead, shutdown_signal, shutdown_token, tracked_upgrade,
 };
 pub use managed_auth::{IdentityRecentAuth, clear_stale_session_response};
 pub use route::{

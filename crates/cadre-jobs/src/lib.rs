@@ -65,16 +65,16 @@
 //!    fails at compile time:
 //!
 //! ```compile_fail
-//! use cadre_jobs::{DefaultQueue, Delivery, Job, JobCx, JobEnqueueOptions, enqueue_in};
+//! use cadre_jobs::{Delivery, Job, JobCx, JobEnqueueOptions, enqueue_in};
 //! use serde::{Deserialize, Serialize};
 //! use topcoat::{Result, context::Cx};
 //!
 //! #[derive(Serialize, Deserialize)]
 //! struct Ping;
 //! impl Job for Ping {
-//!     type Queue = DefaultQueue;
+//!     type Inputs = ();
 //!     const NAME: &'static str = "ping";
-//!     async fn run(self, _cx: &JobCx, _delivery: Delivery) -> Result<()> {
+//!     async fn run(self, _cx: &JobCx, _delivery: Delivery, _: ()) -> Result<()> {
 //!         Ok(())
 //!     }
 //! }
@@ -84,11 +84,11 @@
 //! }
 //! ```
 //!
-//! 6. [`enqueue_in`] requires the database marker declared by the job's [`Queue`].
+//! 6. [`enqueue_in`] requires the primary outbox transaction.
 //!
-//! ```compile_fail,E0271
+//! ```compile_fail,E0308
 //! use cadre_data::{Database, Tx};
-//! use cadre_jobs::{DefaultQueue, Job, JobEnqueueOptions, enqueue_in};
+//! use cadre_jobs::{Job, JobEnqueueOptions, enqueue_in};
 //! use topcoat::context::Cx;
 //!
 //! struct AnalyticsDb;
@@ -96,7 +96,7 @@
 //!     const NAME: &'static str = "analytics";
 //! }
 //!
-//! async fn wrong_database<J: Job<Queue = DefaultQueue>>(
+//! async fn wrong_database<J: Job>(
 //!     cx: &Cx,
 //!     tx: &mut Tx<'_, AnalyticsDb>,
 //!     job: J,
@@ -109,7 +109,7 @@ mod catalog;
 mod cron;
 mod schedules;
 pub use catalog::{Catalog, CatalogVisitor, ContainsJob, ContainsQueue, Housekeeping, Jobs, On};
-pub use schedules::{JobSchedules, SchedulePolicy, Schedules};
+pub use schedules::{JobSchedules, SchedulePolicy};
 mod engine;
 mod flash;
 mod idempotency;
@@ -133,8 +133,9 @@ pub use engine::{
 pub use flash::PurgeExpiredFlash;
 pub use idempotency::PurgeExpiredIdempotency;
 pub use job::{
-    DefaultQueue, Delivery, EnqueueAuthority, Job, JobAuth, JobAuthKind, JobCx, JobEnqueueOptions,
-    JobError, JobId, JobNeeds, JobRegistry, JobRegistryBuilder, Queue, enqueue_in,
+    DatabaseInput, DefaultQueue, Delegated, DelegatedFor, Delivery, EnqueueAuthority, Job, JobAuth,
+    JobAuthKind, JobCx, JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds, JobRegistry,
+    JobRegistryBuilder, Queue, Shared, enqueue_in,
 };
 pub use supervisor::{
     DEFAULT_DRAIN_TIMEOUT, DEFAULT_READINESS_PROBE_TIMEOUT, DrainOutcome, ResponseFinalizer,

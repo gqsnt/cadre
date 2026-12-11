@@ -51,9 +51,9 @@ struct UnregisteredJob {
 }
 
 impl Job for UnregisteredJob {
-    type Queue = DefaultQueue;
+    type Inputs = ();
     const NAME: &'static str = "test.unregistered";
-    async fn run(self, _cx: &JobCx, _delivery: Delivery) -> Result<()> {
+    async fn run(self, _cx: &JobCx, _delivery: Delivery, _: ()) -> Result<()> {
         Ok(())
     }
 }
@@ -66,33 +66,38 @@ struct ReceiptJob {
 }
 
 impl Job for ReceiptJob {
-    type Queue = DefaultQueue;
+    type Inputs = (
+        cadre_jobs::Shared<FakeProvider>,
+        cadre_jobs::Shared<TestClock>,
+        cadre_jobs::Shared<Arc<Notify>>,
+    );
     const NAME: &'static str = "test.receipt";
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 3;
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(1));
 
-    async fn run(self, cx: &JobCx, delivery: Delivery) -> Result<()> {
-        let provider = cx.service::<FakeProvider>()?;
+    async fn run(
+        self,
+        cx: &JobCx,
+        delivery: Delivery,
+        (provider, clock, started): (FakeProvider, TestClock, Arc<Notify>),
+    ) -> Result<()> {
         match self.fail_mode.as_str() {
             "advance_past_deadline_before_send" => {
                 // Simulate slow DB loads/token refresh pushing clock past deadline_utc BEFORE send.
-                if let Some(clock) = cx.try_service::<TestClock>() {
-                    clock.advance(SignedDuration::from_mins(70));
-                }
+
+                clock.advance(SignedDuration::from_mins(70));
                 provider.send(cx, &delivery, self.order_id)
             }
             "advance_past_deadline_after_confirmed_send" => {
                 // Send happens strictly before deadline_utc, then clock crosses deadline_utc before ack!
                 provider.send(cx, &delivery, self.order_id)?;
-                if let Some(clock) = cx.try_service::<TestClock>() {
-                    // Advance past deadline_utc (1h), while keeping lease_until (e.g. 2h) still valid!
-                    clock.advance(SignedDuration::from_mins(70));
-                }
+
+                // Advance past deadline_utc (1h), while keeping lease_until (e.g. 2h) still valid!
+                clock.advance(SignedDuration::from_mins(70));
                 Ok(())
             }
             "wait_for_fence_loss_before_send" => {
-                let clock = cx.service::<TestClock>()?;
                 delivery.ensure_before_deadline(cx)?;
                 // Expire the lease while leaving the one-hour delivery deadline open.
                 clock.advance(SignedDuration::from_secs(30));
@@ -117,7 +122,7 @@ impl Job for ReceiptJob {
                 Err(err)
             }
             "wait_for_cutoff" => {
-                cx.service::<Arc<Notify>>()?.notify_one();
+                started.notify_one();
                 std::future::pending().await
             }
             "fail_with_secret" => Err(Error::msg(
@@ -166,8 +171,10 @@ async fn unregistered_job_fails_in_tx_and_options_enforce_max_age_and_rollback()
     let clock = TestClock::new(t0());
     let provider = FakeProvider::default();
     let registry = JobRegistry::builder()
-        .register::<ReceiptJob>()
+        .register_on::<DefaultQueue, ReceiptJob>()
         .with_service(provider)
+        .with_service(clock.clone())
+        .with_service(Arc::new(Notify::new()))
         .build()
         .unwrap();
 
@@ -232,8 +239,10 @@ async fn lease_expiry_without_reclaim_rejects_all_five_worker_transitions() {
     let mut db = fresh_db().await;
     let clock = TestClock::new(t0());
     let registry = JobRegistry::builder()
-        .register::<ReceiptJob>()
+        .register_on::<DefaultQueue, ReceiptJob>()
         .with_service(FakeProvider::default())
+        .with_service(clock.clone())
+        .with_service(Arc::new(Notify::new()))
         .build()
         .unwrap();
     let engine = OutboxEngine::new(db.clone(), clock.clone());
@@ -345,8 +354,10 @@ async fn exhausted_expired_lease_goes_straight_to_dead_at_claim() {
     let clock = TestClock::new(t0());
     let provider = FakeProvider::default();
     let registry = JobRegistry::builder()
-        .register::<ReceiptJob>()
+        .register_on::<DefaultQueue, ReceiptJob>()
         .with_service(provider.clone())
+        .with_service(clock.clone())
+        .with_service(Arc::new(Notify::new()))
         .build()
         .unwrap();
     let engine = OutboxEngine::new(db.clone(), clock.clone());
@@ -420,9 +431,10 @@ async fn all_three_deadline_utc_boundary_paths_and_retry_two_sided_check() {
     let clock = TestClock::new(t0());
     let provider = FakeProvider::default();
     let registry = JobRegistry::builder()
-        .register::<ReceiptJob>()
+        .register_on::<DefaultQueue, ReceiptJob>()
         .with_service(provider.clone())
         .with_service(clock.clone())
+        .with_service(Arc::new(Notify::new()))
         .build()
         .unwrap();
 
@@ -646,8 +658,10 @@ async fn crash_after_send_replays_idempotently_and_redacts_secrets_in_diagnostic
     let clock = TestClock::new(t0());
     let provider = FakeProvider::default();
     let registry = JobRegistry::builder()
-        .register::<ReceiptJob>()
+        .register_on::<DefaultQueue, ReceiptJob>()
         .with_service(provider.clone())
+        .with_service(clock.clone())
+        .with_service(Arc::new(Notify::new()))
         .build()
         .unwrap();
     let engine = OutboxEngine::new(db.clone(), clock.clone());
@@ -770,11 +784,11 @@ async fn handler_panic_stops_renewal_and_preserves_the_worker() {
     struct PanicJob;
 
     impl Job for PanicJob {
-        type Queue = DefaultQueue;
+        type Inputs = ();
         const NAME: &'static str = "test.panic";
         const MAX_AGE: Option<SignedDuration> = None;
 
-        async fn run(self, _cx: &JobCx, _delivery: Delivery) -> Result<()> {
+        async fn run(self, _cx: &JobCx, _delivery: Delivery, _: ()) -> Result<()> {
             panic!("provider crashed with token=panic_secret");
         }
     }
@@ -784,9 +798,11 @@ async fn handler_panic_stops_renewal_and_preserves_the_worker() {
     let worker_clock: Arc<dyn Clock> = Arc::new(clock.clone());
     let provider = FakeProvider::default();
     let registry = JobRegistry::builder()
-        .register::<PanicJob>()
-        .register::<ReceiptJob>()
+        .register_on::<DefaultQueue, PanicJob>()
+        .register_on::<DefaultQueue, ReceiptJob>()
         .with_service(provider.clone())
+        .with_service(clock.clone())
+        .with_service(Arc::new(Notify::new()))
         .build()
         .unwrap();
     let mut handle = DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(clock)));
@@ -873,9 +889,10 @@ async fn renewal_fence_loss_aborts_provider_send() {
     let clock = TestClock::new(t0());
     let provider = FakeProvider::default();
     let registry = JobRegistry::builder()
-        .register::<ReceiptJob>()
+        .register_on::<DefaultQueue, ReceiptJob>()
         .with_service(provider.clone())
         .with_service(clock.clone())
+        .with_service(Arc::new(Notify::new()))
         .build()
         .unwrap();
     let mut handle =
@@ -916,9 +933,10 @@ async fn cutoff_interrupts_claim_and_renew_waiting_for_db() {
     let clock = TestClock::new(t0());
     let started = Arc::new(Notify::new());
     let registry = JobRegistry::builder()
-        .register::<ReceiptJob>()
+        .register_on::<DefaultQueue, ReceiptJob>()
         .with_service(FakeProvider::default())
         .with_service(Arc::clone(&started))
+        .with_service(clock.clone())
         .build()
         .unwrap();
     let pool = WorkerPool::new(
@@ -1107,12 +1125,17 @@ impl DelegatedAction<TestRecord> for ArchiveRecord {
 struct DelegatedSqlJob;
 
 impl Job for DelegatedSqlJob {
-    type Queue = DefaultQueue;
+    type Inputs = cadre_jobs::Delegated<MemAuthBackend>;
     const NAME: &'static str = "test.delegated_sql";
 
-    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
+    async fn run(
+        self,
+        cx: &JobCx,
+        _delivery: Delivery,
+        auth: cadre_jobs::DelegatedFor<MemAuthBackend>,
+    ) -> Result<()> {
         let record = TestRecord { tenant: 1 };
-        let proof = cx.authorize_action(ArchiveRecord, &record).await?;
+        let proof = auth.authorize_action(ArchiveRecord, &record).await?;
         let mut db = cx.db();
         let mut tx = db.begin().await?;
         let changed = cadre_data::sql(
@@ -1146,7 +1169,7 @@ async fn delegated_write_proof_executes_tenant_sql_in_job_tx() {
     auth.users.lock().unwrap().insert(10, TestUser { id: 10 });
     auth.roles.lock().unwrap().insert((1, 10), TestRole::Admin);
     let registry = JobRegistry::builder()
-        .register::<DelegatedSqlJob>()
+        .register_on::<DefaultQueue, DelegatedSqlJob>()
         .with_delegated_auth::<MemAuthBackend, _>(auth)
         .build()
         .unwrap();
@@ -1183,19 +1206,25 @@ struct DelegatedArchiveJob {
 }
 
 impl Job for DelegatedArchiveJob {
-    type Queue = DefaultQueue;
+    type Inputs = (
+        cadre_jobs::Shared<Arc<AtomicUsize>>,
+        cadre_jobs::Delegated<MemAuthBackend>,
+    );
     const NAME: &'static str = "test.delegated_archive";
     const MAX_ATTEMPTS: u32 = 3;
 
-    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
+    async fn run(
+        self,
+        _: &JobCx,
+        _delivery: Delivery,
+        (executed, auth): (Arc<AtomicUsize>, cadre_jobs::DelegatedFor<MemAuthBackend>),
+    ) -> Result<()> {
         let record = TestRecord {
             tenant: self.record_tenant,
         };
-        let proof = cx
-            .authorize_delegated::<MemAuthBackend, _, _>(ArchiveRecord, &record)
-            .await?;
+        let proof = auth.authorize_action(ArchiveRecord, &record).await?;
         assert_eq!(proof.tenant_id(), Some(&self.record_tenant));
-        cx.service::<AtomicUsize>()?.fetch_add(1, Ordering::SeqCst);
+        executed.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -1204,9 +1233,9 @@ impl Job for DelegatedArchiveJob {
 struct ServiceCheckJob;
 
 impl Job for ServiceCheckJob {
-    type Queue = DefaultQueue;
+    type Inputs = ();
     const NAME: &'static str = "test.service_check";
-    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
+    async fn run(self, cx: &JobCx, _delivery: Delivery, _: ()) -> Result<()> {
         assert_eq!(cx.auth().kind(), JobAuthKind::Service);
         Ok(())
     }
@@ -1222,13 +1251,12 @@ async fn jobcx_service_and_delegated_authority_reloads_fresh_grants() {
 
     let executed = Arc::new(AtomicUsize::new(0));
     let registry = JobRegistry::builder()
-        .register::<ServiceCheckJob>()
-        .register::<DelegatedArchiveJob>()
+        .register_on::<DefaultQueue, ServiceCheckJob>()
+        .register_on::<DefaultQueue, DelegatedArchiveJob>()
         .with_delegated_auth::<MemAuthBackend, _>(auth.clone())
-        .with_service(AtomicUsize::new(0))
+        .with_service(executed.clone())
         .build()
         .unwrap();
-    let _ = executed;
 
     let pool = WorkerPool::new(
         db.clone(),
@@ -1346,11 +1374,15 @@ impl cadre_data::Database for AnalyticsDb {
 struct RecordAnalytics;
 
 impl Job for RecordAnalytics {
-    type Queue = DefaultQueue;
+    type Inputs = cadre_jobs::DatabaseInput<AnalyticsDb>;
     const NAME: &'static str = "test.record_analytics";
 
-    async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
-        let mut db = cx.db_for::<AnalyticsDb>()?;
+    async fn run(
+        self,
+        _: &JobCx,
+        _delivery: Delivery,
+        mut db: cadre_data::DatabaseHandle<AnalyticsDb>,
+    ) -> Result<()> {
         let mut tx = db.begin().await?;
         assert_eq!(tx.now_utc(), t0());
         toasty::sql::statement("INSERT INTO visits (id) VALUES (7)")
@@ -1358,7 +1390,7 @@ impl Job for RecordAnalytics {
             .await?;
         tx.commit().await?;
 
-        let mut analytics = cx.database::<AnalyticsDb>()?;
+        let mut analytics = db;
         let mut tx = analytics.begin().await?;
         let rows = toasty::sql::query("SELECT id FROM visits WHERE id = 7")
             .exec(&mut tx)
@@ -1387,7 +1419,7 @@ async fn worker_reads_and_writes_the_registered_secondary_database() {
             .unwrap();
 
         let clock = TestClock::new(t0());
-        let registry = JobRegistry::builder().register::<RecordAnalytics>();
+        let registry = JobRegistry::builder().register_on::<DefaultQueue, RecordAnalytics>();
         let registry = if explicit_map {
             registry.with_databases(
                 cadre_data::DatabaseMap::new(main.clone())
