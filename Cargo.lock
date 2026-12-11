@@ -230,7 +230,6 @@ name = "backroom"
 version = "0.1.0"
 dependencies = [
  "cadre",
- "clap",
  "garde",
  "http",
  "http-body-util",
@@ -240,7 +239,6 @@ dependencies = [
  "serde_urlencoded",
  "tempfile",
  "toasty",
- "toasty-core",
  "tokio",
  "topcoat",
 ]
@@ -488,6 +486,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "hkdf",
+ "http",
  "http-body-util",
  "jiff",
  "serde",
@@ -590,7 +589,6 @@ dependencies = [
 name = "cadre-http"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "cadre-core",
  "cadre-route",
  "getrandom 0.4.4",

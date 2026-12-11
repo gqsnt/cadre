@@ -2,28 +2,25 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
     time::Duration,
 };
 
 use backroom::{
-    ArchiveOrder, BackroomCli, MailConfig, MailProvider, MailQueue, MainDb,
-    app_builder_from_config,
+    ArchiveOrder, MailConfig, MailProvider, MailQueue, MainDb,
     auth::{
         AppAuth, BackroomAuth, BackroomIdentity, BearerScopes, RefundOrder, SESSION_COOKIE_BASE,
         SessionMeta,
     },
-    build_app, build_app_from_config, build_app_with, connect_file, connect_file_with_auto_schema,
-    connect_memory,
     handlers::{RefundDto, hash_secret},
     models::{AuditEvent, Membership, Order, OrderStatus, Org, Refund, Role, User},
     routes::AppRoutes,
 };
+use cadre::toasty_core::driver::operation::TransactionMode;
 use cadre::{
-    Access, ActorId, App, AuthBackend, BindingPolicyExt, CancellationToken, Cli, Clock, Config, Cx,
-    Data, Database, DatabaseConfig, DatabaseDriver, DefaultQueue, Guard, IdempotencyEntry, Job,
-    JobEnqueueOptions, ManagedAuth, PasswordHasher, Profile, PurgeExpiredFlash,
-    PurgeExpiredIdempotency, Queue, Result, Router, RouterBuilderExt, Scope, StartupErrors,
+    Access, ActorId, AuthBackend, BindingPolicyExt, CancellationToken, Clock, Config,
+    ConfigDocument, Cx, Data, Database, DatabaseConfig, DatabaseDriver, DefaultQueue, Guard,
+    IdempotencyEntry, Job, JobEnqueueOptions, ManagedAuth, PasswordHasher, Profile,
+    PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, Result, Router, RouterBuilderExt, Scope,
     TestClock, Tx,
     auth::{
         NewSession, PasswordHasherConfig, RotateOutcome, TenantScope, VerifyOutcome, token_hash_hex,
@@ -37,23 +34,38 @@ use cadre::{
 use http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use jiff::{SignedDuration, Timestamp};
-use toasty_core::driver::operation::TransactionMode;
 use topcoat::router::{Body, RemoteAddr, response::Response};
 
 const ORIGIN: &str = "https://backroom.test";
 const SESSION_COOKIE: &str = "__Host-backroom_session";
 const GUEST_CSRF_COOKIE: &str = "__Host-cadre_guest_csrf";
+fn test_backroom() -> cadre::TestLoader<'static> {
+    backroom::app()
+        .test()
+        .replace(MailProvider::new())
+        .config(|config| {
+            config.app.name = "backroom".into();
+            config.app.public_origin = Some(ORIGIN.into());
+            config.auth.cookie_base = Some(SESSION_COOKIE_BASE.into());
+            let mail = config.jobs.queues.get_mut(MailQueue::NAME).unwrap();
+            mail.concurrency = 2;
+            mail.lease_duration_secs = 60;
+        })
+}
+
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000);
 
-fn backroom_bin() -> PathBuf {
-    let compiled = PathBuf::from(env!("CARGO_BIN_EXE_backroom"));
+fn example_bin(compiled: &str, name: &str) -> PathBuf {
+    let compiled = PathBuf::from(compiled);
     if compiled.is_file() {
         return compiled;
     }
 
     // A cached test binary may still point to a deleted worktree.
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("Backroom manifest directory");
-    let fallback = PathBuf::from(manifest).join("../../target/debug/backroom");
+    let fallback = PathBuf::from(manifest)
+        .join("../../target/debug")
+        .join(name);
     assert!(
         fallback.is_file(),
         "Backroom executable missing at {} and {}",
@@ -64,7 +76,7 @@ fn backroom_bin() -> PathBuf {
 }
 
 fn backroom_command<const N: usize>(directory: &Path, args: [&str; N]) -> String {
-    let output = Command::new(backroom_bin())
+    let output = Command::new(example_bin(env!("CARGO_BIN_EXE_backroom"), "backroom"))
         .current_dir(directory)
         .args(args)
         .output()
@@ -81,16 +93,37 @@ fn backroom_command<const N: usize>(directory: &Path, args: [&str; N]) -> String
 fn cli_help_works_without_config_or_database() {
     let directory = tempfile::tempdir().unwrap();
     let help = backroom_command(directory.path(), ["--help", "--config", "missing.toml"]);
-    for command in ["check", "describe", "seed", "cli"] {
+    for command in ["migrate", "check", "describe"] {
         assert!(
             help.lines()
                 .any(|line| line.split_whitespace().next() == Some(command))
         );
     }
 
-    let help = backroom_command(directory.path(), ["cli", "reconcile-dead", "--help"]);
+    for command in ["seed", "cli"] {
+        let output = Command::new(example_bin(env!("CARGO_BIN_EXE_backroom"), "backroom"))
+            .current_dir(directory.path())
+            .args([command, "--config", "missing.toml"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("unrecognized subcommand '{command}'"))
+        );
+    }
+    let output = Command::new(example_bin(
+        env!("CARGO_BIN_EXE_backroom-reconcile-dead"),
+        "backroom-reconcile-dead",
+    ))
+    .current_dir(directory.path())
+    .arg("--help")
+    .output()
+    .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("--limit"));
-    assert!(help.contains("[default: 50]"));
+    assert!(help.contains("default: 50"));
     assert_eq!(directory.path().read_dir().unwrap().count(), 0);
 }
 
@@ -105,21 +138,42 @@ async fn cli_checks_describes_and_seeds_backroom() {
         "OK\n"
     );
     let table = backroom_command(cwd, ["--config", "backroom.toml", "describe"]);
-    assert_eq!(
-        table,
-        backroom_command(cwd, ["--config", "backroom.toml", "routes"])
-    );
     assert!(table.starts_with("METHOD"));
     assert!(
         table
             .lines()
             .any(|line| line.contains("GET") && line.contains("/login"))
     );
+    let description = backroom_command(cwd, ["--config", "backroom.toml", "describe", "--json"]);
+    let description: serde_json::Value = serde_json::from_str(&description).unwrap();
+    assert!(
+        description["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|route| { route["method"] == "GET" && route["path"] == "/login" })
+    );
 
     for _ in 0..2 {
-        backroom_command(cwd, ["--config", "backroom.toml", "seed"]);
+        let output = Command::new(example_bin(
+            env!("CARGO_BIN_EXE_backroom-seed"),
+            "backroom-seed",
+        ))
+        .current_dir(cwd)
+        .env("CADRE_CONFIG", cwd.join("backroom.toml"))
+        .output()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
-    let mut db = connect_file_with_auto_schema(&cwd.join("backroom.db"), false)
+    let config = DatabaseConfig {
+        path: Some(cwd.join("backroom.db")),
+        ..DatabaseConfig::default()
+    };
+    let mut db = cadre::connect_database(&config, MainDb::models())
         .await
         .unwrap();
     let orgs = Org::all().exec(&mut db).await.unwrap();
@@ -140,7 +194,9 @@ async fn cli_checks_describes_and_seeds_backroom() {
 async fn cli_migrates_a_fresh_production_database() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("backroom.db");
-    let config = Config::from_toml_str_with_env(
+    let config_path = directory.path().join("cadre.toml");
+    std::fs::write(
+        &config_path,
         r#"
 [app]
 name = "backroom"
@@ -155,36 +211,53 @@ auto_schema = false
 [secrets]
 master_key = "${secret:master}"
 "#,
-        r#"master = "production-test-key-at-least-32-bytes""#,
-        |_| None,
     )
-    .unwrap()
-    .with_database(
-        MainDb::NAME,
-        DatabaseConfig {
-            path: Some(path.clone()),
-            auto_schema: false,
-            ..DatabaseConfig::default()
-        },
-    );
-    assert_eq!(config.profile, Profile::Production);
+    .unwrap();
+    std::fs::write(
+        directory.path().join("cadre.secrets.toml"),
+        r#"master = "production-test-key-at-least-32-bytes""#,
+    )
+    .unwrap();
+    let document = ConfigDocument::load_files(&config_path, None).unwrap();
+    assert_eq!(document.profile(), Profile::Production);
     assert!(!path.exists());
 
-    let cli = Cli::<BackroomCli>::try_parse_from(["backroom", "migrate"]).unwrap();
-    let mail = MailProvider::new();
-    app_builder_from_config(config.clone(), None, mail.clone())
-        .run(cli)
+    let output = backroom_command(directory.path(), ["migrate"]);
+    assert!(output.contains("1 app migrations applied"));
+    assert!(output.contains("framework migrations up to date"));
+
+    let output = Command::new(example_bin(
+        env!("CARGO_BIN_EXE_backroom-seed"),
+        "backroom-seed",
+    ))
+    .current_dir(directory.path())
+    .env("CADRE_CONFIG", &config_path)
+    .output()
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("disabled in Production"));
+
+    let database = DatabaseConfig {
+        path: Some(path),
+        auto_schema: false,
+        ..DatabaseConfig::default()
+    };
+    let mut db = cadre::connect_database(&database, MainDb::models())
         .await
         .unwrap();
-
-    let app = build_app_from_config(config, None, mail).await.unwrap();
-    assert!(Order::all().exec(&mut app.db()).await.unwrap().is_empty());
+    assert!(Order::all().exec(&mut db).await.unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn cli_reconcile_dead_requeues_only_the_requested_batch() {
-    let mut db = connect_memory().await.unwrap();
-    let now: Timestamp = "2026-12-09T12:00:00Z".parse().unwrap();
+async fn reconcile_dead_requeues_only_the_requested_batch() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut db = test_backroom()
+        .database_at::<MainDb>(directory.path().join("backroom.db"))
+        .open()
+        .await
+        .unwrap()
+        .db();
+    let now = Timestamp::now();
     let later = now.checked_add(SignedDuration::from_secs(60)).unwrap();
     let earlier = now.checked_sub(SignedDuration::from_secs(60)).unwrap();
     let candidates = [
@@ -216,16 +289,7 @@ async fn cli_reconcile_dead_requeues_only_the_requested_batch() {
             .await
             .unwrap();
     }
-    let app = build_app_with(
-        db.clone(),
-        Profile::Test,
-        Some(Arc::new(TestClock::new(now))),
-        MailProvider::new(),
-    );
-    let cli =
-        Cli::<BackroomCli>::try_parse_from(["backroom", "cli", "reconcile-dead", "--limit", "10"])
-            .unwrap();
-    app.run(cli).await.unwrap();
+    backroom::reconcile_dead(db.clone(), now, 10).await.unwrap();
 
     let rows = OutboxEntry::all()
         .order_by(OutboxEntry::fields().id().asc())
@@ -257,6 +321,36 @@ async fn cli_reconcile_dead_requeues_only_the_requested_batch() {
     for row in &rows[13..] {
         assert_eq!(row.state, OutboxState::Dead);
     }
+
+    for mut row in rows.into_iter().skip(13) {
+        row.update().deadline_utc(None).exec(&mut db).await.unwrap();
+    }
+    // Leave only the database settings in the script configuration.
+    std::fs::write(
+        directory.path().join("cadre.toml"),
+        "[databases.main]\npath = 'backroom.db'\nauto_schema = false\n",
+    )
+    .unwrap();
+    let output = Command::new(example_bin(
+        env!("CARGO_BIN_EXE_backroom-reconcile-dead"),
+        "backroom-reconcile-dead",
+    ))
+    .current_dir(directory.path())
+    .args(["--limit", "1"])
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows = OutboxEntry::all()
+        .order_by(OutboxEntry::fields().id().asc())
+        .exec(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(rows[13].state, OutboxState::Ready);
+    assert_eq!(rows[14].state, OutboxState::Dead);
 }
 
 async fn body_string(res: topcoat::router::response::Response) -> String {
@@ -435,9 +529,9 @@ async fn session_row(db: &mut toasty::Db, cookie: &str) -> CadreSession {
 
 #[tokio::test]
 async fn refund_happy_path_redirects_and_enqueues_atomically() {
-    let mut db = connect_memory().await.unwrap();
+    let app = test_backroom().open().await.unwrap();
+    let mut db = app.db();
     let s = seed(&mut db).await;
-    let app = build_app(db.clone());
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -528,9 +622,9 @@ async fn refund_happy_path_redirects_and_enqueues_atomically() {
 
 #[tokio::test]
 async fn legacy_mount_serves_renders_and_redirects_under_legacy_prefix() {
-    let mut db = connect_memory().await.unwrap();
+    let app = test_backroom().open().await.unwrap();
+    let mut db = app.db();
     let s = seed(&mut db).await;
-    let app = build_app(db.clone());
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -617,9 +711,9 @@ async fn legacy_mount_serves_renders_and_redirects_under_legacy_prefix() {
 
 #[tokio::test]
 async fn staff_gets_403_and_cross_tenant_gets_404() {
-    let mut db = connect_memory().await.unwrap();
+    let app = test_backroom().open().await.unwrap();
+    let mut db = app.db();
     let s = seed(&mut db).await;
-    let app = build_app(db.clone());
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -678,9 +772,9 @@ async fn staff_gets_403_and_cross_tenant_gets_404() {
 
 #[tokio::test]
 async fn missing_csrf_gets_403_and_invalid_form_gets_422() {
-    let mut db = connect_memory().await.unwrap();
+    let app = test_backroom().open().await.unwrap();
+    let mut db = app.db();
     let s = seed(&mut db).await;
-    let app = build_app(db.clone());
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -763,7 +857,8 @@ async fn missing_csrf_gets_403_and_invalid_form_gets_422() {
 
 #[tokio::test]
 async fn bearer_api_refund_works_and_session_cookie_is_not_bearer_fallback() {
-    let mut db = connect_memory().await.unwrap();
+    let app = test_backroom().open().await.unwrap();
+    let mut db = app.db();
     let s = seed(&mut db).await;
     let bearer = CadreBearerToken::filter(
         CadreBearerToken::fields()
@@ -780,7 +875,6 @@ async fn bearer_api_refund_works_and_session_cookie_is_not_bearer_fallback() {
         serde_json::from_str::<BearerScopes>(&bearer.grant_json).unwrap(),
         BearerScopes { can_refund: true },
     );
-    let app = build_app(db.clone());
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -820,9 +914,9 @@ async fn bearer_api_refund_works_and_session_cookie_is_not_bearer_fallback() {
 #[tokio::test]
 async fn api_refund_replays_only_the_matching_request() {
     const INPUT: &str = r#"{"amount_cents":1000,"reason":"full refund"}"#;
-    let mut db = connect_memory().await.unwrap();
+    let app = test_backroom().open().await.unwrap();
+    let mut db = app.db();
     let s = seed(&mut db).await;
-    let app = build_app(db.clone());
     let url = AppRoutes::new()
         .api_refund_json
         .url((s.org.id, s.order.id))
@@ -910,9 +1004,9 @@ async fn api_refund_replays_only_the_matching_request() {
 
 #[tokio::test]
 async fn over_refund_is_409_and_rolls_back_outbox_cleanly() {
-    let mut db = connect_memory().await.unwrap();
+    let app = test_backroom().open().await.unwrap();
+    let mut db = app.db();
     let s = seed(&mut db).await;
-    let app = build_app(db.clone());
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -988,9 +1082,9 @@ async fn over_refund_is_409_and_rolls_back_outbox_cleanly() {
 
 #[tokio::test]
 async fn malformed_captures_return_400_on_pages_and_api() {
-    let mut db = connect_memory().await.unwrap();
+    let app = test_backroom().open().await.unwrap();
+    let mut db = app.db();
     let _s = seed(&mut db).await;
-    let app = build_app(db);
     let router = app.router();
 
     for (method, uri) in [
@@ -1029,7 +1123,12 @@ async fn malformed_captures_return_400_on_pages_and_api() {
 async fn two_connection_sqlite_immediate_writer_exclusion() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("contention.db");
-    let db = connect_file(&db_path).await.unwrap();
+    let db = test_backroom()
+        .database_at::<MainDb>(&db_path)
+        .open()
+        .await
+        .unwrap()
+        .db();
 
     let mut conn_a = db.connection().await.unwrap();
     let mut conn_b = db.connection().await.unwrap();
@@ -1066,16 +1165,11 @@ async fn two_connection_sqlite_immediate_writer_exclusion() {
 
 #[tokio::test]
 async fn logout_stale_cookie_and_test_clock_expiry_fail_closed() {
-    let mut db = connect_memory().await.unwrap();
-    let s = seed(&mut db).await;
     let t0 = "2026-06-01T12:00:00Z".parse::<Timestamp>().unwrap();
     let clock = TestClock::new(t0);
-    let app = build_app_with(
-        db.clone(),
-        Profile::Test,
-        Some(Arc::new(clock.clone())),
-        MailProvider::new(),
-    );
+    let app = test_backroom().clock(clock.clone()).open().await.unwrap();
+    let mut db = app.db();
+    let s = seed(&mut db).await;
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -1223,7 +1317,12 @@ async fn logout_stale_cookie_and_test_clock_expiry_fail_closed() {
 async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_zero_writes() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("recheck_race.db");
-    let mut db_a = connect_file(&db_path).await.unwrap();
+    let mut db_a = test_backroom()
+        .database_at::<MainDb>(&db_path)
+        .open()
+        .await
+        .unwrap()
+        .db();
     let s = seed(&mut db_a).await;
     // Second completely independent Db pool against the same SQLite file (without re-running push_schema).
     let db_b = toasty::Db::builder()
@@ -1443,7 +1542,7 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
 
 #[tokio::test]
 async fn subsecond_sqlite_session_rotation_works_inside_final_second() {
-    let mut db = connect_memory().await.unwrap();
+    let mut db = test_backroom().open().await.unwrap().db();
     let s = seed(&mut db).await;
 
     // Session created at T09:00:00.500000000Z with 1h TTL -> stored expires_at is
@@ -1573,9 +1672,10 @@ fn extract_next_href(html: &str) -> Option<String> {
 
 #[tokio::test]
 async fn orders_index_cursor_pagination_and_test_clock_outbox_timestamps() {
-    let mut db = connect_memory().await.unwrap();
-    let s = seed(&mut db).await;
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
+    let app = test_backroom().clock(clock.clone()).open().await.unwrap();
+    let mut db = app.db();
+    let s = seed(&mut db).await;
 
     // Seed 27 additional orders for org 1 (28 total -> spans 2 default pages of 25).
     for i in 2..=28 {
@@ -1599,12 +1699,6 @@ async fn orders_index_cursor_pagination_and_test_clock_outbox_timestamps() {
         .await
         .unwrap();
 
-    let app = build_app_with(
-        db.clone(),
-        Profile::Test,
-        Some(Arc::new(clock.clone())),
-        MailProvider::new(),
-    );
     let router = app.router();
     let routes = AppRoutes::new();
     let cookie = login_cookie(router, &routes, &s.admin.email, "correct-horse").await;
@@ -1724,14 +1818,9 @@ async fn orders_index_cursor_pagination_and_test_clock_outbox_timestamps() {
 
 #[tokio::test]
 async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trail() {
-    let mut db = connect_memory().await.unwrap();
     let clock = TestClock::new("2026-12-09T10:00:00Z".parse::<Timestamp>().unwrap());
-    let app = build_app_with(
-        db.clone(),
-        Profile::Test,
-        Some(Arc::new(clock.clone())),
-        MailProvider::new(),
-    );
+    let app = test_backroom().clock(clock.clone()).open().await.unwrap();
+    let mut db = app.db();
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -1942,14 +2031,8 @@ async fn notify_refund_jobs(db: &mut toasty::Db) -> Vec<OutboxEntry> {
 
 #[tokio::test]
 async fn m5_livez_and_readyz_flip_on_supervisor_drain() {
-    let db = connect_memory().await.unwrap();
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
-    let app = build_app_with(
-        db,
-        Profile::Test,
-        Some(Arc::new(clock)),
-        MailProvider::new(),
-    );
+    let app = test_backroom().clock(clock).open().await.unwrap();
     let router = app.router();
     let supervisor = app.supervisor_handle();
 
@@ -1977,16 +2060,16 @@ async fn m5_livez_and_readyz_flip_on_supervisor_drain() {
 
 #[tokio::test]
 async fn m5_html_refund_enqueues_notify_refund_and_worker_delivers_exactly_once() {
-    let mut db = connect_memory().await.unwrap();
-    let s = seed(&mut db).await;
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
     let mail = MailProvider::new();
-    let app = build_app_with(
-        db.clone(),
-        Profile::Test,
-        Some(Arc::new(clock.clone())),
-        mail.clone(),
-    );
+    let app = test_backroom()
+        .clock(clock.clone())
+        .replace(mail.clone())
+        .open()
+        .await
+        .unwrap();
+    let mut db = app.db();
+    let s = seed(&mut db).await;
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -2081,16 +2164,16 @@ async fn m5_html_refund_enqueues_notify_refund_and_worker_delivers_exactly_once(
 
 #[tokio::test]
 async fn m5_notify_refund_past_max_age_dead_letters_with_zero_dispatches() {
-    let mut db = connect_memory().await.unwrap();
-    let s = seed(&mut db).await;
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
     let mail = MailProvider::new();
-    let app = build_app_with(
-        db.clone(),
-        Profile::Test,
-        Some(Arc::new(clock.clone())),
-        mail.clone(),
-    );
+    let app = test_backroom()
+        .clock(clock.clone())
+        .replace(mail.clone())
+        .open()
+        .await
+        .unwrap();
+    let mut db = app.db();
+    let s = seed(&mut db).await;
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -2145,15 +2228,10 @@ async fn m5_notify_refund_past_max_age_dead_letters_with_zero_dispatches() {
 
 #[tokio::test]
 async fn m5_cron_purge_expired_flash_sweeps_only_expired_rows() {
-    let mut db = connect_memory().await.unwrap();
     let t0 = "2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap();
     let clock = TestClock::new(t0);
-    let app = build_app_with(
-        db.clone(),
-        Profile::Test,
-        Some(Arc::new(clock.clone())),
-        MailProvider::new(),
-    );
+    let app = test_backroom().clock(clock.clone()).open().await.unwrap();
+    let mut db = app.db();
 
     let expired = FlashEntry::create()
         .nonce_hash("expired-nonce")
@@ -2220,19 +2298,17 @@ async fn m5_cron_purge_expired_flash_sweeps_only_expired_rows() {
 
 #[tokio::test]
 async fn m5_cadre_app_rejects_duplicate_service_registration() {
-    let db = connect_memory().await.unwrap();
-    let result = App::builder(db, Profile::Test)
-        .service(MailProvider::new())
-        .service(MailProvider::new())
-        .build();
+    let result = backroom::app()
+        .service::<MailProvider>()
+        .test()
+        .open()
+        .await;
     let Err(errors) = result else {
         panic!("duplicate service registration must fail startup");
     };
-    let errors: StartupErrors = errors;
     assert!(
-        errors.errors().iter().any(|e| e.contains("MailProvider")),
-        "errors={:?}",
-        errors.errors()
+        errors.to_string().contains("MailProvider"),
+        "errors={errors}"
     );
 }
 
@@ -2300,28 +2376,33 @@ master_key = "${secret:master}"
     drop(db);
 
     // Register the baseline for a database provisioned before Backroom used migrations.
-    connect_file(&path).await.unwrap();
-    let mut db = connect_file_with_auto_schema(&path, false).await.unwrap();
+    let mut db = test_backroom()
+        .database_at::<MainDb>(&path)
+        .open()
+        .await
+        .unwrap()
+        .db();
     let orders = Order::all().exec(&mut db).await.unwrap();
     assert!(orders.iter().any(|order| order.id == seeded.order.id));
 
-    let clock = Arc::new(TestClock::new("2026-12-09T12:00:00Z".parse().unwrap()));
+    let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
     let build = async |config: Config| {
         let config = config.with_database(MainDb::NAME, database.clone());
         let mail = config.require::<MailConfig>().unwrap();
         assert_eq!(mail.api_key.expose(), "resolved-mail-key");
         assert!(format!("{mail:?}").contains("[REDACTED]"));
         assert!(!format!("{mail:?}").contains("resolved-mail-key"));
-        build_app_from_config(config, Some(clock.clone()), MailProvider::from_config(mail))
+        backroom::app()
+            .test()
+            .clock(clock.clone())
+            .config(|settings| *settings = config)
+            .open()
             .await
             .unwrap()
     };
     let old = build(old).await;
     let rotated = build(rotated).await;
     assert_eq!(rotated.profile(), Profile::Production);
-    let cli = Cli::<BackroomCli>::try_parse_from(["backroom", "seed"]).unwrap();
-    let error = rotated.run(cli).await.unwrap_err();
-    assert!(error.to_string().contains("refusing to seed in Production"));
     let request = |target: &str| {
         Request::get(format!("{ORIGIN}{target}"))
             .body(Body::empty())
@@ -2351,7 +2432,7 @@ master_key = "${secret:master}"
         .unwrap();
         let href = cadre::auth::sign_url(
             &signing,
-            clock.as_ref(),
+            &clock,
             Method::GET,
             routes.orders.receipt_leaf_name(),
             receipt.as_ref(),
@@ -2398,7 +2479,10 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
     let directory = tempfile::tempdir().unwrap();
     config.databases.get_mut(MainDb::NAME).unwrap().path =
         Some(directory.path().join("backroom.db"));
-    let app = build_app_from_config(config.clone(), None, mail.clone())
+    let app = backroom::app()
+        .test()
+        .config(|settings| *settings = config.clone())
+        .open()
         .await
         .unwrap();
     assert_eq!(app.bind_addr(), "127.0.0.1:3000");
@@ -2406,7 +2490,12 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
     let seeded = seed(&mut app.db_for::<MainDb>().unwrap()).await;
     drop(app);
 
-    let restarted = build_app_from_config(config, None, mail).await.unwrap();
+    let restarted = backroom::app()
+        .test()
+        .config(|settings| *settings = config)
+        .open()
+        .await
+        .unwrap();
     let orders = Order::all().exec(&mut restarted.db()).await.unwrap();
     assert!(orders.iter().any(|order| order.id == seeded.order.id));
 }
@@ -2419,8 +2508,12 @@ async fn committed_branding_config_renders_on_the_home_page() {
     config.databases.get_mut(MainDb::NAME).unwrap().path =
         Some(directory.path().join("backroom.db"));
     let origin = config.public_origin().unwrap().to_owned();
-    let mail = MailProvider::from_config(config.require::<MailConfig>().unwrap());
-    let app = build_app_from_config(config, None, mail).await.unwrap();
+    let app = backroom::app()
+        .test()
+        .config(|settings| *settings = config)
+        .open()
+        .await
+        .unwrap();
 
     let response = app
         .router()
@@ -2462,11 +2555,7 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
         (Authority::Service, Some("delegated_authority_required")),
     ] {
         let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
-        let mut config = Config::test().with_queue(MailQueue::NAME, Default::default());
-        config.databases.get_mut(MainDb::NAME).unwrap().auto_schema = true;
-        let app = build_app_from_config(config, Some(Arc::new(clock.clone())), MailProvider::new())
-            .await
-            .unwrap();
+        let app = test_backroom().clock(clock.clone()).open().await.unwrap();
         let mut db = app.db_for::<MainDb>().unwrap();
         let s = seed(&mut db).await;
         let order = match authority {
@@ -2557,14 +2646,8 @@ async fn dispatch_at_boundary(router: &Router, req: Request<Body>) -> Response {
 
 #[tokio::test]
 async fn sixth_signup_attempt_is_rate_limited() {
-    let db = connect_memory().await.unwrap();
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let app = build_app_with(
-        db,
-        Profile::Test,
-        Some(Arc::new(clock)),
-        MailProvider::new(),
-    );
+    let app = test_backroom().clock(clock).open().await.unwrap();
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -2597,9 +2680,9 @@ async fn sixth_signup_attempt_is_rate_limited() {
 
 #[tokio::test]
 async fn login_and_signup_require_guest_csrf() {
-    let mut db = connect_memory().await.unwrap();
+    let app = test_backroom().open().await.unwrap();
+    let mut db = app.db();
     let seeded = seed(&mut db).await;
-    let app = build_app(db.clone());
     let router = app.router();
     let routes = AppRoutes::new();
     let csrf = guest_csrf(router, &routes).await;
@@ -2658,9 +2741,9 @@ async fn login_and_signup_require_guest_csrf() {
 
 #[tokio::test]
 async fn password_change_invalidates_an_existing_session() {
-    let mut db = connect_memory().await.unwrap();
+    let app = test_backroom().open().await.unwrap();
+    let mut db = app.db();
     let mut seeded = seed(&mut db).await;
-    let app = build_app(db.clone());
     let router = app.router();
     let routes = AppRoutes::new();
     let old_cookie = login_cookie(router, &routes, &seeded.admin.email, "correct-horse").await;
@@ -2702,15 +2785,10 @@ async fn password_change_invalidates_an_existing_session() {
 
 #[tokio::test]
 async fn session_reset_preserves_active_successor_and_clears_expired_lineage() {
-    let mut db = connect_memory().await.unwrap();
-    let seeded = seed(&mut db).await;
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let app = build_app_with(
-        db.clone(),
-        Profile::Test,
-        Some(Arc::new(clock.clone())),
-        MailProvider::new(),
-    );
+    let app = test_backroom().clock(clock.clone()).open().await.unwrap();
+    let mut db = app.db();
+    let seeded = seed(&mut db).await;
     let router = app.router();
     let routes = AppRoutes::new();
     let old_cookie = login_cookie(router, &routes, &seeded.admin.email, "correct-horse").await;
@@ -2771,7 +2849,9 @@ async fn session_reset_preserves_active_successor_and_clears_expired_lineage() {
 
 #[tokio::test]
 async fn login_upgrades_a_valid_lower_cost_password_hash() {
-    let mut db = connect_memory().await.unwrap();
+    let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
+    let app = test_backroom().clock(clock).open().await.unwrap();
+    let mut db = app.db();
     let config = PasswordHasherConfig::fast_for_test();
     let legacy_hasher = PasswordHasher::new(config.clone().with_params(16, 1, 1)).unwrap();
     let current_hasher = PasswordHasher::new(config).unwrap();
@@ -2791,13 +2871,6 @@ async fn login_upgrades_a_valid_lower_cost_password_hash() {
         .exec(&mut db)
         .await
         .unwrap();
-    let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let app = build_app_with(
-        db.clone(),
-        Profile::Test,
-        Some(Arc::new(clock)),
-        MailProvider::new(),
-    );
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -2835,15 +2908,10 @@ async fn login_upgrades_a_valid_lower_cost_password_hash() {
 
 #[tokio::test]
 async fn m5_5_sixth_login_attempt_is_429_with_retry_after_and_peer_isolation() {
-    let mut db = connect_memory().await.unwrap();
-    let seeded = seed(&mut db).await;
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let app = build_app_with(
-        db,
-        Profile::Test,
-        Some(Arc::new(clock.clone())),
-        MailProvider::new(),
-    );
+    let app = test_backroom().clock(clock.clone()).open().await.unwrap();
+    let mut db = app.db();
+    let seeded = seed(&mut db).await;
     let router = app.router();
     let routes = AppRoutes::new();
     let csrf = guest_csrf(router, &routes).await;
@@ -2912,15 +2980,10 @@ async fn m5_5_sixth_login_attempt_is_429_with_retry_after_and_peer_isolation() {
 
 #[tokio::test]
 async fn m5_5_login_next_redirect_enforces_k14_safe_local_targets() {
-    let mut db = connect_memory().await.unwrap();
-    let seeded = seed(&mut db).await;
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let app = build_app_with(
-        db,
-        Profile::Test,
-        Some(Arc::new(clock.clone())),
-        MailProvider::new(),
-    );
+    let app = test_backroom().clock(clock.clone()).open().await.unwrap();
+    let mut db = app.db();
+    let seeded = seed(&mut db).await;
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -2954,15 +3017,10 @@ async fn m5_5_login_next_redirect_enforces_k14_safe_local_targets() {
 
 #[tokio::test]
 async fn m5_5_signed_order_receipt_and_headers_boundary() {
-    let mut db = connect_memory().await.unwrap();
-    let seeded = seed(&mut db).await;
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let app = build_app_with(
-        db.clone(),
-        Profile::Test,
-        Some(Arc::new(clock.clone())),
-        MailProvider::new(),
-    );
+    let app = test_backroom().clock(clock.clone()).open().await.unwrap();
+    let mut db = app.db();
+    let seeded = seed(&mut db).await;
     let router = app.router();
     let routes = AppRoutes::new();
     let cookie = login_cookie(router, &routes, &seeded.admin.email, "correct-horse").await;
@@ -3062,14 +3120,8 @@ async fn m5_5_signed_order_receipt_and_headers_boundary() {
 
 #[tokio::test]
 async fn m5_5_runtime_upgrade_origin_rejects_foreign_origin() {
-    let db = connect_memory().await.unwrap();
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let app = build_app_with(
-        db,
-        Profile::Test,
-        Some(Arc::new(clock)),
-        MailProvider::new(),
-    );
+    let app = test_backroom().clock(clock).open().await.unwrap();
     let router = app.router();
     let routes = AppRoutes::new();
     let req = routes

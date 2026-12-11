@@ -1,36 +1,45 @@
-use std::path::PathBuf;
-
-use cadre::{Cli, Config, NoCliCommands};
+use cadre::Profile;
 use http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use starter::app_from_config;
 use topcoat::router::{Body, response::Response};
 
 const ORIGIN: &str = "http://127.0.0.1:3000";
 
 #[tokio::test]
 async fn starter_cli_and_http_round_trip() {
-    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let mut config = Config::load_from_dir(manifest).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    config.databases.get_mut("main").unwrap().path = Some(dir.path().join("starter.db"));
-    let app = app_from_config(config).build().await.unwrap();
+    let config = dir.path().join("cadre.toml");
+    let settings = include_str!("../cadre.toml").replace(
+        "starter.db",
+        dir.path().join("starter.db").to_str().unwrap(),
+    );
+    std::fs::write(&config, settings).unwrap();
+    let config = config.to_str().unwrap();
 
     let mut output = Vec::new();
-    for args in [
-        &["starter", "describe", "--json"][..],
-        &["starter", "migrate"],
-        &["starter", "seed"],
-        &["starter", "seed"],
-        &["starter", "check"],
-    ] {
-        let cli = Cli::<NoCliCommands>::try_parse_from(args.iter().copied()).unwrap();
-        app.run_with_output(cli, &mut output).await.unwrap();
-    }
+    starter::app()
+        .run_with(["starter", "--config", config, "migrate"], &mut output)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output).contains("1 app migrations applied"));
 
-    let output = String::from_utf8(output).unwrap();
-    let description: Value = serde_json::from_str(output.strip_suffix("OK\n").unwrap()).unwrap();
+    output.clear();
+    starter::app()
+        .run_with(["starter", "--config", config, "check"], &mut output)
+        .await
+        .unwrap();
+    assert_eq!(output, b"OK\n");
+
+    output.clear();
+    starter::app()
+        .run_with(
+            ["starter", "--config", config, "describe", "--json"],
+            &mut output,
+        )
+        .await
+        .unwrap();
+    let description: Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(description["databases"], json!(["main"]));
     for field in ["queues", "jobs", "crons"] {
         assert_eq!(description[field], json!([]));
@@ -50,6 +59,19 @@ async fn starter_cli_and_http_round_trip() {
             }),
             "missing {method} {path} ({format}) in {routes:?}"
         );
+    }
+
+    let app = starter::app()
+        .test()
+        .profile(Profile::Development)
+        .config(|config| config.app.public_origin = Some(ORIGIN.into()))
+        .open()
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        starter::seed_demo(app.db(), app.clock().now_utc())
+            .await
+            .unwrap();
     }
 
     let router = app.router();

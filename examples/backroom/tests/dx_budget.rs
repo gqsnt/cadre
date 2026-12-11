@@ -25,14 +25,23 @@ fn cadre_dependencies(manifest: &Path) -> usize {
 
     let metadata: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("parse Cargo metadata");
-    metadata["packages"]
+    let dependencies = metadata["packages"]
         .as_array()
         .expect("workspace packages")
         .iter()
         .find(|package| package["manifest_path"].as_str().map(Path::new) == Some(manifest))
         .expect("find Backroom by its manifest path")["dependencies"]
         .as_array()
-        .expect("Backroom dependencies")
+        .expect("Backroom dependencies");
+    for dependency in dependencies {
+        assert!(
+            !dependency["kind"].is_null()
+                || !matches!(dependency["name"].as_str(), Some("clap" | "toasty-core")),
+            "unexpected Backroom dependency {dependency}"
+        );
+    }
+
+    dependencies
         .iter()
         .filter(|dependency| {
             let name = dependency["name"]
@@ -117,7 +126,16 @@ fn backroom_dx_budget_does_not_regress() {
                     .collect();
                 main_env_reads = code.matches("env::var").count();
             }
-            Some("lib.rs") => lib = lines,
+            Some("lib.rs") => {
+                lib = lines;
+                let code = code_lines(&source)
+                    .flat_map(str::split_whitespace)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                for legacy in ["const OPEN_DATABASES", "connect_memory", "build_app_with"] {
+                    assert!(!code.contains(legacy), "lib.rs uses legacy API {legacy}");
+                }
+            }
             Some("auth.rs") => auth = lines,
             _ => {}
         }
@@ -129,6 +147,7 @@ fn backroom_dx_budget_does_not_regress() {
         clock_builders, 0,
         "clock builders should use concrete handles"
     );
+    assert_eq!(main, 1, "main.rs should be a one-line entrypoint");
     assert_eq!(main_env_reads, 0, "main.rs should use CLI configuration");
 
     eprintln!(
@@ -137,7 +156,7 @@ fn backroom_dx_budget_does_not_regress() {
     );
     let ceilings = [
         ("total LOC", total, 2000),
-        ("main.rs LOC", main, 40),
+        ("main.rs LOC", main, 1),
         ("auth.rs LOC", auth, 180),
     ];
     let regressions: Vec<_> = ceilings

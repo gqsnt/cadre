@@ -8,10 +8,7 @@ pub use handlers::{CreateNoteForm, api_notes, create_note, home};
 pub use models::{Note, NoteId};
 pub use routes::AppRoutes;
 
-use cadre::{
-    App, Config, ConfigAppBuilder, Database, Db, MigrationFile, MigrationSet, Result,
-    begin_write_raw,
-};
+use cadre::{Database, Db, MigrationFile, MigrationSet, Result, begin_write_raw};
 use jiff::Timestamp;
 
 pub struct MainDb;
@@ -30,14 +27,14 @@ impl Database for MainDb {
     }
 }
 
-pub fn app_from_config(config: Config) -> ConfigAppBuilder {
-    App::from_config(config)
+pub fn app() -> cadre::Blueprint {
+    cadre::blueprint!()
         .database::<MainDb>()
-        .seeder(|app| seed_demo(app.db(), app.clock().now_utc()))
-        .routes(AppRoutes::new())
+        .routes(|_| Ok(AppRoutes::new()))
 }
 
-async fn seed_demo(mut db: Db, now: Timestamp) -> Result<()> {
+/// Installs the welcome note once.
+pub async fn seed_demo(mut db: Db, now: Timestamp) -> Result<()> {
     const TITLE: &str = "Welcome to Starter";
     const BODY: &str = "Create a note to get started.";
 

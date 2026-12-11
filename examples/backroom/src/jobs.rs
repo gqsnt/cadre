@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use cadre::{JobError, Secret, prelude::*};
+use cadre::{JobError, Secret, Section, Service, prelude::*};
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +42,14 @@ pub struct MailProvider {
     config: Option<MailConfig>,
     sent_by_key: Arc<Mutex<HashMap<String, SentMail>>>,
     dispatch_attempts: Arc<Mutex<usize>>,
+}
+
+impl Service for MailProvider {
+    type Inputs = Section<MailConfig>;
+
+    fn boot(config: MailConfig) -> Result<Self> {
+        Ok(Self::from_config(config))
+    }
 }
 
 impl MailProvider {

@@ -1,4 +1,4 @@
-use cadre::ConfigSection;
+use cadre::{ConfigSection, OptionalSection, Result, Service};
 use serde::Deserialize;
 
 /// Settings for the branding shown in pages and emails.
@@ -16,6 +16,14 @@ impl ConfigSection for BrandConfig {
 /// Application branding shared by HTTP handlers and jobs.
 #[derive(Clone, Debug)]
 pub struct BrandService(BrandConfig);
+
+impl Service for BrandService {
+    type Inputs = OptionalSection<BrandConfig>;
+
+    fn boot(config: Option<BrandConfig>) -> Result<Self> {
+        Ok(config.map(Self::from_config).unwrap_or_default())
+    }
+}
 
 impl Default for BrandService {
     fn default() -> Self {
