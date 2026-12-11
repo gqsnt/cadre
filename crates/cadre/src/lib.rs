@@ -25,7 +25,11 @@ pub mod http {
     pub use ::http::*;
     pub use cadre_http::*;
 }
-pub use cadre_jobs as jobs;
+/// Job registration, workers, scheduling, and housekeeping.
+pub mod jobs {
+    pub use cadre_data::purge_expired_idempotency;
+    pub use cadre_jobs::*;
+}
 pub use cadre_route as route;
 pub use jiff;
 pub use serde;

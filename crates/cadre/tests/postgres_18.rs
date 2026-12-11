@@ -9,23 +9,30 @@ use std::{
 };
 
 use cadre::{
-    Access, AuthRecheck, CancellationToken, CredentialGrant, CronConfig, CronSchedule,
-    CronScheduler, Decision, Guard, JobRegistry, PurgeExpiredFlash, Router, ScheduleExpr,
-    TestClock, WorkerConfig, WorkerPool, Write,
+    Access, Auth, AuthBackend, AuthRecheck, CancellationToken, Clock, Config, CredentialGrant,
+    CronConfig, CronSchedule, CronScheduler, Database, DatabaseConfig, DatabaseDriver, Db,
+    Decision, Guard, JobEnqueueOptions, JobRegistry, MigrationFile, MigrationSet, Profile,
+    PurgeExpiredFlash, Router, Runtime, ScheduleExpr, SharedClock, TestClock, WorkerConfig,
+    WorkerPool, Write,
     auth::{
         BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, TenantAction,
         TenantScope,
     },
+    connect_database,
     data::{CronTick, DEFAULT_QUEUE, Data, OutboxEntry, OutboxState, ToastyFlashStore},
+    db, db_for,
     forms::{FlashStore, NewFlashEntry},
     jiff::{SignedDuration, Timestamp},
     jobs::{ClaimOutcome, FencedOutcome, ProcessOutcome},
+    migrate_database_locked, migrate_primary_database_locked,
     prelude::*,
+    prepare_database_schema, prepare_primary_database_schema,
     toasty::{self, ModelSet, sql, stmt::Value},
     topcoat::{
         router::{Body, StatusCode, response::Response},
         session::TokenHash,
     },
+    verify_framework_migrations_applied, verify_migrations_applied, with_framework_models,
 };
 use http_body_util::BodyExt;
 

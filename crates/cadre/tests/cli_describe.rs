@@ -1,11 +1,14 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use cadre::{
-    Access, Cron, Guard, PurgeExpiredFlash, RateLimit, ScheduleExpr, Secret, SystemClock,
+    Access, AuthUser, Config, ConfigDocument, CorsPolicy, Cron, Database, DatabaseConfig, Db,
+    Guard, MigrationFile, MigrationSet, PurgeExpiredFlash, RateLimit, Runtime, ScheduleExpr,
+    Secret, SystemClock, WebhookVerifier,
     jiff::SignedDuration,
     prelude::*,
     toasty::{Executor, ModelSet},
     topcoat::router::RouterBuilder,
+    verify_framework_migrations_applied, verify_migrations_applied, with_framework_models,
 };
 
 #[path = "support/test_dir.rs"]

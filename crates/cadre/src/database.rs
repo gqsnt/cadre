@@ -9,7 +9,7 @@ use std::{
 pub use toasty::migration::{MigrationFile, MigrationReport, MigrationSet};
 
 use crate::toasty_core::driver::Dialect;
-use cadre_data::begin_write_raw;
+pub use cadre_data::{DatabaseMap, begin_write_raw, with_framework_models};
 use toasty::{Db, ModelSet, sql, stmt::Value};
 use toasty_driver_sqlite::Sqlite;
 use topcoat::{Error, Result};

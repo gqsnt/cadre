@@ -1,8 +1,9 @@
 use std::str;
 
 use cadre::{
-    CancellationToken, WorkerPool,
+    CancellationToken, Db, Profile, RequestId, Runtime, TraceLayer, WorkerPool,
     data::OutboxEntry,
+    db,
     forms::ProblemBody,
     jobs::ProcessOutcome,
     prelude::*,
@@ -12,6 +13,7 @@ use cadre::{
         request::{Request, headers, uri},
         response::Response,
     },
+    with_framework_models,
 };
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};

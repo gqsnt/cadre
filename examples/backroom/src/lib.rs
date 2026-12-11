@@ -1,10 +1,11 @@
 //! Backroom reference app built on the Cadre facade.
-//!
+
 pub mod auth;
 pub mod branding;
 pub mod handlers;
 pub mod jobs;
 pub mod models;
+pub mod ops;
 pub mod routes;
 
 pub use auth::{
@@ -14,12 +15,12 @@ pub use auth::{
 pub use branding::{BrandConfig, BrandService};
 pub use handlers::{BackroomError, login_page, order_receipt, session_reset};
 pub use jobs::{ArchiveOrder, MailConfig, MailProvider, MailQueue};
+pub use ops::seed_demo;
 
-use cadre::{Cron, PasswordHasher, auth::PasswordHasherConfig, prelude::*};
+use cadre::{Cron, DefaultQueue, MigrationFile, MigrationSet};
 
 use crate::{
     jobs::{NotifyRefund, SendWelcomeEmail},
-    models::{Membership, Order, OrderStatus, Org, Role, User},
     routes::AppRoutes,
 };
 
@@ -47,64 +48,4 @@ pub fn app() -> cadre::App {
         .auth_managed::<BackroomIdentity>()
         .error_type::<BackroomError>()
         .routes(|_| Ok(AppRoutes::new()))
-}
-
-/// Installs the demo organization, administrator, and order once.
-pub async fn seed_demo(mut db: Db, now: jiff::Timestamp) -> Result<()> {
-    const ORG_NAME: &str = "Backroom Demo";
-    const ADMIN_EMAIL: &str = "admin@backroom.test";
-    const ORDER_REFERENCE: &str = "DEMO-1001";
-
-    let mut tx = begin_write_raw(&mut db).await?;
-    let org = match Org::filter(Org::fields().name().eq(ORG_NAME))
-        .first()
-        .exec(&mut tx)
-        .await?
-    {
-        Some(org) => org,
-        None => Org::create().name(ORG_NAME).exec(&mut tx).await?,
-    };
-    let admin = match User::filter(User::fields().email().eq(ADMIN_EMAIL))
-        .first()
-        .exec(&mut tx)
-        .await?
-    {
-        Some(user) => user,
-        None => {
-            let hasher = PasswordHasher::new(PasswordHasherConfig::default())?;
-            // Demo credentials are installed only by the development/test seed command.
-            let password_hash = hasher.hash_password("backroom-demo").await?;
-            User::create()
-                .email(ADMIN_EMAIL)
-                .name("Demo Admin")
-                .password_hash(password_hash)
-                .exec(&mut tx)
-                .await?
-        }
-    };
-    let membership = Membership::filter(Membership::fields().org_id().eq(org.id))
-        .filter(Membership::fields().user_id().eq(admin.id));
-    if membership.first().exec(&mut tx).await?.is_none() {
-        Membership::create()
-            .org_id(org.id)
-            .user_id(admin.id)
-            .role(Role::Admin)
-            .exec(&mut tx)
-            .await?;
-    }
-    let order = Order::filter(Order::fields().org_id().eq(org.id))
-        .filter(Order::fields().reference().eq(ORDER_REFERENCE));
-    if order.first().exec(&mut tx).await?.is_none() {
-        Order::create()
-            .org_id(org.id)
-            .reference(ORDER_REFERENCE)
-            .status(OrderStatus::Paid)
-            .total_cents(1_000)
-            .version(1)
-            .created_at(now)
-            .exec(&mut tx)
-            .await?;
-    }
-    tx.commit().await?;
-    Ok(())
 }

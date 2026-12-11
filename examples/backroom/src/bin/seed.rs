@@ -4,8 +4,5 @@ fn main() -> cadre::Result<()> {
     backroom::app()
         .runtime()
         .database::<PrimaryDb>()
-        .run(async |rt| {
-            rt.require_non_production()?;
-            backroom::seed_demo(rt.db()?.db(), rt.clock().now_utc()).await
-        })
+        .run(async |rt| backroom::seed_demo(&rt).await)
 }

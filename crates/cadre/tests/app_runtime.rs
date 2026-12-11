@@ -9,8 +9,10 @@ use std::{
 };
 
 use cadre::{
-    CancellationToken, PurgeExpiredFlash, ScheduleExpr, TestClock, WorkerConfig,
+    CancellationToken, Db, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Runtime,
+    RuntimeBuilder, ScheduleExpr, TestClock, WorkerConfig,
     data::{FlashEntry, OutboxEntry, OutboxState},
+    db,
     jiff::{SignedDuration, Timestamp},
     jobs::ProcessOutcome,
     prelude::*,
@@ -18,6 +20,7 @@ use cadre::{
         context::context,
         router::{Body, Listener, StatusCode, request::Request},
     },
+    with_framework_models,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{

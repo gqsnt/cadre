@@ -35,7 +35,7 @@ impl BrandService {
     pub fn new() -> Self {
         Self::from_config(BrandConfig {
             company_name: "Backroom".into(),
-            support_email: "support@backroom.test".into(),
+            support_email: "support@backroom.example".into(),
         })
     }
 

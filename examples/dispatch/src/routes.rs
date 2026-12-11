@@ -3,7 +3,7 @@
 use std::{num::NonZeroU32, time::Duration};
 
 use cadre::{
-    Guard, GuestCsrfExt, PolicyGroup, RateLimit,
+    CorsPolicy, Guard, GuestCsrfExt, PolicyGroup, RateLimit,
     auth::{Access, TenantScope},
     http::LimitKey,
     livez,

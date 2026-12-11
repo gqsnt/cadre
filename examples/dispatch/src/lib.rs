@@ -10,14 +10,36 @@ pub mod ops;
 pub mod routes;
 pub mod services;
 
-pub use auth::*;
-pub use extensions::*;
-pub use handlers::*;
-pub use jobs::*;
-pub use models::*;
-pub use ops::*;
-pub use routes::*;
-pub use services::*;
+pub use auth::{
+    ApproveRefund, CancelShipmentAction, CreateShipmentAction, DeviceSessionMeta, DispatchIdentity,
+    DispatchScopes, ReadAnalyticsAction,
+};
+pub use extensions::{
+    AuditErrorObserver, AuditFlashObserver, BillingRefundScope, BrandedHtmlErrorRenderer,
+    CarrierErrorMapper, CarrierGatewayError, DispatchError, DispatchHttp, ObservingRateLimiter,
+};
+pub use handlers::{
+    AnalyticsMetric, LoginForm, RefundInput, RefundReceipt, ShipmentInput, ShipmentReceipt,
+    api_create_shipment, api_refund_invoice, api_tenant_analytics, login_page, login_submit,
+    logout, payment_webhook, shipment_create_form, shipment_label, shipments_index,
+};
+pub use jobs::{
+    AnalyticsQueue, CancelShipment, ChargeInvoice, CreateShippingLabel, CriticalQueue,
+    DefaultQueue, IssueRefund, NotificationsQueue, ProcessPaymentWebhook, PruneAuditTrail,
+    RollupDailyMetrics, SendInvoiceEmail, SendShipmentAlert, SyncCarrierTracking, schedules,
+};
+pub use models::{
+    Account, AccountId, AnalyticsDb, DailyMetric, DailyMetricId, Invoice, InvoiceId, InvoiceStatus,
+    Membership, MembershipId, PRIMARY_SCHEMA, Role, Shipment, ShipmentId, ShipmentStatus,
+    TelemetryEvent, TelemetryEventId, Tenant, TenantId,
+};
+pub use ops::{audit_summary, backfill_metrics, enqueue_sync, rotate_api_key, seed_demo};
+pub use routes::{AppRoutes, TenantsRoutes};
+pub use services::{
+    AuditConfig, AuditEvent, AuditSink, CarrierClient, CarrierConfig, CarrierLabel, FraudConfig,
+    FraudScorer, MailerConfig, MailerService, PaymentGateway, PaymentOperation, PaymentReceipt,
+    PaymentsConfig, SentMail, TrackingStatus,
+};
 
 use cadre::Cron;
 
@@ -45,6 +67,7 @@ pub fn app() -> cadre::App {
         .queue::<AnalyticsQueue>(|q| q.job::<RollupDailyMetrics>().job::<PruneAuditTrail>())
         .cron(Cron::housekeeping().with(jobs::schedules))
         .auth_managed::<DispatchIdentity>()
+        .error_type::<DispatchError>()
         .extend::<DispatchHttp>()
         .routes(|_| Ok(AppRoutes::new()))
 }

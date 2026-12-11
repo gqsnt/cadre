@@ -35,23 +35,12 @@ impl HttpExtension for DispatchHttp {
                 clock.clone(),
                 audit.clone(),
             )))
-            .error_mapper(DispatchErrorMapper)
             .error_mapper(CarrierErrorMapper)
             .html_error_renderer(BrandedHtmlErrorRenderer)
             .error_observer(AuditErrorObserver::new(clock.clone(), audit.clone()))
             .flash_error_observer(AuditFlashObserver::new(clock, audit))
             .html_unauthorized_redirect(AppRoutes::login_url());
         Ok(())
-    }
-}
-
-struct DispatchErrorMapper;
-
-impl ErrorMapper for DispatchErrorMapper {
-    fn map(&self, _: &Cx, error: &Error) -> Option<Problem> {
-        error
-            .downcast_ref::<DispatchError>()
-            .map(DispatchError::into_problem)
     }
 }
 

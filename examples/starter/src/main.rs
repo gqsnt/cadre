@@ -1,1 +1,3 @@
-#[rustfmt::skip] fn main() -> cadre::Result<()> { starter::app().run() }
+fn main() -> cadre::Result<()> {
+    starter::app().run()
+}

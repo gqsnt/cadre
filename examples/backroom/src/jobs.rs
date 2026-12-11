@@ -1,12 +1,11 @@
 //! Backroom outbox jobs, idempotent mail delivery, and delegated worker authorization.
 
-use cadre::TenantOwned;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
 
-use cadre::{JobError, Secret, Section, Service, prelude::*};
+use cadre::{ConfigSection, JobError, Secret, prelude::*};
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 

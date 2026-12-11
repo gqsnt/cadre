@@ -1,6 +1,4 @@
-use cadre::{
-    BindingFormatExt, Endpoint, Format, Get, Mountable, Post, RouteTree, RouterBuilderExt, Scope,
-};
+use cadre::prelude::*;
 use topcoat::router::RouterBuilder;
 
 use crate::handlers;

@@ -853,6 +853,7 @@ async fn missing_csrf_gets_403_and_invalid_form_gets_422() {
         .header(header::ORIGIN, ORIGIN)
         .header(header::AUTHORIZATION, format!("Bearer {}", s.bearer_raw))
         .header(header::CONTENT_TYPE, "application/json")
+        .header("Idempotency-Key", "partial-refund")
         .body(Body::from(r#"{"amount_cents":0,"reason":"x"}"#))
         .unwrap();
     let bad_api_res = router.handle(bad_api).await;
@@ -901,6 +902,7 @@ async fn bearer_api_refund_works_and_session_cookie_is_not_bearer_fallback() {
         .header(header::ORIGIN, ORIGIN)
         .header(header::COOKIE, &cookie)
         .header(header::CONTENT_TYPE, "application/json")
+        .header("Idempotency-Key", "partial-refund")
         .body(Body::from(r#"{"amount_cents":400,"reason":"partial"}"#))
         .unwrap();
     assert_eq!(
@@ -916,6 +918,7 @@ async fn bearer_api_refund_works_and_session_cookie_is_not_bearer_fallback() {
         .header(header::ORIGIN, ORIGIN)
         .header(header::AUTHORIZATION, format!("Bearer {}", s.bearer_raw))
         .header(header::CONTENT_TYPE, "application/json")
+        .header("Idempotency-Key", "partial-refund")
         .body(Body::from(r#"{"amount_cents":400,"reason":"partial"}"#))
         .unwrap();
     let res = router.handle(api_req).await;
@@ -923,6 +926,26 @@ async fn bearer_api_refund_works_and_session_cookie_is_not_bearer_fallback() {
     let dto: RefundDto = serde_json::from_str(&body_string(res).await).unwrap();
     assert_eq!(dto.amount_cents, 400);
     assert_eq!(dto.status, OrderStatus::Paid);
+}
+
+#[tokio::test]
+async fn api_refund_requires_idempotency_key() {
+    let app = test_backroom().open().await.unwrap();
+    let s = seed(&mut app.db().db()).await;
+    let request = AppRoutes::new()
+        .api_refund_json
+        .url((s.org.id, s.order.id))
+        .unwrap()
+        .request(ORIGIN)
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::AUTHORIZATION, format!("Bearer {}", s.bearer_raw))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"amount_cents":400,"reason":"partial"}"#))
+        .unwrap();
+    assert_eq!(
+        app.router().handle(request).await.status(),
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
@@ -1801,6 +1824,7 @@ async fn orders_index_cursor_pagination_and_test_clock_outbox_timestamps() {
                 .header(header::ORIGIN, ORIGIN)
                 .header(header::AUTHORIZATION, format!("Bearer {}", s.bearer_raw))
                 .header(header::CONTENT_TYPE, "application/json")
+                .header("Idempotency-Key", "partial-refund")
                 .body(Body::from(r#"{"amount_cents":500,"reason":"partial"}"#))
                 .unwrap(),
         )
@@ -2197,6 +2221,7 @@ async fn m5_notify_refund_past_max_age_dead_letters_with_zero_dispatches() {
                 .header(header::ORIGIN, ORIGIN)
                 .header(header::AUTHORIZATION, format!("Bearer {}", s.bearer_raw))
                 .header(header::CONTENT_TYPE, "application/json")
+                .header("Idempotency-Key", "partial-refund")
                 .body(Body::from(r#"{"amount_cents":500,"reason":"partial"}"#))
                 .unwrap(),
         )

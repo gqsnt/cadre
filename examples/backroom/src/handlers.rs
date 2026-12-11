@@ -1,13 +1,14 @@
 //! Backroom's account, order, and refund handlers.
 
-use cadre::TenantOwned;
 use std::fmt;
 
 use cadre::{
-    FlashPayload, Paged, PerPage,
+    FlashPayload, IdempotencyKey, JobEnqueueOptions, Paged, PerPage,
     auth::{BearerHash, LoginOptions, PasswordHashError, VerifyOutcome},
+    clear_stale_session_response,
     data::ToastyErrorExt,
     forms::{FlashOldInput, Flashable},
+    guest_csrf_token,
     prelude::*,
 };
 use garde::Validate;
@@ -672,7 +673,7 @@ pub async fn api_refund_json(
     (org_id, order_id): (OrgId, OrderId),
     ValidatedJson(input): ValidatedJson<ApiRefundInput>,
 ) -> Result<Json<RefundDto>> {
-    let key = cx.try_idempotency_key()?;
-    let dto = refund_order(cx, org_id, order_id, input.into_inner(), key).await?;
+    let key = cx.idempotency_key()?;
+    let dto = refund_order(cx, org_id, order_id, input.into_inner(), Some(key)).await?;
     Ok(Json(dto))
 }

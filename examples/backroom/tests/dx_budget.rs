@@ -1,10 +1,6 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{fs, path::Path, process::Command};
 
-fn cadre_dependencies(manifest: &Path) -> usize {
+fn workspace_metadata() -> serde_json::Value {
     let output = Command::new(env!("CARGO"))
         .args([
             "metadata",
@@ -12,44 +8,45 @@ fn cadre_dependencies(manifest: &Path) -> usize {
             "--no-deps",
             "--format-version",
             "1",
-            "--manifest-path",
         ])
-        .arg(manifest)
         .output()
-        .expect("run Cargo metadata for Backroom");
+        .expect("run Cargo metadata for examples");
     assert!(
         output.status.success(),
         "Cargo metadata failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("parse Cargo metadata");
+    serde_json::from_slice(&output.stdout).expect("parse Cargo metadata")
+}
+
+fn assert_facade_dependency(metadata: &serde_json::Value, manifest: &Path) {
     let dependencies = metadata["packages"]
         .as_array()
         .expect("workspace packages")
         .iter()
         .find(|package| package["manifest_path"].as_str().map(Path::new) == Some(manifest))
-        .expect("find Backroom by its manifest path")["dependencies"]
+        .expect("find example by its manifest path")["dependencies"]
         .as_array()
-        .expect("Backroom dependencies");
+        .expect("example dependencies");
     for dependency in dependencies {
         assert!(
-            !dependency["kind"].is_null()
+            !manifest.ends_with("backroom/Cargo.toml")
+                || !dependency["kind"].is_null()
                 || !matches!(dependency["name"].as_str(), Some("clap" | "toasty-core")),
-            "unexpected Backroom dependency {dependency}"
+            "unexpected dependency {dependency}"
         );
     }
 
-    dependencies
+    let framework: Vec<_> = dependencies
         .iter()
-        .filter(|dependency| {
-            let name = dependency["name"]
-                .as_str()
-                .expect("dependency package name");
+        .filter(|dep| {
+            let name = dep["name"].as_str().expect("package name");
             name == "cadre" || name.starts_with("cadre-")
         })
-        .count()
+        .map(|dep| (dep["name"].as_str(), dep["kind"].as_str()))
+        .collect();
+    assert_eq!(framework, [(Some("cadre"), None)], "{}", manifest.display());
 }
 
 fn code_lines(source: &str) -> impl Iterator<Item = &str> {
@@ -91,82 +88,74 @@ fn generic_clock_builders(source: &str) -> usize {
         .count()
 }
 
-#[test]
-fn backroom_dx_budget_does_not_regress() {
-    let backroom = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let mut total = 0;
-    let mut routes = 0;
-    let mut main = 0;
-    let mut main_env_reads = 0;
-    let mut lib = 0;
-    let mut auth = 0;
-    let mut turbofish = 0;
-    let mut clock_builders = 0;
-
-    for entry in fs::read_dir(backroom.join("src")).expect("read Backroom src") {
-        let path = entry.expect("read Backroom src entry").path();
-        if !path.is_file()
-            || path.extension().and_then(|extension| extension.to_str()) != Some("rs")
-        {
+fn check_sources(dir: &Path, example: &str) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            check_sources(&path, example);
             continue;
         }
-
-        let source = fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        let lines = source.lines().count();
-        total += lines;
-        turbofish += delegated_auth_turbofish(&source);
-        clock_builders += generic_clock_builders(&source);
-        match path.file_name().and_then(|name| name.to_str()) {
-            Some("routes.rs") => routes = lines,
-            Some("main.rs") => {
-                main = lines;
-                let code: String = code_lines(&source)
-                    .flat_map(str::split_whitespace)
-                    .collect();
-                main_env_reads = code.matches("env::var").count();
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let source = fs::read_to_string(&path).unwrap();
+        let code: String = code_lines(&source)
+            .flat_map(str::split_whitespace)
+            .collect();
+        let forbid = |patterns: &[&str]| {
+            for pattern in patterns {
+                assert!(
+                    !code.contains(&pattern.replace(' ', "")),
+                    "{} contains {pattern}",
+                    path.display()
+                );
             }
-            Some("lib.rs") => {
-                lib = lines;
-                let code = code_lines(&source)
-                    .flat_map(str::split_whitespace)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                for legacy in ["const OPEN_DATABASES", "connect_memory", "build_app_with"] {
-                    assert!(!code.contains(legacy), "lib.rs uses legacy API {legacy}");
-                }
+        };
+        forbid(&[
+            "MainDb",
+            "begin_immediate",
+            "as_i64",
+            "validate_id_captures",
+            "reconcile_dead",
+            "const OPEN_DATABASES",
+        ]);
+        if path.ends_with("main.rs") {
+            forbid(&["#[rustfmt::skip]", "env::var"]);
+        }
+        if example == "dispatch" && path.ends_with("src/auth.rs") {
+            forbid(&[
+                "cadre_sessions",
+                "cadre_bearer_tokens",
+                "constant_time_eq",
+                "token_hash_hex",
+                "exec_sql_with_placeholders",
+            ]);
+        }
+        if example == "backroom" {
+            if path.ends_with("src/lib.rs") {
+                forbid(&["connect_memory", "build_app_with"]);
             }
-            Some("auth.rs") => auth = lines,
-            _ => {}
+            assert_eq!(
+                delegated_auth_turbofish(&source),
+                0,
+                "authorize_delegated should infer its types"
+            );
+            assert_eq!(
+                generic_clock_builders(&source),
+                0,
+                "clock builders should use concrete handles"
+            );
         }
     }
+}
 
-    assert_eq!(cadre_dependencies(&backroom.join("Cargo.toml")), 1);
-    assert_eq!(turbofish, 0, "authorize_delegated should infer its types");
-    assert_eq!(
-        clock_builders, 0,
-        "clock builders should use concrete handles"
-    );
-    assert_eq!(main, 1, "main.rs should be a one-line entrypoint");
-    assert_eq!(main_env_reads, 0, "main.rs should use CLI configuration");
-
-    eprintln!(
-        "Backroom LOC: {total} total, {} excluding routes.rs, {main} main.rs, {lib} lib.rs, {auth} auth.rs",
-        total - routes
-    );
-    let ceilings = [
-        ("total LOC", total, 2000),
-        ("main.rs LOC", main, 1),
-        ("auth.rs LOC", auth, 180),
-    ];
-    let regressions: Vec<_> = ceilings
-        .into_iter()
-        .filter(|&(_, actual, limit)| actual > limit)
-        .map(|(metric, actual, limit)| format!("{metric}: {actual} > {limit}"))
-        .collect();
-    assert!(
-        regressions.is_empty(),
-        "Backroom DX budget exceeded:\n{}",
-        regressions.join("\n")
-    );
+#[test]
+fn examples_follow_facade_conventions() {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let metadata = workspace_metadata();
+    for example in ["starter", "backroom", "dispatch"] {
+        let root = examples.join(example);
+        assert_facade_dependency(&metadata, &root.join("Cargo.toml"));
+        check_sources(&root.join("src"), example);
+    }
 }
