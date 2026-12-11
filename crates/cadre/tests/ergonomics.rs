@@ -6,9 +6,9 @@ use cadre::{
     data::TenantKey,
     jiff::SignedDuration,
     prelude::{
-        App, BindingFormatExt, BindingPolicyExt, Cx, CxExt, Db, Flash, FlashView, Format, Get,
+        BindingFormatExt, BindingPolicyExt, Cx, CxExt, Db, Flash, FlashView, Format, Get,
         IdentityLoader, IntoProblem, PrimaryDb, Problem, Profile, PublicOrigin, Result, RouteUrl,
-        Scope, SignedHref, with_framework_models,
+        Runtime, Scope, SignedHref, with_framework_models,
     },
     toasty::{self, Executor, Model},
     topcoat::router::{
@@ -39,7 +39,7 @@ async fn database() -> Db {
     db
 }
 
-async fn request(app: &App, method: Method, path: &str, headers: &[(&str, &str)]) -> Response {
+async fn request(app: &Runtime, method: Method, path: &str, headers: &[(&str, &str)]) -> Response {
     let mut request = Request::builder().method(method).uri(path);
     for &(name, value) in headers {
         request = request.header(name, value);
@@ -99,7 +99,7 @@ async fn submit(cx: &Cx, target: RouteUrl<Get>) -> Result<SeeOther> {
 #[tokio::test]
 async fn app_maps_domain_errors_and_delivers_flash() {
     let form = Scope::root().lit("form");
-    let app = App::builder(database().await, Profile::Test)
+    let app = Runtime::builder(database().await, Profile::Test)
         .error_type::<MyError>()
         .service("no flash")
         .mount(form.get().route(show_form).format(Format::Json))
@@ -176,7 +176,7 @@ async fn cx_signs_for_the_target_leaf() {
     let target = root.lit("download").get();
     let link = root.lit("link").get().route_with(target.url_static(), sign);
     let download = target.route(async |_: &Cx| Ok("download"));
-    let app = App::builder(database().await, Profile::Test)
+    let app = Runtime::builder(database().await, Profile::Test)
         .public_origin(PublicOrigin::parse("https://app.test").unwrap())
         .auth_managed::<Users>()
         .signed_urls(SignedUrlConfig::new("ergonomics", keys, TTL).unwrap())
@@ -225,7 +225,7 @@ async fn cursors_follow_the_matched_method_and_pattern() {
     }
     let root = Scope::root();
     let orders = root.lit("orders").param::<u64>("id");
-    let app = App::builder(db, Profile::Test)
+    let app = Runtime::builder(db, Profile::Test)
         .mount(
             orders
                 .get()
@@ -264,7 +264,7 @@ async fn mount_raw_preserves_localized_asset_and_security_header() {
                 .body(Body::from(TEXT))?)
         })
     });
-    let app = App::builder(database().await, Profile::Test)
+    let app = Runtime::builder(database().await, Profile::Test)
         .mount_raw(|router| router.route(asset.with(Format::Html)))
         .build_or_panic();
     let response = request(&app, Method::GET, "/fr.txt", &[]).await;

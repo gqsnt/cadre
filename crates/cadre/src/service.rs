@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    Clock, Config, ConfigAppBuilder, ConfigDocument, ConfigSection, Database, DatabaseHandle,
+    Clock, Config, ConfigDocument, ConfigRuntimeBuilder, ConfigSection, Database, DatabaseHandle,
     DatabaseMap, Db, Error, PrimaryDb, Result, StartupErrors, app::DatabaseDeclaration,
 };
 
@@ -139,12 +139,12 @@ tuple_inputs!(A, B, C, D);
 
 type Value = Arc<dyn Any + Send + Sync>;
 pub(crate) type ServiceValues = HashMap<TypeId, Value>;
-type InstallService = fn(ConfigAppBuilder, &Value) -> ConfigAppBuilder;
+type InstallService = fn(ConfigRuntimeBuilder, &Value) -> ConfigRuntimeBuilder;
 
 fn install<S: Clone + Send + Sync + 'static>(
-    builder: ConfigAppBuilder,
+    builder: ConfigRuntimeBuilder,
     value: &Value,
-) -> ConfigAppBuilder {
+) -> ConfigRuntimeBuilder {
     builder.service(
         value
             .downcast_ref::<S>()
@@ -463,7 +463,7 @@ impl<'a> ServiceResolver<'a> {
         result
     }
 
-    pub(crate) fn install(self, mut builder: ConfigAppBuilder) -> ConfigAppBuilder {
+    pub(crate) fn install(self, mut builder: ConfigRuntimeBuilder) -> ConfigRuntimeBuilder {
         let cache = self.cache.into_inner();
         for id in self.requested.into_inner() {
             let install = match self.overrides.values.get(&id) {

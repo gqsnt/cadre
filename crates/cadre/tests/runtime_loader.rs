@@ -1,6 +1,6 @@
 use std::{
     env, fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     sync::{
         Arc,
@@ -9,7 +9,7 @@ use std::{
 };
 
 use cadre::{
-    AppClock, Blueprint, Clock, ConfigDocument, ConfigSection, Cron, Database, DatabaseHandle,
+    App, AppClock, Clock, ConfigDocument, ConfigSection, Cron, Database, DatabaseHandle,
     DatabaseInput, DefaultQueue, Delivery, Job, JobCx, JobEnqueueOptions, MigrationFile,
     MigrationSet, Mountable, PrimaryDb, Profile, Result, RouteTree, RuntimeLoader, RuntimeScope,
     Scope, Secret, Section, Service, Shared, TestClock, TestLoader,
@@ -19,37 +19,9 @@ use cadre::{
 };
 use serde::{Deserialize, Serialize};
 
-static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
-
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new() -> Self {
-        let path = env::current_dir().unwrap().join(format!(
-            ".runtime-loader-{}-{}",
-            std::process::id(),
-            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-
-    fn write(&self, name: &str, content: &str) -> PathBuf {
-        let path = self.0.join(name);
-        fs::write(&path, content).unwrap();
-        path
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
 
 struct MainDb;
 struct AnalyticsDb;
@@ -138,8 +110,8 @@ impl RouteTree for EmptyRoutes {
     }
 }
 
-fn blueprint() -> Blueprint {
-    Blueprint::new()
+fn blueprint() -> App {
+    App::new()
         .database::<MainDb>()
         .database::<AnalyticsDb>()
         .service::<Mailer>()
@@ -534,7 +506,7 @@ async fn production_guard_uses_document_profile() {
     ] {
         let source = format!("[app]\nprofile = '{name}'");
         let document = ConfigDocument::from_toml_str_with_env(&source, None, |_| None).unwrap();
-        let rt = Blueprint::new()
+        let rt = App::new()
             .runtime()
             .config_document(document)
             .open()

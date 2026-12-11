@@ -8,9 +8,9 @@ use std::{
 };
 
 use cadre::{
-    ActorId, App, CancellationToken, Clock, Config, ConfigDocument, DbAuth, Job, JobEnqueueOptions,
+    ActorId, CancellationToken, Clock, Config, ConfigDocument, DbAuth, Job, JobEnqueueOptions,
     JobId, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, Result,
-    RuntimeScope, ScheduleExpr, TestClock, TestLoader, Tx,
+    Runtime, RuntimeScope, ScheduleExpr, TestClock, TestLoader, Tx,
     auth::BearerHash,
     data::{OutboxEntry, OutboxState},
     jobs::{BackoffPolicy, ProcessOutcome, SingleTickOutcome},
@@ -151,7 +151,7 @@ async fn registers_dispatch_queues_jobs_and_cron() -> Result<()> {
     Ok(())
 }
 
-async fn records(app: &App) -> Result<(Tenant, Account, Shipment, Invoice)> {
+async fn records(app: &Runtime) -> Result<(Tenant, Account, Shipment, Invoice)> {
     let mut main = app.db();
     let tenant = Tenant::create()
         .name("Dispatch test")
@@ -188,7 +188,7 @@ async fn records(app: &App) -> Result<(Tenant, Account, Shipment, Invoice)> {
     Ok((tenant, owner, shipment, invoice))
 }
 
-async fn enqueue<J>(app: &App, job: J, options: JobEnqueueOptions) -> Result<JobId>
+async fn enqueue<J>(app: &Runtime, job: J, options: JobEnqueueOptions) -> Result<JobId>
 where
     J: Job,
     J::Queue: Queue<Db = PrimaryDb>,
@@ -200,14 +200,14 @@ where
     Ok(id)
 }
 
-async fn process<J: Job>(app: &App) -> Result<ProcessOutcome> {
+async fn process<J: Job>(app: &Runtime) -> Result<ProcessOutcome> {
     app.worker_pool_for::<J::Queue>()
         .unwrap()
         .process_one(CancellationToken::new())
         .await
 }
 
-async fn execute<J>(app: &App, job: J, options: JobEnqueueOptions) -> Result<()>
+async fn execute<J>(app: &Runtime, job: J, options: JobEnqueueOptions) -> Result<()>
 where
     J: Job,
     J::Queue: Queue<Db = PrimaryDb>,
@@ -221,7 +221,7 @@ where
     Ok(())
 }
 
-async fn outbox(app: &App, id: JobId) -> Result<OutboxEntry> {
+async fn outbox(app: &Runtime, id: JobId) -> Result<OutboxEntry> {
     Ok(OutboxEntry::filter(OutboxEntry::fields().id().eq(id))
         .first()
         .exec(&mut app.db())

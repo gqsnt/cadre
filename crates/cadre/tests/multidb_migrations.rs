@@ -18,6 +18,10 @@ use http_body_util::BodyExt;
 #[path = "support/framework_migrations.rs"]
 mod framework_migrations;
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
 #[derive(Debug, toasty::Model)]
 #[table = "accounts"]
 struct Account {
@@ -105,7 +109,7 @@ async fn get_visit(cx: &Cx) -> Result<String> {
 #[tokio::test]
 async fn configured_databases_are_isolated_and_available_in_http() {
     let settings = config().with_database("analytics", analytics_config());
-    let app = App::from_config(settings)
+    let app = Runtime::from_config(settings)
         .database::<MainDb>()
         .database::<AnalyticsDb>()
         .mount(
@@ -217,7 +221,7 @@ async fn configured_app_workers_use_the_open_secondary_database() {
     let settings = config()
         .with_database("analytics", analytics_config())
         .with_queue("default", QueueConfig::default());
-    let app = App::from_config(settings)
+    let app = Runtime::from_config(settings)
         .database::<MainDb>()
         .database::<AnalyticsDb>()
         .queue::<DefaultQueue>()
@@ -252,7 +256,7 @@ async fn configured_app_workers_use_the_open_secondary_database() {
 #[tokio::test]
 async fn database_mirror_rejects_configuration_without_a_declaration() {
     let settings = config().with_database("analytics", analytics_config());
-    let err = App::from_config(settings)
+    let err = Runtime::from_config(settings)
         .database::<MainDb>()
         .build()
         .await
@@ -265,7 +269,7 @@ async fn database_mirror_rejects_configuration_without_a_declaration() {
 
 #[tokio::test]
 async fn database_mirror_rejects_declaration_without_configuration() {
-    let err = App::from_config(config())
+    let err = Runtime::from_config(config())
         .database::<MainDb>()
         .database::<AnalyticsDb>()
         .build()
@@ -385,7 +389,7 @@ async fn startup_rejects_missing_migration_history_and_pending_migrations() {
     let mut settings = config().with_database("main", cfg.clone());
     settings.profile = Profile::Production;
     let start = || {
-        App::from_config(settings.clone())
+        Runtime::from_config(settings.clone())
             .database::<LedgerDb>()
             .build()
     };
@@ -426,7 +430,7 @@ async fn startup_rejects_missing_migration_history_and_pending_migrations() {
 
 #[tokio::test]
 async fn auto_schema_applies_migrations_and_is_rejected_in_production() {
-    let app = App::from_config(config())
+    let app = Runtime::from_config(config())
         .database::<LedgerDb>()
         .build()
         .await
@@ -532,18 +536,44 @@ async fn adopts_existing_framework_tables_and_pushes_missing_domain_schema() -> 
 
 #[tokio::test]
 async fn production_migrate_records_framework_history_without_app_migrations() -> Result<()> {
-    let file = TempDb::new();
-    let cfg = DatabaseConfig {
-        path: Some(file.0.clone()),
-        ..DatabaseConfig::default()
-    };
-    let mut settings = config().with_database("main", cfg);
-    settings.profile = Profile::Production;
-    let builder = || App::from_config(settings.clone()).database::<PrimaryDb>();
+    let dir = TestDir::new();
+    let config_file = dir.write(
+        "cadre.toml",
+        &format!(
+            r#"
+[app]
+profile = "production"
+public_origin = "https://app.test"
+[secrets]
+master_key = "${{secret:master}}"
+[databases.main]
+path = '{}'
+"#,
+            dir.path().join("main.sqlite").display(),
+        ),
+    );
+    let secrets_file = dir.write(
+        "secrets.toml",
+        "master = '0123456789abcdef0123456789abcdef'",
+    );
+    let config = Config::load_files(&config_file, Some(&secrets_file))?;
+    let builder = || Runtime::from_config(config.clone()).database::<PrimaryDb>();
     let error = builder().build().await.unwrap_err();
     assert!(error.to_string().contains("__cadre_migrations"), "{error}");
-    let cli = <Cli<NoCliCommands> as cadre::clap::Parser>::try_parse_from(["app", "migrate"])?;
-    builder().run(cli).await?;
+    App::new()
+        .database::<PrimaryDb>()
+        .run_with(
+            [
+                "app",
+                "--config",
+                config_file.to_str().unwrap(),
+                "--secrets",
+                secrets_file.to_str().unwrap(),
+                "migrate",
+            ],
+            Vec::new(),
+        )
+        .await?;
     let app = builder().build().await?;
     verify_framework_migrations_applied(&app.db()).await?;
     framework_migrations::assert_framework_tables(&app.db()).await?;

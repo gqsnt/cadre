@@ -7,11 +7,11 @@ use cadre::{
     jiff::SignedDuration,
     jobs::ProcessOutcome,
     prelude::{
-        App, AppBuilder, Auth, BindingFormatExt, BindingPolicyExt, Config, Cx, Database, Db,
-        DefaultQueue, DelegatedAction, Delivery, Format, IdentityLoader, IdentityRecentAuth, Job,
-        JobCx, JobEnqueueOptions, ManagedAuth, Profile, PublicOrigin, Result, Scope, begin_write,
-        clear_stale_session_response, db, enqueue_in, guest_csrf_token, verify_guest_csrf,
-        with_framework_models,
+        Auth, BindingFormatExt, BindingPolicyExt, Config, Cx, Database, Db, DefaultQueue,
+        DelegatedAction, Delivery, Format, IdentityLoader, IdentityRecentAuth, Job, JobCx,
+        JobEnqueueOptions, ManagedAuth, Profile, PublicOrigin, Result, Runtime, RuntimeBuilder,
+        Scope, begin_write, clear_stale_session_response, db, enqueue_in, guest_csrf_token,
+        verify_guest_csrf, with_framework_models,
     },
     toasty::{self, Executor},
     topcoat::{
@@ -204,7 +204,9 @@ async fn reset(cx: &Cx) -> Result<Response> {
         .await
 }
 
-fn routes<const CONFIGURED: bool>(builder: AppBuilder<CONFIGURED>) -> AppBuilder<CONFIGURED> {
+fn routes<const CONFIGURED: bool>(
+    builder: RuntimeBuilder<CONFIGURED>,
+) -> RuntimeBuilder<CONFIGURED> {
     let root = Scope::root();
     builder
         .auth_managed::<TestIdentity>()
@@ -263,7 +265,7 @@ async fn seed(mut db: Db) -> Account {
         .unwrap()
 }
 
-async fn ready_app() -> App {
+async fn ready_app() -> Runtime {
     let db = Db::builder()
         .models(with_framework_models(MainDb::models()).unwrap())
         .connect("sqlite::memory:")
@@ -271,12 +273,12 @@ async fn ready_app() -> App {
         .unwrap();
     db.push_schema().await.unwrap();
     seed(db.clone()).await;
-    routes(App::builder(db, Profile::Test).public_origin(PublicOrigin::parse(ORIGIN).unwrap()))
+    routes(Runtime::builder(db, Profile::Test).public_origin(PublicOrigin::parse(ORIGIN).unwrap()))
         .build_or_panic()
 }
 
 async fn request(
-    app: &App,
+    app: &Runtime,
     method: Method,
     path: &str,
     headers: &[(&str, &str)],
@@ -317,7 +319,7 @@ async fn body(response: Response) -> String {
     .unwrap()
 }
 
-async fn login_request(app: &App, cookie: Option<&str>, token: &str) -> Response {
+async fn login_request(app: &Runtime, cookie: Option<&str>, token: &str) -> Response {
     let mut headers = vec![("content-type", "application/x-www-form-urlencoded")];
     headers.extend(cookie.map(|cookie| ("cookie", cookie)));
     request(
@@ -330,7 +332,7 @@ async fn login_request(app: &App, cookie: Option<&str>, token: &str) -> Response
     .await
 }
 
-async fn sign_in(app: &App) -> Response {
+async fn sign_in(app: &Runtime) -> Response {
     let form = request(app, Method::GET, "/login", &[], Body::empty()).await;
     let cookie = cookie_pair(&form);
     let response = login_request(app, Some(&cookie), &body(form).await).await;
@@ -360,7 +362,7 @@ auto_schema = true
     .unwrap();
     let clock = TestClock::new("2026-07-01T10:00:00Z".parse().unwrap());
     let app = routes(
-        App::from_config(config)
+        Runtime::from_config(config)
             .database::<MainDb>()
             .clock(clock.clone()),
     )
@@ -471,7 +473,7 @@ async fn reset_clears_cookies_after_password_change_or_user_deletion() {
     }
 }
 
-async fn reset_session(app: &App, cookie: &str, origin: &str) -> Response {
+async fn reset_session(app: &Runtime, cookie: &str, origin: &str) -> Response {
     request(
         app,
         Method::POST,
@@ -486,7 +488,7 @@ async fn reset_session(app: &App, cookie: &str, origin: &str) -> Response {
     .await
 }
 
-async fn change_session(app: &App, path: &str, cookie: &str, csrf: &str) -> Response {
+async fn change_session(app: &Runtime, path: &str, cookie: &str, csrf: &str) -> Response {
     request(
         app,
         Method::POST,

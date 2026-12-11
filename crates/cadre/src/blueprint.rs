@@ -14,25 +14,25 @@ use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use topcoat::router::TrustedProxies;
 
 use crate::{
-    App, AuthBackend, Clock, Config, ConfigAppBuilder, ConfigDocument, CronSchedule, Database, Db,
+    AuthBackend, Clock, Config, ConfigDocument, ConfigRuntimeBuilder, CronSchedule, Database, Db,
     DefaultQueue, DelegatedAuthBackend, Error, ErrorMapper, ErrorObserver, Get, HtmlErrorRenderer,
     IdentityLoader, IntoProblem, Job, JobRegistryBuilder, MissedTickPolicy, PrimaryDb, Profile,
     PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, RateLimiter, Result, RouteTree, RouteUrl,
-    Router, ScheduleExpr, Service, ServiceGraph, ServiceInputs, ServiceOverrides, ServiceResolver,
-    StartupErrors, SystemClock,
+    Router, Runtime, ScheduleExpr, Service, ServiceGraph, ServiceInputs, ServiceOverrides,
+    ServiceResolver, StartupErrors, SystemClock,
     app::DatabaseDeclaration,
     forms::FlashErrorObserver,
     jobs::{BackoffPolicy, CronPattern},
     service::{ScopedDatabases, ServiceConfig},
 };
 
-type BuilderStep = Box<dyn FnOnce(ConfigAppBuilder) -> ConfigAppBuilder>;
+type BuilderStep = Box<dyn FnOnce(ConfigRuntimeBuilder) -> ConfigRuntimeBuilder>;
 type BootStep = Box<dyn FnOnce(&Boot<'_>) -> Result<BuilderStep>>;
 
 /// An I/O-free set of declarations for an application runtime.
 #[derive(Default)]
 #[must_use]
-pub struct Blueprint {
+pub struct App {
     debug_fallback_dir: Option<&'static str>,
     pub(crate) databases: Vec<DatabaseDeclaration>,
     pub(crate) services: ServiceGraph,
@@ -43,7 +43,7 @@ pub struct Blueprint {
     http: Vec<BootStep>,
 }
 
-impl Blueprint {
+impl App {
     pub fn new() -> Self {
         Self::default()
     }
@@ -87,7 +87,7 @@ impl Blueprint {
 
     /// Configures managed HTTP and delegated job authentication.
     pub fn auth_managed<L: IdentityLoader>(self) -> Self {
-        self.with_auth(Box::new(ConfigAppBuilder::auth_managed::<L>))
+        self.with_auth(Box::new(ConfigRuntimeBuilder::auth_managed::<L>))
     }
 
     /// Configures application-owned authentication.
@@ -103,7 +103,7 @@ impl Blueprint {
     /// Installs the problem mapping for an application error type.
     pub fn error_type<E: IntoProblem>(mut self) -> Self {
         self.http.push(Box::new(|_| {
-            Ok(Box::new(ConfigAppBuilder::error_type::<E>))
+            Ok(Box::new(ConfigRuntimeBuilder::error_type::<E>))
         }));
         self
     }
@@ -139,7 +139,7 @@ impl Blueprint {
         self,
         config: Config,
         overrides: ServiceOverrides,
-    ) -> std::result::Result<App, StartupErrors> {
+    ) -> std::result::Result<Runtime, StartupErrors> {
         let schema_profile = config.profile;
         self.build(
             config.clone(),
@@ -158,7 +158,7 @@ impl Blueprint {
         document: &ConfigDocument<'_>,
         overrides: ServiceOverrides,
         clock: Arc<dyn Clock>,
-    ) -> std::result::Result<App, StartupErrors> {
+    ) -> std::result::Result<Runtime, StartupErrors> {
         self.build_document(document, overrides, clock, false).await
     }
 
@@ -168,7 +168,7 @@ impl Blueprint {
         overrides: ServiceOverrides,
         clock: Arc<dyn Clock>,
         all_services: bool,
-    ) -> std::result::Result<App, StartupErrors> {
+    ) -> std::result::Result<Runtime, StartupErrors> {
         let names = document.database_names().map_err(startup_error)?;
         let unknown: Vec<_> = names
             .iter()
@@ -199,7 +199,7 @@ impl Blueprint {
         clock: Arc<dyn Clock>,
         schema_profile: Profile,
         all_services: bool,
-    ) -> std::result::Result<App, StartupErrors> {
+    ) -> std::result::Result<Runtime, StartupErrors> {
         let Self {
             databases,
             services,
@@ -215,7 +215,7 @@ impl Blueprint {
             .err()
             .map_or_else(Vec::new, |error| error.errors().to_vec());
         if duplicate_auth {
-            errors.push("duplicate Blueprint authentication declaration".into());
+            errors.push("duplicate App authentication declaration".into());
         }
 
         let housekeeping = cron.iter().any(|cron| cron.housekeeping);
@@ -295,7 +295,7 @@ impl Blueprint {
         }
 
         let profile = config.profile;
-        let mut builder = App::from_config(config).shared_clock(Arc::clone(&clock));
+        let mut builder = Runtime::from_config(config).shared_clock(Arc::clone(&clock));
         for declare in databases {
             builder = builder.register_database(declare);
         }
@@ -367,15 +367,15 @@ fn startup_error(error: impl std::fmt::Display) -> StartupErrors {
     vec![error.to_string()].into()
 }
 
-/// Declares a Blueprint and captures the calling crate's manifest directory in debug builds.
+/// Declares an App and captures the calling crate's manifest directory in debug builds.
 #[macro_export]
-macro_rules! blueprint {
+macro_rules! app {
     () => {{
         #[cfg(debug_assertions)]
         let dir = ::core::option::Option::Some(::core::env!("CARGO_MANIFEST_DIR"));
         #[cfg(not(debug_assertions))]
         let dir = ::core::option::Option::None;
-        $crate::Blueprint::with_debug_fallback_dir(dir)
+        $crate::App::with_debug_fallback_dir(dir)
     }};
 }
 
@@ -420,7 +420,7 @@ fn register_jobs(
 struct QueueDeclaration {
     name: &'static str,
     marker: TypeId,
-    install: fn(ConfigAppBuilder, crate::WorkerConfig) -> ConfigAppBuilder,
+    install: fn(ConfigRuntimeBuilder, crate::WorkerConfig) -> ConfigRuntimeBuilder,
     jobs: Vec<JobDeclaration>,
     backoff: Option<BackoffPolicy>,
 }
@@ -488,7 +488,7 @@ impl<Q: Queue> QueueSpec<Q> {
         QueueDeclaration {
             name: Q::NAME,
             marker: TypeId::of::<Q>(),
-            install: ConfigAppBuilder::blueprint_queue::<Q>,
+            install: ConfigRuntimeBuilder::blueprint_queue::<Q>,
             jobs: self.jobs,
             backoff: self.backoff,
         }
@@ -657,7 +657,7 @@ impl SchedulePolicy<'_> {
     }
 }
 
-type InstallAuth<F> = Box<dyn FnOnce(ConfigAppBuilder, F) -> ConfigAppBuilder>;
+type InstallAuth<F> = Box<dyn FnOnce(ConfigRuntimeBuilder, F) -> ConfigRuntimeBuilder>;
 
 /// Application-owned authentication factories for HTTP and optional delegated jobs.
 #[must_use]
@@ -672,7 +672,7 @@ impl<B: AuthBackend, F: FnOnce(Db) -> B + 'static> AuthSpec<B, F> {
     pub fn custom(make: F) -> Self {
         Self {
             make,
-            install: Box::new(ConfigAppBuilder::auth_from_config::<B, F>),
+            install: Box::new(ConfigRuntimeBuilder::auth_from_config::<B, F>),
             backend: PhantomData,
         }
     }
@@ -707,7 +707,7 @@ impl<B: AuthBackend, F: FnOnce(Db) -> B + 'static> AuthSpec<B, F> {
         self
     }
 
-    fn install(self, builder: ConfigAppBuilder) -> ConfigAppBuilder {
+    fn install(self, builder: ConfigRuntimeBuilder) -> ConfigRuntimeBuilder {
         (self.install)(builder, self.make)
     }
 }
@@ -766,13 +766,13 @@ impl HttpPolicies {
 
     fn push(
         &mut self,
-        step: impl FnOnce(ConfigAppBuilder) -> ConfigAppBuilder + 'static,
+        step: impl FnOnce(ConfigRuntimeBuilder) -> ConfigRuntimeBuilder + 'static,
     ) -> &mut Self {
         self.steps.push(Box::new(step));
         self
     }
 
-    fn apply(self, builder: ConfigAppBuilder) -> ConfigAppBuilder {
+    fn apply(self, builder: ConfigRuntimeBuilder) -> ConfigRuntimeBuilder {
         self.steps
             .into_iter()
             .fold(builder, |builder, step| step(builder))

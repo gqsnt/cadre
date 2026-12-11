@@ -22,8 +22,8 @@ pub use services::*;
 use cadre::{AuthSpec, Cron, Db, DbAuth};
 
 /// Declares Dispatch's databases, services, job queues, schedules, and HTTP application.
-pub fn app() -> cadre::Blueprint {
-    cadre::blueprint!()
+pub fn app() -> cadre::App {
+    cadre::app!()
         .database::<MainDb>()
         .database::<AnalyticsDb>()
         .service::<MailerService>()

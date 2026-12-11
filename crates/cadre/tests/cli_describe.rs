@@ -1,21 +1,25 @@
-use std::{
-    num::NonZeroU32,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use cadre::{
-    Access, Guard, PurgeExpiredFlash, RateLimit, ScheduleExpr, Secret, Supervisor, clap,
+    Access, Cron, Guard, PurgeExpiredFlash, RateLimit, ScheduleExpr, Secret, SystemClock,
     jiff::SignedDuration,
     prelude::*,
     toasty::{Executor, ModelSet},
+    topcoat::router::RouterBuilder,
 };
 
-fn parse<const N: usize>(args: [&str; N]) -> Cli {
-    Cli::try_parse_from(args).unwrap()
-}
+#[path = "support/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
+const TEST_CONFIG: &str = r#"
+[app]
+profile = "test"
+
+[databases.main]
+memory = true
+auto_schema = true
+"#;
 
 async fn db_fixture() -> Db {
     Db::builder()
@@ -63,82 +67,103 @@ impl IdentityLoader for Users {
     }
 }
 
-#[test]
-fn help_and_worker_arguments_parse_without_config_or_database() {
-    let help = Cli::<NoCliCommands>::try_parse_from(["app", "--help"]).unwrap_err();
-    assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
-    for command in [
-        "serve",
-        "serve-http",
-        "worker",
-        "cron",
-        "migrate",
-        "seed",
-        "check",
-        "describe",
-    ] {
-        assert!(
-            help.to_string()
-                .lines()
-                .any(|line| line.split_whitespace().next() == Some(command))
-        );
-    }
+#[tokio::test]
+async fn help_lists_the_seven_builtin_modes_without_loading_config() {
+    let mut output = Vec::new();
+    App::new()
+        .run_with(["app", "--config", "missing.toml", "--help"], &mut output)
+        .await
+        .unwrap();
+    let help = String::from_utf8(output).unwrap();
+    let commands = help
+        .split_once("Commands:\n")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_whitespace().next())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        commands,
+        [
+            "serve",
+            "serve-http",
+            "worker",
+            "cron",
+            "migrate",
+            "check",
+            "describe"
+        ]
+    );
+}
 
-    let cli = parse([
-        "app",
-        "--config",
-        "app.toml",
-        "worker",
-        "--queues",
-        "mail,fast",
-        "--secrets",
-        "app.secrets.toml",
-    ]);
-    assert_eq!(cli.config.unwrap().to_str(), Some("app.toml"));
-    assert_eq!(cli.secrets.unwrap().to_str(), Some("app.secrets.toml"));
-    assert!(matches!(cli.command, CadreCommand::Worker { queues } if queues == ["mail", "fast"]));
+struct Routes(Scope);
+
+impl RouteTree for Routes {
+    fn root_scope(&self) -> &Scope {
+        &self.0
+    }
+}
+
+impl Mountable for Routes {
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
+        builder
+            .mount(
+                self.0
+                    .lit("api")
+                    .post()
+                    .route(ok)
+                    .protected(Guard::Bearer, Access::Authenticated)
+                    .format(Format::Json)
+                    .rate_limited("api", RateLimit::per_min(NonZeroU32::new(60).unwrap()))
+                    .body_limit(4097)
+                    .cors(CorsPolicy::origins(["HTTPS://CLIENT.TEST:443"])),
+            )
+            .mount(
+                self.0
+                    .lit("hook")
+                    .post()
+                    .route(ok)
+                    .protected(Guard::None, Access::Public)
+                    .format(Format::Json)
+                    .webhook(WebhookVerifier::new(Secret::new(
+                        b"private-hook-key".to_vec(),
+                    ))),
+            )
+            .mount(
+                self.0
+                    .lit("lazy-hook")
+                    .post()
+                    .route(ok)
+                    .protected(Guard::None, Access::Public)
+                    .format(Format::Json)
+                    .webhook_from::<Secret<Vec<u8>>>(|_| {
+                        panic!("verifier resolves only at request time")
+                    }),
+            )
+    }
 }
 
 #[tokio::test]
 async fn describe_reads_materialized_route_and_service_metadata() {
-    let app = App::builder(db_fixture().await, Profile::Test)
-        .auth_managed::<Users>()
-        .queue::<DefaultQueue>()
-        .cron(|cron| cron.flash_purge(ScheduleExpr::every(SignedDuration::from_secs(60)).unwrap()))
-        .mount(
-            Scope::root()
-                .lit("api")
-                .post()
-                .route(ok)
-                .protected(Guard::Bearer, Access::Authenticated)
-                .format(Format::Json)
-                .rate_limited("api", RateLimit::per_min(NonZeroU32::new(60).unwrap()))
-                .body_limit(4097)
-                .cors(CorsPolicy::origins(["HTTPS://CLIENT.TEST:443"])),
-        )
-        .mount(
-            Scope::root()
-                .lit("hook")
-                .post()
-                .route(ok)
-                .protected(Guard::None, Access::Public)
-                .format(Format::Json)
-                .webhook(WebhookVerifier::new(Secret::new(
-                    b"private-hook-key".to_vec(),
-                ))),
-        )
-        .mount(
-            Scope::root()
-                .lit("lazy-hook")
-                .post()
-                .route(ok)
-                .protected(Guard::None, Access::Public)
-                .format(Format::Json)
-                .webhook_from::<Secret<Vec<u8>>>(|_| {
-                    panic!("verifier resolves only at request time")
-                }),
-        )
-        .build_or_panic();
+    let dir = TestDir::new();
+    let config = dir.write("cadre.toml", TEST_CONFIG);
+    let args = ["app", "--config", config.to_str().unwrap()];
+    let declare = || {
+        App::new()
+            .database::<PrimaryDb>()
+            .auth_managed::<Users>()
+            .queue::<DefaultQueue>(|queue| queue.job::<PurgeExpiredFlash>())
+            .cron(Cron::custom(|schedules| {
+                schedules.every_minutes(PurgeExpiredFlash::NAME, 1, |_| PurgeExpiredFlash);
+            }))
+            .routes(|_| Ok(Routes(Scope::root())))
+    };
+    let document = ConfigDocument::load_files(&config, None).unwrap();
+    let app = declare()
+        .build_with_document(&document, Default::default(), Arc::new(SystemClock))
+        .await
+        .unwrap();
 
     let description = app.describe();
     let api = description
@@ -173,7 +198,8 @@ async fn describe_reads_materialized_route_and_service_metadata() {
     assert_eq!(description.crons[0].id, PurgeExpiredFlash::NAME);
 
     let mut output = Vec::new();
-    app.run_with_output(parse(["app", "describe", "--json"]), &mut output)
+    declare()
+        .run_with(args.into_iter().chain(["describe", "--json"]), &mut output)
         .await
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
@@ -185,7 +211,8 @@ async fn describe_reads_materialized_route_and_service_metadata() {
     );
 
     let mut output = Vec::new();
-    app.run_with_output(parse(["app", "routes"]), &mut output)
+    declare()
+        .run_with(args.into_iter().chain(["describe"]), &mut output)
         .await
         .unwrap();
     let table = String::from_utf8(output).unwrap();
@@ -211,74 +238,46 @@ async fn describe_reads_materialized_route_and_service_metadata() {
     );
 }
 
-#[derive(Debug, clap::Subcommand)]
-enum Commands {
-    Seed { count: usize },
-}
+#[tokio::test]
+async fn check_and_worker_use_the_builtin_runner() {
+    let dir = TestDir::new();
+    let config = dir.write("cadre.toml", TEST_CONFIG);
+    let args = ["app", "--config", config.to_str().unwrap()];
+    let declare = || App::new().database::<PrimaryDb>();
+    let mut output = Vec::new();
+    declare()
+        .run_with(args.into_iter().chain(["check"]), &mut output)
+        .await
+        .unwrap();
+    assert_eq!(output, b"OK\n");
 
-impl CliCommands for Commands {
-    async fn run(self, app: &App) -> Result<()> {
-        let Self::Seed { count } = self;
-        assert_eq!(app.profile(), Profile::Test);
-        assert_eq!(count, 42);
-        Ok(())
-    }
+    let error = declare()
+        .queue::<DefaultQueue>(|queue| queue)
+        .run_with(
+            args.into_iter()
+                .chain(["worker", "--queues", "default,unknown"]),
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("undeclared queue `unknown`"));
 }
 
 #[tokio::test]
-async fn operations_check_seed_worker_and_custom_dispatch() {
-    let seeded = Arc::new(AtomicUsize::new(0));
-    for profile in [Profile::Production, Profile::Test] {
-        let db = db_fixture().await;
-        let builder = || {
-            App::builder(db.clone(), profile)
-                .public_origin(PublicOrigin::parse("https://app.test").unwrap())
-                .cursor_key([1; 32])
-                .flash_key([2; 32])
-        };
-        let calls_in_seed = seeded.clone();
-        let app = builder()
-            .seeder(move |app| {
-                let profile = app.profile();
-                let calls = calls_in_seed.clone();
-                async move {
-                    assert_eq!(profile, Profile::Test);
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                }
-            })
-            .build_or_panic();
-        let result = app.run(parse(["app", "seed"])).await;
-        if profile == Profile::Production {
-            assert!(result.unwrap_err().to_string().contains("Production"));
-            let error = builder()
-                .build_or_panic()
-                .run(parse(["app", "seed"]))
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("Production"));
-            assert_eq!(seeded.load(Ordering::SeqCst), 0);
-        } else {
-            result.unwrap();
-            assert_eq!(seeded.load(Ordering::SeqCst), 1);
-            let mut output = Vec::new();
-            app.run_with_output(parse(["app", "check"]), &mut output)
-                .await
-                .unwrap();
-            assert_eq!(output, b"OK\n");
-
-            let worker = parse(["app", "worker", "--queues", "unknown"]);
-            assert!(
-                app.run(worker)
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("undeclared queue `unknown`")
-            );
-
-            let cli = Cli::<Commands>::try_parse_from(["app", "cli", "seed", "42"]).unwrap();
-            app.run(cli).await.unwrap();
-        }
+async fn removed_commands_are_rejected_before_loading_config() {
+    for command in ["seed", "cli", "routes"] {
+        let mut output = Vec::new();
+        let error = App::new()
+            .run_with(["app", "--config", "missing.toml", command], &mut output)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("unrecognized subcommand '{command}'")),
+            "{error}"
+        );
+        assert!(output.is_empty());
     }
 }
 
@@ -286,7 +285,7 @@ async fn operations_check_seed_worker_and_custom_dispatch() {
 async fn describe_omits_disabled_cron_schedules() {
     let mut config = Config::test();
     config.cron.enabled = false;
-    let app = App::from_config_with_db(config, db_fixture().await)
+    let app = Runtime::from_config_with_db(config, db_fixture().await)
         .queue::<DefaultQueue>()
         .cron(|cron| cron.flash_purge(ScheduleExpr::every(SignedDuration::from_secs(60)).unwrap()))
         .build_or_panic();
@@ -295,32 +294,20 @@ async fn describe_omits_disabled_cron_schedules() {
 }
 
 #[tokio::test]
-async fn worker_requires_queues_and_supervisor_commands_reject_a_draining_app() {
-    let app = App::builder(db_fixture().await, Profile::Test).build_or_panic();
+async fn worker_requires_queues() {
+    let dir = TestDir::new();
+    let config = dir.write("cadre.toml", TEST_CONFIG);
     let error = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        app.run(parse(["app", "worker"])),
+        Duration::from_secs(1),
+        App::new().database::<PrimaryDb>().run_with(
+            ["app", "--config", config.to_str().unwrap(), "worker"],
+            Vec::new(),
+        ),
     )
     .await
     .expect("worker without queues must exit immediately")
     .unwrap_err();
     assert!(error.to_string().contains("no worker queues configured"));
-
-    let handle = app.supervisor_handle();
-    Supervisor::background_only(handle.clone())
-        .run_until(std::future::ready(()))
-        .await;
-    assert!(handle.is_draining());
-    for command in ["serve", "serve-http", "worker", "cron"] {
-        let error = app.run(parse(["app", command])).await.unwrap_err();
-        assert!(
-            error.to_string().contains("already draining"),
-            "{command}: {error}"
-        );
-    }
-    app.run_with_output(parse(["app", "describe"]), Vec::new())
-        .await
-        .unwrap();
 }
 
 struct MainDb;
@@ -364,7 +351,7 @@ async fn queue_must_use_the_primary_database() {
             ..DatabaseConfig::default()
         },
     );
-    let error = App::from_config(config)
+    let error = Runtime::from_config(config)
         .database::<ReportsDb>()
         .database::<MainDb>()
         .queue::<DefaultQueue>()
@@ -381,48 +368,64 @@ async fn queue_must_use_the_primary_database() {
 
 #[tokio::test]
 async fn production_migrate_can_apply_pending_migrations_before_regular_startup() {
-    let path =
-        std::env::temp_dir().join(format!("cadre-cli-migrate-{}.sqlite", std::process::id()));
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let file = Cleanup(path);
-    let config = Config::from_toml_str_with_env(
-        r#"
+    let dir = TestDir::new();
+    let config = dir.write(
+        "cadre.toml",
+        &format!(
+            r#"
 [app]
 name = "ledger"
 profile = "production"
 public_origin = "https://app.test"
 [secrets]
-master_key = "${secret:master}"
+master_key = "${{secret:master}}"
+[databases.main]
+path = '{}'
 [jobs.queues.default]
 "#,
-        "master = '0123456789abcdef0123456789abcdef'",
-        |_| None,
-    )
-    .unwrap()
-    .with_database(
-        "main",
-        DatabaseConfig {
-            path: Some(file.0.clone()),
-            ..DatabaseConfig::default()
-        },
+            dir.path().join("ledger.sqlite").display(),
+        ),
     );
-    let builder = || {
-        App::from_config(config.clone())
+    let secrets = dir.write(
+        "secrets.toml",
+        "master = '0123456789abcdef0123456789abcdef'",
+    );
+    let args = [
+        "app",
+        "--config",
+        config.to_str().unwrap(),
+        "--secrets",
+        secrets.to_str().unwrap(),
+    ];
+    let declare = || {
+        App::new()
             .database::<MainDb>()
-            .queue::<DefaultQueue>()
+            .queue::<DefaultQueue>(|queue| queue)
     };
+    let document = ConfigDocument::load_files(&config, Some(&secrets)).unwrap();
+    let build =
+        || declare().build_with_document(&document, Default::default(), Arc::new(SystemClock));
 
-    let error = builder().build().await.unwrap_err();
+    let error = build().await.unwrap_err();
     assert!(error.to_string().contains("create_ledger"));
-    let error = builder().run(parse(["app", "check"])).await.unwrap_err();
+    let error = declare()
+        .run_with(args.into_iter().chain(["check"]), Vec::new())
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("create_ledger"));
-    builder().run(parse(["app", "migrate"])).await.unwrap();
-    let app = builder().build().await.unwrap();
+
+    let mut output = Vec::new();
+    declare()
+        .run_with(args.into_iter().chain(["migrate"]), &mut output)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8(output)
+            .unwrap()
+            .contains("main: 1 app migrations applied")
+    );
+
+    let app = build().await.unwrap();
     verify_framework_migrations_applied(&app.db())
         .await
         .unwrap();

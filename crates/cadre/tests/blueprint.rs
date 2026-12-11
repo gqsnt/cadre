@@ -4,14 +4,14 @@ use std::sync::{
 };
 
 use cadre::{
-    Access, Action, ActorId, AppClock, Auth, AuthSpec, AuthUser, BindingFormatExt,
-    BindingPolicyExt, Blueprint, CancellationToken, Clock, Config, ConfigDocument, ConfigSection,
+    Access, Action, ActorId, App, AppClock, Auth, AuthSpec, AuthUser, BindingFormatExt,
+    BindingPolicyExt, CancellationToken, Clock, Config, ConfigDocument, ConfigSection,
     CredentialGrant, Cron, Cx, Database, DatabaseHandle, DatabaseInput, Db, Decision, DefaultQueue,
     DelegatedAction, Delivery, Error, Format, Guard, HttpExtension, HttpPolicies, IdentityLoader,
     Job, JobCx, JobEnqueueOptions, JobError, ManagedAuth, MissedTickPolicy, Mountable,
     OptionalSection, PrimaryDb, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
     QueueConfig, Read, Resource, Result, RouteTree, RouterBuilderExt, ScheduleExpr, Scope, Secret,
-    Section, Service, ServiceOverrides, Shared, TestClock, Tx, blueprint,
+    Section, Service, ServiceOverrides, Shared, TestClock, Tx, app,
     jiff::{SignedDuration, Timestamp},
     jobs::ProcessOutcome,
     toasty::{Executor, ModelSet},
@@ -38,7 +38,7 @@ fn test_clock() -> Arc<TestClock> {
 
 #[test]
 fn blueprint_macro_captures_the_declaring_crate_in_debug_builds() {
-    let bp = blueprint!();
+    let bp = app!();
     if cfg!(debug_assertions) {
         assert_eq!(
             bp.debug_fallback_dir(),
@@ -203,7 +203,7 @@ key = '${{secret:unavailable}}'
 
     for _ in 0..2 {
         let clock_for_routes = Arc::clone(&clock);
-        let app = blueprint!()
+        let app = app!()
             .database::<PrimaryDb>()
             .database::<ReportingDb>()
             .service::<Report>()
@@ -234,7 +234,7 @@ key = '${{secret:unavailable}}'
     assert_eq!(lookups.load(Ordering::SeqCst), 2);
 
     // None of these declarations is a service root in this runtime.
-    blueprint!()
+    app!()
         .database::<PrimaryDb>()
         .database::<ReportingDb>()
         .service::<Report>()
@@ -270,7 +270,7 @@ impl Service for Right {
 
 #[tokio::test]
 async fn reports_duplicate_services_and_deterministic_cycles() {
-    let error = blueprint!()
+    let error = app!()
         .service::<Left>()
         .service::<Right>()
         .service::<Left>()
@@ -317,7 +317,7 @@ async fn lowers_typed_queues_and_applies_retry_backoff() {
     let clock = test_clock();
     let doc = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None).unwrap();
     let delay = SignedDuration::from_millis(750);
-    let app = blueprint!()
+    let app = app!()
         .database::<PrimaryDb>()
         .queue::<MailQueue>(|queue| queue.job::<RetryMail>().backoff(delay, delay))
         .build_with_document(&doc, ServiceOverrides::new(), clock.clone())
@@ -353,7 +353,7 @@ async fn lowers_typed_queues_and_applies_retry_backoff() {
 #[tokio::test]
 async fn rejects_unknown_toml_queue() {
     let config = Config::from_toml_str(&format!("{CONFIG}\n[jobs.queues.unknown]"), None).unwrap();
-    let error = blueprint!()
+    let error = app!()
         .database::<PrimaryDb>()
         .build_with_config(config, ServiceOverrides::new())
         .await
@@ -369,7 +369,7 @@ async fn rejects_undeclared_databases_before_resolving_their_secrets() {
         None
     })
     .unwrap();
-    let error = blueprint!()
+    let error = app!()
         .database::<PrimaryDb>()
         .build_with_document(&document, ServiceOverrides::new(), test_clock())
         .await
@@ -391,7 +391,7 @@ impl Database for RenamedPrimary {
 async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
     let source = CONFIG.replace("databases.main", "databases.renamed");
     let config = Config::from_toml_str(&source, None).unwrap();
-    let app = blueprint!()
+    let app = app!()
         .database::<RenamedPrimary>()
         .queue::<DefaultQueue>(|queue| queue.job::<PurgeExpiredIdempotency>())
         .queue::<MailQueue>(|queue| queue.job::<RetryMail>())
@@ -438,7 +438,7 @@ async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
 
     let config =
         Config::from_toml_str(&format!("{CONFIG}\n[flash]\nenabled = false"), None).unwrap();
-    let app = blueprint!()
+    let app = app!()
         .database::<PrimaryDb>()
         .cron(Cron::housekeeping())
         .build_with_config(config, ServiceOverrides::new())
@@ -453,7 +453,7 @@ async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
 #[tokio::test]
 async fn invalid_schedules_report_all_errors_without_panicking() {
     let config = Config::from_toml_str(CONFIG, None).unwrap();
-    let error = blueprint!()
+    let error = app!()
         .database::<PrimaryDb>()
         .cron(Cron::custom(|schedules| {
             schedules
@@ -601,9 +601,9 @@ async fn custom_auth_infers_backend_and_extension_receives_injected_inputs() {
     let clock = test_clock();
     let make_once: Box<dyn FnOnce(Db) -> Backend> = Box::new(make_backend);
     for blueprint in [
-        Blueprint::new().auth(AuthSpec::custom(make_backend).delegated()),
-        Blueprint::new().auth(AuthSpec::custom(make_once).delegated_with(make_backend)),
-        Blueprint::new().auth_managed::<Loader>(),
+        App::new().auth(AuthSpec::custom(make_backend).delegated()),
+        App::new().auth(AuthSpec::custom(make_once).delegated_with(make_backend)),
+        App::new().auth_managed::<Loader>(),
     ] {
         let app = blueprint
             .database::<PrimaryDb>()

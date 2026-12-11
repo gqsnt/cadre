@@ -2,7 +2,6 @@
 
 pub mod app;
 pub mod blueprint;
-pub mod cli;
 pub mod config;
 pub mod cx_ext;
 pub mod database;
@@ -12,10 +11,9 @@ pub mod prelude;
 pub mod runtime;
 pub mod service;
 
-pub use app::{App, AppBuilder, ConfigAppBuilder};
+pub use app::{ConfigRuntimeBuilder, Runtime, RuntimeBuilder};
 pub use blueprint::{
-    AuthSpec, Blueprint, Boot, Cron, HttpExtension, HttpPolicies, QueueSpec, SchedulePolicy,
-    Schedules,
+    App, AuthSpec, Boot, Cron, HttpExtension, HttpPolicies, QueueSpec, SchedulePolicy, Schedules,
 };
 pub use cadre_auth as auth;
 pub use cadre_core as core;
@@ -28,7 +26,6 @@ pub mod http {
 }
 pub use cadre_jobs as jobs;
 pub use cadre_route as route;
-pub use clap;
 pub use jiff;
 pub use serde;
 pub use serde_json;
@@ -42,7 +39,6 @@ pub use auth::{
     ReadProof, Resource, SessionCookie, SignedHref, SignedUrlConfig, Write, guest_csrf_token,
     verify_guest_csrf,
 };
-pub use cli::{CadreCommand, Cli, CliCommands, NoCliCommands};
 pub use config::{
     AppConfig, AuthConfig, Config, ConfigDocument, ConfigError, ConfigSection, CronSectionConfig,
     DatabaseConfig, DerivedKeys, FlashConfig, JobsConfig, QueueConfig, SecretsConfig, ServerConfig,

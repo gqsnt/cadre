@@ -6,10 +6,10 @@ use cadre::{
     data::garde::{Path, Report, Validate},
     jiff::{SignedDuration, Timestamp},
     prelude::{
-        App, BindingFormatExt, BindingPolicyExt, BodyLimit, Clock, CorsPolicy, Cx, Db, Format,
+        BindingFormatExt, BindingPolicyExt, BodyLimit, Clock, CorsPolicy, Cx, Db, Format,
         IdentityLoader, ManagedAuth, Profile, PublicOrigin, Result, RouteBodyLimitExt,
-        RouteCorsExt, RouteWebhookExt, Scope, Validated, WebhookVerifier, verify_webhook_body,
-        with_framework_models,
+        RouteCorsExt, RouteWebhookExt, Runtime, Scope, Validated, WebhookVerifier,
+        verify_webhook_body, with_framework_models,
     },
     toasty::{self, Executor},
     topcoat::router::{
@@ -95,7 +95,7 @@ async fn webhook_authenticates_the_raw_body_from_a_foreign_origin() {
         verifier.sign(NOW, PAYLOAD.as_bytes()),
         "09391036320797683fb2f7ac72cb44119d1594c3a3414984b0fea06119aa1a10"
     );
-    let app = App::builder(database().await, Profile::Test)
+    let app = Runtime::builder(database().await, Profile::Test)
         .public_origin(PublicOrigin::parse(APP_ORIGIN).unwrap())
         .mount(
             Scope::root()
@@ -144,7 +144,7 @@ async fn webhook_authenticates_the_raw_body_from_a_foreign_origin() {
     }
 }
 
-async fn cors_app() -> (App, String) {
+async fn cors_app() -> (Runtime, String) {
     let mut db = database().await;
     let user = User::create().id(1).exec(&mut db).await.unwrap();
     let token = ManagedAuth::new(db.clone(), Users)
@@ -152,7 +152,7 @@ async fn cors_app() -> (App, String) {
         .await
         .unwrap();
     let endpoint = Scope::root().lit("messages");
-    let app = App::builder(db, Profile::Test)
+    let app = Runtime::builder(db, Profile::Test)
         .public_origin(PublicOrigin::parse(APP_ORIGIN).unwrap())
         .auth_managed::<Users>()
         .mount(
@@ -177,7 +177,7 @@ async fn cors_app() -> (App, String) {
 
 #[tokio::test]
 async fn route_body_limit_caps_json_bytes() {
-    let app = App::builder(database().await, Profile::Test)
+    let app = Runtime::builder(database().await, Profile::Test)
         .mount(
             Scope::root()
                 .lit("bounded")
@@ -204,7 +204,7 @@ async fn route_body_limit_caps_json_bytes() {
     }
 }
 
-async fn preflight(app: &App, method: &str, origin: &str, headers: &str) -> Response {
+async fn preflight(app: &Runtime, method: &str, origin: &str, headers: &str) -> Response {
     app.router()
         .handle(
             Request::builder()
@@ -306,7 +306,7 @@ async fn bearer_cors_selects_method_policy_and_decorates_actual_responses() {
 
 #[tokio::test]
 async fn session_cors_fails_at_startup() {
-    let result = App::builder(database().await, Profile::Test)
+    let result = Runtime::builder(database().await, Profile::Test)
         .public_origin(PublicOrigin::parse(APP_ORIGIN).unwrap())
         .auth_managed::<Users>()
         .mount(
@@ -377,7 +377,7 @@ async fn signed_query_exposes_only_application_fields_to_validated() {
     let ttl = SignedDuration::from_secs(60);
     let keys = SignedUrlKeyRing::new("active", Secret::new([42; 32])).unwrap();
     let config = SignedUrlConfig::new("http-boundary", keys, ttl).unwrap();
-    let app = App::builder(database().await, Profile::Test)
+    let app = Runtime::builder(database().await, Profile::Test)
         .public_origin(PublicOrigin::parse(APP_ORIGIN).unwrap())
         .auth_managed::<Users>()
         .signed_urls(config.clone())

@@ -1,9 +1,9 @@
 use std::{cell::RefCell, fs, path::PathBuf, time::Duration};
 
 use cadre::{
-    Access, App, Auth, AuthBackend, BindingFormatExt, BindingPolicyExt, ConfigDocument, Cx,
+    Access, Auth, AuthBackend, BindingFormatExt, BindingPolicyExt, ConfigDocument, Cx,
     DatabaseConfig, DatabaseDriver, Db, DefaultQueue, Format, Get, Guard, HstsPolicy, Queue,
-    QueueConfig, Result, RouteUrl, Scope, Secret, SignedUrlConfig, SystemClock, TestClock,
+    QueueConfig, Result, RouteUrl, Runtime, Scope, Secret, SignedUrlConfig, SystemClock, TestClock,
     WorkerConfig,
     auth::{
         BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, sign_url,
@@ -648,7 +648,7 @@ async fn queue_mirror_requires_declarations_in_both_config_and_rust() {
         "[app]\nprofile = 'test'\n[jobs.queues.default]\n[jobs.queues.mail]",
         "",
     );
-    let error = App::from_config_with_db(config, db.clone())
+    let error = Runtime::from_config_with_db(config, db.clone())
         .queue::<DefaultQueue>()
         .build()
         .unwrap_err();
@@ -658,7 +658,7 @@ async fn queue_mirror_requires_declarations_in_both_config_and_rust() {
             .contains("queue `mail` in jobs.queues has no matching Rust declaration")
     );
 
-    let error = App::from_config_with_db(Config::test(), db)
+    let error = Runtime::from_config_with_db(Config::test(), db)
         .queue::<DefaultQueue>()
         .queue_with::<MailQueue>(WorkerConfig::default())
         .build()
@@ -680,7 +680,7 @@ async fn queue_uses_config_unless_overridden_in_rust() {
             ..QueueConfig::default()
         },
     );
-    let error = App::from_config_with_db(config.clone(), db.clone())
+    let error = Runtime::from_config_with_db(config.clone(), db.clone())
         .queue::<DefaultQueue>()
         .queue::<MailQueue>()
         .build()
@@ -691,7 +691,7 @@ async fn queue_uses_config_unless_overridden_in_rust() {
             .contains("queue `mail`: WorkerConfig::renew_interval")
     );
 
-    let app = App::from_config_with_db(config, db)
+    let app = Runtime::from_config_with_db(config, db)
         .queue::<DefaultQueue>()
         .queue_with::<MailQueue>(WorkerConfig::default())
         .build()
@@ -790,7 +790,7 @@ enabled = false
     let build = |config| {
         let download = Scope::root().lit("download").get();
         let download_url = download.url_static();
-        App::from_config_with_db(config, db.clone())
+        Runtime::from_config_with_db(config, db.clone())
             .clock(clock.clone())
             .auth_from_config(|_| TestBackend)
             .mount(

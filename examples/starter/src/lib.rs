@@ -27,8 +27,8 @@ impl Database for MainDb {
     }
 }
 
-pub fn app() -> cadre::Blueprint {
-    cadre::blueprint!()
+pub fn app() -> cadre::App {
+    cadre::app!()
         .database::<MainDb>()
         .routes(|_| Ok(AppRoutes::new()))
 }

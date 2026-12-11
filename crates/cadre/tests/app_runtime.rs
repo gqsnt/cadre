@@ -116,7 +116,7 @@ async fn enqueue_from_http(cx: &Cx) -> Result<&'static str> {
 #[tokio::test]
 async fn http_and_jobs_share_the_service_and_registry() {
     let activity = Arc::new(Activity::default());
-    let app = App::builder(fixture_db().await, Profile::Test)
+    let app = Runtime::builder(fixture_db().await, Profile::Test)
         .service(activity.clone())
         .queue::<DefaultQueue>()
         .jobs(|jobs| jobs.register::<RecordDefault>())
@@ -159,7 +159,7 @@ async fn duplicate_services_and_queue_names_fail_startup() {
         const NAME: &'static str = MailQueue::NAME;
     }
 
-    let errors = App::builder(fixture_db().await, Profile::Test)
+    let errors = Runtime::builder(fixture_db().await, Profile::Test)
         .service(1_u32)
         .service(2_u32)
         .queue::<MailQueue>()
@@ -182,7 +182,7 @@ async fn duplicate_services_and_queue_names_fail_startup() {
 
 #[tokio::test]
 async fn registered_jobs_require_an_explicit_queue() {
-    let errors = App::builder(fixture_db().await, Profile::Test)
+    let errors = Runtime::builder(fixture_db().await, Profile::Test)
         .queue::<DefaultQueue>()
         .jobs(|jobs| jobs.register::<RecordMail>())
         .build()
@@ -195,8 +195,8 @@ async fn registered_jobs_require_an_explicit_queue() {
     );
 }
 
-fn with_two_queues(db: Db, activity: Arc<Activity>) -> AppBuilder {
-    App::builder(db, Profile::Test)
+fn with_two_queues(db: Db, activity: Arc<Activity>) -> RuntimeBuilder {
+    Runtime::builder(db, Profile::Test)
         .service(activity)
         .queue::<DefaultQueue>()
         .queue_with::<MailQueue>(WorkerConfig {
@@ -206,7 +206,7 @@ fn with_two_queues(db: Db, activity: Arc<Activity>) -> AppBuilder {
         .jobs(|jobs| jobs.register::<RecordDefault>().register::<RecordMail>())
 }
 
-async fn enqueue<J: Job<Queue: Queue<Db = PrimaryDb>>>(app: &App, job: J) -> cadre::JobId {
+async fn enqueue<J: Job<Queue: Queue<Db = PrimaryDb>>>(app: &Runtime, job: J) -> cadre::JobId {
     let mut db = app.db();
     let mut tx = Tx::begin_immediate_detached(&mut db, TestClock::new(app.clock().now_utc()))
         .await
@@ -336,10 +336,10 @@ async fn flash_purge_requires_the_default_queue_and_runs_on_the_shared_clock() {
     let interval = SignedDuration::from_secs(60);
     let expr = ScheduleExpr::every_from(interval, start).unwrap();
 
-    let no_cron = App::builder(db.clone(), Profile::Test).build_or_panic();
+    let no_cron = Runtime::builder(db.clone(), Profile::Test).build_or_panic();
     assert!(no_cron.cron_scheduler().is_none());
     assert!(!no_cron.jobs().is_registered::<PurgeExpiredFlash>());
-    let errors = App::builder(db.clone(), Profile::Test)
+    let errors = Runtime::builder(db.clone(), Profile::Test)
         .cron(|cron| cron.flash_purge(expr.clone()))
         .build()
         .unwrap_err();
@@ -349,7 +349,7 @@ async fn flash_purge_requires_the_default_queue_and_runs_on_the_shared_clock() {
         )
     );
 
-    let app = App::builder(db.clone(), Profile::Test)
+    let app = Runtime::builder(db.clone(), Profile::Test)
         .cron(|cron| cron.flash_purge(expr))
         .queue::<DefaultQueue>()
         .clock(clock.clone())
@@ -403,7 +403,7 @@ async fn flash_purge_requires_the_default_queue_and_runs_on_the_shared_clock() {
 async fn idempotency_purge_requires_the_default_queue_and_registers_its_job() {
     let db = fixture_db().await;
     let expr = ScheduleExpr::every(SignedDuration::from_secs(60)).unwrap();
-    let errors = App::builder(db.clone(), Profile::Test)
+    let errors = Runtime::builder(db.clone(), Profile::Test)
         .cron(|cron| cron.idempotency_purge(expr.clone()))
         .build()
         .unwrap_err();
@@ -411,7 +411,7 @@ async fn idempotency_purge_requires_the_default_queue_and_registers_its_job() {
         e.contains(PurgeExpiredIdempotency::NAME) && e.contains("undeclared queue `default`")
     }));
 
-    let app = App::builder(db, Profile::Test)
+    let app = Runtime::builder(db, Profile::Test)
         .cron(|cron| cron.idempotency_purge(expr))
         .queue::<DefaultQueue>()
         .build_or_panic();

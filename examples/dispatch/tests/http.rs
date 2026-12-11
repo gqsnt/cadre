@@ -1,6 +1,6 @@
 use cadre::{
-    App, BindingFormatExt, BindingPolicyExt, Clock, Config, ConfigDocument, Cx, Format, Guard,
-    Mountable, Result, RouteTree, RouterBuilderExt, Scope, TestClock, auth::Access,
+    BindingFormatExt, BindingPolicyExt, Clock, Config, ConfigDocument, Cx, Format, Guard,
+    Mountable, Result, RouteTree, RouterBuilderExt, Runtime, Scope, TestClock, auth::Access,
     data::OutboxEntry,
 };
 use dispatch::{
@@ -43,7 +43,9 @@ impl RouteTree for CarrierProbe {
     }
 }
 
-async fn fixture(clock: TestClock) -> Result<(tempfile::TempDir, App, PaymentGateway, AuditSink)> {
+async fn fixture(
+    clock: TestClock,
+) -> Result<(tempfile::TempDir, Runtime, PaymentGateway, AuditSink)> {
     let dir = tempfile::tempdir()?;
     let mut config = Config::from_toml_str_with_env(CONFIG, None, |_| None)?;
     for database in config.databases.values_mut() {

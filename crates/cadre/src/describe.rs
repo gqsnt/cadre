@@ -11,7 +11,7 @@ use cadre_http::{
 use serde::Serialize;
 use topcoat::router::{Methods, RegisteredRoute};
 
-use crate::App;
+use crate::Runtime;
 
 /// A snapshot of the routes and services registered on an application.
 #[derive(Serialize, Debug, Clone)]
@@ -62,7 +62,7 @@ pub struct CronDescription {
     pub missed_tick_policy: String,
 }
 
-impl App {
+impl Runtime {
     /// Reads the app's registered routes and services without performing I/O.
     pub fn describe(&self) -> AppDescription {
         AppDescription {

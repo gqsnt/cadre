@@ -1,4 +1,4 @@
-//! Selective startup for scripts, in-memory test startup, and Blueprint operations.
+//! Application operations and startup for scripts and tests.
 
 use std::{
     any::{TypeId, type_name},
@@ -12,10 +12,11 @@ use std::{
 };
 
 use clap::{Parser, Subcommand, error::ErrorKind};
+use tokio::net::TcpListener;
 
 use crate::{
-    App, Blueprint, Clock, Config, ConfigDocument, Database, DatabaseConfig, DatabaseHandle, Db,
-    Error, JobRegistry, PrimaryDb, Profile, Result, Service, ServiceOverrides, SharedClock,
+    App, Clock, Config, ConfigDocument, Database, DatabaseConfig, DatabaseHandle, Db, Error,
+    JobRegistry, PrimaryDb, Profile, Result, Runtime, Service, ServiceOverrides, SharedClock,
     SystemClock, Tx,
     jobs::shutdown_signal,
     service::{ScopedDatabases, ServiceConfig, ServiceResolver, ServiceValues},
@@ -94,10 +95,10 @@ impl RuntimeScope {
     }
 }
 
-/// Opens only the Blueprint resources requested by a script.
+/// Opens the application resources requested by a script.
 #[must_use]
 pub struct RuntimeLoader<'env> {
-    blueprint: Blueprint,
+    blueprint: App,
     config_path: Option<PathBuf>,
     secrets_path: Option<PathBuf>,
     document: Option<ConfigDocument<'env>>,
@@ -260,7 +261,7 @@ impl<'env> RuntimeLoader<'env> {
 /// Builds a full application with isolated SQLite databases and ephemeral keys.
 #[must_use]
 pub struct TestLoader<'configure> {
-    blueprint: Blueprint,
+    blueprint: App,
     clock: SharedClock,
     profile: Profile,
     overrides: ServiceOverrides,
@@ -297,7 +298,7 @@ impl<'configure> TestLoader<'configure> {
         self
     }
 
-    pub async fn open(self) -> Result<App> {
+    pub async fn open(self) -> Result<Runtime> {
         let Self {
             blueprint,
             clock,
@@ -403,7 +404,7 @@ where
     Ok((args, mode))
 }
 
-impl Blueprint {
+impl App {
     pub fn runtime(self) -> RuntimeLoader<'static> {
         RuntimeLoader {
             blueprint: self,
@@ -455,7 +456,7 @@ impl Blueprint {
                 .migrate_document(&document, database.as_deref(), out)
                 .await;
         }
-        let app = self
+        let runtime = self
             .build_document(
                 &document,
                 ServiceOverrides::new(),
@@ -464,21 +465,7 @@ impl Blueprint {
             )
             .await?;
         drop(document);
-        match mode {
-            Mode::Serve => app.serve_configured(true).await?,
-            Mode::ServeHttp => app.serve_configured(false).await?,
-            Mode::Worker { queues } => app.run_configured_workers(&queues).await?,
-            Mode::Cron => {
-                app.run_cron_until_ref(shutdown_signal()).await?;
-            }
-            Mode::Check => {
-                app.check_databases().await?;
-                writeln!(out, "OK")?;
-            }
-            Mode::Describe { json } => app.write_description(json, out)?,
-            Mode::Migrate { .. } => unreachable!("migrate is dispatched before full startup"),
-        }
-        Ok(())
+        runtime.run_mode(mode, out).await
     }
 
     fn load_document(
@@ -571,6 +558,67 @@ impl Blueprint {
     }
 }
 
+impl Runtime {
+    async fn run_mode(&self, mode: Mode, mut out: impl Write) -> Result<()> {
+        if self.supervisor_handle().is_draining()
+            && matches!(
+                &mode,
+                Mode::Serve | Mode::ServeHttp | Mode::Worker { .. } | Mode::Cron
+            )
+        {
+            return Err(Error::msg("application is already draining"));
+        }
+        match mode {
+            Mode::Serve => self.serve_configured(true).await?,
+            Mode::ServeHttp => self.serve_configured(false).await?,
+            Mode::Worker { queues } => self.run_configured_workers(&queues).await?,
+            Mode::Cron => {
+                self.run_cron_until_ref(shutdown_signal()).await?;
+            }
+            Mode::Check => {
+                self.check_databases().await?;
+                writeln!(out, "OK")?;
+            }
+            Mode::Describe { json } => self.write_description(json, out)?,
+            Mode::Migrate { .. } => unreachable!("migrate is dispatched before full startup"),
+        }
+        Ok(())
+    }
+
+    async fn serve_configured(&self, background: bool) -> Result<()> {
+        let listener = TcpListener::bind(self.bind_addr()).await?;
+        if background {
+            self.serve_until_ref(listener, shutdown_signal()).await?;
+        } else {
+            self.serve_http_until_ref(listener, shutdown_signal())
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn run_configured_workers(&self, queues: &[String]) -> Result<()> {
+        if queues.is_empty() && self.queue_names().is_empty() {
+            return Err(Error::msg("no worker queues configured"));
+        }
+        let names: Vec<_> = queues.iter().map(String::as_str).collect();
+        let filter = (!names.is_empty()).then_some(names.as_slice());
+        self.run_workers_until_ref(filter, shutdown_signal())
+            .await?;
+        Ok(())
+    }
+
+    fn write_description(&self, json: bool, mut out: impl Write) -> Result<()> {
+        let description = self.describe();
+        if json {
+            serde_json::to_writer_pretty(&mut out, &description)?;
+            writeln!(out)?;
+        } else {
+            write!(out, "{description}")?;
+        }
+        Ok(())
+    }
+}
+
 fn tokio_runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -580,6 +628,34 @@ fn tokio_runtime() -> io::Result<tokio::runtime::Runtime> {
 #[cfg(test)]
 mod tests {
     use super::{Mode, parse_mode};
+    use crate::{App, PrimaryDb, Supervisor};
+
+    #[tokio::test]
+    async fn supervisor_modes_reject_a_draining_runtime() {
+        let runtime = App::new()
+            .database::<PrimaryDb>()
+            .test()
+            .open()
+            .await
+            .unwrap();
+        let handle = runtime.supervisor_handle();
+        Supervisor::background_only(handle.clone())
+            .run_until(std::future::ready(()))
+            .await;
+        assert!(handle.is_draining());
+        for command in ["serve", "serve-http", "worker", "cron"] {
+            let mode = parse_mode(["app", command]).unwrap().1;
+            let error = runtime.run_mode(mode, Vec::new()).await.unwrap_err();
+            assert!(
+                error.to_string().contains("already draining"),
+                "{command}: {error}"
+            );
+        }
+        runtime
+            .run_mode(Mode::Describe { json: false }, Vec::new())
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn bare_invocation_selects_serve() {
@@ -591,14 +667,17 @@ mod tests {
     fn parses_worker_queues_and_global_paths_after_mode() {
         let (args, mode) = parse_mode([
             "app",
+            "--config",
+            "config.toml",
             "worker",
             "--queues",
             "a,b",
-            "--config",
-            "config.toml",
+            "--secrets",
+            "secrets.toml",
         ])
         .unwrap();
         assert_eq!(args.config.unwrap().to_str(), Some("config.toml"));
+        assert_eq!(args.secrets.unwrap().to_str(), Some("secrets.toml"));
         assert_eq!(
             mode,
             Mode::Worker {

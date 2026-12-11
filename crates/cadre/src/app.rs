@@ -6,7 +6,6 @@ use std::{
     fmt,
     future::Future,
     io,
-    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -32,7 +31,6 @@ use topcoat::router::{Listener, Router, RouterBuilder, TrustedProxies};
 
 use crate::{
     Error,
-    cli::{CadreCommand, Cli, CliCommands},
     config::{Config, DEFAULT_BIND_ADDR, DatabaseConfig},
     database::{
         MigrationReport, MigrationSet, connect_database, migrate_database_locked,
@@ -49,8 +47,6 @@ fn positive_seconds(seconds: u64) -> Option<SignedDuration> {
 type HttpApp = CadreApp<SharedClock>;
 type HttpStep = Box<dyn FnOnce(HttpApp) -> HttpApp>;
 type DbJobStep = Box<dyn FnOnce(JobRegistryBuilder, Db) -> JobRegistryBuilder>;
-type Seeder =
-    Box<dyn Fn(&App) -> Pin<Box<dyn Future<Output = crate::Result<()>> + Send>> + Send + Sync>;
 
 enum HttpAssembly {
     Ready(Box<HttpApp>),
@@ -142,7 +138,7 @@ impl OpenDatabase {
 
 /// Configures the HTTP router and the background runtime before startup.
 #[must_use]
-pub struct AppBuilder<const OPEN_DATABASES: bool = false> {
+pub struct RuntimeBuilder<const OPEN_DATABASES: bool = false> {
     http: HttpAssembly,
     databases: Vec<DatabaseDeclaration>,
     config: Option<Config>,
@@ -154,16 +150,15 @@ pub struct AppBuilder<const OPEN_DATABASES: bool = false> {
     errors: Vec<String>,
     cron: CronScheduleBuilder,
     cron_config: CronConfig,
-    seeder: Option<Seeder>,
     drain_timeout: Duration,
     readiness_grace: Duration,
     hsts_policy: HstsPolicy,
 }
 
 /// Application builder that opens the declared databases from configuration at startup.
-pub type ConfigAppBuilder = AppBuilder<true>;
+pub type ConfigRuntimeBuilder = RuntimeBuilder<true>;
 
-impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
+impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
     fn new(http: HttpAssembly) -> Self {
         Self {
             http,
@@ -177,7 +172,6 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
             errors: Vec::new(),
             cron: CronScheduleBuilder::new(),
             cron_config: CronConfig::default(),
-            seeder: None,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             readiness_grace: Duration::ZERO,
             hsts_policy: HstsPolicy::Disabled,
@@ -216,7 +210,7 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
                 return self.configure_http(move |http| http.with(service));
             }
             hash_map::Entry::Occupied(_) => self.errors.push(format!(
-                "duplicate application service registered via AppBuilder::service: `{}`",
+                "duplicate application service registered via RuntimeBuilder::service: `{}`",
                 type_name::<T>()
             )),
         }
@@ -290,18 +284,6 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
     /// Sets scheduler configuration for the explicit schedules.
     pub fn cron_config(mut self, config: CronConfig) -> Self {
         self.cron_config = config;
-        self
-    }
-
-    /// Registers the callback for the `seed` command.
-    ///
-    /// Obtain owned service or database handles from the app before returning the future.
-    pub fn seeder<F, Fut>(mut self, seed: F) -> Self
-    where
-        F: Fn(&App) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = crate::Result<()>> + Send + 'static,
-    {
-        self.seeder = Some(Box::new(move |app| Box::pin(seed(app))));
         self
     }
 
@@ -456,7 +438,8 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
     {
         let Some(config) = &self.config else {
             self.errors.push(
-                "auth_from_config requires App::from_config or App::from_config_with_db".into(),
+                "auth_from_config requires Runtime::from_config or Runtime::from_config_with_db"
+                    .into(),
             );
             return self;
         };
@@ -596,7 +579,7 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
         builder
     }
 
-    fn finish(self, mut http: HttpApp) -> Result<App, StartupErrors> {
+    fn finish(self, mut http: HttpApp) -> Result<Runtime, StartupErrors> {
         let Self {
             http: _,
             databases,
@@ -609,7 +592,6 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
             mut errors,
             cron,
             cron_config,
-            seeder,
             drain_timeout,
             readiness_grace,
             hsts_policy,
@@ -619,7 +601,7 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
             for name in config.jobs.queues.keys() {
                 if !queues.contains_key(name.as_str()) {
                     errors.push(format!(
-                        "queue `{name}` in jobs.queues has no matching Rust declaration via AppBuilder::queue"
+                        "queue `{name}` in jobs.queues has no matching Rust declaration via RuntimeBuilder::queue"
                     ));
                 }
             }
@@ -649,7 +631,7 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
                 for (job, version, queue) in registry.registered_jobs() {
                     if !queues.contains_key(queue) {
                         errors.push(format!(
-                            "job `{job}@v{version}` uses undeclared queue `{queue}`; declare it with AppBuilder::queue"
+                            "job `{job}@v{version}` uses undeclared queue `{queue}`; declare it with RuntimeBuilder::queue"
                         ));
                     }
                 }
@@ -703,7 +685,7 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
             .with(handle.clone())
             .with_startup_check(move |_, startup_errors| startup_errors.extend(errors))
             .build()?;
-        Ok(App {
+        Ok(Runtime {
             router,
             config,
             db,
@@ -715,7 +697,6 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
             queue_descriptions,
             scheduler,
             cron_schedules,
-            seeder,
             drain_timeout,
             readiness_grace,
             hsts_policy,
@@ -724,25 +705,25 @@ impl<const OPEN_DATABASES: bool> AppBuilder<OPEN_DATABASES> {
     }
 }
 
-impl AppBuilder {
+impl RuntimeBuilder {
     /// Builds the router and background components, aggregating startup errors.
-    pub fn build(mut self) -> Result<App, StartupErrors> {
+    pub fn build(mut self) -> Result<Runtime, StartupErrors> {
         let HttpAssembly::Ready(http) =
             std::mem::replace(&mut self.http, HttpAssembly::Deferred(Vec::new()))
         else {
-            unreachable!("AppBuilder has an existing database")
+            unreachable!("RuntimeBuilder has an existing database")
         };
         self.finish(*http)
     }
 
     /// Builds the application or panics with the startup diagnostics.
     #[track_caller]
-    pub fn build_or_panic(self) -> App {
+    pub fn build_or_panic(self) -> Runtime {
         self.build().unwrap_or_else(|err| panic!("{err}"))
     }
 }
 
-impl ConfigAppBuilder {
+impl ConfigRuntimeBuilder {
     pub(crate) fn blueprint_queue<Q: Queue>(self, config: WorkerConfig) -> Self {
         let database = if TypeId::of::<Q::Db>() == TypeId::of::<PrimaryDb>() {
             self.databases.first().map_or(PrimaryDb::NAME, |db| db.name)
@@ -776,24 +757,8 @@ impl ConfigAppBuilder {
     }
 
     /// Opens the declared databases and builds the application.
-    pub async fn build(self) -> Result<App, StartupErrors> {
-        self.build_with_schema_check(true).await
-    }
-
-    /// Builds the application and dispatches a CLI command.
-    ///
-    /// Use this entry point for `migrate` so it can apply migrations to a database
-    /// that would fail the regular startup schema check.
-    pub async fn run<C: CliCommands>(self, cli: Cli<C>) -> crate::Result<()> {
-        let check_schema = !matches!(&cli.command, CadreCommand::Migrate);
-        self.build_with_schema_check(check_schema)
-            .await?
-            .run(cli)
-            .await
-    }
-
-    async fn build_with_schema_check(self, check_schema: bool) -> Result<App, StartupErrors> {
-        let schema_profile = check_schema.then(|| self.config.as_ref().unwrap().profile);
+    pub async fn build(self) -> Result<Runtime, StartupErrors> {
+        let schema_profile = Some(self.config.as_ref().unwrap().profile);
         self.build_with_setup(schema_profile, |builder, _| Ok(builder))
             .await
     }
@@ -802,11 +767,11 @@ impl ConfigAppBuilder {
         mut self,
         schema_profile: Option<Profile>,
         setup: impl FnOnce(Self, DatabaseMap) -> Result<Self, StartupErrors>,
-    ) -> Result<App, StartupErrors> {
+    ) -> Result<Runtime, StartupErrors> {
         let config = self
             .config
             .as_ref()
-            .expect("ConfigAppBuilder has configuration");
+            .expect("ConfigRuntimeBuilder has configuration");
         let mut declared = BTreeSet::new();
         for (index, db) in self.databases.iter().enumerate() {
             if !declared.insert(db.name) {
@@ -867,7 +832,7 @@ impl ConfigAppBuilder {
         let HttpAssembly::Deferred(steps) =
             std::mem::replace(&mut self.http, HttpAssembly::Deferred(Vec::new()))
         else {
-            unreachable!("ConfigAppBuilder defers HTTP setup until databases are open")
+            unreachable!("ConfigRuntimeBuilder defers HTTP setup until databases are open")
         };
         for step in steps {
             http = step(http);
@@ -878,7 +843,7 @@ impl ConfigAppBuilder {
     }
 
     /// Opens the configured databases and panics with startup diagnostics on failure.
-    pub async fn build_or_panic(self) -> App {
+    pub async fn build_or_panic(self) -> Runtime {
         self.build().await.unwrap_or_else(|err| panic!("{err}"))
     }
 }
@@ -886,7 +851,7 @@ impl ConfigAppBuilder {
 /// A built Cadre application with a shared HTTP router, job registry, and shutdown handle.
 ///
 /// Each serving mode consumes the application because supervisor shutdown is one-shot.
-pub struct App {
+pub struct Runtime {
     router: Router,
     config: Option<Config>,
     db: Db,
@@ -899,15 +864,14 @@ pub struct App {
     pub(crate) queue_descriptions: Vec<QueueDescription>,
     scheduler: Option<CronScheduler>,
     pub(crate) cron_schedules: Vec<CronSchedule>,
-    pub(crate) seeder: Option<Seeder>,
     drain_timeout: Duration,
     readiness_grace: Duration,
     hsts_policy: HstsPolicy,
 }
 
-impl fmt::Debug for App {
+impl fmt::Debug for Runtime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("App")
+        f.debug_struct("Runtime")
             .field("profile", &self.profile)
             .field("queues", &self.queue_names())
             .field("cron", &self.scheduler)
@@ -915,22 +879,22 @@ impl fmt::Debug for App {
     }
 }
 
-impl App {
+impl Runtime {
     /// Starts app configuration with an explicit profile and the system clock.
-    pub fn builder(db: Db, profile: Profile) -> AppBuilder {
-        AppBuilder::new(HttpAssembly::Ready(Box::new(
+    pub fn builder(db: Db, profile: Profile) -> RuntimeBuilder {
+        RuntimeBuilder::new(HttpAssembly::Ready(Box::new(
             CadreApp::new(db, profile).with_clock(SharedClock(Arc::new(SystemClock))),
         )))
     }
 
     /// Starts an application that opens its databases from typed settings at build time.
     /// The primary database uses Cadre's fixed framework table names.
-    pub fn from_config(config: Config) -> ConfigAppBuilder {
-        ConfigAppBuilder::new(HttpAssembly::Deferred(Vec::new())).configure(config)
+    pub fn from_config(config: Config) -> ConfigRuntimeBuilder {
+        ConfigRuntimeBuilder::new(HttpAssembly::Deferred(Vec::new())).configure(config)
     }
 
     /// Starts an application from typed settings and an already connected database.
-    pub fn from_config_with_db(config: Config, db: Db) -> AppBuilder {
+    pub fn from_config_with_db(config: Config, db: Db) -> RuntimeBuilder {
         Self::builder(db, config.profile).configure(config)
     }
 
@@ -967,7 +931,12 @@ impl App {
             .get(D::NAME)
             .filter(|database| database.marker == TypeId::of::<D>())
             .map(|database| database.db.clone())
-            .ok_or_else(|| Error::msg(format!("database `{}` is not registered on App", D::NAME)))
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "database `{}` is not registered on Runtime",
+                    D::NAME
+                ))
+            })
     }
 
     /// Returns database names in lexicographic order.

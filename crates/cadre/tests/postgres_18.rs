@@ -206,7 +206,7 @@ async fn multidb(main: DatabaseConfig, analytics: DatabaseConfig) -> Result<()> 
             .with_database("main", main)
             .with_database("analytics", analytics);
     let endpoint = Scope::root().lit("visit").get();
-    let app = App::from_config(config)
+    let app = Runtime::from_config(config)
         .database::<PgMainDb>()
         .database::<PgAnalyticsDb>()
         .mount(endpoint.route(visit).format(Format::Html))

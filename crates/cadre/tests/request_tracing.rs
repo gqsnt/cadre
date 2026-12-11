@@ -130,7 +130,7 @@ async fn unavailable(_: &Cx) -> Result<&'static str> {
 
 #[tokio::test]
 async fn managed_errors_use_the_request_id_for_correlation() {
-    let app = App::builder(fixture_db().await, Profile::Test)
+    let app = Runtime::builder(fixture_db().await, Profile::Test)
         .mount(
             Scope::root()
                 .lit("error")
@@ -224,7 +224,7 @@ async fn assert_acked(pool: &WorkerPool) {
 
 #[tokio::test]
 async fn persists_the_request_id_and_delivers_it_to_jobs_and_follow_ups() {
-    let app = App::builder(fixture_db().await, Profile::Test)
+    let app = Runtime::builder(fixture_db().await, Profile::Test)
         .queue::<DefaultQueue>()
         .jobs(|jobs| jobs.register::<RecordRequest>())
         .mount(
