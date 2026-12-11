@@ -151,7 +151,8 @@ fn check_sources(dir: &Path, example: &str) {
 
 #[test]
 fn examples_follow_facade_conventions() {
-    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
+    let examples = Path::new(&manifest).parent().unwrap();
     let metadata = workspace_metadata();
     for example in ["starter", "backroom", "dispatch"] {
         let root = examples.join(example);

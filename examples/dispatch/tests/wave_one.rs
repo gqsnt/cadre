@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use cadre::{
     Action, ActorId, AuthBackend, AuthSessionTx, BearerLabel, ConfigDocument, CredentialGrant,
     Database, DatabaseHandle, Decision, ManagedAuth, PrimaryDb, Result,
@@ -423,6 +425,40 @@ async fn production_migrate_only_resolves_database_secrets() -> Result<()> {
     Ok(())
 }
 
+fn example_bin() -> PathBuf {
+    if let Some(runtime) = std::env::var_os("CARGO_BIN_EXE_dispatch").map(PathBuf::from)
+        && runtime.is_file()
+    {
+        return runtime;
+    }
+
+    let compiled = PathBuf::from(env!("CARGO_BIN_EXE_dispatch"));
+    if compiled.is_file() {
+        return compiled;
+    }
+
+    // A cached test binary may still point to a deleted worktree.
+    let test_exe = std::env::current_exe().expect("Dispatch test executable path");
+    let fallback = test_exe
+        .ancestors()
+        .find(|path| {
+            matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("build" | "deps")
+            )
+        })
+        .and_then(Path::parent)
+        .expect("Cargo profile directory")
+        .join(compiled.file_name().expect("Dispatch executable name"));
+    assert!(
+        fallback.is_file(),
+        "Dispatch executable missing at {} and {}",
+        compiled.display(),
+        fallback.display()
+    );
+    fallback
+}
+
 #[test]
 fn migrate_uses_the_config_directory_from_different_working_directories() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -434,7 +470,7 @@ fn migrate_uses_the_config_directory_from_different_working_directories() -> Res
     ] {
         let cwd = dir.path().join(cwd);
         std::fs::create_dir(&cwd)?;
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_dispatch"))
+        let output = std::process::Command::new(example_bin())
             .current_dir(&cwd)
             .env("CADRE_PROFILE", "development")
             .args(["--config", "../cadre.toml", "migrate"])
