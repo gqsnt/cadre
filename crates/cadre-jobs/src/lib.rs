@@ -94,9 +94,6 @@
 //! struct AnalyticsDb;
 //! impl Database for AnalyticsDb {
 //!     const NAME: &'static str = "analytics";
-//!     fn models() -> toasty::ModelSet {
-//!         toasty::ModelSet::new()
-//!     }
 //! }
 //!
 //! async fn wrong_database<J: Job<Queue = DefaultQueue>>(

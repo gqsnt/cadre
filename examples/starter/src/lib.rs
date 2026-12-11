@@ -11,18 +11,15 @@ pub use routes::AppRoutes;
 use cadre::{Db, MigrationFile, MigrationSet, Result, begin_write_raw};
 use jiff::Timestamp;
 
-pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
-    models: || toasty::models!(Note),
-    migrations: |_| {
-        const INITIAL: MigrationFile =
-            MigrationFile::new(1, "initial", include_str!("../migrations/0001_initial.sql"));
-        MigrationSet::new(&[INITIAL])
-    },
-};
+pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema::sqlite(|| toasty::models!(Note), {
+    const INITIAL: MigrationFile =
+        MigrationFile::new(1, "initial", include_str!("../migrations/0001_initial.sql"));
+    MigrationSet::new(&[INITIAL])
+});
 
 pub fn app() -> cadre::App {
     cadre::app!()
-        .primary(PRIMARY_SCHEMA)
+        .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .routes(|_| Ok(AppRoutes::new()))
 }
 

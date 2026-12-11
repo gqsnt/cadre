@@ -20,7 +20,6 @@ bind = '127.0.0.1:3000'
 drain_timeout_secs = 25
 
 [databases.main]
-driver = 'sqlite'
 path = 'backroom.db'
 auto_schema = true
 

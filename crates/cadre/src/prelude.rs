@@ -7,8 +7,8 @@
 //! ```
 
 pub use crate::{
-    App, AuthSpec, BindingFormatExt, BindingPolicyExt, Cron, Cx, CxExt, DatabaseHandle,
-    DefaultQueue, Delivery, Endpoint, Error, Flash, FlashView, Format, Get, HttpExtension,
+    App, AuthSpec, BindingFormatExt, BindingPolicyExt, Cron, Cx, CxExt, Database, DatabaseHandle,
+    DefaultQueue, Delivery, Driver, Endpoint, Error, Flash, FlashView, Format, Get, HttpExtension,
     Identity, IdentityLoader, IntoProblem, Job, JobCx, JobNeeds, ManagedAuth, Mountable, Post,
     PrimaryDb, Problem, Queue, Result, RouteBodyLimitExt, RouteCorsExt, RouteLimitExt, RouteTree,
     RouteUrl, RouteWebhookExt, RouterBuilderExt, SafeRedirect, Schema, Scope, Section, Service,

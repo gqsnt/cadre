@@ -1,8 +1,6 @@
 use std::{path::Path, sync::Arc};
 
-use cadre::{
-    ConfigDocument, DatabaseConfig, DatabaseDriver, Result, SystemClock, connect_database,
-};
+use cadre::{ConfigDocument, DatabaseConfig, Driver, Result, SystemClock, connect_database};
 use dispatch::{
     AnalyticsDb, Invoice, InvoiceStatus, Membership, Role, TelemetryEvent, Tenant, app,
 };
@@ -97,11 +95,10 @@ async fn production_overlay_migrates_and_boots_on_postgres_18() -> Result<()> {
         }
     };
     let config = DatabaseConfig {
-        driver: DatabaseDriver::Postgres,
         url: Some(url.clone().into()),
         ..Default::default()
     };
-    let mut admin = connect_database(&config, ModelSet::new()).await?;
+    let mut admin = connect_database(Driver::Postgres, &config, ModelSet::new()).await?;
     let version = sql::query("SELECT current_setting('server_version_num')::bigint / 10000")
         .exec(&mut admin)
         .await?;
@@ -136,11 +133,24 @@ async fn migrate_and_boot(dir: &Path, main: &str, analytics: &str) -> Result<()>
     let secrets = dir.join("cadre.secrets.toml");
     std::fs::write(
         &base,
-        include_str!("../cadre.toml").replace("profile = 'development'", "profile = 'production'"),
+        include_str!("../cadre.toml")
+            .lines()
+            .filter(|line| !line.starts_with("path ="))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("profile = 'development'", "profile = 'production'"),
     )?;
     std::fs::write(
         dir.join("cadre.production.toml"),
-        include_str!("../cadre.production.toml"),
+        include_str!("../cadre.production.toml")
+            .replace(
+                "[databases.main]",
+                "[databases.main]\nurl = '${secret:main_db_url}'",
+            )
+            .replace(
+                "[databases.analytics]",
+                "[databases.analytics]\nurl = '${secret:analytics_db_url}'",
+            ),
     )?;
     std::fs::write(
         &secrets,
@@ -153,16 +163,16 @@ async fn migrate_and_boot(dir: &Path, main: &str, analytics: &str) -> Result<()>
     let document = ConfigDocument::load_files(&base, Some(&secrets))?;
     for name in ["main", "analytics"] {
         let config = document.database(name)?;
-        assert_eq!(config.driver, DatabaseDriver::Postgres);
+        assert!(config.url.is_some());
         assert!(!config.auto_schema);
     }
-    app()
+    dispatch::postgres_app()
         .run_with(
             ["dispatch", "--config", base.to_str().unwrap(), "migrate"],
             Vec::new(),
         )
         .await?;
-    let app = app()
+    let app = dispatch::postgres_app()
         .build_with_document(&document, Default::default(), Arc::new(SystemClock))
         .await?;
     let mut primary = app.db();

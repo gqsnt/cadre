@@ -22,6 +22,9 @@ use cadre::{
 };
 use serde::{Deserialize, Serialize};
 
+const EMPTY_SCHEMA: cadre::Schema =
+    cadre::Schema::sqlite(ModelSet::new, cadre::MigrationSet::new(&[]));
+
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -110,10 +113,6 @@ impl ConfigSection for Options {
 struct ReportingDb;
 impl Database for ReportingDb {
     const NAME: &'static str = "reporting";
-
-    fn models() -> ModelSet {
-        ModelSet::new()
-    }
 }
 
 #[derive(Clone)]
@@ -207,8 +206,8 @@ key = '${{secret:unavailable}}'
     for _ in 0..2 {
         let clock_for_routes = Arc::clone(&clock);
         let app = app!()
-            .primary(cadre::Schema::default())
-            .database::<ReportingDb>()
+            .database::<PrimaryDb>(EMPTY_SCHEMA)
+            .database::<ReportingDb>(EMPTY_SCHEMA)
             .service::<Report>()
             .service::<Mailer>()
             .service::<Audit>()
@@ -247,8 +246,8 @@ key = '${{secret:unavailable}}'
 
     // A script with no requested services skips all their inputs.
     app!()
-        .primary(cadre::Schema::default())
-        .database::<ReportingDb>()
+        .database::<PrimaryDb>(EMPTY_SCHEMA)
+        .database::<ReportingDb>(EMPTY_SCHEMA)
         .service::<Report>()
         .service::<Mailer>()
         .service::<Audit>()
@@ -332,7 +331,7 @@ async fn lowers_typed_queues_and_applies_retry_backoff() {
     let doc = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None).unwrap();
     let delay = SignedDuration::from_millis(750);
     let app = app!()
-        .primary(cadre::Schema::default())
+        .database::<PrimaryDb>(EMPTY_SCHEMA)
         .queue::<MailQueue>(|queue| queue.job::<RetryMail>().backoff(delay, delay))
         .build_with_document(&doc, ServiceOverrides::new(), clock.clone())
         .await
@@ -366,7 +365,7 @@ async fn lowers_typed_queues_and_applies_retry_backoff() {
 async fn rejects_unknown_toml_queue() {
     let config = Config::from_toml_str(&format!("{CONFIG}\n[jobs.queues.unknown]"), None).unwrap();
     let error = app!()
-        .primary(cadre::Schema::default())
+        .database::<PrimaryDb>(EMPTY_SCHEMA)
         .build_with_config(config, ServiceOverrides::new())
         .await
         .unwrap_err();
@@ -382,7 +381,7 @@ async fn rejects_undeclared_databases_before_resolving_their_secrets() {
     })
     .unwrap();
     let error = app!()
-        .primary(cadre::Schema::default())
+        .database::<PrimaryDb>(EMPTY_SCHEMA)
         .build_with_document(&document, ServiceOverrides::new(), test_clock())
         .await
         .unwrap_err();
@@ -393,7 +392,7 @@ async fn rejects_undeclared_databases_before_resolving_their_secrets() {
 async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
     let config = Config::from_toml_str(CONFIG, None).unwrap();
     let app = app!()
-        .primary(cadre::Schema::default())
+        .database::<PrimaryDb>(EMPTY_SCHEMA)
         .queue::<DefaultQueue>(|queue| queue.job::<PurgeExpiredIdempotency>())
         .queue::<MailQueue>(|queue| queue.job::<RetryMail>())
         .cron(Cron::housekeeping().with(|schedules| {
@@ -440,7 +439,7 @@ async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
     let config =
         Config::from_toml_str(&format!("{CONFIG}\n[flash]\nenabled = false"), None).unwrap();
     let app = app!()
-        .primary(cadre::Schema::default())
+        .database::<PrimaryDb>(EMPTY_SCHEMA)
         .cron(Cron::housekeeping())
         .build_with_config(config, ServiceOverrides::new())
         .await
@@ -455,7 +454,7 @@ async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
 async fn invalid_schedules_report_all_errors_without_panicking() {
     let config = Config::from_toml_str(CONFIG, None).unwrap();
     let error = app!()
-        .primary(cadre::Schema::default())
+        .database::<PrimaryDb>(EMPTY_SCHEMA)
         .cron(Cron::custom(|schedules| {
             schedules
                 .every_minutes("bad_interval", 0, |_| RetryMail)
@@ -615,7 +614,7 @@ async fn custom_auth_infers_backend_and_extension_receives_injected_inputs() {
         App::new().auth_managed::<Loader>(),
     ] {
         let app = blueprint
-            .primary(cadre::Schema::default())
+            .database::<PrimaryDb>(EMPTY_SCHEMA)
             .service::<Audit>()
             .queue::<DefaultQueue>(|queue| queue.job::<Review>())
             .extend::<Extension>()
@@ -664,7 +663,7 @@ async fn custom_auth_infers_backend_and_extension_receives_injected_inputs() {
 async fn both_full_builds_require_inputs_for_unreferenced_services() {
     let blueprint = || {
         App::new()
-            .primary(cadre::Schema::default())
+            .database::<PrimaryDb>(EMPTY_SCHEMA)
             .service::<Mailer>()
     };
     let config = Config::from_toml_str(CONFIG, None).unwrap();
@@ -750,7 +749,7 @@ async fn bad_declarations_leave_the_database_directory_empty() {
         "memory = true",
         &format!("path = '{}'", dir.join("main.sqlite").display()),
     );
-    let base = || App::new().primary(cadre::Schema::default());
+    let base = || App::new().database::<PrimaryDb>(EMPTY_SCHEMA);
     let backoff = || {
         base().queue::<MailQueue>(|queue| {
             queue.backoff(SignedDuration::from_secs(2), SignedDuration::from_secs(4))
@@ -858,7 +857,7 @@ async fn script_and_worker_housekeeping_follow_flash_configuration() {
         let source = format!("{CONFIG}\n[flash]\nenabled = {enabled}");
         let blueprint = || {
             App::new()
-                .primary(cadre::Schema::default())
+                .database::<PrimaryDb>(EMPTY_SCHEMA)
                 .cron(Cron::housekeeping())
         };
         let doc = ConfigDocument::from_toml_str_with_env(&source, None, |_| None).unwrap();

@@ -29,9 +29,9 @@ pub use jobs::{
     RollupDailyMetrics, SendInvoiceEmail, SendShipmentAlert, SyncCarrierTracking, schedules,
 };
 pub use models::{
-    Account, AccountId, AnalyticsDb, DailyMetric, DailyMetricId, Invoice, InvoiceId, InvoiceStatus,
-    Membership, MembershipId, PRIMARY_SCHEMA, Role, Shipment, ShipmentId, ShipmentStatus,
-    TelemetryEvent, TelemetryEventId, Tenant, TenantId,
+    ANALYTICS_SCHEMA, Account, AccountId, AnalyticsDb, DailyMetric, DailyMetricId, Invoice,
+    InvoiceId, InvoiceStatus, Membership, MembershipId, PRIMARY_SCHEMA, Role, Shipment, ShipmentId,
+    ShipmentStatus, TelemetryEvent, TelemetryEventId, Tenant, TenantId,
 };
 pub use ops::{audit_summary, backfill_metrics, enqueue_sync, rotate_api_key, seed_demo};
 pub use routes::{AppRoutes, TenantsRoutes};
@@ -45,9 +45,17 @@ use cadre::Cron;
 
 /// Declares Dispatch's databases, services, job queues, schedules, and HTTP application.
 pub fn app() -> cadre::App {
+    with_databases(PRIMARY_SCHEMA, ANALYTICS_SCHEMA)
+}
+
+pub fn postgres_app() -> cadre::App {
+    with_databases(models::PG_PRIMARY, models::PG_ANALYTICS)
+}
+
+fn with_databases(main: cadre::Schema, analytics: cadre::Schema) -> cadre::App {
     cadre::app!()
-        .primary(PRIMARY_SCHEMA)
-        .database::<AnalyticsDb>()
+        .database::<cadre::PrimaryDb>(main)
+        .database::<AnalyticsDb>(analytics)
         .service::<MailerService>()
         .service::<PaymentGateway>()
         .service::<CarrierClient>()

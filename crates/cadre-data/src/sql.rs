@@ -611,7 +611,7 @@ fn validate_read_only_query(template: &str) -> Result<()> {
             }
             continue;
         }
-        // Backtick-quoted identifier (SQLite/MySQL, with `` escape)
+        // Backtick-quoted identifier (SQLite, with `` escape)
         if b == b'`' {
             prev_was_for = false;
             i += 1;
@@ -906,7 +906,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rewrites_sqlite_postgres_and_mysql_placeholders_accurately() {
+    fn rewrites_numbered_and_positional_placeholders_accurately() {
         let params = vec![
             BindParam::Infer(Value::from("refunded")),
             BindParam::Infer(Value::from(2_i64)),
@@ -940,7 +940,7 @@ mod tests {
         );
         assert_eq!(pg_binds.len(), 4);
 
-        let (mysql, mysql_binds) = render_tenant_sql(
+        let (positional, positional_binds) = render_tenant_sql(
             tpl,
             SqlPlaceholder::QuestionMark,
             Value::from(7_i64),
@@ -948,19 +948,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            mysql,
+            positional,
             "UPDATE orders SET status = ?, version = ? WHERE org_id = ? AND id = ? AND org_id = ?"
         );
         // Positional `?` duplicates `{tenant}` in exact textual occurrence order:
         // [status, version, tenant, id, tenant].
-        let mysql_values: Vec<Value> = mysql_binds
+        let positional_values: Vec<Value> = positional_binds
             .into_iter()
             .map(|b| match b {
                 BindParam::Infer(v) | BindParam::Typed(v, _) => v,
             })
             .collect();
         assert_eq!(
-            mysql_values,
+            positional_values,
             vec![
                 Value::from("refunded"),
                 Value::from(2_i64),

@@ -15,9 +15,9 @@ use clap::{Parser, Subcommand, error::ErrorKind};
 use tokio::net::TcpListener;
 
 use crate::{
-    App, Clock, Config, ConfigDocument, Database, DatabaseConfig, DatabaseHandle, Db, Error,
-    JobRegistry, PrimaryDb, Profile, Result, Runtime, Service, ServiceOverrides, SharedClock,
-    SystemClock,
+    App, Clock, Config, ConfigDocument, Database, DatabaseConfig, DatabaseHandle, Db, Driver,
+    Error, JobRegistry, PrimaryDb, Profile, Result, Runtime, Service, ServiceOverrides,
+    SharedClock, SystemClock,
     jobs::shutdown_signal,
     service::{ScopedDatabases, ServiceConfig, ServiceResolver, ServiceValues},
 };
@@ -259,7 +259,7 @@ impl<'env> RuntimeLoader<'env> {
     }
 }
 
-/// Builds a full application with isolated SQLite databases and ephemeral keys.
+/// Builds a full application with isolated databases and ephemeral keys.
 #[must_use]
 pub struct TestLoader<'configure> {
     blueprint: App,
@@ -269,6 +269,7 @@ pub struct TestLoader<'configure> {
     sections: Vec<(&'static str, toml::Table)>,
     overrides: ServiceOverrides,
     configure: Vec<ConfigureTest<'configure>>,
+    postgres: Option<String>,
     paths: HashMap<TypeId, (&'static str, PathBuf)>,
 }
 
@@ -314,6 +315,13 @@ impl<'configure> TestLoader<'configure> {
         self
     }
 
+    /// Uses this PostgreSQL server for isolated test schemas.
+    /// Defaults to CADRE_TEST_POSTGRES_URL.
+    pub fn postgres(mut self, server_url: impl Into<String>) -> Self {
+        self.postgres = Some(server_url.into());
+        self
+    }
+
     pub fn database_at<D: Database>(mut self, path: impl Into<PathBuf>) -> Self {
         self.paths.insert(TypeId::of::<D>(), (D::NAME, path.into()));
         self
@@ -327,6 +335,7 @@ impl<'configure> TestLoader<'configure> {
             overrides,
             configure,
             mut paths,
+            postgres,
             document,
             sections,
         } = self;
@@ -346,11 +355,40 @@ impl<'configure> TestLoader<'configure> {
         let mut config = blueprint.resolve_config(&document, &overrides)?;
         config.databases.clear();
         blueprint.default_queue_configs(&mut config);
+        blueprint.validate_database_declarations()?;
+        let server = postgres.or_else(|| std::env::var("CADRE_TEST_POSTGRES_URL").ok());
+        let mut pending_schemas = Vec::new();
         for declaration in &blueprint.databases {
             let path = paths.remove(&declaration.marker).map(|(_, path)| path);
+            let url = if declaration.schema.driver() == Driver::Postgres {
+                let name = declaration.name;
+                if path.is_some() {
+                    return Err(Error::msg(format!(
+                        "database_at is only for SQLite; database `{name}` declares PostgreSQL"
+                    )));
+                }
+                let server = server.as_deref().filter(|url| !url.is_empty()).ok_or_else(||
+                    Error::msg(format!("PostgreSQL database `{name}` needs a server URL via postgres() or CADRE_TEST_POSTGRES_URL"))
+                )?;
+                let nonce =
+                    getrandom::u64().map_err(|_| Error::msg("cannot generate test schema name"))?;
+                let schema = format!("cadre_test_{nonce:016x}");
+                if server.contains('#') {
+                    return Err(Error::msg(
+                        "PostgreSQL test server URL cannot contain a fragment",
+                    ));
+                }
+                let separator = if server.contains('?') { '&' } else { '?' };
+                let url = format!("{server}{separator}options=-c%20search_path%3D{schema}");
+                pending_schemas.push((declaration, server, schema, url.clone()));
+                Some(url.into())
+            } else {
+                None
+            };
             let database = DatabaseConfig {
-                memory: path.is_none(),
+                memory: url.is_none() && path.is_none(),
                 path,
+                url,
                 auto_schema: profile != Profile::Production,
                 ..DatabaseConfig::default()
             };
@@ -370,7 +408,84 @@ impl<'configure> TestLoader<'configure> {
                 "configured profile must match the TestLoader profile",
             ));
         }
-        Ok(blueprint.build(config, overrides, clock.0).await?)
+        crate::database::validate_database_targets(blueprint.databases.iter().filter_map(|db| {
+            config
+                .databases
+                .get(db.name)
+                .map(|cfg| (db.name, db.schema.driver(), cfg))
+        }))?;
+        let mut schemas = Vec::new();
+        for (declaration, server, schema, url) in pending_schemas {
+            let database = config
+                .databases
+                .get(declaration.name)
+                .ok_or_else(|| Error::msg(format!("missing database `{}`", declaration.name)))?;
+            if database.url.as_ref().map(|value| value.expose()) != Some(&url) {
+                return Err(Error::msg(
+                    "TestLoader requires its isolated PostgreSQL URL",
+                ));
+            }
+            schemas.push(TestSchema::create(server, schema).await?);
+            if !database.auto_schema {
+                let (opened, activation) = declaration.prepare(database.clone(), false).await?;
+                activation.activate().await?;
+                opened.migrate().await?;
+            }
+        }
+        let mut runtime = blueprint.build(config, overrides, clock.0).await?;
+        runtime.test_schemas = schemas;
+        Ok(runtime)
+    }
+}
+
+// Keep each schema alive for the runtime, including all of its pooled connections.
+pub(crate) struct TestSchema {
+    server: crate::Secret<String>,
+    name: String,
+}
+
+impl TestSchema {
+    async fn admin(server: &str) -> Result<Db> {
+        let config = DatabaseConfig {
+            url: Some(server.to_owned().into()),
+            ..Default::default()
+        };
+        crate::connect_database(Driver::Postgres, &config, toasty::ModelSet::new()).await
+    }
+
+    async fn create(server: &str, name: String) -> Result<Self> {
+        let mut admin = Self::admin(server).await?;
+        toasty::sql::statement(format!("CREATE SCHEMA {name}"))
+            .exec(&mut admin)
+            .await?;
+        Ok(Self {
+            server: server.to_owned().into(),
+            name,
+        })
+    }
+}
+
+impl Drop for TestSchema {
+    fn drop(&mut self) {
+        // Tests often drop the Tokio runtime immediately after the app. Finish
+        // cleanup on an independent executor so it cannot be cancelled there.
+        std::thread::scope(|scope| {
+            let cleanup = scope.spawn(|| -> Result<()> {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async {
+                        let mut admin = Self::admin(self.server.expose()).await?;
+                        toasty::sql::statement(format!("DROP SCHEMA {} CASCADE", self.name))
+                            .exec(&mut admin)
+                            .await?;
+                        Ok(())
+                    })
+            });
+            if !matches!(cleanup.join(), Ok(Ok(()))) {
+                eprintln!("could not remove PostgreSQL test schema {}", self.name);
+            }
+        });
     }
 }
 
@@ -454,6 +569,7 @@ impl App {
             overrides: ServiceOverrides::new(),
             configure: Vec::new(),
             paths: HashMap::new(),
+            postgres: None,
         }
     }
 
@@ -534,13 +650,13 @@ impl App {
             }
             if !declaration.is_primary && declaration.name == PrimaryDb::NAME {
                 return Err(Error::msg(
-                    "database `main` is reserved for .primary(Schema)",
+                    "database `main` is reserved for .database::<PrimaryDb>(schema)",
                 ));
             }
         }
         if !self.databases.is_empty() && !self.databases.iter().any(|db| db.is_primary) {
             return Err(Error::msg(
-                "declare a primary database via .primary(Schema)",
+                "declare a primary database via .database::<PrimaryDb>(schema)",
             ));
         }
         Ok(())
@@ -558,7 +674,9 @@ impl App {
             selected.push((declaration, config));
         }
         crate::database::validate_database_targets(
-            selected.iter().map(|(db, cfg)| (db.name, cfg)),
+            selected
+                .iter()
+                .map(|(db, cfg)| (db.name, db.schema.driver(), cfg)),
         )?;
         let mut prepared = Vec::new();
         for (declaration, config) in selected {
@@ -590,7 +708,7 @@ impl App {
         self.validate_database_declarations()?;
         if self.databases.is_empty() {
             return Err(Error::msg(
-                "declare a primary database via .primary(Schema)",
+                "declare a primary database via .database::<PrimaryDb>(schema)",
             ));
         }
         if let Some(name) = target
@@ -693,7 +811,7 @@ mod tests {
     #[tokio::test]
     async fn supervisor_modes_reject_a_draining_runtime() {
         let runtime = App::new()
-            .primary(Schema::default())
+            .database::<crate::PrimaryDb>(Schema::sqlite(toasty::ModelSet::new, Default::default()))
             .test()
             .open()
             .await

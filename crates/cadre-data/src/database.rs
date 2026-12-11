@@ -3,44 +3,19 @@
 use std::{any::TypeId, collections::HashMap, fmt, marker::PhantomData, sync::Arc};
 
 use cadre_core::{SharedClock, TxTracker};
-use serde::Deserialize;
 use toasty::{Db, migration::MigrationSet};
 
 /// Database backend selected by the application.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "String")]
-pub enum DatabaseDriver {
-    #[default]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
     Sqlite,
     Postgres,
-    Mysql,
 }
 
-impl TryFrom<String> for DatabaseDriver {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        match value.as_str() {
-            "sqlite" => Ok(Self::Sqlite),
-            "postgres" => Ok(Self::Postgres),
-            "mysql" => Ok(Self::Mysql),
-            _ => Err("invalid database driver"),
-        }
-    }
-}
-
-/// Identifies a database and its application schema.
+/// A named database marker.
 pub trait Database: Send + Sync + 'static {
-    /// Name used to identify this database in diagnostics.
+    /// Name used for configuration and diagnostics.
     const NAME: &'static str;
-
-    /// Application models for this database.
-    fn models() -> toasty::ModelSet;
-
-    /// Embedded migrations for the selected backend.
-    fn migrations(_driver: DatabaseDriver) -> MigrationSet {
-        MigrationSet::default()
-    }
 }
 
 /// Marker for the default database.
@@ -48,9 +23,48 @@ pub struct PrimaryDb;
 
 impl Database for PrimaryDb {
     const NAME: &'static str = "main";
+}
 
-    fn models() -> toasty::ModelSet {
-        toasty::ModelSet::new()
+/// Models and migrations bound to a single backend.
+#[derive(Clone, Copy)]
+pub struct Schema {
+    driver: Driver,
+    models: fn() -> toasty::ModelSet,
+    migrations: MigrationSet,
+}
+
+impl Schema {
+    /// Declares a SQLite schema and its migrations.
+    pub const fn sqlite(models: fn() -> toasty::ModelSet, migrations: MigrationSet) -> Self {
+        Self {
+            driver: Driver::Sqlite,
+            models,
+            migrations,
+        }
+    }
+
+    /// Declares a PostgreSQL schema and its migrations.
+    pub const fn postgres(models: fn() -> toasty::ModelSet, migrations: MigrationSet) -> Self {
+        Self {
+            driver: Driver::Postgres,
+            models,
+            migrations,
+        }
+    }
+
+    /// Returns the database backend.
+    pub const fn driver(&self) -> Driver {
+        self.driver
+    }
+
+    /// Builds the application model set.
+    pub fn models(&self) -> toasty::ModelSet {
+        (self.models)()
+    }
+
+    /// Returns the application migrations for this schema.
+    pub const fn migrations(&self) -> MigrationSet {
+        self.migrations
     }
 }
 

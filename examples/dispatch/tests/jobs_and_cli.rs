@@ -865,9 +865,6 @@ async fn filtered_analytics_worker_delivers_without_payment_secrets() -> Result<
     struct UnrelatedDb;
     impl cadre::Database for UnrelatedDb {
         const NAME: &'static str = "unrelated";
-        fn models() -> toasty::ModelSet {
-            toasty::ModelSet::new()
-        }
     }
 
     let temp = tempfile::tempdir()?;
@@ -904,17 +901,22 @@ async fn filtered_analytics_worker_delivers_without_payment_secrets() -> Result<
         ),
     )?;
     std::fs::write(temp.path().join("cadre.secrets.toml"), "invalid TOML [[[")?;
-    let worker = app().database::<UnrelatedDb>().run_with(
-        [
-            "dispatch",
-            "--config",
-            config.to_str().unwrap(),
-            "worker",
-            "--queues",
-            "analytics",
-        ],
-        Vec::new(),
-    );
+    let worker = app()
+        .database::<UnrelatedDb>(cadre::Schema::sqlite(
+            toasty::ModelSet::new,
+            Default::default(),
+        ))
+        .run_with(
+            [
+                "dispatch",
+                "--config",
+                config.to_str().unwrap(),
+                "worker",
+                "--queues",
+                "analytics",
+            ],
+            Vec::new(),
+        );
     let delivery = async {
         while OutboxEntry::get_by_id(&mut main, id).await?.state != OutboxState::Done {
             tokio::time::sleep(Duration::from_millis(20)).await;

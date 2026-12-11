@@ -309,20 +309,12 @@ struct AnalyticsDb;
 
 impl Database for AnalyticsDb {
     const NAME: &'static str = "analytics";
-
-    fn models() -> toasty::ModelSet {
-        toasty::models!(Item)
-    }
 }
 
 struct UnregisteredDb;
 
 impl Database for UnregisteredDb {
     const NAME: &'static str = "unregistered";
-
-    fn models() -> toasty::ModelSet {
-        toasty::ModelSet::new()
-    }
 }
 
 #[tokio::test]

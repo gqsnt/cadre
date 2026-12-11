@@ -19,10 +19,9 @@ use backroom::{
 use cadre::toasty_core::driver::operation::TransactionMode;
 use cadre::{
     Access, ActorId, AuthBackend, BindingPolicyExt, CancellationToken, Clock, Config,
-    ConfigDocument, Cx, Data, DatabaseConfig, DatabaseDriver, DefaultQueue, Guard,
-    IdempotencyEntry, Job, JobEnqueueOptions, ManagedAuth, PasswordHasher, Profile,
-    PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, Result, Router, RouterBuilderExt, Scope,
-    TestClock,
+    ConfigDocument, Cx, Data, DatabaseConfig, DefaultQueue, Driver, Guard, IdempotencyEntry, Job,
+    JobEnqueueOptions, ManagedAuth, PasswordHasher, Profile, PurgeExpiredFlash,
+    PurgeExpiredIdempotency, Queue, Result, Router, RouterBuilderExt, Scope, TestClock,
     auth::{
         NewSession, PasswordHasherConfig, RotateOutcome, TenantScope, VerifyOutcome, token_hash_hex,
     },
@@ -174,9 +173,10 @@ async fn cli_checks_describes_and_seeds_backroom() {
         path: Some(cwd.join("backroom.db")),
         ..DatabaseConfig::default()
     };
-    let mut db = cadre::connect_database(&config, (backroom::PRIMARY_SCHEMA.models)())
-        .await
-        .unwrap();
+    let mut db =
+        cadre::connect_database(Driver::Sqlite, &config, backroom::PRIMARY_SCHEMA.models())
+            .await
+            .unwrap();
     let orgs = Org::all().exec(&mut db).await.unwrap();
     let users = User::all().exec(&mut db).await.unwrap();
     let memberships = Membership::all().exec(&mut db).await.unwrap();
@@ -204,7 +204,6 @@ name = "backroom"
 profile = "production"
 public_origin = "https://backroom.test"
 [databases.main]
-driver = "sqlite"
 path = "backroom.db"
 auto_schema = false
 [jobs.queues.default]
@@ -243,9 +242,10 @@ master_key = "${secret:master}"
         auto_schema: false,
         ..DatabaseConfig::default()
     };
-    let mut db = cadre::connect_database(&database, (backroom::PRIMARY_SCHEMA.models)())
-        .await
-        .unwrap();
+    let mut db =
+        cadre::connect_database(Driver::Sqlite, &database, backroom::PRIMARY_SCHEMA.models())
+            .await
+            .unwrap();
     assert!(Order::all().exec(&mut db).await.unwrap().is_empty());
 }
 
@@ -2397,8 +2397,10 @@ master_key = "${secret:master}"
         path: Some(path.clone()),
         ..DatabaseConfig::default()
     };
-    let models = cadre::with_framework_models((backroom::PRIMARY_SCHEMA.models)()).unwrap();
-    let mut db = cadre::connect_database(&database, models).await.unwrap();
+    let models = cadre::with_framework_models(backroom::PRIMARY_SCHEMA.models()).unwrap();
+    let mut db = cadre::connect_database(Driver::Sqlite, &database, models)
+        .await
+        .unwrap();
     db.push_schema().await.unwrap();
     let seeded = seed(&mut db).await;
     drop(db);
@@ -2489,7 +2491,7 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
     assert_eq!(config.public_origin(), Some("http://127.0.0.1:3000"));
     assert_eq!(config.server().drain_timeout_secs, 25);
     let database = &config.databases()["main"];
-    assert_eq!(database.driver, DatabaseDriver::Sqlite);
+    assert_eq!(backroom::PRIMARY_SCHEMA.driver(), Driver::Sqlite);
     assert_eq!(database.path.as_deref(), Some(Path::new("backroom.db")));
     assert!(database.auto_schema);
     assert_eq!(

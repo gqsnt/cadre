@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use cadre::{
     Action, ActorId, AuthBackend, AuthSessionTx, BearerLabel, ConfigDocument, CredentialGrant,
-    Database, DatabaseHandle, Decision, ManagedAuth, PrimaryDb, Result,
+    DatabaseHandle, Decision, ManagedAuth, PrimaryDb, Result,
     auth::{BearerHash, NewSession, RotateOutcome, authorize_delegated, token_hash_hex},
     data::CadreSession,
     verify_framework_migrations_applied, verify_migrations_applied,
@@ -325,16 +325,8 @@ async fn development_config_and_both_migrations() -> Result<()> {
     );
     let main = runtime.db()?.db();
     let analytics = runtime.db_for::<AnalyticsDb>()?.db();
-    verify_migrations_applied(
-        &main,
-        &(dispatch::PRIMARY_SCHEMA.migrations)(cadre::DatabaseDriver::Sqlite),
-    )
-    .await?;
-    verify_migrations_applied(
-        &analytics,
-        &AnalyticsDb::migrations(cadre::DatabaseDriver::Sqlite),
-    )
-    .await?;
+    verify_migrations_applied(&main, &dispatch::PRIMARY_SCHEMA.migrations()).await?;
+    verify_migrations_applied(&analytics, &dispatch::ANALYTICS_SCHEMA.migrations()).await?;
     verify_framework_migrations_applied(&main).await?;
     assert!(
         verify_framework_migrations_applied(&analytics)
@@ -351,24 +343,15 @@ async fn production_migrate_only_resolves_database_secrets() -> Result<()> {
     let overlay = dir.path().join("cadre.production.toml");
     let secrets = dir.path().join("secrets.toml");
     let main = dir.path().join("main.db");
-    let analytics = dir.path().join("analytics.db");
-
-    // The production overlay uses PostgreSQL. Exercise the bundled migrations with SQLite.
+    let config = include_str!("../cadre.toml")
+        .replace("profile = 'development'", "profile = 'production'")
+        .replace("dispatch_analytics.db", "analytics.db");
     std::fs::write(
         &base,
-        include_str!("../cadre.toml").replace("profile = 'development'", "profile = 'production'"),
+        config.replace("path = 'dispatch_main.db'", "url = '${secret:main_db_url}'"),
     )?;
-    std::fs::write(
-        &overlay,
-        include_str!("../cadre.production.toml")
-            .replace("driver = 'postgres'", "driver = 'sqlite'"),
-    )?;
-    let analytics_secret = format!(
-        "analytics_db_url = 'sqlite://{}'
-",
-        analytics.display()
-    );
-    std::fs::write(&secrets, &analytics_secret)?;
+    std::fs::write(&overlay, include_str!("../cadre.production.toml"))?;
+    std::fs::write(&secrets, "")?;
     let args = [
         "dispatch",
         "--config",
@@ -391,14 +374,7 @@ async fn production_migrate_only_resolves_database_secrets() -> Result<()> {
 "
     );
 
-    std::fs::write(
-        &secrets,
-        format!(
-            "{analytics_secret}main_db_url = 'sqlite://{}'
-",
-            main.display()
-        ),
-    )?;
+    std::fs::write(&base, config.replace("dispatch_main.db", "main.db"))?;
     let mut output = Vec::new();
     app()
         .run_with(args.into_iter().chain(["migrate"]), &mut output)

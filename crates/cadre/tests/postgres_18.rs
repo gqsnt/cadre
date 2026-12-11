@@ -10,10 +10,9 @@ use std::{
 
 use cadre::{
     Access, Auth, AuthBackend, AuthRecheck, CancellationToken, Clock, Config, CredentialGrant,
-    CronConfig, CronSchedule, CronScheduler, Database, DatabaseConfig, DatabaseDriver, Db,
-    Decision, Guard, JobEnqueueOptions, JobRegistry, MigrationFile, MigrationSet, Profile,
-    PurgeExpiredFlash, Router, Runtime, ScheduleExpr, SharedClock, TestClock, WorkerConfig,
-    WorkerPool, Write,
+    CronConfig, CronSchedule, CronScheduler, Database, DatabaseConfig, Db, Decision, Driver, Guard,
+    JobEnqueueOptions, JobRegistry, MigrationFile, MigrationSet, Profile, PurgeExpiredFlash,
+    Router, Runtime, ScheduleExpr, SharedClock, TestClock, WorkerConfig, WorkerPool, Write,
     auth::{
         BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, TenantAction,
         TenantScope,
@@ -103,7 +102,6 @@ impl Cluster {
         let sock = self.0.display();
         let url = format!("postgresql:///{name}?host={sock}&user=postgres");
         DatabaseConfig {
-            driver: DatabaseDriver::Postgres,
             url: Some(url.into()),
             auto_schema: true,
             ..DatabaseConfig::default()
@@ -132,7 +130,12 @@ async fn postgres_18() -> Result<()> {
     let Some(cluster) = Cluster::start() else {
         return Ok(());
     };
-    let mut admin = connect_database(&cluster.config("postgres"), ModelSet::new()).await?;
+    let mut admin = connect_database(
+        Driver::Postgres,
+        &cluster.config("postgres"),
+        ModelSet::new(),
+    )
+    .await?;
     let version = sql::query("SELECT current_setting('server_version_num')::bigint / 10000");
     let rows = version.exec(&mut admin).await?;
     assert!(matches!(&rows[..], [Value::Record(row)] if row[..] == [Value::I64(18)]));
@@ -140,29 +143,59 @@ async fn postgres_18() -> Result<()> {
     let analytics = cluster.database(&mut admin, "app_analytics").await?;
     multidb(main, analytics).await?;
     let push = cluster.database(&mut admin, "app_push").await?;
-    let mut db = connect_database(&push, with_framework_models(toasty::models!(Account))?).await?;
+    let mut db = connect_database(
+        Driver::Postgres,
+        &push,
+        with_framework_models(toasty::models!(Account))?,
+    )
+    .await?;
     for _ in 0..2 {
-        prepare_primary_database_schema(&db, &push, Profile::Test, &MigrationSet::default())
-            .await?;
+        prepare_primary_database_schema(
+            Driver::Postgres,
+            &db,
+            &push,
+            Profile::Test,
+            &MigrationSet::default(),
+        )
+        .await?;
     }
     verify_framework_migrations_applied(&db).await?;
     Account::create().id(1).exec(&mut db).await?;
     sql::statement("ALTER TABLE accounts RENAME COLUMN id TO old_id")
         .exec(&mut db)
         .await?;
-    let error =
-        prepare_primary_database_schema(&db, &push, Profile::Test, &MigrationSet::default())
-            .await
-            .unwrap_err()
-            .to_string();
+    let error = prepare_primary_database_schema(
+        Driver::Postgres,
+        &db,
+        &push,
+        Profile::Test,
+        &MigrationSet::default(),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("table accounts drifted"), "{error}");
     let cfg = cluster.database(&mut admin, "enums").await?;
-    let mut db = connect_database(&cfg, toasty::models!(Parcel)).await?;
-    prepare_database_schema(&db, &cfg, Profile::Test, &MigrationSet::default()).await?;
+    let mut db = connect_database(Driver::Postgres, &cfg, toasty::models!(Parcel)).await?;
+    prepare_database_schema(
+        Driver::Postgres,
+        &db,
+        &cfg,
+        Profile::Test,
+        &MigrationSet::default(),
+    )
+    .await?;
     // The independently existing enum must be reused when the table is recreated.
     sql::statement("DROP TABLE parcels").exec(&mut db).await?;
     for _ in 0..2 {
-        prepare_database_schema(&db, &cfg, Profile::Test, &MigrationSet::default()).await?;
+        prepare_database_schema(
+            Driver::Postgres,
+            &db,
+            &cfg,
+            Profile::Test,
+            &MigrationSet::default(),
+        )
+        .await?;
     }
     Parcel::create()
         .id(1)
@@ -172,10 +205,16 @@ async fn postgres_18() -> Result<()> {
     sql::statement("ALTER TYPE parcel_state RENAME VALUE 'sent' TO 'old_sent'")
         .exec(&mut db)
         .await?;
-    let error = prepare_database_schema(&db, &cfg, Profile::Test, &MigrationSet::default())
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = prepare_database_schema(
+        Driver::Postgres,
+        &db,
+        &cfg,
+        Profile::Test,
+        &MigrationSet::default(),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
     assert!(
         error.contains("enum parcel_state drifted") && error.contains("sent"),
         "{error}"
@@ -191,8 +230,13 @@ async fn postgres_18() -> Result<()> {
 }
 
 async fn framework_db(config: &DatabaseConfig) -> Result<Db> {
-    let mut db = connect_database(config, with_framework_models(toasty::models!(Account))?).await?;
-    let report = migrate_primary_database_locked(config, &db, &ACCOUNTS).await?;
+    let mut db = connect_database(
+        Driver::Postgres,
+        config,
+        with_framework_models(toasty::models!(Account))?,
+    )
+    .await?;
+    let report = migrate_primary_database_locked(Driver::Postgres, config, &db, &ACCOUNTS).await?;
     assert_eq!(report.applied(), 1);
     verify_framework_migrations_applied(&db).await?;
     verify_migrations_applied(&db, &ACCOUNTS).await?;
@@ -230,20 +274,12 @@ struct Parcel {
     state: ParcelState,
 }
 
-const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
-    models: || toasty::models!(Account),
-    migrations: |driver| {
-        assert_eq!(driver, DatabaseDriver::Postgres);
-        ACCOUNTS
-    },
-};
+const PRIMARY_SCHEMA: cadre::Schema =
+    cadre::Schema::postgres(|| toasty::models!(Account), ACCOUNTS);
 
 struct PgAnalyticsDb;
 impl Database for PgAnalyticsDb {
     const NAME: &'static str = "analytics";
-    fn models() -> ModelSet {
-        toasty::models!(Visit)
-    }
 }
 
 async fn multidb(main: DatabaseConfig, analytics: DatabaseConfig) -> Result<()> {
@@ -258,8 +294,11 @@ async fn multidb(main: DatabaseConfig, analytics: DatabaseConfig) -> Result<()> 
             .with_database("analytics", analytics);
     let endpoint = Scope::root().lit("visit").get();
     let app = Runtime::from_config(config)
-        .primary(PRIMARY_SCHEMA)
-        .database::<PgAnalyticsDb>()
+        .database::<PrimaryDb>(PRIMARY_SCHEMA)
+        .database::<PgAnalyticsDb>(Schema::postgres(
+            || toasty::models!(Visit),
+            Default::default(),
+        ))
         .mount(endpoint.route(visit).format(Format::Html))
         .build()
         .await?;
@@ -386,7 +425,7 @@ async fn cas(config: &DatabaseConfig) -> Result<()> {
         Ok(format!("{live}, {stale}"))
     }
 
-    let mut db = connect_database(config, ModelSet::new()).await?;
+    let mut db = connect_database(Driver::Postgres, config, ModelSet::new()).await?;
     let create = sql::statement(
         "CREATE TABLE versions (tenant_id BIGINT PRIMARY KEY, version BIGINT NOT NULL)",
     );
@@ -562,23 +601,35 @@ async fn migrations(config: &DatabaseConfig) -> Result<()> {
     const SECOND: MigrationFile = MigrationFile::new(2, "add_label", ADD);
     let initial = MigrationSet::new(&[FIRST]);
     let latest = MigrationSet::new(&[FIRST, SECOND]);
-    let mut db = connect_database(config, with_framework_models(ModelSet::new())?).await?;
+    let mut db = connect_database(
+        Driver::Postgres,
+        config,
+        with_framework_models(ModelSet::new())?,
+    )
+    .await?;
     db.push_schema().await?;
-    let report = migrate_database_locked(config, &db, &initial).await?;
+    let report = migrate_database_locked(Driver::Postgres, config, &db, &initial).await?;
     assert_eq!(report.applied(), 1);
     let pending = verify_migrations_applied(&db, &latest).await;
     let drift = pending.unwrap_err().to_string();
     assert!(drift.contains("2 (add_label)"), "{drift}");
-    let report = migrate_database_locked(config, &db, &latest).await?;
+    let report = migrate_database_locked(Driver::Postgres, config, &db, &latest).await?;
     assert_eq!((report.applied(), report.skipped()), (1, 1));
     verify_migrations_applied(&db, &latest).await?;
     let mut production = config.clone();
     production.auto_schema = false;
-    let prepare =
-        || prepare_primary_database_schema(&db, &production, Profile::Production, &latest);
+    let prepare = || {
+        prepare_primary_database_schema(
+            Driver::Postgres,
+            &db,
+            &production,
+            Profile::Production,
+            &latest,
+        )
+    };
     let missing = prepare().await.unwrap_err().to_string();
     assert!(missing.contains("__cadre_migrations"), "{missing}");
-    let migrate = || migrate_primary_database_locked(&production, &db, &latest);
+    let migrate = || migrate_primary_database_locked(Driver::Postgres, &production, &db, &latest);
     let (a, b) = tokio::try_join!(migrate(), migrate())?;
     for report in [a, b] {
         assert_eq!((report.applied(), report.skipped()), (0, 2));
@@ -587,5 +638,70 @@ async fn migrations(config: &DatabaseConfig) -> Result<()> {
     framework_migrations::assert_framework_tables(&db).await?;
     let insert = sql::statement("INSERT INTO ledger (id, label) VALUES (1, 'live')");
     insert.exec(&mut db).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_test_loader_isolates_and_removes_schemas() -> Result<()> {
+    let cluster;
+    let server = if let Ok(url) = std::env::var("CADRE_TEST_POSTGRES_URL") {
+        url
+    } else {
+        let Some(local) = Cluster::start() else {
+            return Ok(());
+        };
+        cluster = local;
+        cluster.config("postgres").url.unwrap().expose().clone()
+    };
+    let config = DatabaseConfig {
+        url: Some(server.clone().into()),
+        ..Default::default()
+    };
+    let mut admin = connect_database(Driver::Postgres, &config, ModelSet::new()).await?;
+    let version = sql::query("SELECT current_setting('server_version_num')::bigint / 10000")
+        .exec(&mut admin)
+        .await?;
+    assert!(matches!(&version[..], [Value::Record(row)] if row[..] == [Value::I64(18)]));
+
+    assert_eq!(PRIMARY_SCHEMA.driver(), Driver::Postgres);
+    let open = || {
+        App::new()
+            .database::<PgAnalyticsDb>(Schema::postgres(|| toasty::models!(Account), ACCOUNTS))
+            .database::<PrimaryDb>(PRIMARY_SCHEMA)
+            .test()
+            .postgres(&server)
+            .open()
+    };
+    let first = open().await?;
+    let second = open().await?;
+    let mut schemas = std::collections::HashSet::new();
+    for runtime in [&first, &second] {
+        let mut main = runtime.db().db();
+        let mut analytics = runtime.db_for::<PgAnalyticsDb>()?.db();
+        verify_framework_migrations_applied(&main).await?;
+        assert!(
+            verify_framework_migrations_applied(&analytics)
+                .await
+                .is_err()
+        );
+        for db in [&mut main, &mut analytics] {
+            verify_migrations_applied(db, &ACCOUNTS).await?;
+            Account::create().id(1).exec(db).await?;
+            let rows = sql::query("SELECT current_schema()::text").exec(db).await?;
+            assert!(
+                matches!(&rows[..], [Value::Record(row)] if matches!(&row[..], [Value::String(name)] if schemas.insert(name.clone())))
+            );
+        }
+    }
+    drop((first, second));
+    for name in schemas {
+        assert!(
+            sql::query("SELECT nspname::text FROM pg_namespace WHERE nspname::text = $1")
+                .bind(name)
+                .exec(&mut admin)
+                .await?
+                .is_empty()
+        );
+    }
     Ok(())
 }

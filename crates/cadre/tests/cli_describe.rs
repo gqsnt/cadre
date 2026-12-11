@@ -11,6 +11,9 @@ use cadre::{
     verify_framework_migrations_applied, verify_migrations_applied, with_framework_models,
 };
 
+const EMPTY_SCHEMA: cadre::Schema =
+    cadre::Schema::sqlite(ModelSet::new, cadre::MigrationSet::new(&[]));
+
 #[path = "support/test_dir.rs"]
 mod test_dir;
 use test_dir::TestDir;
@@ -167,7 +170,7 @@ async fn describe_reads_materialized_route_and_service_metadata() {
     let args = ["app", "--config", config.to_str().unwrap()];
     let declare = || {
         App::new()
-            .primary(cadre::Schema::default())
+            .database::<PrimaryDb>(EMPTY_SCHEMA)
             .auth_managed::<Users>()
             .service::<WebhookKey>()
             .queue::<DefaultQueue>(|queue| queue.job::<PurgeExpiredFlash>())
@@ -279,7 +282,7 @@ async fn check_and_worker_use_the_builtin_runner() {
         ),
     );
     let args = ["app", "--config", config.to_str().unwrap()];
-    let declare = || App::new().primary(cadre::Schema::default());
+    let declare = || App::new().database::<PrimaryDb>(EMPTY_SCHEMA);
     let mut output = Vec::new();
     let error = declare()
         .queue::<DefaultQueue>(|queue| queue)
@@ -358,7 +361,7 @@ async fn worker_requires_queues() {
     let config = dir.write("cadre.toml", TEST_CONFIG);
     let error = tokio::time::timeout(
         Duration::from_secs(1),
-        App::new().primary(cadre::Schema::default()).run_with(
+        App::new().database::<PrimaryDb>(EMPTY_SCHEMA).run_with(
             ["app", "--config", config.to_str().unwrap(), "worker"],
             Vec::new(),
         ),
@@ -376,20 +379,13 @@ const CREATE_LEDGER: MigrationFile = MigrationFile::new(
 );
 const MIGRATIONS: MigrationSet = MigrationSet::new(&[CREATE_LEDGER]);
 
-const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
-    models: ModelSet::new,
-    migrations: |_| MIGRATIONS,
-};
+const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema::sqlite(ModelSet::new, MIGRATIONS);
 
 #[tokio::test]
 async fn queue_must_use_the_primary_database() {
     struct ReportsDb;
     impl Database for ReportsDb {
         const NAME: &'static str = "reports";
-
-        fn models() -> ModelSet {
-            ModelSet::new()
-        }
     }
 
     struct ReportsQueue;
@@ -409,8 +405,8 @@ async fn queue_must_use_the_primary_database() {
         },
     );
     let error = Runtime::from_config(config)
-        .database::<ReportsDb>()
-        .primary(PRIMARY_SCHEMA)
+        .database::<ReportsDb>(EMPTY_SCHEMA)
+        .database::<PrimaryDb>(PRIMARY_SCHEMA)
         .queue::<ReportsQueue>()
         .build()
         .await
@@ -456,7 +452,7 @@ path = '{}'
     ];
     let declare = || {
         App::new()
-            .primary(PRIMARY_SCHEMA)
+            .database::<PrimaryDb>(PRIMARY_SCHEMA)
             .queue::<DefaultQueue>(|queue| queue)
     };
     let document = ConfigDocument::load_files(&config, Some(&secrets)).unwrap();
@@ -503,7 +499,7 @@ async fn production_describe_loads_the_overlay_without_secrets_or_database_files
     dir.write("cadre.secrets.toml", "invalid TOML [[[");
     let mut output = Vec::new();
     App::new()
-        .primary(cadre::Schema::default())
+        .database::<PrimaryDb>(EMPTY_SCHEMA)
         .queue::<DefaultQueue>(|q| q)
         .run_with(
             [

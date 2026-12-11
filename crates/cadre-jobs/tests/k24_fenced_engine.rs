@@ -1340,10 +1340,6 @@ struct AnalyticsDb;
 
 impl cadre_data::Database for AnalyticsDb {
     const NAME: &'static str = "analytics";
-
-    fn models() -> toasty::ModelSet {
-        toasty::ModelSet::new()
-    }
 }
 
 #[derive(Serialize, Deserialize)]

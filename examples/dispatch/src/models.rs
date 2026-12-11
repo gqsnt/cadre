@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use cadre::{Database, DatabaseDriver, MigrationFile, MigrationSet};
+use cadre::{Database, MigrationFile, MigrationSet};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use toasty::{Embed, Model};
@@ -144,31 +144,23 @@ pub struct DailyMetric {
     pub revenue_cents: i64,
 }
 
-pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
-    models: || toasty::models!(Tenant, Account, Membership, Shipment, Invoice),
-    migrations: |driver| match driver {
-        DatabaseDriver::Sqlite => MAIN_SQLITE,
-        DatabaseDriver::Postgres => MAIN_POSTGRES,
-        DatabaseDriver::Mysql => MigrationSet::default(),
-    },
-};
+fn primary_models() -> toasty::ModelSet {
+    toasty::models!(Tenant, Account, Membership, Shipment, Invoice)
+}
+fn analytics_models() -> toasty::ModelSet {
+    toasty::models!(TelemetryEvent, DailyMetric)
+}
+
+pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema::sqlite(primary_models, MAIN_SQLITE);
+pub const ANALYTICS_SCHEMA: cadre::Schema =
+    cadre::Schema::sqlite(analytics_models, ANALYTICS_SQLITE);
+pub(crate) const PG_PRIMARY: cadre::Schema = cadre::Schema::postgres(primary_models, MAIN_POSTGRES);
+pub(crate) const PG_ANALYTICS: cadre::Schema =
+    cadre::Schema::postgres(analytics_models, ANALYTICS_POSTGRES);
 
 pub struct AnalyticsDb;
-
 impl Database for AnalyticsDb {
     const NAME: &'static str = "analytics";
-
-    fn models() -> toasty::ModelSet {
-        toasty::models!(TelemetryEvent, DailyMetric)
-    }
-
-    fn migrations(driver: DatabaseDriver) -> MigrationSet {
-        match driver {
-            DatabaseDriver::Sqlite => ANALYTICS_SQLITE,
-            DatabaseDriver::Postgres => ANALYTICS_POSTGRES,
-            DatabaseDriver::Mysql => MigrationSet::default(),
-        }
-    }
 }
 
 const MAIN_SQLITE: MigrationSet = MigrationSet::new(&[

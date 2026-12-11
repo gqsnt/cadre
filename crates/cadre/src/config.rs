@@ -10,7 +10,6 @@ use std::{
 
 use cadre_auth::SignedUrlKeyRing;
 use cadre_core::{Profile, SECRET_SERDE_NEWTYPE, Secret, with_secret_serde_check};
-pub use cadre_data::DatabaseDriver;
 use cadre_http::HstsPolicy;
 use cadre_jobs::WorkerConfig;
 use hkdf::Hkdf;
@@ -144,7 +143,6 @@ pub trait ConfigSection: DeserializeOwned + Send + Sync + 'static {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DatabaseConfig {
-    pub driver: DatabaseDriver,
     pub url: Option<Secret<String>>,
     /// SQLite filename as supplied by the configuration.
     pub path: Option<PathBuf>,
@@ -886,6 +884,7 @@ impl<'env> ConfigDocument<'env> {
                 break;
             }
         }
+        reject_database_drivers(&values)?;
         Ok((values, profile))
     }
 
@@ -896,6 +895,7 @@ impl<'env> ConfigDocument<'env> {
         env_lookup: impl Fn(&str) -> Option<String> + 'env,
     ) -> Result<Self, ConfigError> {
         let values = parse_table(base, "base configuration")?;
+        reject_database_drivers(&values)?;
         let (profile, _) = select_profile(&values, "base configuration", &env_lookup)?;
         let secrets = parse_table(secrets.into().unwrap_or_default(), "secrets")?;
         Ok(Self::new(
@@ -1208,6 +1208,28 @@ impl<'env> ConfigDocument<'env> {
         )?;
         Ok((value, secret_paths))
     }
+}
+
+fn reject_database_drivers(values: &Table) -> Result<(), ConfigError> {
+    let check = |path: String, value: &Value| {
+        if value.get("driver").is_some() {
+            Err(ConfigError::new(
+                format!("{path}.driver"),
+                "declare the driver in Rust via Schema::sqlite or Schema::postgres",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    if let Some(value) = values.get("database") {
+        check("database".into(), value)?;
+    }
+    if let Some(databases) = values.get("databases").and_then(Value::as_table) {
+        for (name, value) in databases {
+            check(child_path("databases", name), value)?;
+        }
+    }
+    Ok(())
 }
 
 fn prepare_database_config(

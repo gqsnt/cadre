@@ -56,7 +56,7 @@ enum HttpAssembly {
 pub(crate) struct DatabaseDeclaration {
     pub(crate) name: &'static str,
     pub(crate) marker: TypeId,
-    schema: Schema,
+    pub(crate) schema: Schema,
     pub(crate) is_primary: bool,
     register_jobs: fn(JobRegistryBuilder, Db) -> JobRegistryBuilder,
     register: fn(HttpApp, Db) -> HttpApp,
@@ -64,26 +64,15 @@ pub(crate) struct DatabaseDeclaration {
 }
 
 impl DatabaseDeclaration {
-    pub(crate) fn new<D: Database>() -> Self {
+    pub(crate) fn new<D: Database>(schema: Schema) -> Self {
         Self {
             name: D::NAME,
             marker: TypeId::of::<D>(),
-            schema: Schema {
-                models: D::models,
-                migrations: D::migrations,
-            },
-            is_primary: false,
+            schema,
+            is_primary: TypeId::of::<D>() == TypeId::of::<PrimaryDb>(),
             register_jobs: JobRegistryBuilder::with_database::<D>,
             register: HttpApp::with_database::<D>,
             register_map: DatabaseMap::with_database::<D>,
-        }
-    }
-
-    pub(crate) fn primary(schema: Schema) -> Self {
-        Self {
-            schema,
-            is_primary: true,
-            ..Self::new::<PrimaryDb>()
         }
     }
 
@@ -92,18 +81,20 @@ impl DatabaseDeclaration {
         mut config: DatabaseConfig,
         read_only: bool,
     ) -> crate::Result<(OpenDatabase, cadre_data::DatabaseActivation)> {
-        let mut models = (self.schema.models)();
+        let mut models = self.schema.models();
         if self.is_primary {
             models = with_framework_models(models)?;
         }
-        let (db, activation) = prepare_database_handle(&config, models, read_only).await?;
+        let (db, activation) =
+            prepare_database_handle(self.schema.driver(), &config, models, read_only).await?;
         if read_only {
             config.auto_schema = false;
         }
-        let migrations = (self.schema.migrations)(config.driver);
+        let migrations = self.schema.migrations();
         Ok((
             OpenDatabase {
                 is_primary: self.is_primary,
+                driver: self.schema.driver(),
                 db,
                 config,
                 migrations,
@@ -114,6 +105,7 @@ impl DatabaseDeclaration {
 }
 
 pub(crate) struct OpenDatabase {
+    driver: crate::Driver,
     is_primary: bool,
     pub(crate) db: Db,
     config: DatabaseConfig,
@@ -132,17 +124,32 @@ impl OpenDatabase {
         };
 
         if self.is_primary {
-            prepare_primary_database_schema(&self.db, &self.config, profile, &self.migrations).await
+            prepare_primary_database_schema(
+                self.driver,
+                &self.db,
+                &self.config,
+                profile,
+                &self.migrations,
+            )
+            .await
         } else {
-            prepare_database_schema(&self.db, &self.config, profile, &self.migrations).await
+            prepare_database_schema(
+                self.driver,
+                &self.db,
+                &self.config,
+                profile,
+                &self.migrations,
+            )
+            .await
         }
     }
 
     pub(crate) async fn migrate(&self) -> crate::Result<MigrationReport> {
         if self.is_primary {
-            migrate_primary_database_locked(&self.config, &self.db, &self.migrations).await
+            migrate_primary_database_locked(self.driver, &self.config, &self.db, &self.migrations)
+                .await
         } else {
-            migrate_database_locked(&self.config, &self.db, &self.migrations).await
+            migrate_database_locked(self.driver, &self.config, &self.db, &self.migrations).await
         }
     }
 }
@@ -753,6 +760,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
             .build()?;
         metadata.services.sort_by_key(|s| s.name);
         Ok(Runtime {
+            test_schemas: Vec::new(),
             metadata,
             router,
             config,
@@ -806,14 +814,9 @@ impl ConfigRuntimeBuilder {
         self
     }
 
-    /// Declares the schema for the primary database.
-    pub fn primary(self, schema: Schema) -> Self {
-        self.register_database(DatabaseDeclaration::primary(schema))
-    }
-
-    /// Declares a configured secondary database.
-    pub fn database<D: Database>(self) -> Self {
-        self.register_database(DatabaseDeclaration::new::<D>())
+    /// Declares a configured database.
+    pub fn database<D: Database>(self, schema: Schema) -> Self {
+        self.register_database(DatabaseDeclaration::new::<D>(schema))
     }
 
     pub(crate) fn register_database(mut self, declaration: DatabaseDeclaration) -> Self {
@@ -857,7 +860,7 @@ impl ConfigRuntimeBuilder {
             }
             if !db.is_primary && db.name == PrimaryDb::NAME {
                 self.errors
-                    .push("database `main` is reserved for .primary(Schema)".into());
+                    .push("database `main` is reserved for .database::<PrimaryDb>(schema)".into());
             }
             if !config.databases.contains_key(db.name) {
                 self.errors.push(format!(
@@ -876,23 +879,22 @@ impl ConfigRuntimeBuilder {
             }
             if !declared.contains(name.as_str()) {
                 self.errors.push(format!(
-                    "database `{name}` in config.databases has no matching Rust declaration via .database::<D>()"
+                    "database `{name}` in config.databases has no matching Rust declaration via .database::<D>(schema)"
                 ));
             }
         }
         if !self.databases.iter().any(|db| db.is_primary) {
             self.errors
-                .push("declare a primary database via .primary(Schema)".into());
+                .push("declare a primary database via .database::<PrimaryDb>(schema)".into());
         }
         if !self.errors.is_empty() {
             return Err(self.errors.into());
         }
 
         crate::database::validate_database_targets(
-            config
-                .databases
+            self.databases
                 .iter()
-                .map(|(name, cfg)| (name.as_str(), cfg)),
+                .map(|db| (db.name, db.schema.driver(), &config.databases[db.name])),
         )
         .map_err(|error| StartupErrors::from(vec![error.to_string()]))?;
         let profile = config.profile();
@@ -973,6 +975,7 @@ pub struct Runtime {
     drain_timeout: Duration,
     readiness_grace: Duration,
     hsts_policy: HstsPolicy,
+    pub(crate) test_schemas: Vec<crate::runtime::TestSchema>,
 }
 
 impl fmt::Debug for Runtime {

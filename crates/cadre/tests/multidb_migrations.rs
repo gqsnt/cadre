@@ -4,7 +4,7 @@ use std::{
 };
 
 use cadre::{
-    Config, CronConfig, CronSchedule, CronScheduler, Database, DatabaseConfig, DatabaseDriver,
+    Config, CronConfig, CronSchedule, CronScheduler, Database, DatabaseConfig, Driver,
     JobEnqueueOptions, JobRegistry, MigrationFile, MigrationReport, MigrationSet, Profile,
     PurgeExpiredFlash, QueueConfig, Runtime, ScheduleExpr, TestClock, connect_database,
     data::{CronTick, OutboxEntry, ToastyFlashStore},
@@ -43,17 +43,13 @@ struct Visit {
 
 struct AnalyticsDb;
 
-const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
-    models: || toasty::models!(Account),
-    migrations: |_| Default::default(),
-};
+const PRIMARY_SCHEMA: cadre::Schema =
+    cadre::Schema::sqlite(|| toasty::models!(Account), cadre::MigrationSet::new(&[]));
+
+const ANALYTICS_SCHEMA: Schema = Schema::sqlite(|| toasty::models!(Visit), MigrationSet::new(&[]));
 
 impl Database for AnalyticsDb {
     const NAME: &'static str = "analytics";
-
-    fn models() -> ModelSet {
-        toasty::models!(Visit)
-    }
 }
 
 fn config() -> Config {
@@ -86,11 +82,10 @@ fn analytics_config() -> DatabaseConfig {
 
 #[tokio::test]
 async fn postgresql_requires_a_url() {
-    let cfg = DatabaseConfig {
-        driver: DatabaseDriver::Postgres,
-        ..DatabaseConfig::default()
-    };
-    let err = connect_database(&cfg, ModelSet::new()).await.unwrap_err();
+    let cfg = DatabaseConfig::default();
+    let err = connect_database(Driver::Postgres, &cfg, ModelSet::new())
+        .await
+        .unwrap_err();
     assert!(
         err.to_string()
             .contains("PostgreSQL database requires a url")
@@ -111,8 +106,8 @@ async fn get_visit(cx: &Cx) -> Result<String> {
 async fn configured_databases_are_isolated_and_available_in_http() {
     let settings = config().with_database("analytics", analytics_config());
     let app = Runtime::from_config(settings)
-        .primary(PRIMARY_SCHEMA)
-        .database::<AnalyticsDb>()
+        .database::<PrimaryDb>(PRIMARY_SCHEMA)
+        .database::<AnalyticsDb>(ANALYTICS_SCHEMA)
         .mount(
             Scope::root()
                 .lit("visit")
@@ -223,8 +218,8 @@ async fn configured_app_workers_use_the_open_secondary_database() {
         .with_database("analytics", analytics_config())
         .with_queue("default", QueueConfig::default());
     let app = Runtime::from_config(settings)
-        .primary(PRIMARY_SCHEMA)
-        .database::<AnalyticsDb>()
+        .database::<PrimaryDb>(PRIMARY_SCHEMA)
+        .database::<AnalyticsDb>(ANALYTICS_SCHEMA)
         .queue::<DefaultQueue>()
         .jobs(|jobs| jobs.register::<RecordVisit>())
         .build()
@@ -257,15 +252,16 @@ async fn primary_declaration_reserves_the_main_database() {
     struct OtherMain;
     impl Database for OtherMain {
         const NAME: &'static str = "main";
-        fn models() -> ModelSet {
-            ModelSet::new()
-        }
     }
 
     for app in [
-        App::new().database::<PrimaryDb>(),
-        App::new().database::<OtherMain>(),
-        App::new().primary(PRIMARY_SCHEMA).primary(PRIMARY_SCHEMA),
+        App::new()
+            .database::<PrimaryDb>(PRIMARY_SCHEMA)
+            .database::<OtherMain>(PRIMARY_SCHEMA),
+        App::new().database::<OtherMain>(PRIMARY_SCHEMA),
+        App::new()
+            .database::<PrimaryDb>(PRIMARY_SCHEMA)
+            .database::<PrimaryDb>(PRIMARY_SCHEMA),
     ] {
         let error = app.test().open().await.unwrap_err().to_string();
         assert!(
@@ -280,7 +276,7 @@ async fn primary_declaration_reserves_the_main_database() {
 async fn database_mirror_rejects_configuration_without_a_declaration() {
     let settings = config().with_database("analytics", analytics_config());
     let err = Runtime::from_config(settings)
-        .primary(PRIMARY_SCHEMA)
+        .database::<PrimaryDb>(PRIMARY_SCHEMA)
         .build()
         .await
         .unwrap_err();
@@ -293,8 +289,8 @@ async fn database_mirror_rejects_configuration_without_a_declaration() {
 #[tokio::test]
 async fn database_mirror_rejects_declaration_without_configuration() {
     let err = Runtime::from_config(config())
-        .primary(PRIMARY_SCHEMA)
-        .database::<AnalyticsDb>()
+        .database::<PrimaryDb>(PRIMARY_SCHEMA)
+        .database::<AnalyticsDb>(ANALYTICS_SCHEMA)
         .build()
         .await
         .unwrap_err();
@@ -328,7 +324,9 @@ async fn migration_verification_rejects_a_renamed_applied_id() {
         memory: true,
         ..DatabaseConfig::default()
     };
-    let db = connect_database(&cfg, ModelSet::new()).await.unwrap();
+    let db = connect_database(Driver::Sqlite, &cfg, ModelSet::new())
+        .await
+        .unwrap();
     migrate_database(&db, &V1).await.unwrap();
     let error = verify_migrations_applied(&db, &RENAMED)
         .await
@@ -351,10 +349,12 @@ async fn migration_verification_rejects_a_renamed_applied_id() {
 #[tokio::test]
 async fn migrations_upgrade_a_populated_database() {
     let cfg = DatabaseConfig {
-        url: Some("sqlite::memory:".to_owned().into()),
+        memory: true,
         ..DatabaseConfig::default()
     };
-    let mut db = connect_database(&cfg, ModelSet::new()).await.unwrap();
+    let mut db = connect_database(Driver::Sqlite, &cfg, ModelSet::new())
+        .await
+        .unwrap();
     assert_eq!(migrate_database(&db, &V1).await.unwrap().applied(), 1);
     sql::statement("INSERT INTO ledger (id, title) VALUES (42, 'first')")
         .exec(&mut db)
@@ -374,10 +374,7 @@ async fn migrations_upgrade_a_populated_database() {
     );
 }
 
-const LEDGER_SCHEMA: cadre::Schema = cadre::Schema {
-    models: ModelSet::new,
-    migrations: |_| V2,
-};
+const LEDGER_SCHEMA: cadre::Schema = cadre::Schema::sqlite(ModelSet::new, V2);
 
 struct TempDb(PathBuf);
 
@@ -416,10 +413,10 @@ async fn startup_rejects_missing_migration_history_and_pending_migrations() {
     .with_database("main", cfg.clone());
     let start = || {
         Runtime::from_config(settings.clone())
-            .primary(LEDGER_SCHEMA)
+            .database::<PrimaryDb>(LEDGER_SCHEMA)
             .build()
     };
-    let db = connect_database(&cfg, (LEDGER_SCHEMA.models)())
+    let db = connect_database(Driver::Sqlite, &cfg, LEDGER_SCHEMA.models())
         .await
         .unwrap();
 
@@ -446,7 +443,7 @@ async fn startup_rejects_missing_migration_history_and_pending_migrations() {
     let err = start().await.unwrap_err().to_string();
     assert!(err.contains("__cadre_migrations"), "{err}");
 
-    let report = migrate_primary_database_locked(&cfg, &db, &V2)
+    let report = migrate_primary_database_locked(Driver::Sqlite, &cfg, &db, &V2)
         .await
         .unwrap();
     assert_eq!((report.applied(), report.skipped()), (0, 2));
@@ -459,7 +456,7 @@ async fn startup_rejects_missing_migration_history_and_pending_migrations() {
 #[tokio::test]
 async fn auto_schema_applies_migrations_and_is_rejected_in_production() {
     let app = Runtime::from_config(config())
-        .primary(LEDGER_SCHEMA)
+        .database::<PrimaryDb>(LEDGER_SCHEMA)
         .build()
         .await
         .unwrap();
@@ -467,9 +464,15 @@ async fn auto_schema_applies_migrations_and_is_rejected_in_production() {
     verify_framework_migrations_applied(&db).await.unwrap();
     verify_migrations_applied(&db, &V2).await.unwrap();
 
-    let err = prepare_database_schema(&db, &config().databases()["main"], Profile::Production, &V2)
-        .await
-        .unwrap_err();
+    let err = prepare_database_schema(
+        Driver::Sqlite,
+        &db,
+        &config().databases()["main"],
+        Profile::Production,
+        &V2,
+    )
+    .await
+    .unwrap_err();
     assert!(
         err.to_string()
             .contains("auto_schema must be false in Production")
@@ -480,8 +483,9 @@ async fn auto_schema_applies_migrations_and_is_rejected_in_production() {
 async fn domain_only_migrations_support_framework_writes() -> Result<()> {
     let settings = config();
     let cfg = &settings.databases()["main"];
-    let mut db = connect_database(cfg, with_framework_models(ModelSet::new())?).await?;
-    let report = migrate_primary_database_locked(cfg, &db, &V1).await?;
+    let mut db =
+        connect_database(Driver::Sqlite, cfg, with_framework_models(ModelSet::new())?).await?;
+    let report = migrate_primary_database_locked(Driver::Sqlite, cfg, &db, &V1).await?;
     assert_eq!((report.applied(), report.skipped()), (1, 0));
     verify_framework_migrations_applied(&db).await?;
     verify_migrations_applied(&db, &V1).await?;
@@ -539,7 +543,12 @@ async fn domain_only_migrations_support_framework_writes() -> Result<()> {
 async fn adopts_existing_framework_tables_and_pushes_missing_domain_schema() -> Result<()> {
     let settings = config();
     let cfg = &settings.databases()["main"];
-    let mut db = connect_database(cfg, with_framework_models((PRIMARY_SCHEMA.models)())?).await?;
+    let mut db = connect_database(
+        Driver::Sqlite,
+        cfg,
+        with_framework_models(PRIMARY_SCHEMA.models())?,
+    )
+    .await?;
     sql::statement(
         "CREATE TABLE cadre_cron_cursors (schedule_id TEXT PRIMARY KEY, last_scheduled_for_utc TEXT,
          lease_owner TEXT, lease_until TEXT, updated_at TEXT NOT NULL)",
@@ -550,10 +559,17 @@ async fn adopts_existing_framework_tables_and_pushes_missing_domain_schema() -> 
         .exec(&mut db)
         .await?;
     assert!(verify_framework_migrations_applied(&db).await.is_err());
-    migrate_framework_migrations(&db, DatabaseDriver::Sqlite).await?;
-    migrate_framework_migrations(&db, DatabaseDriver::Sqlite).await?;
+    migrate_framework_migrations(&db, Driver::Sqlite).await?;
+    migrate_framework_migrations(&db, Driver::Sqlite).await?;
     for _ in 0..2 {
-        prepare_primary_database_schema(&db, cfg, Profile::Test, &MigrationSet::default()).await?;
+        prepare_primary_database_schema(
+            Driver::Sqlite,
+            &db,
+            cfg,
+            Profile::Test,
+            &MigrationSet::default(),
+        )
+        .await?;
     }
     verify_framework_migrations_applied(&db).await?;
     let cursor = sql::query("SELECT schedule_id FROM cadre_cron_cursors")
@@ -587,11 +603,19 @@ path = '{}'
         "master = '0123456789abcdef0123456789abcdef'",
     );
     let config = Config::load_files(&config_file, Some(&secrets_file))?;
-    let builder = || Runtime::from_config(config.clone()).primary(cadre::Schema::default());
+    let builder = || {
+        Runtime::from_config(config.clone()).database::<PrimaryDb>(cadre::Schema::sqlite(
+            toasty::ModelSet::new,
+            Default::default(),
+        ))
+    };
     let error = builder().build().await.unwrap_err();
     assert!(error.to_string().contains("__cadre_migrations"), "{error}");
     App::new()
-        .primary(cadre::Schema::default())
+        .database::<PrimaryDb>(cadre::Schema::sqlite(
+            toasty::ModelSet::new,
+            Default::default(),
+        ))
         .run_with(
             [
                 "app",
@@ -617,7 +641,8 @@ async fn bearer_metadata_migration_preserves_existing_v1_rows() -> Result<()> {
 
     let settings = config();
     let cfg = &settings.databases()["main"];
-    let mut db = connect_database(cfg, with_framework_models(ModelSet::new())?).await?;
+    let mut db =
+        connect_database(Driver::Sqlite, cfg, with_framework_models(ModelSet::new())?).await?;
     for statement in [
         "CREATE TABLE __cadre_migrations (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",
         "INSERT INTO __cadre_migrations (id, name) VALUES (1, 'initial')",
@@ -638,7 +663,7 @@ async fn bearer_metadata_migration_preserves_existing_v1_rows() -> Result<()> {
 
     assert!(verify_framework_migrations_applied(&db).await.is_err());
     for _ in 0..2 {
-        cadre::migrate_framework_migrations(&db, DatabaseDriver::Sqlite).await?;
+        cadre::migrate_framework_migrations(&db, Driver::Sqlite).await?;
         verify_framework_migrations_applied(&db).await?;
     }
     let tokens = CadreBearerToken::all().exec(&mut db).await?;
@@ -663,8 +688,8 @@ async fn secondary_auto_schema_reopens_and_detects_drift() -> Result<()> {
     };
     let start = || {
         Runtime::from_config(config().with_database("analytics", cfg.clone()))
-            .primary(PRIMARY_SCHEMA)
-            .database::<AnalyticsDb>()
+            .database::<PrimaryDb>(PRIMARY_SCHEMA)
+            .database::<AnalyticsDb>(ANALYTICS_SCHEMA)
             .build()
     };
     for boot in 0..3 {
@@ -691,7 +716,12 @@ async fn secondary_auto_schema_reopens_and_detects_drift() -> Result<()> {
 
 #[tokio::test]
 async fn unknown_applied_ids_fail_verification_and_migrate() -> Result<()> {
-    let db = connect_database(&config().databases()["main"], ModelSet::new()).await?;
+    let db = connect_database(
+        Driver::Sqlite,
+        &config().databases()["main"],
+        ModelSet::new(),
+    )
+    .await?;
     migrate_database(&db, &V2).await?;
     for set in [&V1, &MigrationSet::default()] {
         let error = verify_migrations_applied(&db, set)
@@ -719,11 +749,15 @@ async fn primary_prefix_and_duplicate_targets_fail_before_opening() {
             ..Default::default()
         },
         DatabaseConfig {
-            driver: DatabaseDriver::Postgres,
             url: Some(String::from("postgres://unused.invalid/test").into()),
             ..Default::default()
         },
     ] {
+        let schema = if cfg.url.is_some() {
+            cadre::Schema::postgres(ModelSet::new, Default::default())
+        } else {
+            PRIMARY_SCHEMA
+        };
         let mut secondary = cfg.clone();
         if let Some(path) = &mut secondary.path {
             *path = dir.path().join("./new.sqlite");
@@ -733,8 +767,8 @@ async fn primary_prefix_and_duplicate_targets_fail_before_opening() {
                 .with_database("main", cfg.clone())
                 .with_database("analytics", secondary),
         )
-        .primary(PRIMARY_SCHEMA)
-        .database::<AnalyticsDb>()
+        .database::<PrimaryDb>(schema)
+        .database::<AnalyticsDb>(schema)
         .build()
         .await
         .unwrap_err()
@@ -750,7 +784,7 @@ async fn primary_prefix_and_duplicate_targets_fail_before_opening() {
             ..cfg
         };
         let err = Runtime::from_config(config().with_database("main", primary))
-            .primary(PRIMARY_SCHEMA)
+            .database::<PrimaryDb>(PRIMARY_SCHEMA)
             .build()
             .await
             .unwrap_err()
@@ -758,4 +792,50 @@ async fn primary_prefix_and_duplicate_targets_fail_before_opening() {
         assert!(err.contains("table_name_prefix"), "{err}");
     }
     assert!(!dir.path().join("new.sqlite").exists());
+}
+
+#[tokio::test]
+async fn driver_field_mismatches_fail_before_any_pool_opens() {
+    let dir = TestDir::new();
+    let main_file = dir.path().join("main.db");
+    let primary = DatabaseConfig {
+        path: Some(main_file.clone()),
+        ..Default::default()
+    };
+    for (schema, secondary, expected) in [
+        (
+            cadre::Schema::postgres(ModelSet::new, V1),
+            primary.clone(),
+            "path",
+        ),
+        (
+            cadre::Schema::postgres(ModelSet::new, V1),
+            DatabaseConfig {
+                memory: true,
+                ..Default::default()
+            },
+            "memory",
+        ),
+        (
+            cadre::Schema::sqlite(ModelSet::new, V1),
+            DatabaseConfig {
+                url: Some(String::from("sqlite://unused").into()),
+                ..Default::default()
+            },
+            "url",
+        ),
+    ] {
+        let err = Runtime::from_config(
+            config()
+                .with_database("main", primary.clone())
+                .with_database("analytics", secondary),
+        )
+        .database::<PrimaryDb>(PRIMARY_SCHEMA)
+        .database::<AnalyticsDb>(schema)
+        .build()
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+        assert!(!main_file.exists());
+    }
 }

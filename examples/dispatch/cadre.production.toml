@@ -1,5 +1,5 @@
 # Select this overlay with CADRE_PROFILE=production.
-# Run dispatch migrate against both PostgreSQL targets before starting Dispatch.
+# Run dispatch migrate against both database targets before starting Dispatch.
 
 [app]
 profile = 'production'
@@ -9,13 +9,9 @@ public_origin = 'https://dispatch.example'
 bind = '0.0.0.0:4000'
 
 [databases.main]
-driver = 'postgres'
-url = '${secret:main_db_url}'
 auto_schema = false
 
 [databases.analytics]
-driver = 'postgres'
-url = '${secret:analytics_db_url}'
 auto_schema = false
 
 [secrets]

@@ -9,12 +9,10 @@ drain_timeout_secs = 30
 readiness_grace_secs = 2
 
 [databases.main]
-driver = 'sqlite'
 path = 'dispatch_main.db'
 auto_schema = true
 
 [databases.analytics]
-driver = 'sqlite'
 path = 'dispatch_analytics.db'
 auto_schema = true
 

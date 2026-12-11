@@ -25,21 +25,21 @@ use crate::{
 };
 
 /// Backroom's primary database.
-pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
-    models: || {
+pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema::sqlite(
+    || {
         // Toasty 0.11 discovers models by crate. Backroom's models all live in `models`.
         toasty::models!(crate::*)
     },
-    migrations: |_| {
+    {
         const INITIAL: MigrationFile =
             MigrationFile::new(1, "initial", include_str!("../migrations/0001_initial.sql"));
         MigrationSet::new(&[INITIAL])
     },
-};
+);
 
 pub fn app() -> cadre::App {
     cadre::app!()
-        .primary(PRIMARY_SCHEMA)
+        .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .service::<MailProvider>()
         .service::<BrandService>()
         .queue::<DefaultQueue>(|q| q.job::<ArchiveOrder>())

@@ -64,22 +64,6 @@ enum HttpDeclaration {
 type BuilderStep = Box<dyn FnOnce(ConfigRuntimeBuilder) -> ConfigRuntimeBuilder>;
 type BootStep = Box<dyn FnOnce(&Boot<'_>) -> Result<BuilderStep>>;
 
-/// Application models and backend-specific migrations for the primary database.
-#[derive(Clone, Copy)]
-pub struct Schema {
-    pub models: fn() -> toasty::ModelSet,
-    pub migrations: fn(crate::DatabaseDriver) -> crate::MigrationSet,
-}
-
-impl Default for Schema {
-    fn default() -> Self {
-        Self {
-            models: PrimaryDb::models,
-            migrations: PrimaryDb::migrations,
-        }
-    }
-}
-
 /// An I/O-free set of declarations for an application runtime.
 #[derive(Default)]
 #[must_use]
@@ -118,16 +102,14 @@ impl App {
         self.debug_fallback_dir.map(Path::new)
     }
 
-    /// Declares the schema for the primary database, named `main`.
-    pub fn primary(mut self, schema: Schema) -> Self {
-        self.databases
-            .insert(0, DatabaseDeclaration::primary(schema));
-        self
-    }
-
-    /// Declares a secondary database.
-    pub fn database<D: Database>(mut self) -> Self {
-        self.databases.push(DatabaseDeclaration::new::<D>());
+    /// Declares the models, migrations and driver for database D.
+    pub fn database<D: Database>(mut self, schema: crate::Schema) -> Self {
+        let declaration = DatabaseDeclaration::new::<D>(schema);
+        if declaration.is_primary {
+            self.databases.insert(0, declaration);
+        } else {
+            self.databases.push(declaration);
+        }
         self
     }
 
@@ -246,7 +228,7 @@ impl App {
         let unknown: Vec<_> = names
             .iter()
             .filter(|name| !self.databases.iter().any(|db| db.name == *name))
-            .map(|name| format!("database `{name}` in config.databases has no matching Rust declaration via .database::<D>()"))
+            .map(|name| format!("database `{name}` in config.databases has no matching Rust declaration via .database::<D>(schema)"))
             .collect();
         if !unknown.is_empty() {
             return Err(unknown.into());

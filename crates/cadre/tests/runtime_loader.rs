@@ -25,34 +25,26 @@ use test_dir::TestDir;
 
 struct AnalyticsDb;
 
-const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
-    models: ModelSet::new,
-    migrations: |_| {
-        const MIGRATIONS: &[MigrationFile] = &[MigrationFile::new(
-            1,
-            "accounts",
-            "CREATE TABLE accounts (id INTEGER PRIMARY KEY);",
-        )];
-        MigrationSet::new(MIGRATIONS)
-    },
-};
+const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema::sqlite(ModelSet::new, {
+    const MIGRATIONS: &[MigrationFile] = &[MigrationFile::new(
+        1,
+        "accounts",
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY);",
+    )];
+    MigrationSet::new(MIGRATIONS)
+});
 
 impl Database for AnalyticsDb {
     const NAME: &'static str = "analytics";
-
-    fn models() -> ModelSet {
-        ModelSet::new()
-    }
-
-    fn migrations(_: cadre::DatabaseDriver) -> MigrationSet {
-        const MIGRATIONS: &[MigrationFile] = &[MigrationFile::new(
-            1,
-            "visits",
-            "CREATE TABLE visits (id INTEGER PRIMARY KEY);",
-        )];
-        MigrationSet::new(MIGRATIONS)
-    }
 }
+const ANALYTICS_SCHEMA: cadre::Schema = cadre::Schema::sqlite(ModelSet::new, {
+    const MIGRATIONS: &[MigrationFile] = &[MigrationFile::new(
+        1,
+        "visits",
+        "CREATE TABLE visits (id INTEGER PRIMARY KEY);",
+    )];
+    MigrationSet::new(MIGRATIONS)
+});
 
 #[derive(Deserialize)]
 struct MailConfig {
@@ -106,8 +98,8 @@ impl RouteTree for EmptyRoutes {
 
 fn blueprint() -> App {
     App::new()
-        .primary(PRIMARY_SCHEMA)
-        .database::<AnalyticsDb>()
+        .database::<PrimaryDb>(PRIMARY_SCHEMA)
+        .database::<AnalyticsDb>(ANALYTICS_SCHEMA)
         .service::<Mailer>()
         .service::<Reporting>()
 }
@@ -256,7 +248,7 @@ public_origin = "https://app.test"
 [databases.main]
 url = '${secret:main_url}'
 [databases.analytics]
-url = '${secret:analytics_url}'
+path = 'analytics.db'
 [services.mailer]
 key = '${secret:mailer_key}'
 [services.payment]
@@ -268,9 +260,7 @@ async fn production_migrate_only_resolves_database_secrets() {
     let dir = TestDir::new();
     let config = dir.write("cadre.toml", PRODUCTION_CONFIG);
     let main_file = dir.path().join("main.db");
-    let analytics_file = dir.path().join("analytics.db");
-    let analytics_secret = format!("analytics_url = 'sqlite://{}'\n", analytics_file.display());
-    let secrets = dir.write("secrets.toml", &analytics_secret);
+    let secrets = dir.write("secrets.toml", "");
     let args = [
         "app",
         "--config",
@@ -296,11 +286,8 @@ async fn production_migrate_only_resolves_database_secrets() {
     );
 
     fs::write(
-        &secrets,
-        format!(
-            "{analytics_secret}main_url = 'sqlite://{}'\n",
-            main_file.display()
-        ),
+        &config,
+        PRODUCTION_CONFIG.replace("url = '${secret:main_url}'", "path = 'main.db'"),
     )
     .unwrap();
     let mut output = Vec::new();
@@ -618,7 +605,7 @@ async fn test_loader_checks_production_keys_and_schema() {
     )
     .unwrap();
     let error = App::new()
-        .primary(PRIMARY_SCHEMA)
+        .database::<PrimaryDb>(PRIMARY_SCHEMA)
         .test()
         .config_document(document)
         .config(|config| config.databases_mut().get_mut("main").unwrap().auto_schema = true)
@@ -639,4 +626,51 @@ async fn test_loader_accepts_typed_section_bodies() {
         .unwrap();
     let section = runtime.config().unwrap().require::<MailConfig>().unwrap();
     assert_eq!(section.key.expose(), "mailer");
+}
+
+#[tokio::test]
+async fn postgres_loader_requires_server_before_opening_sqlite() {
+    // Remove the server setting in a subprocess so parallel tests keep their environment.
+    if env::var_os("CADRE_TEST_POSTGRES_URL").is_some() {
+        let result = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "postgres_loader_requires_server_before_opening_sqlite",
+            ])
+            .env_remove("CADRE_TEST_POSTGRES_URL")
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+    let dir = TestDir::new();
+    let blueprint = || {
+        App::new()
+            .database::<PrimaryDb>(PRIMARY_SCHEMA)
+            .database::<AnalyticsDb>(cadre::Schema::postgres(
+                ModelSet::new,
+                MigrationSet::new(&[]),
+            ))
+    };
+    let loader = || {
+        blueprint()
+            .test()
+            .database_at::<PrimaryDb>(dir.path().join("main.db"))
+    };
+    let error = loader().open().await.unwrap_err().to_string();
+    assert!(
+        error.contains("analytics") && error.contains("CADRE_TEST_POSTGRES_URL"),
+        "{error}"
+    );
+    let error = loader()
+        .database_at::<AnalyticsDb>(dir.path().join("analytics.db"))
+        .open()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("analytics") && error.contains("database_at"),
+        "{error}"
+    );
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }

@@ -15,7 +15,7 @@ use toasty_driver_sqlite::Sqlite;
 use topcoat::{Error, Result};
 
 use crate::{
-    DatabaseConfig, DatabaseDriver, Profile,
+    DatabaseConfig, Driver, Profile,
     toasty_core::schema::{
         db::{Migration, TableId},
         diff,
@@ -48,14 +48,19 @@ const FRAMEWORK_HISTORY: &str = "SELECT id, name FROM __cadre_migrations";
 const APP_HISTORY: &str = "SELECT id, name FROM __toasty_migrations";
 
 /// Opens a database with the configured models, pool size, and table name prefix.
-/// SQLite uses the URL first, then in-memory mode, then the configured file path.
-pub async fn connect_database(cfg: &DatabaseConfig, models: ModelSet) -> Result<Db> {
-    let (db, activation) = prepare_database_handle(cfg, models, false).await?;
+/// SQLite accepts a file path or in-memory mode.
+pub async fn connect_database(
+    driver: Driver,
+    cfg: &DatabaseConfig,
+    models: ModelSet,
+) -> Result<Db> {
+    let (db, activation) = prepare_database_handle(driver, cfg, models, false).await?;
     activation.activate().await?;
     Ok(db)
 }
 
 pub(crate) async fn prepare_database_handle(
+    driver: Driver,
     cfg: &DatabaseConfig,
     models: ModelSet,
     read_only: bool,
@@ -72,8 +77,8 @@ pub(crate) async fn prepare_database_handle(
         builder.table_name_prefix(prefix);
     }
 
-    let prepared = match cfg.driver {
-        DatabaseDriver::Sqlite => {
+    let prepared = match driver {
+        Driver::Sqlite => {
             let driver = sqlite_driver(cfg)?;
             // SQLite enforces mode=ro on every pooled connection, including the first.
             let driver = match driver {
@@ -99,33 +104,31 @@ pub(crate) async fn prepare_database_handle(
             };
             cadre_data::DatabaseActivation::prepare(&mut builder, driver).await
         }
-        DatabaseDriver::Postgres => {
+        Driver::Postgres => {
             let driver = toasty::db::Connect::new(postgres_url(cfg)?)
                 .await
                 .map_err(|_| Error::msg("invalid PostgreSQL database url"))?;
             cadre_data::DatabaseActivation::prepare(&mut builder, driver).await
         }
-        DatabaseDriver::Mysql => return Err(Error::msg("MySQL databases are unsupported")),
     };
     Ok(prepared?)
 }
 
 fn sqlite_driver(cfg: &DatabaseConfig) -> Result<Sqlite> {
-    Ok(if let Some(url) = &cfg.url {
-        Sqlite::new(url.expose()).map_err(|_| Error::msg("invalid SQLite database url"))?
-    } else if cfg.memory {
+    if cfg.url.is_some() {
+        return Err(Error::msg("SQLite rejects url; use path or memory"));
+    }
+    Ok(if cfg.memory {
         Sqlite::in_memory()
     } else if let Some(path) = cfg.sqlite_path() {
         Sqlite::open(path)
     } else {
-        return Err(Error::msg(
-            "SQLite database requires a url, memory, or path",
-        ));
+        return Err(Error::msg("SQLite database requires path or memory"));
     })
 }
 
 pub(crate) fn validate_database_targets<'a>(
-    databases: impl IntoIterator<Item = (&'a str, &'a DatabaseConfig)>,
+    databases: impl IntoIterator<Item = (&'a str, Driver, &'a DatabaseConfig)>,
 ) -> Result<()> {
     #[derive(Hash, Eq, PartialEq)]
     enum Target<'a> {
@@ -133,24 +136,29 @@ pub(crate) fn validate_database_targets<'a>(
         Postgres(&'a str),
     }
     let mut seen = HashMap::new();
-    for (name, cfg) in databases {
+    for (name, driver, cfg) in databases {
         if name == "main" && cfg.table_name_prefix.is_some() {
             return Err(Error::msg(
                 "table_name_prefix is unsupported on the primary database",
             ));
         }
-        let target = match cfg.driver {
-            DatabaseDriver::Sqlite => match sqlite_driver(cfg)? {
+        let target = match driver {
+            Driver::Sqlite => match sqlite_driver(cfg)
+                .map_err(|error| Error::msg(format!("database `{name}`: {error}")))?
+            {
                 Sqlite::InMemory => continue,
                 Sqlite::File(path) if path.as_os_str() == ":memory:" => continue,
                 Sqlite::File(path) => {
                     Target::File(canonical_sqlite_file(&std::path::absolute(path)?)?)
                 }
             },
-            DatabaseDriver::Postgres => {
-                Target::Postgres(postgres_url(cfg)?.split_once(':').unwrap().1)
-            }
-            DatabaseDriver::Mysql => continue,
+            Driver::Postgres => Target::Postgres(
+                postgres_url(cfg)
+                    .map_err(|error| Error::msg(format!("database `{name}`: {error}")))?
+                    .split_once(':')
+                    .unwrap()
+                    .1,
+            ),
         };
         if let Some(previous) = seen.insert(target, name) {
             return Err(Error::msg(format!(
@@ -180,12 +188,15 @@ fn canonical_sqlite_file(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 fn postgres_url(cfg: &DatabaseConfig) -> Result<&str> {
+    if cfg.path.is_some() || cfg.memory {
+        return Err(Error::msg("PostgreSQL rejects path and memory; use url"));
+    }
     let url = cfg
         .url
         .as_ref()
         .ok_or_else(|| Error::msg("PostgreSQL database requires a url"))?
         .expose();
-    if url.split_once(':').is_some_and(|(scheme, _)| {
+    if url.split_once("://").is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql")
     }) {
         Ok(url)
@@ -221,29 +232,28 @@ pub async fn migrate_database(db: &Db, migrations: &MigrationSet) -> Result<Migr
 /// backend holding the lock must stay assigned until the explicit unlock.
 /// SQLite uses Toasty's migration API directly.
 pub async fn migrate_database_locked(
+    driver: Driver,
     cfg: &DatabaseConfig,
     db: &Db,
     migrations: &MigrationSet,
 ) -> Result<MigrationReport> {
     let db = db.clone();
     let migrations = *migrations;
-    with_migration_lock(cfg, async move { migrate_database(&db, &migrations).await }).await
+    with_migration_lock(driver, cfg, async move {
+        migrate_database(&db, &migrations).await
+    })
+    .await
 }
 
 /// Applies the embedded migrations and records them atomically in `__cadre_migrations`.
-pub async fn migrate_framework_migrations(db: &Db, driver: DatabaseDriver) -> toasty::Result<()> {
+pub async fn migrate_framework_migrations(db: &Db, driver: Driver) -> toasty::Result<()> {
     let migrations = match driver {
-        DatabaseDriver::Sqlite => FRAMEWORK_SQLITE,
-        DatabaseDriver::Postgres => FRAMEWORK_POSTGRES,
-        DatabaseDriver::Mysql => {
-            return Err(toasty::Error::unsupported_feature(
-                "MySQL databases are unsupported",
-            ));
-        }
+        Driver::Sqlite => FRAMEWORK_SQLITE,
+        Driver::Postgres => FRAMEWORK_POSTGRES,
     };
     let mut db = db.clone();
     let mut tx = begin_write_raw(&mut db).await?;
-    if driver == DatabaseDriver::Postgres {
+    if driver == Driver::Postgres {
         // Also serialize standalone framework migrations. This key is distinct
         // from the session lock that wraps the combined deployment.
         sql::statement("SELECT pg_advisory_xact_lock(hashtext(current_database()), 2)")
@@ -270,7 +280,7 @@ pub async fn migrate_framework_migrations(db: &Db, driver: DatabaseDriver) -> to
             sql::statement(statement).exec(&mut tx).await?;
         }
         let insert = match driver {
-            DatabaseDriver::Postgres => "INSERT INTO __cadre_migrations (id, name) VALUES ($1, $2)",
+            Driver::Postgres => "INSERT INTO __cadre_migrations (id, name) VALUES ($1, $2)",
             _ => "INSERT INTO __cadre_migrations (id, name) VALUES (?1, ?2)",
         };
         sql::statement(insert)
@@ -287,10 +297,10 @@ pub async fn migrate_framework_migrations(db: &Db, driver: DatabaseDriver) -> to
 // has no IF NOT EXISTS clause.
 async fn add_missing_bearer_columns(
     exec: &mut dyn toasty::Executor,
-    driver: DatabaseDriver,
+    driver: Driver,
 ) -> toasty::Result<()> {
     let query = match driver {
-        DatabaseDriver::Postgres => {
+        Driver::Postgres => {
             "SELECT attname::text FROM pg_attribute
              WHERE attrelid = 'cadre_bearer_tokens'::regclass AND attnum > 0 AND NOT attisdropped"
         }
@@ -333,14 +343,14 @@ pub async fn verify_framework_migrations_applied(db: &Db) -> Result<()> {
 ///
 /// The returned report counts app migrations.
 pub async fn migrate_primary_database_locked(
+    driver: Driver,
     cfg: &DatabaseConfig,
     db: &Db,
     app_migrations: &MigrationSet,
 ) -> Result<MigrationReport> {
     let db = db.clone();
-    let driver = cfg.driver;
     let migrations = *app_migrations;
-    with_migration_lock(cfg, async move {
+    with_migration_lock(driver, cfg, async move {
         migrate_framework_migrations(&db, driver).await?;
         migrate_database(&db, &migrations).await
     })
@@ -348,12 +358,13 @@ pub async fn migrate_primary_database_locked(
 }
 
 async fn with_migration_lock<T: Send + 'static>(
+    driver: Driver,
     cfg: &DatabaseConfig,
     migrate: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
-    match cfg.driver {
-        DatabaseDriver::Sqlite => migrate.await,
-        DatabaseDriver::Postgres => {
+    match driver {
+        Driver::Sqlite => migrate.await,
+        Driver::Postgres => {
             let url = postgres_url(cfg)?.to_owned();
             // Keep the lock and migration together even if the caller drops its future.
             tokio::spawn(async move {
@@ -380,7 +391,6 @@ async fn with_migration_lock<T: Send + 'static>(
             })
             .await?
         }
-        DatabaseDriver::Mysql => Err(Error::msg("MySQL databases are unsupported")),
     }
 }
 
@@ -478,6 +488,7 @@ async fn verify_migration_history(db: &Db, migrations: &MigrationSet, query: &st
 
 /// Applies or verifies both framework and app migrations according to the primary startup policy.
 pub async fn prepare_primary_database_schema(
+    driver: Driver,
     db: &Db,
     cfg: &DatabaseConfig,
     profile: Profile,
@@ -496,33 +507,31 @@ pub async fn prepare_primary_database_schema(
     require_auto_schema_profile(profile)?;
     if app_migrations.migrations().is_empty() {
         let db = db.clone();
-        let driver = cfg.driver;
-        with_migration_lock(cfg, async move {
+        with_migration_lock(driver, cfg, async move {
             migrate_framework_migrations(&db, driver).await?;
             push_missing_model_tables(&db, driver).await
         })
         .await
     } else {
-        migrate_primary_database_locked(cfg, db, app_migrations).await?;
+        migrate_primary_database_locked(driver, cfg, db, app_migrations).await?;
         Ok(())
     }
 }
 
-async fn push_missing_model_tables(db: &Db, driver: DatabaseDriver) -> Result<()> {
+async fn push_missing_model_tables(db: &Db, driver: Driver) -> Result<()> {
     // Toasty's push_schema unconditionally creates every registered table and
     // enum. Use its DDL generator to create only model tables still missing.
     verify_migrations_applied(db, &MigrationSet::default()).await?;
     let query = match driver {
-        DatabaseDriver::Sqlite => {
+        Driver::Sqlite => {
             "SELECT t.name, c.name FROM sqlite_schema t
             JOIN pragma_table_info(t.name) c WHERE t.type = 'table'"
         }
-        DatabaseDriver::Postgres => {
+        Driver::Postgres => {
             "SELECT t.relname::text, c.attname::text FROM pg_class t
             LEFT JOIN pg_attribute c ON c.attrelid = t.oid AND c.attnum > 0 AND NOT c.attisdropped
             WHERE t.relkind IN ('r', 'p') AND pg_table_is_visible(t.oid)"
         }
-        DatabaseDriver::Mysql => return Err(Error::msg("MySQL databases are unsupported")),
     };
     let mut writer = db.clone();
     let mut tx = begin_write_raw(&mut writer).await?;
@@ -541,7 +550,7 @@ async fn push_missing_model_tables(db: &Db, driver: DatabaseDriver) -> Result<()
         }
     }
     let mut existing_types = HashSet::new();
-    if driver == DatabaseDriver::Postgres {
+    if driver == Driver::Postgres {
         let rows = sql::query(
             "SELECT t.typname::text, e.enumlabel::text FROM pg_type t
             LEFT JOIN pg_enum e ON e.enumtypid = t.oid
@@ -593,7 +602,7 @@ async fn push_missing_model_tables(db: &Db, driver: DatabaseDriver) -> Result<()
     if !changes.is_empty() {
         let ddl = db.driver().generate_migration(&changes);
         for batch in ddl.statements() {
-            if driver == DatabaseDriver::Postgres {
+            if driver == Driver::Postgres {
                 // Toasty 0.11 joins PostgreSQL DDL with newlines instead of breakpoints.
                 for statement in postgres_ddl(batch) {
                     if !existing_types
@@ -670,6 +679,7 @@ fn require_auto_schema_profile(profile: Profile) -> Result<()> {
 
 /// Applies or verifies the database schema according to its startup policy.
 pub async fn prepare_database_schema(
+    driver: Driver,
     db: &Db,
     cfg: &DatabaseConfig,
     profile: Profile,
@@ -681,14 +691,12 @@ pub async fn prepare_database_schema(
     require_auto_schema_profile(profile)?;
     if migrations.migrations().is_empty() {
         let db = db.clone();
-        let driver = cfg.driver;
-        with_migration_lock(
-            cfg,
-            async move { push_missing_model_tables(&db, driver).await },
-        )
+        with_migration_lock(driver, cfg, async move {
+            push_missing_model_tables(&db, driver).await
+        })
         .await?;
     } else {
-        migrate_database_locked(cfg, db, migrations).await?;
+        migrate_database_locked(driver, cfg, db, migrations).await?;
     }
     Ok(())
 }

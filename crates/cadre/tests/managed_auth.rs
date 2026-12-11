@@ -75,10 +75,8 @@ impl IdentityLoader for TestIdentity {
     }
 }
 
-const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
-    models: || toasty::models!(Account),
-    migrations: |_| Default::default(),
-};
+const PRIMARY_SCHEMA: cadre::Schema =
+    cadre::Schema::sqlite(|| toasty::models!(Account), cadre::MigrationSet::new(&[]));
 
 struct Record(u64);
 
@@ -256,7 +254,7 @@ async fn seed(mut db: Db) -> Account {
 
 async fn ready_app() -> Runtime {
     let db = Db::builder()
-        .models(with_framework_models((PRIMARY_SCHEMA.models)()).unwrap())
+        .models(with_framework_models(PRIMARY_SCHEMA.models()).unwrap())
         .connect("sqlite::memory:")
         .await
         .unwrap();
@@ -352,7 +350,7 @@ auto_schema = true
     let clock = TestClock::new("2026-07-01T10:00:00Z".parse().unwrap());
     let app = routes(
         Runtime::from_config(config)
-            .primary(PRIMARY_SCHEMA)
+            .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
             .clock(clock.clone()),
     )
     .build()

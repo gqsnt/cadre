@@ -2,9 +2,9 @@ use std::{cell::RefCell, fs, path::PathBuf, time::Duration};
 
 use cadre::{
     Access, Auth, AuthBackend, BindingFormatExt, BindingPolicyExt, Config, ConfigDocument,
-    ConfigSection, Cx, DatabaseConfig, DatabaseDriver, Db, DefaultQueue, Format, Get, Guard,
-    GuestCsrfExt, HstsPolicy, Profile, Queue, QueueConfig, Result, RouteUrl, Runtime, Scope,
-    Secret, SignedUrlConfig, SystemClock, TestClock, WorkerConfig,
+    ConfigSection, Cx, DatabaseConfig, Db, DefaultQueue, Format, Get, Guard, GuestCsrfExt,
+    HstsPolicy, Profile, Queue, QueueConfig, Result, RouteUrl, Runtime, Scope, Secret,
+    SignedUrlConfig, SystemClock, TestClock, WorkerConfig,
     auth::{
         BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, sign_url,
         verify_signed_request,
@@ -294,10 +294,8 @@ impl ConfigSection for ScopedMailer {
 fn production_document_resolves_only_the_requested_secrets() {
     let source = r#"
 [databases.main]
-driver = "postgres"
 url = "${secret:db.main}"
 [databases.analytics]
-driver = "postgres"
 url = "${secret:db.analytics}"
 [secrets]
 master_key = "${secret:master}"
@@ -326,7 +324,7 @@ token = "${secret:mail}"
     );
     assert!(lookups.borrow().is_empty());
     let analytics = document.database("analytics").unwrap();
-    assert_eq!(analytics.driver, DatabaseDriver::Postgres);
+    assert!(analytics.path.is_none());
     assert_eq!(analytics.url.unwrap().expose(), "analytics-db-url");
     assert_eq!(*lookups.borrow(), ["CADRE_SECRET_DB__ANALYTICS"]);
 
@@ -556,7 +554,7 @@ poll_interval_ms = 80
     );
     assert_eq!(config.databases().len(), 2);
     assert!(config.databases()["main"].memory);
-    assert_eq!(config.databases()["main"].driver, DatabaseDriver::Sqlite);
+    assert!(config.databases()["main"].url.is_none());
     let analytics = &config.databases()["analytics"];
     assert_eq!(analytics.path, Some(PathBuf::from("analytics.db")));
     assert_eq!(analytics.max_pool_size, Some(8));
@@ -984,4 +982,21 @@ async fn unsafe_guest_html_route_requires_a_csrf_declaration_at_boot() {
             .to_string()
             .contains("unsafe guest HTML route `/guest`")
     );
+}
+
+#[test]
+fn rejects_driver_keys_in_named_and_legacy_database_tables() {
+    for table in ["database", "databases.analytics"] {
+        let source = format!("profile = 'test'\n[{table}]\ndriver = 'sqlite'");
+        let err = Config::from_toml_str_with_env(&source, None, |_| None)
+            .unwrap_err()
+            .to_string();
+        for detail in [
+            &format!("{table}.driver"),
+            "Schema::sqlite",
+            "Schema::postgres",
+        ] {
+            assert!(err.contains(detail), "{err}");
+        }
+    }
 }
