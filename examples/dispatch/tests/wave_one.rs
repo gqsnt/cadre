@@ -1,6 +1,6 @@
 use cadre::{
     Action, ActorId, AuthBackend, AuthSessionTx, Config, ConfigDocument, CredentialGrant, Database,
-    Db, DbAuth, Decision, PrimaryDb, Result, TestClock, Tx,
+    DatabaseHandle, DbAuth, Decision, PrimaryDb, Result,
     auth::{BearerHash, NewSession, RotateOutcome, authorize_delegated, token_hash_hex},
     verify_framework_migrations_applied, verify_migrations_applied,
 };
@@ -15,7 +15,7 @@ use topcoat::session::TokenHash;
 #[tokio::test]
 async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()> {
     let (mut db, account) = database().await?;
-    let auth = DbAuth::new(db.clone(), DispatchAuth);
+    let auth = DbAuth::new(db.db(), DispatchAuth);
     let now = Timestamp::UNIX_EPOCH;
     let expires_at = now + SignedDuration::from_hours(1);
     let meta = DispatchSessionMeta {
@@ -48,7 +48,7 @@ async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()>
     assert_eq!(session.user.id, account.id);
     assert_eq!(session.revoked_at, None);
 
-    let mut tx = Tx::<PrimaryDb>::begin_write_detached(&mut db, TestClock::new(now)).await?;
+    let mut tx = db.begin().await?;
     assert!(
         auth.rotate_session_in_tx(&mut tx, &original, make_session(&original), now)
             .await
@@ -101,7 +101,7 @@ async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()>
 #[tokio::test]
 async fn bearer_and_delegated_refunds_use_current_tenant_membership() -> Result<()> {
     let (mut db, account) = database().await?;
-    let auth = DbAuth::new(db.clone(), DispatchAuth);
+    let auth = DbAuth::new(db.db(), DispatchAuth);
     let now = Timestamp::UNIX_EPOCH;
     let tenant = Tenant::create().name("Test tenant").exec(&mut db).await?;
     let member = Membership::create()
@@ -216,7 +216,7 @@ async fn payment_and_carrier_retries_reuse_provider_results() -> Result<()> {
     Ok(())
 }
 
-async fn database() -> Result<(Db, Account)> {
+async fn database() -> Result<(DatabaseHandle, Account)> {
     let config = Config::from_toml_str_with_env(include_str!("../cadre.toml"), None, |_| None)?;
     let app = app()
         .test()
@@ -271,8 +271,8 @@ async fn development_config_and_both_migrations() -> Result<()> {
         runtime.service::<AuditSink>()?.config().environment,
         "development"
     );
-    let main = runtime.db::<PrimaryDb>()?;
-    let analytics = runtime.db::<AnalyticsDb>()?;
+    let main = runtime.db()?.db();
+    let analytics = runtime.db_for::<AnalyticsDb>()?.db();
     verify_migrations_applied(
         &main,
         &(dispatch::PRIMARY_SCHEMA.migrations)(cadre::DatabaseDriver::Sqlite),
@@ -369,6 +369,6 @@ async fn production_migrate_only_resolves_database_secrets() -> Result<()> {
     assert_eq!(runtime.profile(), cadre::Profile::Production);
     assert!(runtime.require_non_production().is_err());
     assert!(runtime.service::<PaymentGateway>().is_err());
-    verify_framework_migrations_applied(&runtime.db::<PrimaryDb>()?).await?;
+    verify_framework_migrations_applied(&runtime.db()?.db()).await?;
     Ok(())
 }

@@ -2,11 +2,9 @@
 
 use std::{any::TypeId, collections::HashMap, fmt, marker::PhantomData, sync::Arc};
 
-use cadre_core::{Clock, SharedClock, SystemClock, TxTracker};
+use cadre_core::{SharedClock, TxTracker};
 use serde::Deserialize;
 use toasty::{Db, migration::MigrationSet};
-
-use crate::Tx;
 
 /// Database backend selected by the application.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -88,11 +86,6 @@ impl<D: Database> DatabaseHandle<D> {
     pub fn db(&self) -> Db {
         self.db.clone()
     }
-
-    /// Begins a write transaction on this database with the supplied clock.
-    pub async fn begin_write(&mut self, clock: impl Clock) -> toasty::Result<Tx<'_, D>> {
-        Tx::begin_write_detached(&mut self.db, clock).await
-    }
 }
 
 /// Open databases indexed by marker, including the primary database as [`PrimaryDb`].
@@ -131,12 +124,6 @@ impl DatabaseMap {
     #[must_use]
     pub fn db_for<D: Database>(&self) -> Option<Db> {
         self.databases.get(&TypeId::of::<D>()).cloned()
-    }
-
-    /// Returns a typed handle for marker `D`, if registered.
-    #[must_use]
-    pub fn handle_for<D: Database>(&self) -> Option<DatabaseHandle<D>> {
-        self.handle(SharedClock(Arc::new(SystemClock)))
     }
 
     /// Returns a typed handle using the supplied transaction clock.

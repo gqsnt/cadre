@@ -20,7 +20,5 @@ fn main() -> Result<()> {
     backroom::app()
         .runtime()
         .database::<PrimaryDb>()
-        .run(async |rt| {
-            backroom::reconcile_dead(rt.db::<PrimaryDb>()?, rt.clock().now_utc(), limit).await
-        })
+        .run(async |rt| backroom::reconcile_dead(rt.db()?.db(), rt.clock().now_utc(), limit).await)
 }

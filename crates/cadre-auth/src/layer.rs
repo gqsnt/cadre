@@ -666,7 +666,7 @@ impl<B: AuthBackend> Auth<B> {
         };
         let tx_id = tracker.active_tx_id().ok_or_else(|| {
             Error::msg(format!(
-                "`{api_name}` requires an active guarded `cadre_data::Tx` (begin one with `cadre_data::begin_immediate(cx, &mut db).await?`)"
+                "`{api_name}` requires an active guarded `cadre_data::Tx` (begin one with `let mut db = cx.db()?; let mut tx = db.begin().await?;`)"
             ))
         })?;
         Ok(Some(tx_id))
@@ -963,7 +963,7 @@ impl<B: AuthBackend> Auth<B> {
         }
         let tx_id = tracker.active_tx_id().ok_or_else(|| {
             Error::msg(format!(
-                "`{api_name}` requires an active guarded `cadre_data::Tx` (open with `cadre_data::begin_immediate(cx, &mut db).await?`)"
+                "`{api_name}` requires an active guarded `cadre_data::Tx` (open with `let mut db = cx.db()?; let mut tx = db.begin().await?;`)"
             ))
         })?;
         Ok(Some(tx_id))

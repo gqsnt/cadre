@@ -1,5 +1,5 @@
 use cadre::{
-    Cx, CxExt, Flash, FlashPayload, Result, ValidatedForm, begin_write,
+    Cx, CxExt, Flash, FlashPayload, Result, ValidatedForm,
     forms::{FlashOldInput, Flashable},
 };
 use garde::Validate;
@@ -72,7 +72,7 @@ pub async fn create_note(
 ) -> Result<SeeOther> {
     let CreateNoteForm { title, body } = form.into_inner();
     let mut db = cx.db()?;
-    let mut tx = begin_write(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     Note::create()
         .title(title)
         .body(body)

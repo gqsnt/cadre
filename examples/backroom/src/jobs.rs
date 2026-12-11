@@ -233,7 +233,7 @@ impl Job for ArchiveOrder {
             .ok_or_else(|| JobError::dead_letter("order_not_found"))?;
         let proof = cx.authorize_action(ArchiveOrderAction, &order).await?;
 
-        let mut tx = cx.begin_write(&mut db).await?;
+        let mut tx = db.begin().await?;
         let next_version = order
             .version
             .checked_add(1)

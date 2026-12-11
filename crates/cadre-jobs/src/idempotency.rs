@@ -14,7 +14,7 @@ impl Job for PurgeExpiredIdempotency {
     const NAME: &'static str = "cadre.purge_expired_idempotency";
 
     async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
-        purge_expired_idempotency(&cx.db(), cx.now_utc()).await?;
+        purge_expired_idempotency(&cx.db().db(), cx.now_utc()).await?;
         Ok(())
     }
 }

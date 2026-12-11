@@ -11,7 +11,7 @@ use cadre::{
     Job, JobCx, JobEnqueueOptions, JobError, ManagedAuth, MissedTickPolicy, Mountable,
     OptionalSection, PrimaryDb, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
     QueueConfig, Read, Resource, Result, RouteTree, RouterBuilderExt, ScheduleExpr, Scope, Secret,
-    Section, Service, ServiceOverrides, Shared, TestClock, Tx, app,
+    Section, Service, ServiceOverrides, Shared, TestClock, app,
     jiff::{SignedDuration, Timestamp},
     jobs::ProcessOutcome,
     toasty::{Executor, ModelSet},
@@ -325,9 +325,7 @@ async fn lowers_typed_queues_and_applies_retry_backoff() {
         .unwrap();
 
     let mut db = app.db();
-    let mut tx = Tx::<PrimaryDb>::begin_write_detached(&mut db, (*clock).clone())
-        .await
-        .unwrap();
+    let mut tx = db.begin().await.unwrap();
     app.jobs()
         .enqueue_in(&mut tx, RetryMail, JobEnqueueOptions::default())
         .await
@@ -616,9 +614,7 @@ async fn custom_auth_infers_backend_and_extension_receives_injected_inputs() {
         assert_eq!(response.status(), StatusCode::OK);
 
         let mut db = app.db();
-        let mut tx = Tx::<PrimaryDb>::begin_write_detached(&mut db, (*clock).clone())
-            .await
-            .unwrap();
+        let mut tx = db.begin().await.unwrap();
         app.jobs()
             .enqueue_in(
                 &mut tx,

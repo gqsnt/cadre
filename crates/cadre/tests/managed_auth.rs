@@ -9,7 +9,7 @@ use cadre::{
     prelude::{
         Auth, BindingFormatExt, BindingPolicyExt, Config, Cx, Db, DefaultQueue, DelegatedAction,
         Delivery, Format, IdentityLoader, IdentityRecentAuth, Job, JobCx, JobEnqueueOptions,
-        ManagedAuth, Profile, PublicOrigin, Result, Runtime, RuntimeBuilder, Scope, begin_write,
+        ManagedAuth, Profile, PublicOrigin, Result, Runtime, RuntimeBuilder, Scope,
         clear_stale_session_response, db, enqueue_in, guest_csrf_token, verify_guest_csrf,
         with_framework_models,
     },
@@ -147,7 +147,7 @@ async fn login(cx: &Cx, Form(form): Form<LoginForm>) -> Result<String> {
     verify_guest_csrf(cx, Profile::Test, &form.csrf)?;
     let mut db = db(cx)?;
     let user = Account::get_by_id(&mut db, 1).await?;
-    let mut tx = begin_write(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     let cookie = TestAuth::login_in_tx(cx, &mut tx, &user).await?;
     enqueue_in(
         cx,
@@ -173,7 +173,7 @@ async fn account(cx: &Cx) -> Result<String> {
 async fn session_change(cx: &Cx, rotate: bool) -> Result<String> {
     let identity = TestAuth::identity(cx)?;
     let mut db = db(cx)?;
-    let mut tx = begin_write(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     let cookie = if rotate {
         identity.rotate_in(&mut tx, ()).await?
     } else {
@@ -365,7 +365,7 @@ auto_schema = true
     .build()
     .await
     .unwrap();
-    let mut user = seed(app.db()).await;
+    let mut user = seed(app.db().db()).await;
 
     let response = sign_in(&app).await;
     assert!(set_cookie(&response).contains("Max-Age=60"));

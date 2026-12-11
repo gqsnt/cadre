@@ -22,11 +22,10 @@ use cadre::{
     ConfigDocument, Cx, Data, Database, DatabaseConfig, DatabaseDriver, DefaultQueue, Guard,
     IdempotencyEntry, Job, JobEnqueueOptions, ManagedAuth, PasswordHasher, Profile,
     PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, Result, Router, RouterBuilderExt, Scope,
-    TestClock, Tx,
+    TestClock,
     auth::{
         NewSession, PasswordHasherConfig, RotateOutcome, TenantScope, VerifyOutcome, token_hash_hex,
     },
-    begin_immediate,
     data::{CadreBearerToken, CadreSession, FlashEntry, OutboxEntry, OutboxState},
     forms::ProblemBody,
     http::finalize_response,
@@ -290,7 +289,7 @@ async fn reconcile_dead_requeues_only_the_requested_batch() {
             .await
             .unwrap();
     }
-    backroom::reconcile_dead(db.clone(), now, 10).await.unwrap();
+    backroom::reconcile_dead(db.db(), now, 10).await.unwrap();
 
     let rows = OutboxEntry::all()
         .order_by(OutboxEntry::fields().id().asc())
@@ -532,7 +531,7 @@ async fn session_row(db: &mut toasty::Db, cookie: &str) -> CadreSession {
 async fn refund_happy_path_redirects_and_enqueues_atomically() {
     let app = test_backroom().open().await.unwrap();
     let mut db = app.db();
-    let s = seed(&mut db).await;
+    let s = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -625,7 +624,7 @@ async fn refund_happy_path_redirects_and_enqueues_atomically() {
 async fn legacy_mount_serves_renders_and_redirects_under_legacy_prefix() {
     let app = test_backroom().open().await.unwrap();
     let mut db = app.db();
-    let s = seed(&mut db).await;
+    let s = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -713,15 +712,15 @@ async fn legacy_mount_serves_renders_and_redirects_under_legacy_prefix() {
 #[tokio::test]
 async fn staff_gets_403_and_cross_tenant_gets_404() {
     let app = test_backroom().open().await.unwrap();
-    let mut db = app.db();
-    let s = seed(&mut db).await;
+    let db = app.db();
+    let s = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
 
     let staff_cookie = login_cookie(router, &routes, &s.staff.email, "correct-horse").await;
     let admin_cookie = login_cookie(router, &routes, &s.admin.email, "correct-horse").await;
 
-    let staff_session = session_row(&mut db, &staff_cookie).await;
+    let staff_session = session_row(&mut db.db(), &staff_cookie).await;
 
     let staff_refund = routes
         .orders
@@ -774,8 +773,8 @@ async fn staff_gets_403_and_cross_tenant_gets_404() {
 #[tokio::test]
 async fn missing_csrf_gets_403_and_invalid_form_gets_422() {
     let app = test_backroom().open().await.unwrap();
-    let mut db = app.db();
-    let s = seed(&mut db).await;
+    let db = app.db();
+    let s = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -860,7 +859,7 @@ async fn missing_csrf_gets_403_and_invalid_form_gets_422() {
 async fn bearer_api_refund_works_and_session_cookie_is_not_bearer_fallback() {
     let app = test_backroom().open().await.unwrap();
     let mut db = app.db();
-    let s = seed(&mut db).await;
+    let s = seed(&mut db.db()).await;
     let bearer = CadreBearerToken::filter(
         CadreBearerToken::fields()
             .user_id()
@@ -917,7 +916,7 @@ async fn api_refund_replays_only_the_matching_request() {
     const INPUT: &str = r#"{"amount_cents":1000,"reason":"full refund"}"#;
     let app = test_backroom().open().await.unwrap();
     let mut db = app.db();
-    let s = seed(&mut db).await;
+    let s = seed(&mut db.db()).await;
     let url = AppRoutes::new()
         .api_refund_json
         .url((s.org.id, s.order.id))
@@ -1000,14 +999,14 @@ async fn api_refund_replays_only_the_matching_request() {
         .unwrap();
     assert_eq!(refunds.len(), 1);
     assert_eq!(refunds[0].id, dto.refund_id);
-    assert_eq!(notify_refund_jobs(&mut db).await.len(), 1);
+    assert_eq!(notify_refund_jobs(&mut db.db()).await.len(), 1);
 }
 
 #[tokio::test]
 async fn over_refund_is_409_and_rolls_back_outbox_cleanly() {
     let app = test_backroom().open().await.unwrap();
     let mut db = app.db();
-    let s = seed(&mut db).await;
+    let s = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -1084,8 +1083,8 @@ async fn over_refund_is_409_and_rolls_back_outbox_cleanly() {
 #[tokio::test]
 async fn malformed_captures_return_400_on_pages_and_api() {
     let app = test_backroom().open().await.unwrap();
-    let mut db = app.db();
-    let _s = seed(&mut db).await;
+    let db = app.db();
+    let _s = seed(&mut db.db()).await;
     let router = app.router();
 
     for (method, uri) in [
@@ -1131,8 +1130,8 @@ async fn two_connection_sqlite_immediate_writer_exclusion() {
         .unwrap()
         .db();
 
-    let mut conn_a = db.connection().await.unwrap();
-    let mut conn_b = db.connection().await.unwrap();
+    let mut conn_a = db.db().connection().await.unwrap();
+    let mut conn_b = db.db().connection().await.unwrap();
     toasty::sql::query("PRAGMA busy_timeout = 0")
         .exec(&mut conn_b)
         .await
@@ -1169,8 +1168,8 @@ async fn logout_stale_cookie_and_test_clock_expiry_fail_closed() {
     let t0 = "2026-06-01T12:00:00Z".parse::<Timestamp>().unwrap();
     let clock = TestClock::new(t0);
     let app = test_backroom().clock(clock.clone()).open().await.unwrap();
-    let mut db = app.db();
-    let s = seed(&mut db).await;
+    let db = app.db();
+    let s = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -1324,7 +1323,7 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
         .await
         .unwrap()
         .db();
-    let s = seed(&mut db_a).await;
+    let s = seed(&mut db_a.db()).await;
     // Second completely independent Db pool against the same SQLite file (without re-running push_schema).
     let db_b = toasty::Db::builder()
         .models(toasty::models!(backroom::*))
@@ -1336,7 +1335,6 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
     // auth state mid-flight, then enters BEGIN IMMEDIATE and runs proof.recheck(&mut tx).
     #[derive(Clone)]
     struct RaceState {
-        db_a: toasty::Db,
         db_b: toasty::Db,
         order: Order,
         admin_id: backroom::models::UserId,
@@ -1373,8 +1371,8 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
             _ => unreachable!(),
         }
 
-        let mut db_a = st.db_a.clone();
-        let mut tx = begin_immediate(cx, &mut db_a).await?;
+        let mut db_a = cadre::db(cx)?;
+        let mut tx = db_a.begin().await?;
 
         // Single-step authorize_in_tx must fail closed before any refund row is written!
         let proof = AppAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &st.order).await?;
@@ -1413,14 +1411,13 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
         Ok(AppAuth::csrf_token(cx)?.to_owned())
     }
 
-    let data = Data::new(db_a.clone());
+    let data = Data::new(db_a.db());
     let auth = AppAuth::new(
-        BackroomAuth::new(db_a.clone(), BackroomIdentity),
+        BackroomAuth::new(db_a.db(), BackroomIdentity),
         Profile::Test,
         SESSION_COOKIE_BASE,
     );
     let state = RaceState {
-        db_a: db_a.clone(),
         db_b,
         order: s.order.clone(),
         admin_id: s.admin.id,
@@ -1543,8 +1540,8 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
 
 #[tokio::test]
 async fn subsecond_sqlite_session_rotation_works_inside_final_second() {
-    let mut db = test_backroom().open().await.unwrap().db();
-    let s = seed(&mut db).await;
+    let db = test_backroom().open().await.unwrap().db();
+    let s = seed(&mut db.db()).await;
 
     // Session created at T09:00:00.500000000Z with 1h TTL -> stored expires_at is
     // "2026-12-09T10:00:00.500000000Z" (Toasty SQLite {:.9} format).
@@ -1553,7 +1550,7 @@ async fn subsecond_sqlite_session_rotation_works_inside_final_second() {
         .unwrap();
     let clock = TestClock::new(t0);
     let auth = AppAuth::new(
-        BackroomAuth::new(db.clone(), BackroomIdentity),
+        BackroomAuth::new(db.db(), BackroomIdentity),
         Profile::Test,
         SESSION_COOKIE_BASE,
     )
@@ -1676,7 +1673,7 @@ async fn orders_index_cursor_pagination_and_test_clock_outbox_timestamps() {
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
     let app = test_backroom().clock(clock.clone()).open().await.unwrap();
     let mut db = app.db();
-    let s = seed(&mut db).await;
+    let s = seed(&mut db.db()).await;
 
     // Seed 27 additional orders for org 1 (28 total -> spans 2 default pages of 25).
     for i in 2..=28 {
@@ -1899,7 +1896,7 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
 
     // Custom session metadata (user_agent), AuditEvent, and welcome Outbox all persisted atomically!
     assert_eq!(CadreSession::all().exec(&mut db).await.unwrap().len(), 1);
-    let signup_session = session_row(&mut db, &signup_cookie).await;
+    let signup_session = session_row(&mut db.db(), &signup_cookie).await;
     let meta: SessionMeta = serde_json::from_str(&signup_session.meta_json).unwrap();
     assert_eq!(meta.user_agent, "CadreBrowser/1.0");
     let welcome_jobs = OutboxEntry::filter(
@@ -1987,7 +1984,7 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
     assert_eq!(still_alive.status(), StatusCode::OK);
 
     // 4. Atomic logout revokes session + records AuditEvent("logout")!
-    let remembered_session = session_row(&mut db, &remembered_cookie).await;
+    let remembered_session = session_row(&mut db.db(), &remembered_cookie).await;
     let meta: SessionMeta = serde_json::from_str(&remembered_session.meta_json).unwrap();
     assert_eq!(meta.user_agent, "MobileApp/2.0");
     let logout_res = router
@@ -2070,7 +2067,7 @@ async fn m5_html_refund_enqueues_notify_refund_and_worker_delivers_exactly_once(
         .await
         .unwrap();
     let mut db = app.db();
-    let s = seed(&mut db).await;
+    let s = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -2110,15 +2107,13 @@ async fn m5_html_refund_enqueues_notify_refund_and_worker_delivers_exactly_once(
         .await;
     assert_eq!(refund_res.status(), StatusCode::SEE_OTHER);
 
-    let queued = notify_refund_jobs(&mut db).await;
+    let queued = notify_refund_jobs(&mut db.db()).await;
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].state, OutboxState::Ready);
     assert_eq!(queued[0].queue, MailQueue::NAME);
     assert_eq!(app.queue_names(), [DefaultQueue::NAME, MailQueue::NAME]);
 
-    let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-        .await
-        .unwrap();
+    let mut tx = db.begin().await.unwrap();
     let archive_id = app
         .jobs()
         .enqueue_in(
@@ -2152,7 +2147,7 @@ async fn m5_html_refund_enqueues_notify_refund_and_worker_delivers_exactly_once(
     assert!(sent[0].body.contains("1000"), "got {:?}", sent[0]);
     assert_eq!(mail.dispatch_attempts(), 1);
 
-    let done = notify_refund_jobs(&mut db).await;
+    let done = notify_refund_jobs(&mut db.db()).await;
     assert_eq!(done[0].state, OutboxState::Done);
     let archive = OutboxEntry::filter(OutboxEntry::fields().id().eq(archive_id))
         .exec(&mut db)
@@ -2173,8 +2168,8 @@ async fn m5_notify_refund_past_max_age_dead_letters_with_zero_dispatches() {
         .open()
         .await
         .unwrap();
-    let mut db = app.db();
-    let s = seed(&mut db).await;
+    let db = app.db();
+    let s = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -2194,7 +2189,7 @@ async fn m5_notify_refund_past_max_age_dead_letters_with_zero_dispatches() {
         .await;
     assert_eq!(api_res.status(), StatusCode::OK);
 
-    let queued = notify_refund_jobs(&mut db).await;
+    let queued = notify_refund_jobs(&mut db.db()).await;
     assert_eq!(queued.len(), 1);
     let deadline = queued[0].deadline_utc.expect("NotifyRefund has MAX_AGE");
     assert_eq!(
@@ -2223,7 +2218,7 @@ async fn m5_notify_refund_past_max_age_dead_letters_with_zero_dispatches() {
 
     assert_eq!(mail.dispatch_attempts(), 0);
     assert!(mail.sent_messages().is_empty());
-    let dead = notify_refund_jobs(&mut db).await;
+    let dead = notify_refund_jobs(&mut db.db()).await;
     assert_eq!(dead[0].state, OutboxState::Dead);
 }
 
@@ -2488,7 +2483,7 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
         .unwrap();
     assert_eq!(app.bind_addr(), "127.0.0.1:3000");
     assert_eq!(app.queue_names(), ["default", "mail"]);
-    let seeded = seed(&mut app.db_for::<PrimaryDb>().unwrap()).await;
+    let seeded = seed(&mut app.db_for::<PrimaryDb>().unwrap().db()).await;
     drop(app);
 
     let restarted = backroom::app()
@@ -2558,7 +2553,7 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
         let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
         let app = test_backroom().clock(clock.clone()).open().await.unwrap();
         let mut db = app.db_for::<PrimaryDb>().unwrap();
-        let s = seed(&mut db).await;
+        let s = seed(&mut db.db()).await;
         let order = match authority {
             Authority::OtherTenant => s.foreign_order,
             _ => s.order,
@@ -2567,9 +2562,7 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
             Authority::Service => JobEnqueueOptions::default(),
             _ => JobEnqueueOptions::default().delegated(ActorId::new(s.admin.id.to_string())),
         };
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = db.begin().await.unwrap();
         let id = app
             .jobs()
             .enqueue_in(
@@ -2683,7 +2676,7 @@ async fn sixth_signup_attempt_is_rate_limited() {
 async fn login_and_signup_require_guest_csrf() {
     let app = test_backroom().open().await.unwrap();
     let mut db = app.db();
-    let seeded = seed(&mut db).await;
+    let seeded = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
     let csrf = guest_csrf(router, &routes).await;
@@ -2735,7 +2728,7 @@ async fn login_and_signup_require_guest_csrf() {
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     let cookie = extract_cookie_pair(&res, SESSION_COOKIE).unwrap();
     assert_eq!(
-        session_row(&mut db, &cookie).await.user_id,
+        session_row(&mut db.db(), &cookie).await.user_id,
         seeded.admin.id.to_string()
     );
 }
@@ -2744,7 +2737,7 @@ async fn login_and_signup_require_guest_csrf() {
 async fn password_change_invalidates_an_existing_session() {
     let app = test_backroom().open().await.unwrap();
     let mut db = app.db();
-    let mut seeded = seed(&mut db).await;
+    let mut seeded = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
     let old_cookie = login_cookie(router, &routes, &seeded.admin.email, "correct-horse").await;
@@ -2788,15 +2781,15 @@ async fn password_change_invalidates_an_existing_session() {
 async fn session_reset_preserves_active_successor_and_clears_expired_lineage() {
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
     let app = test_backroom().clock(clock.clone()).open().await.unwrap();
-    let mut db = app.db();
-    let seeded = seed(&mut db).await;
+    let db = app.db();
+    let seeded = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
     let old_cookie = login_cookie(router, &routes, &seeded.admin.email, "correct-horse").await;
     let old_hash = session_token(&old_cookie).hash();
     let new_hash = topcoat::session::Token::random().hash();
     let now = clock.now_utc();
-    let backend = BackroomAuth::new(db.clone(), BackroomIdentity);
+    let backend = BackroomAuth::new(db.db(), BackroomIdentity);
     assert_eq!(
         backend
             .rotate_session(
@@ -2911,8 +2904,8 @@ async fn login_upgrades_a_valid_lower_cost_password_hash() {
 async fn m5_5_sixth_login_attempt_is_429_with_retry_after_and_peer_isolation() {
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
     let app = test_backroom().clock(clock.clone()).open().await.unwrap();
-    let mut db = app.db();
-    let seeded = seed(&mut db).await;
+    let db = app.db();
+    let seeded = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
     let csrf = guest_csrf(router, &routes).await;
@@ -2983,8 +2976,8 @@ async fn m5_5_sixth_login_attempt_is_429_with_retry_after_and_peer_isolation() {
 async fn m5_5_login_next_redirect_enforces_k14_safe_local_targets() {
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
     let app = test_backroom().clock(clock.clone()).open().await.unwrap();
-    let mut db = app.db();
-    let seeded = seed(&mut db).await;
+    let db = app.db();
+    let seeded = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
 
@@ -3021,7 +3014,7 @@ async fn m5_5_signed_order_receipt_and_headers_boundary() {
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
     let app = test_backroom().clock(clock.clone()).open().await.unwrap();
     let mut db = app.db();
-    let seeded = seed(&mut db).await;
+    let seeded = seed(&mut db.db()).await;
     let router = app.router();
     let routes = AppRoutes::new();
     let cookie = login_cookie(router, &routes, &seeded.admin.email, "correct-horse").await;

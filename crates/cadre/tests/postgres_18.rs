@@ -209,8 +209,8 @@ async fn multidb(main: DatabaseConfig, analytics: DatabaseConfig) -> Result<()> 
         .build()
         .await?;
     assert_eq!(app.database_names(), ["analytics", "main"]);
-    let mut main = app.db_for::<PrimaryDb>()?;
-    let mut analytics = app.db_for::<PgAnalyticsDb>()?;
+    let mut main = app.db().db();
+    let mut analytics = app.db_for::<PgAnalyticsDb>()?.db();
     verify_framework_migrations_applied(&main).await?;
     verify_migrations_applied(&main, &ACCOUNTS).await?;
     assert!(
@@ -320,7 +320,7 @@ impl TenantAction<CasAuth> for UpdateVersion {
 async fn cas(config: &DatabaseConfig) -> Result<()> {
     async fn update(cx: &Cx, _: i64) -> Result<String> {
         let mut db = db(cx)?;
-        let mut tx = begin_write(cx, &mut db).await?;
+        let mut tx = db.begin().await?;
         let proof = Auth::<CasAuth>::authorize_tenant_in_tx(cx, &mut tx, UpdateVersion).await?;
         let update = "UPDATE versions SET version = version + 1 WHERE tenant_id = {tenant} AND version = {1}";
         let cas = || cadre::sql(&proof, update).bind(1_i64);
@@ -408,7 +408,11 @@ async fn outbox(mut db: Db) -> Result<()> {
     let engine = pool.engine();
     let lease = SignedDuration::from_secs(30);
     let delay = SignedDuration::from_secs(5);
-    let mut tx = Tx::begin_write_detached(&mut db, clock.clone()).await?;
+    let mut handle = DatabaseHandle::<PrimaryDb>::new(
+        db.clone(),
+        SharedClock(std::sync::Arc::new(clock.clone())),
+    );
+    let mut tx = handle.begin().await?;
     let job = PurgeExpiredFlash;
     let normal = JobEnqueueOptions::default();
     let deadline = normal.clone().max_age(delay);

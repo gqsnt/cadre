@@ -11,18 +11,20 @@ use topcoat::{
 };
 
 use crate::{
-    Auth, Cx, Database, DatabaseHandle, Db, Error, FlashView, Get, Head, IdempotencyKey, Identity,
-    IdentityLoader, ManagedAuth, PasswordHasher, RequestId, Result, RouteUrl, SafeRedirect,
-    SignedHref, auth, data, http,
+    Auth, Cx, Database, DatabaseHandle, Error, FlashView, Get, Head, IdempotencyKey, Identity,
+    IdentityLoader, ManagedAuth, PasswordHasher, PrimaryDb, RequestId, Result, RouteUrl,
+    SafeRedirect, SignedHref, auth, data, http,
 };
 
 /// Ergonomic access to Cadre services and request state from a Topcoat handler.
 pub trait CxExt {
     /// Gets the primary database handle, subject to the request's transaction guard.
-    fn db(&self) -> Result<Db>;
+    #[track_caller]
+    fn db(&self) -> Result<DatabaseHandle<PrimaryDb>>;
 
     /// Gets a database handle for the given marker, subject to its transaction guard.
-    fn db_for<D: Database>(&self) -> Result<Db>;
+    #[track_caller]
+    fn db_for<D: Database>(&self) -> Result<DatabaseHandle<D>>;
 
     /// Gets a typed database handle carrying the request transaction guard.
     #[track_caller]
@@ -76,11 +78,13 @@ pub trait CxExt {
 }
 
 impl CxExt for Cx {
-    fn db(&self) -> Result<Db> {
+    #[track_caller]
+    fn db(&self) -> Result<DatabaseHandle<PrimaryDb>> {
         data::db(self)
     }
 
-    fn db_for<D: Database>(&self) -> Result<Db> {
+    #[track_caller]
+    fn db_for<D: Database>(&self) -> Result<DatabaseHandle<D>> {
         data::db_for::<D>(self)
     }
 

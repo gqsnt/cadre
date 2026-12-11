@@ -14,7 +14,8 @@ use cadre_auth::{AuthBackend, PasswordHasher, PasswordHasherConfig, SignedUrlCon
 use cadre_core::{Clock, Profile, PublicOrigin, SharedClock, SystemClock};
 pub use cadre_data::StartupErrors;
 use cadre_data::{
-    CadreApp, Database, DatabaseMap, IdentityLoader, ManagedAuth, PrimaryDb, with_framework_models,
+    CadreApp, Database, DatabaseHandle, DatabaseMap, IdentityLoader, ManagedAuth, PrimaryDb,
+    with_framework_models,
 };
 use cadre_forms::{ErrorMapper, ErrorObserver, FlashErrorObserver, HtmlErrorRenderer, IntoProblem};
 use cadre_http::{HstsPolicy, RateLimiter};
@@ -921,18 +922,20 @@ impl Runtime {
         self.router
     }
 
-    pub fn db(&self) -> Db {
-        self.handles.primary()
+    pub fn db(&self) -> DatabaseHandle<PrimaryDb> {
+        DatabaseHandle::new(self.handles.primary(), SharedClock(self.clock.clone()))
     }
 
     /// Returns a handle to the database registered for the given marker.
-    pub fn db_for<D: Database>(&self) -> crate::Result<Db> {
-        self.handles.db_for::<D>().ok_or_else(|| {
-            Error::msg(format!(
-                "database `{}` is not registered on Runtime",
-                D::NAME
-            ))
-        })
+    pub fn db_for<D: Database>(&self) -> crate::Result<DatabaseHandle<D>> {
+        self.handles
+            .handle::<D>(SharedClock(self.clock.clone()))
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "database `{}` is not registered on Runtime",
+                    D::NAME
+                ))
+            })
     }
 
     /// Returns database names in lexicographic order.
@@ -966,7 +969,7 @@ impl Runtime {
         }
 
         if self.databases.is_empty() {
-            return probe(PrimaryDb::NAME, self.db()).await;
+            return probe(PrimaryDb::NAME, self.handles.primary()).await;
         }
         for (&name, database) in &self.databases {
             probe(name, database.db.clone()).await?;

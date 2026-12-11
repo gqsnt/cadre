@@ -319,10 +319,10 @@ async fn production_migrate_only_resolves_database_secrets() {
         .await
         .unwrap();
     let mut main = runtime.primary_db().unwrap();
-    let mut analytics = runtime.db::<AnalyticsDb>().unwrap();
+    let mut analytics = runtime.db_for::<AnalyticsDb>().unwrap();
     verify_framework_migrations_applied(&main).await.unwrap();
     assert!(
-        verify_framework_migrations_applied(&analytics)
+        verify_framework_migrations_applied(&analytics.db())
             .await
             .is_err()
     );
@@ -377,7 +377,7 @@ async fn selective_scope_does_not_open_or_resolve_unrequested_resources() {
         .await
         .unwrap();
     assert!(rt.primary_db().is_err());
-    assert!(rt.db::<PrimaryDb>().is_err());
+    assert!(rt.db().is_err());
     assert!(rt.primary_db().is_err());
     assert!(rt.jobs().is_err());
     assert!(
@@ -433,7 +433,7 @@ async fn requested_service_opens_transitive_database_and_peer_inputs() {
     assert_eq!(reporting.mailer.0.expose(), "test mailer");
     assert_eq!(rt.service::<Mailer>().unwrap().0.expose(), "test mailer");
     assert_eq!(reporting.clock.now_utc(), clock.now_utc());
-    assert!(rt.db::<AnalyticsDb>().is_ok());
+    assert!(rt.db_for::<AnalyticsDb>().is_ok());
     assert!(rt.primary_db().is_err());
 }
 
@@ -473,8 +473,8 @@ auto_schema = true
         .unwrap();
     assert_eq!(rt.clock().now_utc(), clock.now_utc());
     assert_eq!(rt.shared_clock().now_utc(), clock.now_utc());
-    let mut db = rt.db::<PrimaryDb>().unwrap();
-    let mut tx = rt.begin_write::<PrimaryDb>(&mut db).await.unwrap();
+    let mut db = rt.db().unwrap();
+    let mut tx = db.begin().await.unwrap();
     assert_eq!(tx.now_utc(), clock.now_utc());
     rt.jobs()
         .unwrap()
@@ -529,8 +529,8 @@ fn script_wrapper_skips_schema_checks_on_request() {
         .skip_schema_check();
     loader
         .run(|rt| async move {
-            assert!(rt.db::<PrimaryDb>().is_ok());
-            assert!(rt.db::<AnalyticsDb>().is_err());
+            assert!(rt.db().is_ok());
+            assert!(rt.db_for::<AnalyticsDb>().is_err());
             assert!(
                 verify_framework_migrations_applied(&rt.primary_db()?)
                     .await

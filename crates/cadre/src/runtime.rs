@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 use crate::{
     App, Clock, Config, ConfigDocument, Database, DatabaseConfig, DatabaseHandle, Db, Error,
     JobRegistry, PrimaryDb, Profile, Result, Runtime, Service, ServiceOverrides, SharedClock,
-    SystemClock, Tx,
+    SystemClock,
     jobs::shutdown_signal,
     service::{ScopedDatabases, ServiceConfig, ServiceResolver, ServiceValues},
 };
@@ -52,8 +52,12 @@ impl RuntimeScope {
         self.clock.clone()
     }
 
-    pub fn db<D: Database>(&self) -> Result<Db> {
-        Ok(self.database::<D>()?.db())
+    pub fn db(&self) -> Result<DatabaseHandle<PrimaryDb>> {
+        self.db_for::<PrimaryDb>()
+    }
+
+    pub fn db_for<D: Database>(&self) -> Result<DatabaseHandle<D>> {
+        self.database::<D>()
     }
 
     pub fn primary_db(&self) -> Result<Db> {
@@ -67,11 +71,6 @@ impl RuntimeScope {
         self.databases
             .handle::<D>(self.shared_clock())
             .ok_or_else(|| Error::msg(format!("database `{}` was not requested", D::NAME)))
-    }
-
-    /// Begins a detached write transaction with the runtime clock.
-    pub async fn begin_write<'a, D: Database>(&self, db: &'a mut Db) -> Result<Tx<'a, D>> {
-        Ok(Tx::begin_write_detached(db, self.shared_clock()).await?)
     }
 
     pub fn service<S: Send + Sync + 'static>(&self) -> Result<&S> {

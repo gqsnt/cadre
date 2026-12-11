@@ -8,11 +8,10 @@ use cadre_auth::{
 use cadre_core::{Clock, Format, TestClock};
 use cadre_data::__internal_outbox::{enqueue, enqueue_with};
 use cadre_data::{
-    Data, Database, EnqueueOptions, ModelMergeError, OutboxEntry, OutboxId, OutboxJob, OutboxState,
-    Paged, PerPage, PrimaryDb, TenantKey, ToastyErrorExt, ToastyFlashStore, Tx, begin, begin_for,
-    begin_immediate, begin_write, begin_write_for, db, db_for, is_busy_or_locked,
-    is_foreign_key_violation, is_unique_violation, next_cursor, now_utc, open_cursor, sql,
-    sql_query, with_framework_models,
+    Data, Database, DatabaseHandle, EnqueueOptions, ModelMergeError, OutboxEntry, OutboxId,
+    OutboxJob, OutboxState, Paged, PerPage, PrimaryDb, SharedClock, TenantKey, ToastyErrorExt,
+    ToastyFlashStore, Tx, db, db_for, is_busy_or_locked, is_foreign_key_violation,
+    is_unique_violation, next_cursor, now_utc, open_cursor, sql, sql_query, with_framework_models,
 };
 use cadre_forms::{
     BindingFormatExt, ErrorLayer, Flash, FlashForm, FlashOldInput, FlashPayload, Flashable,
@@ -327,8 +326,8 @@ async fn database_markers_select_registered_handles() {
         let missing = db_for::<UnregisteredDb>(cx).expect_err("unregistered database must fail");
         assert!(missing.to_string().contains(UnregisteredDb::NAME));
 
-        let mut typed = cadre_data::database::<AnalyticsDb>(cx)?;
-        let mut other = cadre_data::database::<PrimaryDb>(cx)?;
+        let mut typed = db_for::<AnalyticsDb>(cx)?;
+        let mut other = db(cx)?;
         let tx: Tx<'_, AnalyticsDb> = typed.begin().await?;
         assert_eq!(tx.now_utc(), now_utc(cx)?);
         assert!(other.begin_read().await.is_err());
@@ -352,8 +351,7 @@ async fn database_markers_select_registered_handles() {
         );
 
         let mut analytics = db_for::<AnalyticsDb>(cx)?;
-        let mut tx: Tx<'_, AnalyticsDb> =
-            begin_write_for::<AnalyticsDb>(cx, &mut analytics).await?;
+        let mut tx: Tx<'_, AnalyticsDb> = analytics.begin().await?;
         assert!(db_for::<PrimaryDb>(cx).is_err());
         let mut savepoint: Tx<'_, AnalyticsDb> = tx.savepoint().await?;
         Item::create()
@@ -367,7 +365,7 @@ async fn database_markers_select_registered_handles() {
         tx.commit().await?;
 
         let mut analytics = db_for::<AnalyticsDb>(cx)?;
-        let mut tx: Tx<'_, AnalyticsDb> = begin_for::<AnalyticsDb>(cx, &mut analytics).await?;
+        let mut tx: Tx<'_, AnalyticsDb> = analytics.begin_read().await?;
         let items = Item::filter(Item::fields().sku().eq("ANALYTICS".to_owned()));
         assert_eq!(items.clone().exec(&mut tx).await?.len(), 1);
         tx.rollback().await?;
@@ -408,13 +406,13 @@ async fn database_markers_select_registered_handles() {
 async fn begin_write_acquires_sqlite_write_lock_before_any_statements() {
     async fn handler(cx: &Cx) -> Result<&'static str> {
         let mut db = db(cx)?;
-        let mut contender = db.connection().await?;
+        let mut contender = db.db().connection().await?;
         toasty::sql::query("PRAGMA busy_timeout = 0")
             .exec(&mut contender)
             .await
             .expect("disable the competing connection's busy timeout");
 
-        let tx = begin_write(cx, &mut db).await?;
+        let tx = db.begin().await?;
         let err = contender
             .transaction_builder()
             .mode(toasty_core::driver::operation::TransactionMode::Immediate)
@@ -452,7 +450,7 @@ async fn begin_write_acquires_sqlite_write_lock_before_any_statements() {
 async fn begin_write_uses_a_standard_postgresql_transaction() {
     async fn handler(cx: &Cx) -> Result<&'static str> {
         let mut db = db(cx)?;
-        let mut tx = begin_write(cx, &mut db).await?;
+        let mut tx = db.begin().await?;
         let rows = toasty::sql::query("SELECT 1").exec(&mut tx).await?;
         assert_eq!(rows.len(), 1);
         tx.commit().await?;
@@ -544,7 +542,7 @@ async fn active_tx_guard_catches_db_escape_nested_begin_clears_on_drop_and_suppo
 
     async fn handle_escape(cx: &Cx) -> Result<&'static str> {
         let mut handle = db(cx)?;
-        let _tx = begin_immediate(cx, &mut handle).await?;
+        let _tx = handle.begin().await?;
         // Accidentally calling `db(cx)` while `_tx` is active must fail 500 naming both sites!
         let _leaked = db(cx)?;
         Ok("unreachable")
@@ -553,15 +551,15 @@ async fn active_tx_guard_catches_db_escape_nested_begin_clears_on_drop_and_suppo
     async fn handle_nested(cx: &Cx) -> Result<&'static str> {
         let mut h1 = db(cx)?;
         let mut h2 = db(cx)?;
-        let _tx1 = begin_immediate(cx, &mut h1).await?;
-        let _tx2 = begin(cx, &mut h2).await?;
+        let _tx1 = h1.begin().await?;
+        let _tx2 = h2.begin().await?;
         Ok("unreachable")
     }
 
     async fn handle_drop_recover(cx: &Cx) -> Result<String> {
         let mut h1 = db(cx)?;
         {
-            let mut tx = begin_immediate(cx, &mut h1).await?;
+            let mut tx = h1.begin().await?;
             Item::create()
                 .tenant_id(TenantId(1))
                 .sku("WILL-ROLLBACK".to_owned())
@@ -580,7 +578,7 @@ async fn active_tx_guard_catches_db_escape_nested_begin_clears_on_drop_and_suppo
 
     async fn handle_savepoint(cx: &Cx) -> Result<String> {
         let mut handle = db(cx)?;
-        let mut tx = begin_immediate(cx, &mut handle).await?;
+        let mut tx = handle.begin().await?;
         Item::create()
             .tenant_id(TenantId(1))
             .sku("OUTER-OK".to_owned())
@@ -740,9 +738,11 @@ async fn real_sqlite_unique_violation_two_conn_busy_and_outbox_fenced_claim_spik
         .exec(&mut conn_b)
         .await;
 
-    let tx_a = Tx::begin_immediate_detached(&mut db_a, clock.clone())
-        .await
-        .unwrap();
+    let mut handle = DatabaseHandle::<PrimaryDb>::new(
+        db_a.clone(),
+        SharedClock(std::sync::Arc::new(clock.clone())),
+    );
+    let tx_a = handle.begin().await.unwrap();
     let busy_err = conn_b
         .transaction_builder()
         .mode(toasty_core::driver::operation::TransactionMode::Immediate)
@@ -758,9 +758,7 @@ async fn real_sqlite_unique_violation_two_conn_busy_and_outbox_fenced_claim_spik
 
     // 3. Transactional outbox rollback vs commit + EnqueueOptions validation.
     {
-        let mut tx = Tx::begin_immediate_detached(&mut db_a, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         // Lengthening MAX_AGE is rejected!
         assert!(
             enqueue_with(
@@ -806,9 +804,7 @@ async fn real_sqlite_unique_violation_two_conn_busy_and_outbox_fenced_claim_spik
 
     // Commit one outbox row with shortened max_age (2h < 12h) and verify M5 fenced transitions!
     let job_id: OutboxId = {
-        let mut tx = Tx::begin_immediate_detached(&mut db_a, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let id = enqueue_with(
             &mut tx,
             &NotifyItemJob {
@@ -923,7 +919,7 @@ async fn tx_tracker_blocks_non_tx_login_inside_tx_and_blocks_stage_before_commit
 
     async fn handle_non_tx_login(cx: &Cx) -> Result<&'static str> {
         let mut handle = db(cx)?;
-        let _tx = begin_immediate(cx, &mut handle).await?;
+        let _tx = handle.begin().await?;
         // Calling 1-line `Auth::login` inside an open `Tx` MUST fail fast 500!
         Auth::<FakeAuthBackend>::login(cx, &1).await?;
         Ok("unreachable")
@@ -931,7 +927,7 @@ async fn tx_tracker_blocks_non_tx_login_inside_tx_and_blocks_stage_before_commit
 
     async fn handle_stage_early(cx: &Cx) -> Result<&'static str> {
         let mut handle = db(cx)?;
-        let mut tx = begin_immediate(cx, &mut handle).await?;
+        let mut tx = handle.begin().await?;
         let cookie = Auth::<FakeAuthBackend>::login_in_tx(cx, &mut tx, &1).await?;
         // Trying to bypass `tx.commit_and(cookie)` with an external witness MUST fail fast 500
         // and stage ZERO cookies!
@@ -1038,9 +1034,11 @@ async fn prism_review_regressions_readonly_sql_fk_outbox_options_exec_one_gt1_an
 
     // 2. Outbox EnqueueOptions::run_at & max_attempts validation (including run_at >= deadline_utc and max_attempts == 0).
     {
-        let mut tx = Tx::begin_immediate_detached(&mut conn, clock.clone())
-            .await
-            .unwrap();
+        let mut handle = DatabaseHandle::<PrimaryDb>::new(
+            conn.clone(),
+            SharedClock(std::sync::Arc::new(clock.clone())),
+        );
+        let mut tx = handle.begin().await.unwrap();
         // run_at >= deadline_utc (12h) must fail closed before insert!
         let bad_run_at = clock
             .now_utc()
@@ -1137,7 +1135,7 @@ async fn prism_review_regressions_readonly_sql_fk_outbox_options_exec_one_gt1_an
 
     async fn handle_multi_row_cas(cx: &Cx, _tid: TenantId) -> Result<&'static str> {
         let mut handle = db(cx)?;
-        let mut tx = begin_immediate(cx, &mut handle).await?;
+        let mut tx = handle.begin().await?;
         let item = Item::filter(Item::fields().tenant_id().eq(TenantId(1)))
             .exec(&mut tx)
             .await?
@@ -1160,7 +1158,7 @@ async fn prism_review_regressions_readonly_sql_fk_outbox_options_exec_one_gt1_an
 
     async fn handle_u64_overflow(cx: &Cx, _tid: TenantId) -> Result<&'static str> {
         let mut handle = db(cx)?;
-        let mut tx = begin_immediate(cx, &mut handle).await?;
+        let mut tx = handle.begin().await?;
         let item = Item::filter(Item::fields().tenant_id().eq(TenantId(1)))
             .exec(&mut tx)
             .await?
@@ -1376,7 +1374,7 @@ async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
                 .parse()
                 .unwrap();
         let mut handle = db(cx)?;
-        let mut tx = begin_immediate(cx, &mut handle).await?;
+        let mut tx = handle.begin().await?;
         let item = Item::filter(Item::fields().tenant_id().eq(tenant_id))
             .filter(Item::fields().id().eq(ItemId(item_id)))
             .exec(&mut tx)
@@ -1656,7 +1654,7 @@ async fn prg_flash_two_connection_sqlite_atomic_consume_once_recipient_destinati
             target: cadre_route::Endpoint<cadre_route::Get>,
         ) -> Result<topcoat::router::error::SeeOther> {
             let mut handle = db(cx)?;
-            let _tx = begin_immediate(cx, &mut handle).await?;
+            let _tx = handle.begin().await?;
             Flash::put_redirect(cx, target.url_static(), FlashPayload::message("bad")).await
         }
 
@@ -1984,7 +1982,7 @@ async fn deep_audit_commit_coupled_session_tx_bound_proof_flash_purge_sql_guard_
         target: cadre_route::RouteUrl<cadre_route::Get>,
     ) -> Result<&'static str> {
         let mut handle = db(cx)?;
-        let mut tx = begin_immediate(cx, &mut handle).await?;
+        let mut tx = handle.begin().await?;
         let cookie = Auth::<FakeAuthBackend>::login_in_tx(cx, &mut tx, &1).await?;
         tx.commit().await?; // committed without staging cookie (pending_transition STILL true!)
         // Flash BEFORE cookie is staged MUST fail fast!
@@ -1994,17 +1992,17 @@ async fn deep_audit_commit_coupled_session_tx_bound_proof_flash_purge_sql_guard_
     }
     async fn handle_cross_tx_cookie(cx: &Cx) -> Result<&'static str> {
         let mut handle = db(cx)?;
-        let mut tx1 = begin_immediate(cx, &mut handle).await?;
+        let mut tx1 = handle.begin().await?;
         let cookie_from_tx1 = Auth::<FakeAuthBackend>::login_in_tx(cx, &mut tx1, &1).await?;
         tx1.rollback().await?;
-        let tx2 = begin_immediate(cx, &mut handle).await?;
+        let tx2 = handle.begin().await?;
         // Passing cookie from rolled-back tx1 into tx2.commit_and MUST fail closed!
         tx2.commit_and(cookie_from_tx1).await?;
         Ok("unreachable")
     }
     async fn handle_savepoint_cookie(cx: &Cx) -> Result<&'static str> {
         let mut handle = db(cx)?;
-        let mut tx = begin_immediate(cx, &mut handle).await?;
+        let mut tx = handle.begin().await?;
         let mut sp = tx.savepoint().await?;
         // Minting SessionCookie inside a savepoint MUST fail closed!
         let _c = Auth::<FakeAuthBackend>::login_in_tx(cx, &mut sp, &1).await?;
@@ -2012,12 +2010,12 @@ async fn deep_audit_commit_coupled_session_tx_bound_proof_flash_purge_sql_guard_
     }
     async fn handle_stale_proof(cx: &Cx, _tid: TenantId, item: Item) -> Result<&'static str> {
         let mut handle = db(cx)?;
-        let mut tx1 = begin_immediate(cx, &mut handle).await?;
+        let mut tx1 = handle.begin().await?;
         let proof =
             Auth::<FakeAuthBackend>::authorize_in_tx(cx, &mut tx1, UpdateItem, &item).await?;
         tx1.commit().await?;
         // Reusing proof from committed tx1 inside tx2 MUST fail closed!
-        let mut tx2 = begin_immediate(cx, &mut handle).await?;
+        let mut tx2 = handle.begin().await?;
         sql(
             &proof,
             "UPDATE test_items SET version = 99 WHERE tenant_id = {tenant}",
@@ -2573,7 +2571,7 @@ async fn idempotency_replays_by_matched_route_and_rejects_changed_payload() {
             .to_bytes();
         let input: serde_json::Value = serde_json::from_slice(&body)?;
         let mut handle = db(cx)?;
-        let mut tx = begin(cx, &mut handle).await?;
+        let mut tx = handle.begin().await?;
         let response = tx
             .idempotent(cx, key, &input, async move |tx| {
                 let item = Item::create()
@@ -2662,7 +2660,11 @@ async fn idempotency_failure_stays_retryable_even_if_caller_commits() {
     let mut conn = connect_memory().await;
     let clock = TestClock::new("2026-06-01T12:00:00Z".parse().unwrap());
     let key = IdempotencyKey::new("retry").unwrap();
-    let mut tx = Tx::begin_detached(&mut conn, clock.clone()).await.unwrap();
+    let mut handle = DatabaseHandle::<PrimaryDb>::new(
+        conn.clone(),
+        SharedClock(std::sync::Arc::new(clock.clone())),
+    );
+    let mut tx = handle.begin().await.unwrap();
     let result: Result<()> = tx
         .idempotent_scoped::<Orders, _>(&key, &"retry", async |tx| {
             Item::create()
@@ -2686,7 +2688,7 @@ async fn idempotency_failure_stays_retryable_even_if_caller_commits() {
             .unwrap()
             .is_empty()
     );
-    let mut tx = Tx::begin_detached(&mut conn, clock).await.unwrap();
+    let mut tx = handle.begin().await.unwrap();
     let response = tx
         .idempotent_scoped::<Orders, _>(&key, &"retry", async |_| Ok(42))
         .await
@@ -2712,7 +2714,7 @@ async fn idempotency_expiry_allows_reuse_and_purge_is_inclusive() {
             .to_bytes();
         let input: i32 = serde_json::from_slice(&body)?;
         let mut handle = db(cx)?;
-        let mut tx = begin(cx, &mut handle).await?;
+        let mut tx = handle.begin().await?;
         let response = tx
             .idempotent_with_ttl(
                 cx,

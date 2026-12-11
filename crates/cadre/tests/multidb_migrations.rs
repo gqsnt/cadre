@@ -120,9 +120,9 @@ async fn configured_databases_are_isolated_and_available_in_http() {
         .unwrap();
 
     assert_eq!(app.database_names(), ["analytics", "main"]);
-    let mut main = app.db_for::<PrimaryDb>().unwrap();
-    let mut analytics = app.db_for::<AnalyticsDb>().unwrap();
-    let primary = app.db();
+    let mut main = app.db_for::<PrimaryDb>().unwrap().db();
+    let mut analytics = app.db_for::<AnalyticsDb>().unwrap().db();
+    let primary = app.db().db();
     verify_framework_migrations_applied(&primary).await.unwrap();
     assert!(
         verify_framework_migrations_applied(&analytics)
@@ -203,7 +203,7 @@ impl Job for RecordVisit {
 
     async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
         let mut analytics = cx.db_for::<AnalyticsDb>()?;
-        let mut tx = cx.begin_write_for::<AnalyticsDb>(&mut analytics).await?;
+        let mut tx = analytics.begin().await?;
         sql::statement("INSERT INTO stats_visits (id) VALUES (9)")
             .exec(&mut tx)
             .await?;
@@ -227,9 +227,7 @@ async fn configured_app_workers_use_the_open_secondary_database() {
         .unwrap();
 
     let mut db = app.db();
-    let mut tx = Tx::begin_write_detached(&mut db, cadre::SystemClock)
-        .await
-        .unwrap();
+    let mut tx = db.begin().await.unwrap();
     let id = app
         .jobs()
         .enqueue_in(&mut tx, RecordVisit, JobEnqueueOptions::default())
@@ -448,7 +446,7 @@ async fn auto_schema_applies_migrations_and_is_rejected_in_production() {
         .build()
         .await
         .unwrap();
-    let db = app.db_for::<PrimaryDb>().unwrap();
+    let db = app.db().db();
     verify_framework_migrations_applied(&db).await.unwrap();
     verify_migrations_applied(&db, &V2).await.unwrap();
 
@@ -588,8 +586,8 @@ path = '{}'
         )
         .await?;
     let app = builder().build().await?;
-    verify_framework_migrations_applied(&app.db()).await?;
-    framework_migrations::assert_framework_tables(&app.db()).await?;
+    verify_framework_migrations_applied(&app.db().db()).await?;
+    framework_migrations::assert_framework_tables(&app.db().db()).await?;
     assert_eq!(app.migrate_all().await?["main"], MigrationReport::default());
     Ok(())
 }

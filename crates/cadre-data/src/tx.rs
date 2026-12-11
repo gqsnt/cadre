@@ -50,7 +50,7 @@ struct DataConfig {
 /// Per-dispatch request frame installed by [`Data`]'s pathless layer.
 ///
 /// Tracks whether a [`Tx`] is currently open for this request so any accidental
-/// `db(cx)` or nested `begin*(cx, ...)` fails fast with a `500` naming both call sites.
+/// `db(cx)` or nested transaction fails fast with a `500` naming both call sites.
 #[derive(Clone)]
 pub(crate) struct DataFrame {
     config: Arc<DataConfig>,
@@ -237,20 +237,20 @@ fn enter_tracker(
     )))
 }
 
-/// Returns an owned [`toasty::Db`] handle for the primary database.
+/// Returns an owned [`DatabaseHandle`] handle for the primary database.
 ///
 /// Fails fast with `500` naming both call sites if a [`Tx`] is currently active on `cx`,
 /// preventing helpers from silently escaping an open transaction onto a second connection
 /// (or deadlocking against an active SQLite write lock).
 #[track_caller]
-pub fn db(cx: &Cx) -> Result<toasty::Db> {
+pub fn db(cx: &Cx) -> Result<DatabaseHandle<PrimaryDb>> {
     db_for::<PrimaryDb>(cx)
 }
 
 /// Returns the handle registered for `D`, with the same active-transaction guard as [`db`].
 #[track_caller]
-pub fn db_for<D: Database>(cx: &Cx) -> Result<toasty::Db> {
-    Ok(database::<D>(cx)?.db)
+pub fn db_for<D: Database>(cx: &Cx) -> Result<DatabaseHandle<D>> {
+    database::<D>(cx)
 }
 
 /// Gets a typed handle with the current request's clock and transaction guard.
@@ -290,7 +290,7 @@ pub fn now_utc(cx: &Cx) -> Result<Timestamp> {
 ///   to the underlying Toasty transaction.
 /// - Dropping an uncommitted `Tx` automatically rolls back the inner transaction and releases
 ///   the request frame's active-transaction guard.
-/// - Has private fields — application code cannot forge a `Tx` outside `begin` / `begin_immediate`.
+/// - Has private fields — application code cannot forge a `Tx` outside a [`DatabaseHandle`].
 pub struct Tx<'a, D: Database = PrimaryDb> {
     database: PhantomData<fn() -> D>,
     inner: Transaction<'a>,
@@ -312,57 +312,9 @@ impl<D: Database> std::fmt::Debug for Tx<'_, D> {
     }
 }
 
-impl<'a> Tx<'a> {
-    /// Begins a deferred transaction outside an HTTP request (for background workers and tests).
-    pub async fn begin_detached<C: Clock>(
-        db: &'a mut toasty::Db,
-        clock: C,
-    ) -> toasty::Result<Self> {
-        let inner = db.transaction().await?;
-        Ok(Self {
-            database: PhantomData,
-            inner,
-            clock: Arc::new(clock),
-            tx_id: None,
-            is_savepoint: false,
-            tracker: None,
-            _guard: None,
-            _savepoint_guard: None,
-        })
-    }
-
-    /// Begins a primary database write transaction outside an HTTP request.
-    ///
-    /// Uses SQLite's immediate mode when available.
-    pub async fn begin_immediate_detached<C: Clock>(
-        db: &'a mut toasty::Db,
-        clock: C,
-    ) -> toasty::Result<Self> {
-        Self::begin_write_detached(db, clock).await
-    }
-}
-
 impl<'a, D: Database> Tx<'a, D> {
     pub(crate) fn tx_id(&self) -> Option<u64> {
         self.tx_id
-    }
-
-    /// Begins a write transaction on the supplied handle for `D` outside an HTTP request.
-    pub async fn begin_write_detached<C: Clock>(
-        db: &'a mut toasty::Db,
-        clock: C,
-    ) -> toasty::Result<Self> {
-        let inner = begin_write_raw(db).await?;
-        Ok(Self {
-            database: PhantomData,
-            inner,
-            clock: Arc::new(clock),
-            tx_id: None,
-            is_savepoint: false,
-            tracker: None,
-            _guard: None,
-            _savepoint_guard: None,
-        })
     }
 
     /// Returns the current UTC timestamp from the injected [`Clock`].
@@ -533,58 +485,6 @@ impl<D: Database> DatabaseHandle<D> {
     }
 }
 
-/// Begins a standard transaction on the primary database, guarded by the request frame.
-///
-/// Use [`begin_write`] for SQLite read-then-write flows that need the write lock up front.
-#[track_caller]
-pub fn begin<'a>(
-    cx: &'a Cx,
-    db: &'a mut toasty::Db,
-) -> impl Future<Output = Result<Tx<'a>>> + Send + 'a {
-    begin_for::<PrimaryDb>(cx, db)
-}
-
-/// Begins a standard transaction on the supplied handle for `D`, guarded by the request frame.
-///
-/// Obtain the handle with [`db_for::<D>`](db_for).
-#[track_caller]
-pub fn begin_for<'a, D: Database>(
-    cx: &'a Cx,
-    db: &'a mut toasty::Db,
-) -> impl Future<Output = Result<Tx<'a, D>>> + Send + 'a {
-    begin_guarded(cx, db, false, Location::caller())
-}
-
-/// Begins a write transaction on the primary database, guarded by the request frame.
-#[track_caller]
-pub fn begin_write<'a>(
-    cx: &'a Cx,
-    db: &'a mut toasty::Db,
-) -> impl Future<Output = Result<Tx<'a>>> + Send + 'a {
-    begin_write_for::<PrimaryDb>(cx, db)
-}
-
-/// Begins a write transaction on the supplied handle for `D`, guarded by the request frame.
-///
-/// Obtain the handle with [`db_for::<D>`](db_for). SQLite acquires its write lock at
-/// `BEGIN IMMEDIATE`. PostgreSQL uses a standard transaction.
-#[track_caller]
-pub fn begin_write_for<'a, D: Database>(
-    cx: &'a Cx,
-    db: &'a mut toasty::Db,
-) -> impl Future<Output = Result<Tx<'a, D>>> + Send + 'a {
-    begin_guarded(cx, db, true, Location::caller())
-}
-
-/// Begins a primary database write transaction. Delegates to [`begin_write`].
-#[track_caller]
-pub fn begin_immediate<'a>(
-    cx: &'a Cx,
-    db: &'a mut toasty::Db,
-) -> impl Future<Output = Result<Tx<'a>>> + Send + 'a {
-    begin_write(cx, db)
-}
-
 /// Begins a raw write transaction using immediate mode on SQLite and standard mode elsewhere.
 pub async fn begin_write_raw(db: &mut toasty::Db) -> toasty::Result<Transaction<'_>> {
     if matches!(db.capability().sql, Some(Dialect::Sqlite)) {
@@ -597,25 +497,7 @@ pub async fn begin_write_raw(db: &mut toasty::Db) -> toasty::Result<Transaction<
     }
 }
 
-async fn begin_guarded<'a, D: Database>(
-    cx: &Cx,
-    db: &'a mut toasty::Db,
-    write: bool,
-    caller: &'static Location<'static>,
-) -> Result<Tx<'a, D>> {
-    let frame = data_frame(cx)?;
-    start_transaction(
-        db,
-        frame.config.clock.clone(),
-        Some(frame.tx_tracker.clone()),
-        if write { Mode::Write } else { Mode::Standard },
-        caller,
-    )
-    .await
-}
-
 enum Mode {
-    Standard,
     ReadOnly,
     Write,
 }
@@ -632,7 +514,6 @@ async fn start_transaction<'a, D: Database>(
         .map(|t| enter_tracker(t, caller))
         .transpose()?;
     let inner = match mode {
-        Mode::Standard => db.transaction().await?,
         Mode::ReadOnly => db.transaction_builder().read_only(true).begin().await?,
         Mode::Write => begin_write_raw(db).await?,
     };

@@ -184,7 +184,7 @@ impl Job for RecordRequest {
         assert_eq!(cx.caused_by_request_id(), Some(self.expected_id.as_str()));
         if self.enqueue_follow_up {
             let mut db = cx.db();
-            let mut tx = cx.begin_write(&mut db).await?;
+            let mut tx = db.begin().await?;
             cx.enqueue_in(
                 &mut tx,
                 Self {
@@ -202,7 +202,7 @@ impl Job for RecordRequest {
 
 async fn queue_job(cx: &Cx) -> Result<&'static str> {
     let mut db = db(cx)?;
-    let mut tx = begin_write(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     enqueue_in(
         cx,
         &mut tx,

@@ -14,7 +14,7 @@ impl Job for PurgeExpiredFlash {
     const NAME: &'static str = "cadre.purge_expired_flash";
 
     async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
-        ToastyFlashStore::new(cx.db())
+        ToastyFlashStore::new(cx.db().db())
             .purge_expired(cx.now_utc())
             .await?;
         Ok(())

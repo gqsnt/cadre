@@ -1067,9 +1067,11 @@ impl CronScheduler {
         F: FnOnce(CommitPhase) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
-        let mut db = self.db.clone();
-        let clock = SharedClock(Arc::clone(&self.clock));
-        let mut tx = Tx::<PrimaryDb>::begin_write_detached(&mut db, clock).await?;
+        let mut db = cadre_data::DatabaseHandle::<PrimaryDb>::new(
+            self.db.clone(),
+            SharedClock(self.clock.clone()),
+        );
+        let mut tx = db.begin().await?;
 
         // 0. Inside the write transaction, re-read the cursor: a stale/delayed scheduler must
         //    not insert a tick at or below an already-advanced cursor, nor clobber the newer

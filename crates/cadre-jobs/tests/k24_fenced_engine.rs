@@ -15,7 +15,9 @@ use cadre_auth::{
     RotateOutcome, SessionRecord, Write,
 };
 use cadre_core::{Clock, TestClock};
-use cadre_data::{OutboxEntry, OutboxState, Tx, with_framework_models};
+use cadre_data::{
+    DatabaseHandle, OutboxEntry, OutboxState, PrimaryDb, SharedClock, with_framework_models,
+};
 use cadre_jobs::{
     ActorId, BackoffPolicy, ClaimOutcome, DefaultQueue, DelegatedAction, DelegatedAuthBackend,
     DelegatedGrant, Delivery, FailOutcome, FencedOutcome, Job, JobAuthKind, JobCx,
@@ -169,11 +171,11 @@ async fn unregistered_job_fails_in_tx_and_options_enforce_max_age_and_rollback()
         .build()
         .unwrap();
 
+    let mut handle =
+        DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(clock.clone())));
     // 1. Unregistered job fails inside tx and leaves zero rows.
     {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let err = registry
             .enqueue_in(
                 &mut tx,
@@ -190,9 +192,7 @@ async fn unregistered_job_fails_in_tx_and_options_enforce_max_age_and_rollback()
 
     // 2. Lengthening MAX_AGE fails inside tx; shortening succeeds; rollback leaves zero rows.
     {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let err = registry
             .enqueue_in(
                 &mut tx,
@@ -244,9 +244,9 @@ async fn lease_expiry_without_reclaim_rejects_all_five_worker_transitions() {
     let lease = SignedDuration::from_secs(30);
     let mut ids = Vec::new();
     for i in 0..5 {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut handle =
+            DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(clock.clone())));
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(
                 &mut tx,
@@ -353,9 +353,9 @@ async fn exhausted_expired_lease_goes_straight_to_dead_at_claim() {
     let lease = SignedDuration::from_secs(30);
 
     // max_attempts = 2
-    let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-        .await
-        .unwrap();
+    let mut handle =
+        DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(clock.clone())));
+    let mut tx = handle.begin().await.unwrap();
     let id = registry
         .enqueue_in(
             &mut tx,
@@ -440,11 +440,11 @@ async fn all_three_deadline_utc_boundary_paths_and_retry_two_sided_check() {
     )
     .unwrap();
 
+    let mut handle =
+        DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(clock.clone())));
     // --- Path (a): ready row at now >= deadline_utc goes straight to dead with ZERO sends ---
     let id_a = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(
                 &mut tx,
@@ -466,9 +466,7 @@ async fn all_three_deadline_utc_boundary_paths_and_retry_two_sided_check() {
 
     // --- Path (b): valid lease crosses deadline_utc before provider call -> fenced terminal dead ---
     let id_b = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(
                 &mut tx,
@@ -510,9 +508,7 @@ async fn all_three_deadline_utc_boundary_paths_and_retry_two_sided_check() {
     // --- Path (c): send confirmed at now < deadline_utc, clock crosses deadline_utc before ack
     //               while lease_until > now -> ack STILL transitions to done! ---
     let id_c = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(
                 &mut tx,
@@ -544,9 +540,7 @@ async fn all_three_deadline_utc_boundary_paths_and_retry_two_sided_check() {
     let engine = pool.engine();
     // Case 1: now < deadline_utc, but next_run_at >= deadline_utc -> retry rejected, dead-lettered!
     let id_r1 = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(
                 &mut tx,
@@ -592,9 +586,7 @@ async fn all_three_deadline_utc_boundary_paths_and_retry_two_sided_check() {
 
     // Case 2: now >= deadline_utc, even if next_run_at < deadline_utc -> retry rejected!
     let id_r2 = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(
                 &mut tx,
@@ -661,11 +653,11 @@ async fn crash_after_send_replays_idempotently_and_redacts_secrets_in_diagnostic
     let engine = OutboxEngine::new(db.clone(), clock.clone());
     let lease = SignedDuration::from_secs(30);
 
+    let mut handle =
+        DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(clock.clone())));
     // 1. Crash after external send, before ack -> reclaim + idempotent replay -> 1 unique effect.
     let job_id = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(
                 &mut tx,
@@ -728,9 +720,7 @@ async fn crash_after_send_replays_idempotently_and_redacts_secrets_in_diagnostic
 
     // 2. Failure diagnostic containing secrets is redacted before storing in `cadre_outbox.last_error`.
     let secret_id = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(
                 &mut tx,
@@ -799,7 +789,8 @@ async fn handler_panic_stops_renewal_and_preserves_the_worker() {
         .with_service(provider.clone())
         .build()
         .unwrap();
-    let mut tx = Tx::begin_immediate_detached(&mut db, clock).await.unwrap();
+    let mut handle = DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(clock)));
+    let mut tx = handle.begin().await.unwrap();
     let panic_id = registry
         .enqueue_in(
             &mut tx,
@@ -878,7 +869,7 @@ async fn handler_panic_stops_renewal_and_preserves_the_worker() {
 
 #[tokio::test]
 async fn renewal_fence_loss_aborts_provider_send() {
-    let mut db = fresh_db().await;
+    let db = fresh_db().await;
     let clock = TestClock::new(t0());
     let provider = FakeProvider::default();
     let registry = JobRegistry::builder()
@@ -887,9 +878,9 @@ async fn renewal_fence_loss_aborts_provider_send() {
         .with_service(clock.clone())
         .build()
         .unwrap();
-    let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-        .await
-        .unwrap();
+    let mut handle =
+        DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(clock.clone())));
+    let mut tx = handle.begin().await.unwrap();
     let id = registry
         .enqueue_in(
             &mut tx,
@@ -921,7 +912,7 @@ async fn renewal_fence_loss_aborts_provider_send() {
 
 #[tokio::test]
 async fn cutoff_interrupts_claim_and_renew_waiting_for_db() {
-    let mut db = fresh_db().await;
+    let db = fresh_db().await;
     let clock = TestClock::new(t0());
     let started = Arc::new(Notify::new());
     let registry = JobRegistry::builder()
@@ -942,10 +933,10 @@ async fn cutoff_interrupts_claim_and_renew_waiting_for_db() {
     )
     .unwrap();
 
+    let mut handle =
+        DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(clock.clone())));
     // Holding the only in-memory SQLite connection stalls a claim before SQL can run.
-    let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-        .await
-        .unwrap();
+    let mut tx = handle.begin().await.unwrap();
     let cutoff = CancellationToken::new();
     let run = pool.run(CancellationToken::new(), cutoff.clone());
     tokio::pin!(run);
@@ -983,7 +974,7 @@ async fn cutoff_interrupts_claim_and_renew_waiting_for_db() {
     }
 
     // Block the renewer's next transaction while the handler is still running.
-    let tx = Tx::begin_immediate_detached(&mut db, clock).await.unwrap();
+    let tx = handle.begin().await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     cutoff.cancel();
     let outcome = tokio::time::timeout(Duration::from_secs(2), &mut run_job)
@@ -1123,7 +1114,7 @@ impl Job for DelegatedSqlJob {
         let record = TestRecord { tenant: 1 };
         let proof = cx.authorize_action(ArchiveRecord, &record).await?;
         let mut db = cx.db();
-        let mut tx = cx.begin_write(&mut db).await?;
+        let mut tx = db.begin().await?;
         let changed = cadre_data::sql(
             &proof,
             "UPDATE delegated_records SET archived = 1 WHERE org_id = {tenant}",
@@ -1159,9 +1150,9 @@ async fn delegated_write_proof_executes_tenant_sql_in_job_tx() {
         .with_delegated_auth::<MemAuthBackend, _>(auth)
         .build()
         .unwrap();
-    let mut tx = Tx::begin_write_detached(&mut db, clock.clone())
-        .await
-        .unwrap();
+    let mut handle =
+        DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(clock.clone())));
+    let mut tx = handle.begin().await.unwrap();
     let id = registry
         .enqueue_in(
             &mut tx,
@@ -1223,7 +1214,7 @@ impl Job for ServiceCheckJob {
 
 #[tokio::test]
 async fn jobcx_service_and_delegated_authority_reloads_fresh_grants() {
-    let mut db = fresh_db().await;
+    let db = fresh_db().await;
     let clock = TestClock::new(t0());
     let auth = MemAuthBackend::default();
     auth.users.lock().unwrap().insert(10, TestUser { id: 10 });
@@ -1247,11 +1238,11 @@ async fn jobcx_service_and_delegated_authority_reloads_fresh_grants() {
     )
     .unwrap();
 
+    let mut handle =
+        DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(clock.clone())));
     // 1. Service job sees JobAuthKind::Service.
     let sid = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(&mut tx, ServiceCheckJob, JobEnqueueOptions::default())
             .await
@@ -1266,9 +1257,7 @@ async fn jobcx_service_and_delegated_authority_reloads_fresh_grants() {
 
     // 2. Service-authorized row trying to call authorize_delegated fails closed -> dead-letter!
     let bad_svc = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(
                 &mut tx,
@@ -1287,9 +1276,7 @@ async fn jobcx_service_and_delegated_authority_reloads_fresh_grants() {
 
     // 3. Delegated job for Admin in tenant 1 on tenant 1 record -> succeeds!
     let ok_id = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(
                 &mut tx,
@@ -1308,9 +1295,7 @@ async fn jobcx_service_and_delegated_authority_reloads_fresh_grants() {
 
     // 4. Delegated job for Admin in tenant 1 targeting tenant 2 record -> dead-letters (Hide)!
     let cross_tenant_id = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(
                 &mut tx,
@@ -1332,9 +1317,7 @@ async fn jobcx_service_and_delegated_authority_reloads_fresh_grants() {
     // 5. Enqueue while Admin, then demote actor 10 -> Staff before worker runs -> fresh reload
     //    rejects and dead-letters immediately!
     let demoted_id = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, clock.clone())
-            .await
-            .unwrap();
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(
                 &mut tx,
@@ -1372,7 +1355,7 @@ impl Job for RecordAnalytics {
 
     async fn run(self, cx: &JobCx, _delivery: Delivery) -> Result<()> {
         let mut db = cx.db_for::<AnalyticsDb>()?;
-        let mut tx = cx.begin_write_for::<AnalyticsDb>(&mut db).await?;
+        let mut tx = db.begin().await?;
         assert_eq!(tx.now_utc(), t0());
         toasty::sql::statement("INSERT INTO visits (id) VALUES (7)")
             .exec(&mut tx)
@@ -1380,8 +1363,7 @@ impl Job for RecordAnalytics {
         tx.commit().await?;
 
         let mut analytics = cx.database::<AnalyticsDb>()?;
-        let clock = cadre_core::SharedClock(Arc::new(TestClock::new(t0())));
-        let mut tx = analytics.begin_write(clock).await?;
+        let mut tx = analytics.begin().await?;
         let rows = toasty::sql::query("SELECT id FROM visits WHERE id = 7")
             .exec(&mut tx)
             .await?;
@@ -1397,7 +1379,7 @@ impl Job for RecordAnalytics {
 #[tokio::test]
 async fn worker_reads_and_writes_the_registered_secondary_database() {
     for explicit_map in [false, true] {
-        let mut main = fresh_db().await;
+        let main = fresh_db().await;
         let mut analytics = toasty::Db::builder()
             .models(toasty::ModelSet::new())
             .connect("sqlite::memory:")
@@ -1421,9 +1403,9 @@ async fn worker_reads_and_writes_the_registered_secondary_database() {
         .build()
         .unwrap();
 
-        let mut tx = Tx::begin_write_detached(&mut main, clock.clone())
-            .await
-            .unwrap();
+        let mut handle =
+            DatabaseHandle::<PrimaryDb>::new(main.clone(), SharedClock(Arc::new(clock.clone())));
+        let mut tx = handle.begin().await.unwrap();
         let id = registry
             .enqueue_in(&mut tx, RecordAnalytics, JobEnqueueOptions::default())
             .await

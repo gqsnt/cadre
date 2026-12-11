@@ -101,7 +101,7 @@ async fn enqueue_from_http(cx: &Cx) -> Result<&'static str> {
     let activity = context::<Arc<Activity>>(cx);
     activity.http_calls.fetch_add(1, Ordering::SeqCst);
     let mut db = db(cx)?;
-    let mut tx = begin_immediate(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     enqueue_in(
         cx,
         &mut tx,
@@ -208,9 +208,7 @@ fn with_two_queues(db: Db, activity: Arc<Activity>) -> RuntimeBuilder {
 
 async fn enqueue<J: Job<Queue: Queue<Db = PrimaryDb>>>(app: &Runtime, job: J) -> cadre::JobId {
     let mut db = app.db();
-    let mut tx = Tx::begin_immediate_detached(&mut db, TestClock::new(app.clock().now_utc()))
-        .await
-        .unwrap();
+    let mut tx = db.begin().await.unwrap();
     let id = app
         .jobs()
         .enqueue_in(&mut tx, job, Default::default())

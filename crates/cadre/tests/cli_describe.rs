@@ -424,10 +424,10 @@ path = '{}'
     );
 
     let app = build().await.unwrap();
-    verify_framework_migrations_applied(&app.db())
+    verify_framework_migrations_applied(&app.db().db())
         .await
         .unwrap();
-    verify_migrations_applied(&app.db(), &MIGRATIONS)
+    verify_migrations_applied(&app.db().db(), &MIGRATIONS)
         .await
         .unwrap();
 }

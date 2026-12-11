@@ -13,7 +13,10 @@ use std::{
 };
 
 use cadre_core::{Profile, SystemClock};
-use cadre_data::{CadreApp, OutboxEntry, OutboxState, Tx, with_framework_models};
+use cadre_data::{
+    CadreApp, DatabaseHandle, OutboxEntry, OutboxState, PrimaryDb, SharedClock,
+    with_framework_models,
+};
 use cadre_jobs::{
     CronConfig, CronScheduler, DefaultQueue, Delivery, Job, JobCx, JobEnqueueOptions, JobRegistry,
     Queue, Supervisor, SupervisorHandle, WorkerConfig, WorkerPool, livez, readyz, tracked_upgrade,
@@ -202,7 +205,7 @@ async fn http_get(connections: mpsc::Sender<DuplexStream>, path: &str) -> String
 
 #[tokio::test]
 async fn serving_supervisor_overrides_app_handle_and_joins_cron_before_worker_cutoff() {
-    let mut db = toasty::Db::builder()
+    let db = toasty::Db::builder()
         .models(with_framework_models(toasty::models!()).unwrap())
         .max_pool_size(1)
         .connect("sqlite::memory:")
@@ -216,9 +219,9 @@ async fn serving_supervisor_overrides_app_handle_and_joins_cron_before_worker_cu
         .with_service(signals.clone())
         .build()
         .unwrap();
-    let mut tx = Tx::begin_immediate_detached(&mut db, SystemClock)
-        .await
-        .unwrap();
+    let mut database =
+        DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(SystemClock)));
+    let mut tx = database.begin().await.unwrap();
     registry
         .enqueue_in(
             &mut tx,
@@ -308,11 +311,11 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
         .build()
         .unwrap();
 
+    let mut database =
+        DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(SystemClock)));
     // Enqueue Job A (finishes inside drain window after lease renewal) and Job B (hangs past cutoff).
     let (job_a_id, job_b_id) = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, SystemClock)
-            .await
-            .unwrap();
+        let mut tx = database.begin().await.unwrap();
         let a = registry
             .enqueue_in(
                 &mut tx,
@@ -436,9 +439,7 @@ async fn supervisor_sigterm_drains_http_idle_socket_renews_leases_and_recovers_c
         .lease_until
         .unwrap();
     let job_c_id = {
-        let mut tx = Tx::begin_immediate_detached(&mut db, SystemClock)
-            .await
-            .unwrap();
+        let mut tx = database.begin().await.unwrap();
         let c = registry
             .enqueue_in(
                 &mut tx,
@@ -755,9 +756,9 @@ async fn typed_queue_routes_enqueues_and_rejects_mismatches() {
         ],
     );
 
-    let mut tx = Tx::begin_immediate_detached(&mut db, SystemClock)
-        .await
-        .unwrap();
+    let mut database =
+        DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(SystemClock)));
+    let mut tx = database.begin().await.unwrap();
     let err = registry
         .enqueue_in(
             &mut tx,
@@ -820,9 +821,9 @@ async fn assert_drains_two_worker_pools(serve_http: bool) {
         .with_service(default_signals.clone())
         .build()
         .unwrap();
-    let mut tx = Tx::begin_immediate_detached(&mut db, SystemClock)
-        .await
-        .unwrap();
+    let mut database =
+        DatabaseHandle::<PrimaryDb>::new(db.clone(), SharedClock(Arc::new(SystemClock)));
+    let mut tx = database.begin().await.unwrap();
     registry
         .enqueue_in(
             &mut tx,

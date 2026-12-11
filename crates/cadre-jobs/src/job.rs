@@ -550,15 +550,13 @@ impl JobCx {
 
     /// Returns a clone of the primary database handle.
     #[must_use]
-    pub fn db(&self) -> toasty::Db {
-        self.databases.primary()
+    pub fn db(&self) -> DatabaseHandle<PrimaryDb> {
+        DatabaseHandle::new(self.databases.primary(), SharedClock(self.clock.clone()))
     }
 
     /// Returns the database registered for marker `D`.
-    pub fn db_for<D: Database>(&self) -> Result<toasty::Db> {
-        self.databases
-            .db_for::<D>()
-            .ok_or_else(missing_database::<D>)
+    pub fn db_for<D: Database>(&self) -> Result<DatabaseHandle<D>> {
+        self.database::<D>()
     }
 
     /// Returns a typed handle for the database registered for marker `D`.
@@ -620,25 +618,6 @@ impl JobCx {
         self.services
             .get(&TypeId::of::<T>())
             .and_then(|arc| arc.downcast_ref::<T>())
-    }
-
-    /// Begins a primary database write transaction backed by the worker's injected [`Clock`].
-    pub async fn begin_immediate<'a>(&self, db: &'a mut toasty::Db) -> Result<Tx<'a>> {
-        self.begin_write(db).await
-    }
-
-    /// Begins a primary database write transaction backed by the worker's injected [`Clock`].
-    pub async fn begin_write<'a>(&self, db: &'a mut toasty::Db) -> Result<Tx<'a, PrimaryDb>> {
-        self.begin_write_for::<PrimaryDb>(db).await
-    }
-
-    /// Begins a write transaction on the supplied handle for `D` using the worker's [`Clock`].
-    pub async fn begin_write_for<'a, D: Database>(
-        &self,
-        db: &'a mut toasty::Db,
-    ) -> Result<Tx<'a, D>> {
-        let clock = SharedClock(Arc::clone(&self.clock));
-        Ok(Tx::begin_write_detached(db, clock).await?)
     }
 
     /// Enqueues a follow-up registered [`Job`] atomically inside the caller's open transaction `tx`.

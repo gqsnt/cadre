@@ -246,7 +246,7 @@ pub async fn signup(
         .map_err(PasswordHashError::into_topcoat_error)?;
 
     let mut db = cx.db()?;
-    let mut tx = begin_immediate(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     let now = tx.now_utc();
 
     let user = match User::create()
@@ -341,7 +341,7 @@ pub async fn login(
     let verified_user = user.ok_or(BackroomError::InvalidCredentials)?;
 
     // Recheck the verified hash under the writer lock in case the password was reset.
-    let mut tx = begin_immediate(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     let now = tx.now_utc();
     let mut user = User::filter(User::fields().id().eq(verified_user.id))
         .filter(
@@ -390,7 +390,7 @@ pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
     let identity = cx.identity::<BackroomIdentity>()?;
     let user_id = identity.user().id;
     let mut db = cx.db()?;
-    let mut tx = begin_immediate(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     let now = tx.now_utc();
 
     let cookie = identity.logout_in(&mut tx).await?;
@@ -538,7 +538,7 @@ async fn refund_order(
     key: Option<IdempotencyKey>,
 ) -> Result<RefundDto> {
     let mut db = cx.db()?;
-    let mut tx = begin_immediate(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     let live_order = Order::filter(Order::fields().org_id().eq(org_id))
         .filter(Order::fields().id().eq(order_id))
         .first()

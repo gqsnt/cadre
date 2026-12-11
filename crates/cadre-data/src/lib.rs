@@ -97,6 +97,30 @@
 //!     let _ = sql(proof, "UPDATE orders SET status = 'archived' WHERE org_id = {tenant}");
 //! }
 //! ```
+//!
+//! A guarded transaction starts on a [`DatabaseHandle`].
+//!
+//! ```compile_fail
+//! use cadre_data::{Database, Tx};
+//! async fn from_raw<D: Database>(db: &mut toasty::Db) -> topcoat::Result<Tx<'_, D>> {
+//!     Ok(db.begin().await?)
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use cadre_data::begin_write_for;
+//! ```
+//!
+//! ```compile_fail
+//! use cadre_data::begin_immediate;
+//! ```
+//!
+//! ```compile_fail
+//! use cadre_data::{PrimaryDb, SystemClock, Tx};
+//! async fn from_raw(db: &mut toasty::Db) {
+//!     let _ = Tx::<PrimaryDb>::begin_write_detached(db, SystemClock).await;
+//! }
+//! ```
 
 mod app;
 mod auth_store;
@@ -154,10 +178,7 @@ pub use sql::{
     TenantAuthority, TenantKey, TenantQuery, TenantStatement, WriteAuthority,
     exec_sql_with_placeholders, sql, sql_query,
 };
-pub use tx::{
-    Data, Tx, begin, begin_for, begin_immediate, begin_write, begin_write_for, begin_write_raw,
-    database, db, db_for, now_utc,
-};
+pub use tx::{Data, Tx, begin_write_raw, database, db, db_for, now_utc};
 
 /// Internal transactional outbox support for Cadre crates.
 #[doc(hidden)]

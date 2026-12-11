@@ -6,6 +6,6 @@ fn main() -> cadre::Result<()> {
         .database::<PrimaryDb>()
         .run(async |rt| {
             rt.require_non_production()?;
-            backroom::seed_demo(rt.db::<PrimaryDb>()?, rt.clock().now_utc()).await
+            backroom::seed_demo(rt.db()?.db(), rt.clock().now_utc()).await
         })
 }

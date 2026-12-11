@@ -11,7 +11,9 @@ use std::{
 };
 
 use cadre_core::{Clock, TestClock};
-use cadre_data::{CronTick, OutboxEntry, Tx, with_framework_models};
+use cadre_data::{
+    CronTick, DatabaseHandle, OutboxEntry, PrimaryDb, SharedClock, with_framework_models,
+};
 use cadre_jobs::{
     CronConfig, CronSchedule, CronScheduler, DefaultQueue, Delivery, Job, JobCx, JobRegistry,
     MissedTickPolicy, ScheduleExpr, SingleTickOutcome, cron_tick_key, resolve_civil_in_tz,
@@ -383,9 +385,11 @@ async fn racing_schedulers_and_commit_cancellation_before_and_after_commit_dispa
     // background ConnectionTask `in_tx` channel (`toasty-0.11.0/src/db/connection.rs:68`), then
     // IMMEDIATELY drop the commit future before awaiting the oneshot reply!
     {
-        let mut tx = Tx::begin_immediate_detached(&mut db_a, clock.clone())
-            .await
-            .unwrap();
+        let mut handle = DatabaseHandle::<PrimaryDb>::new(
+            db_a.clone(),
+            SharedClock(std::sync::Arc::new(clock.clone())),
+        );
+        let mut tx = handle.begin().await.unwrap();
         let outbox_id = reg
             .enqueue_in(
                 &mut tx,

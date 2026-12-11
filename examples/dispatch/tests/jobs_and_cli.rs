@@ -10,7 +10,7 @@ use std::{
 use cadre::{
     ActorId, CancellationToken, Clock, Config, ConfigDocument, DbAuth, Job, JobEnqueueOptions,
     JobId, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, Result,
-    Runtime, RuntimeScope, ScheduleExpr, TestClock, TestLoader, Tx,
+    Runtime, RuntimeScope, ScheduleExpr, TestClock, TestLoader,
     auth::BearerHash,
     data::{OutboxEntry, OutboxState},
     jobs::{BackoffPolicy, ProcessOutcome, SingleTickOutcome},
@@ -194,7 +194,7 @@ where
     J::Queue: Queue<Db = PrimaryDb>,
 {
     let mut main = app.db();
-    let mut tx = Tx::<PrimaryDb>::begin_write_detached(&mut main, TestClock::new(now())).await?;
+    let mut tx = main.begin().await?;
     let id = app.jobs().enqueue_in(&mut tx, job, options).await?;
     tx.commit().await?;
     Ok(id)
@@ -490,7 +490,7 @@ async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
         .exec(&mut db)
         .await?;
 
-    let auth = DbAuth::new(db, DispatchAuth);
+    let auth = DbAuth::new(db.db(), DispatchAuth);
     let bearer = auth.load_bearer(&hash).await?.unwrap();
     let grant = CredentialGrant::Bearer(&bearer.grant);
     for (tenant_id, expected) in [

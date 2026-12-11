@@ -109,7 +109,7 @@ pub async fn login_submit(
         user_agent,
     };
 
-    let mut tx = begin_write(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     let user = Account::filter(Account::fields().id().eq(verified.id))
         .filter(Account::fields().password_hash().eq(verified.password_hash))
         .first()
@@ -140,7 +140,7 @@ pub async fn login_submit(
 
 pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
     let mut db = cx.db()?;
-    let mut tx = begin_write(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     let cookie = Auth::<DbAuth<DispatchAuth>>::logout_in_tx(cx, &mut tx).await?;
     tx.commit_and(cookie).await?;
     Ok(routes.login.url_static().see_other())
@@ -309,7 +309,7 @@ pub async fn shipment_create_form(
     let input = input.into_inner();
     let target = routes.shipments_index.url(tenant_id)?;
     let mut db = cx.db()?;
-    let mut tx = begin_write(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     Auth::<DbAuth<DispatchAuth>>::authorize_tenant_in_tx(cx, &mut tx, CreateShipmentAction).await?;
     if !cx.service::<FraudScorer>()?.allows(input.risk_score) {
         tx.rollback().await?;
@@ -359,7 +359,7 @@ pub async fn api_create_shipment(
     let input = input.into_inner();
     let key = cx.idempotency_key()?;
     let mut db = cx.db()?;
-    let mut tx = begin_write(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     let proof =
         Auth::<DbAuth<DispatchAuth>>::authorize_tenant_in_tx(cx, &mut tx, CreateShipmentAction)
             .await?;
@@ -400,7 +400,7 @@ pub async fn api_refund_invoice(
     let input = input.into_inner();
     let key = cx.idempotency_key()?;
     let mut db = cx.db()?;
-    let mut tx = begin_write(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     let invoice = Invoice::filter(Invoice::fields().tenant_id().eq(tenant_id))
         .filter(Invoice::fields().id().eq(invoice_id))
         .first()
@@ -476,7 +476,7 @@ pub async fn payment_webhook(cx: &Cx, body: Body) -> Result<(StatusCode, Json<se
         return Err(bad_request("invalid webhook invoice_id").into());
     }
     let mut db = cx.db()?;
-    let mut tx = begin_write(cx, &mut db).await?;
+    let mut tx = db.begin().await?;
     enqueue_in(cx, &mut tx, job, JobEnqueueOptions::default()).await?;
     tx.commit().await?;
     Ok((

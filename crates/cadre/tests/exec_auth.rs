@@ -1,6 +1,6 @@
 use cadre::{
-    AuthBackend, AuthRecheck, AuthSessionTx, Db, DbAuth, DelegatedAuthBackend, ExecAuthBackend,
-    PrimaryDb, Result, TestClock, Tx,
+    AuthBackend, AuthRecheck, AuthSessionTx, DatabaseHandle, Db, DbAuth, DelegatedAuthBackend,
+    ExecAuthBackend, PrimaryDb, Result, SharedClock, TestClock,
     auth::{
         ActorId, BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord,
         generate_token, token_hash_hex,
@@ -137,7 +137,7 @@ impl ExecAuthBackend for Store {
 
 #[tokio::test]
 async fn executor_backend_supports_admission_transactions_and_delegation() -> Result<()> {
-    let mut db = Db::builder()
+    let db = Db::builder()
         .models(models())
         .connect("sqlite::memory:")
         .await?;
@@ -171,7 +171,11 @@ async fn executor_backend_supports_admission_transactions_and_delegation() -> Re
         RotateOutcome::Rotated,
     );
 
-    let mut tx = Tx::<PrimaryDb>::begin_write_detached(&mut db, clock.clone()).await?;
+    let mut handle = DatabaseHandle::<PrimaryDb>::new(
+        db.clone(),
+        SharedClock(std::sync::Arc::new(clock.clone())),
+    );
+    let mut tx = handle.begin().await?;
     assert_eq!(
         auth.rotate_session_in_tx(&mut tx, &old, session(&last), now)
             .await?,
@@ -196,7 +200,7 @@ async fn executor_backend_supports_admission_transactions_and_delegation() -> Re
     );
     tx.commit().await?;
 
-    let mut tx = Tx::<PrimaryDb>::begin_write_detached(&mut db, clock).await?;
+    let mut tx = handle.begin().await?;
     assert_eq!(
         auth.recheck_session_in_tx(&mut tx, &next)
             .await?

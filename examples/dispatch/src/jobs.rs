@@ -104,7 +104,7 @@ impl Job for IssueRefund {
         let proof = cx.authorize_action(ApproveRefund, &invoice).await?;
         let payments = cx.service::<PaymentGateway>()?;
         let mut db = cx.db();
-        let mut tx = cx.begin_write(&mut db).await?;
+        let mut tx = db.begin().await?;
         // Check the authorized snapshot and current membership under the write lock.
         cadre::sql(
             &proof,
@@ -214,7 +214,7 @@ impl Job for CancelShipment {
         let shipment = load_shipment(cx, self.shipment_id).await?;
         let proof = cx.authorize_action(CancelShipmentAction, &shipment).await?;
         let mut db = cx.db();
-        let mut tx = cx.begin_write(&mut db).await?;
+        let mut tx = db.begin().await?;
         cadre::sql(
             &proof,
             "UPDATE shipments SET status = 'cancelled', version = version + 1
@@ -314,7 +314,7 @@ impl Job for RollupDailyMetrics {
             .exec(&mut db)
             .await?;
         let mut analytics = cx.db_for::<AnalyticsDb>()?;
-        let mut tx = cx.begin_write_for::<AnalyticsDb>(&mut analytics).await?;
+        let mut tx = analytics.begin().await?;
         for tenant_id in tenants {
             write_daily_metric(&mut db, &mut tx, tenant_id, start, end).await?;
         }

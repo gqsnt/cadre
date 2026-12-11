@@ -3,8 +3,8 @@ use cadre_auth::{
     token_hash_hex,
 };
 use cadre_data::{
-    CadreBearerToken, CadreSession, ClearStaleDecision, IdentityLoader, ManagedAuth, TestClock, Tx,
-    with_framework_models,
+    CadreBearerToken, CadreSession, ClearStaleDecision, DatabaseHandle, IdentityLoader,
+    ManagedAuth, PrimaryDb, SharedClock, TestClock, with_framework_models,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -140,9 +140,11 @@ async fn check_session(db: toasty::Db) {
     );
 
     let mut db = auth.db();
-    let mut tx = Tx::begin_immediate_detached(&mut db, TestClock::new(now))
-        .await
-        .unwrap();
+    let mut handle = DatabaseHandle::<PrimaryDb>::new(
+        db.clone(),
+        SharedClock(std::sync::Arc::new(TestClock::new(now))),
+    );
+    let mut tx = handle.begin().await.unwrap();
     let stored = stored_session(&mut tx, &hash).await;
     assert_eq!(stored.user_id, user.id.to_string());
     assert_eq!(stored.created_at, now);
@@ -291,10 +293,11 @@ async fn check_rotation(db: toasty::Db) {
         ActiveOrSuperseded
     );
 
-    let mut db = auth.db();
-    let mut tx = Tx::begin_immediate_detached(&mut db, TestClock::new(now))
-        .await
-        .unwrap();
+    let mut handle = DatabaseHandle::<PrimaryDb>::new(
+        auth.db(),
+        SharedClock(std::sync::Arc::new(TestClock::new(now))),
+    );
+    let mut tx = handle.begin().await.unwrap();
     assert!(
         auth.rotate_session_in_tx(
             &mut tx,
@@ -345,10 +348,11 @@ async fn bearer_token_create_load_and_recheck() {
 
 async fn check_bearer(db: toasty::Db) {
     let (auth, user, now, expires) = fixture(db).await;
-    let mut db = auth.db();
-    let mut tx = Tx::begin_immediate_detached(&mut db, TestClock::new(now))
-        .await
-        .unwrap();
+    let mut handle = DatabaseHandle::<PrimaryDb>::new(
+        auth.db(),
+        SharedClock(std::sync::Arc::new(TestClock::new(now))),
+    );
+    let mut tx = handle.begin().await.unwrap();
     let grant = Grant { can_refund: true };
     let raw = auth
         .create_bearer_token(&mut tx, &user, &grant, Some(expires), now)
