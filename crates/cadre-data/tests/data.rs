@@ -153,8 +153,12 @@ impl AuthBackend for FakeAuthBackend {
         Ok(None)
     }
 
-    async fn load_bearer(&self, _token_hash: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> {
+    async fn load_bearer(
+        &self,
+        _token_hash: &BearerHash,
+    ) -> Result<Option<BearerRecord<u64, (), TenantId>>> {
         Ok(Some(BearerRecord {
+            binding: Default::default(),
             user: 1,
             grant: (),
             expires_at: None,
@@ -197,8 +201,9 @@ impl AuthRecheck<Tx<'_>> for FakeAuthBackend {
         &self,
         _tx: &mut Tx<'_>,
         _token_hash: &BearerHash,
-    ) -> Result<Option<BearerRecord<u64, ()>>> {
+    ) -> Result<Option<BearerRecord<u64, (), TenantId>>> {
         Ok(Some(BearerRecord {
+            binding: Default::default(),
             user: 1,
             grant: (),
             expires_at: None,

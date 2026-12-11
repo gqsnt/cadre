@@ -132,7 +132,7 @@ async fn check_session(db: toasty::Db) {
     assert_eq!(loaded.csrf_token, "csrf");
     assert_eq!(loaded.expires_at, expires);
     assert_eq!(loaded.revoked_at, None);
-    assert_eq!(auth.load_reauth_at(&hash).await.unwrap(), None);
+    assert_eq!(auth.load_reauth_at(&hash).await.unwrap(), Some(now));
     assert_eq!(auth.rate_limit_user_key(&user), Some(user.id.to_string()));
     assert_eq!(
         auth.load_membership(&user.id, &user).await.unwrap(),
@@ -165,6 +165,7 @@ async fn check_session(db: toasty::Db) {
             .unwrap(),
         Some(user.id)
     );
+    let before_reset = user.clone();
     user.update()
         .password_hash("changed".to_owned())
         .exec(&mut tx)
@@ -183,6 +184,16 @@ async fn check_session(db: toasty::Db) {
         ClearStaleDecision::Clearable
     );
 
+    for credentials in [&before_reset, &user] {
+        let next = generate_token().unwrap().hash();
+        assert_eq!(
+            auth.rotate_session(&hash, session(credentials, &next, now, expires, &meta), now)
+                .await
+                .unwrap(),
+            RotateOutcome::StaleOrRevoked
+        );
+        assert!(auth.load_session(&next).await.unwrap().is_none());
+    }
     let hash = generate_token().unwrap().hash();
     auth.create_session(session(&user, &hash, now, expires, &meta))
         .await
@@ -196,6 +207,30 @@ async fn check_session(db: toasty::Db) {
         auth.check_clear_stale_lineage(&hash, now).await.unwrap(),
         ClearStaleDecision::Clearable
     );
+}
+
+#[tokio::test]
+async fn rotation_preserves_login_time_and_step_up_requires_a_live_session() {
+    let (auth, user, login, expires) = fixture(connect("sqlite::memory:").await).await;
+    let later = login + jiff::SignedDuration::from_millis(100);
+    let old = generate_token().unwrap().hash();
+    let next = generate_token().unwrap().hash();
+    let meta = String::new();
+    auth.create_session(session(&user, &old, login, expires, &meta))
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.rotate_session(&old, session(&user, &next, later, expires, &meta), later)
+            .await
+            .unwrap(),
+        RotateOutcome::Rotated
+    );
+    assert_eq!(auth.load_reauth_at(&next).await.unwrap(), Some(login));
+    assert_eq!(auth.load_reauth_at(&old).await.unwrap(), None);
+    assert!(!auth.mark_reauthenticated(&old, later).await.unwrap());
+    assert!(auth.mark_reauthenticated(&next, later).await.unwrap());
+    assert_eq!(auth.load_reauth_at(&next).await.unwrap(), Some(later));
+    assert!(!auth.mark_reauthenticated(&next, expires).await.unwrap());
 }
 
 #[tokio::test]

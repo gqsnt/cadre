@@ -35,7 +35,7 @@ impl ExecAuthBackend for Store {
     type BearerGrant = bool;
     type SessionMeta = ();
 
-    fn rate_limit_user_key(&self, _: &mut dyn Executor, user: &i64) -> Option<String> {
+    fn rate_limit_user_key(&self, user: &i64) -> Option<String> {
         Some(user.to_string())
     }
 
@@ -60,9 +60,10 @@ impl ExecAuthBackend for Store {
         &self,
         _: &mut dyn Executor,
         hash: &BearerHash,
-    ) -> Result<Option<BearerRecord<i64, bool>>> {
+    ) -> Result<Option<BearerRecord<i64, bool, i64>>> {
         Ok(
             (*hash == BearerHash::from_raw("fixture")).then_some(BearerRecord {
+                binding: Default::default(),
                 user: 7,
                 grant: true,
                 expires_at: None,
@@ -102,6 +103,10 @@ impl ExecAuthBackend for Store {
         replacement: NewSession<'_, i64>,
         now: Timestamp,
     ) -> Result<RotateOutcome> {
+        if replacement.csrf_token == "force rollback failure" {
+            toasty::sql::query("ROLLBACK").exec(exec).await?;
+            return Err(cadre::Error::msg("original rotation failure"));
+        }
         if !self.revoke_session(exec, old_hash, now).await? {
             return Ok(RotateOutcome::StaleOrRevoked);
         }
@@ -158,6 +163,11 @@ async fn executor_backend_supports_admission_transactions_and_delegation() -> Re
         meta: &(),
     };
     let bearer = BearerHash::from_raw("fixture");
+
+    let mut broken = session(&next);
+    broken.csrf_token = "force rollback failure";
+    let error = auth.rotate_session(&old, broken, now).await.unwrap_err();
+    assert_eq!(error.to_string(), "original rotation failure");
 
     auth.create_session(session(&old)).await?;
     assert_eq!(auth.load_session(&old).await?.unwrap().user, 7);

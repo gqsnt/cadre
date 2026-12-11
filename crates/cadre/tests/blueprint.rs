@@ -476,12 +476,12 @@ impl AuthUser for User {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Loader;
 
 impl IdentityLoader for Loader {
     type User = User;
-    type TenantId = ();
+    type TenantId = u64;
     type Membership = ();
     type BearerGrant = ();
     type SessionMeta = ();
@@ -490,7 +490,7 @@ impl IdentityLoader for Loader {
         Ok(Some(User(id)))
     }
 
-    async fn load_membership(&self, _: &mut dyn Executor, _: &(), _: &User) -> Result<Option<()>> {
+    async fn load_membership(&self, _: &mut dyn Executor, _: &u64, _: &User) -> Result<Option<()>> {
         Ok(None)
     }
 }
@@ -510,9 +510,9 @@ async fn check_auth(cx: &Cx) -> Result<&'static str> {
 struct Record;
 
 impl Resource for Record {
-    type TenantId = ();
+    type TenantId = u64;
 
-    fn tenant_id(&self) -> Option<&()> {
+    fn tenant_id(&self) -> Option<&u64> {
         None
     }
 }
@@ -587,8 +587,16 @@ async fn custom_auth_infers_backend_and_extension_receives_injected_inputs() {
     let doc = ConfigDocument::from_toml_str_with_env(&source, None, |_| None).unwrap();
     let clock = test_clock();
     let make_once: Box<dyn FnOnce(Db) -> Backend> = Box::new(make_backend);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
     for blueprint in [
-        App::new().auth(AuthSpec::custom(make_backend).delegated()),
+        App::new().auth(
+            AuthSpec::custom(move |db| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                make_backend(db)
+            })
+            .delegated(),
+        ),
         App::new().auth(AuthSpec::custom(make_once).delegated_with(make_backend)),
         App::new().auth_managed::<Loader>(),
     ] {
@@ -635,4 +643,5 @@ async fn custom_auth_infers_backend_and_extension_receives_injected_inputs() {
             "{outcome:?}"
         );
     }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

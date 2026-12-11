@@ -198,7 +198,7 @@ impl AuthBackend for NoopAuthBackend {
     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> {
         Ok(None)
     }
-    async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> {
+    async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> {
         Ok(None)
     }
     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> {

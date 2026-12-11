@@ -255,8 +255,9 @@ impl AuthBackend for CasAuth {
     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<()>>> {
         Ok(None)
     }
-    async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<(), ()>>> {
+    async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<(), (), i64>>> {
         Ok(Some(BearerRecord {
+            binding: Default::default(),
             user: (),
             grant: (),
             expires_at: None,
@@ -294,7 +295,7 @@ impl AuthRecheck<Tx<'_>> for CasAuth {
         &self,
         _: &mut Tx<'_>,
         hash: &BearerHash,
-    ) -> Result<Option<BearerRecord<(), ()>>> {
+    ) -> Result<Option<BearerRecord<(), (), i64>>> {
         self.load_bearer(hash).await
     }
     async fn load_membership_in_tx(

@@ -6,7 +6,6 @@ use std::{
     marker::PhantomData,
     num::NonZeroU32,
     path::Path,
-    rc::Rc,
     sync::Arc,
 };
 
@@ -26,6 +25,7 @@ use crate::{
     service::{ScopedDatabases, ServiceConfig},
 };
 
+type AuthStep = Box<dyn FnOnce(ConfigRuntimeBuilder, Db) -> ConfigRuntimeBuilder>;
 type BuilderStep = Box<dyn FnOnce(ConfigRuntimeBuilder) -> ConfigRuntimeBuilder>;
 type BootStep = Box<dyn FnOnce(&Boot<'_>) -> Result<BuilderStep>>;
 
@@ -54,7 +54,7 @@ pub struct App {
     pub(crate) services: ServiceGraph,
     queues: Vec<QueueDeclaration>,
     cron: Vec<Cron>,
-    auth: Option<BuilderStep>,
+    auth: Option<AuthStep>,
     duplicate_auth: bool,
     http: Vec<BootStep>,
 }
@@ -110,15 +110,17 @@ impl App {
 
     /// Configures managed HTTP and delegated job authentication.
     pub fn auth_managed<L: IdentityLoader>(self) -> Self {
-        self.with_auth(Box::new(ConfigRuntimeBuilder::auth_managed::<L>))
+        self.with_auth(Box::new(|builder, _| builder.auth_managed::<L>()))
     }
 
     /// Configures application-owned authentication.
-    pub fn auth<B: AuthBackend>(self, auth: AuthSpec<B, impl FnOnce(Db) -> B + 'static>) -> Self {
-        self.with_auth(Box::new(move |builder| auth.install(builder)))
+    pub fn auth<B: AuthBackend>(self, auth: AuthSpec<B>) -> Self {
+        self.with_auth(Box::new(move |builder, db| {
+            (auth.install)(builder, (auth.make)(db))
+        }))
     }
 
-    fn with_auth(mut self, auth: BuilderStep) -> Self {
+    fn with_auth(mut self, auth: AuthStep) -> Self {
         self.duplicate_auth |= self.auth.replace(auth).is_some();
         self
     }
@@ -332,11 +334,11 @@ impl App {
                 .into_iter()
                 .fold(builder, |builder, schedule| builder.schedule(schedule))
         });
-        if let Some(auth) = auth {
-            builder = auth(builder);
-        }
         builder
             .build_with_setup(Some(schema_profile), move |mut builder, databases| {
+                if let Some(auth) = auth {
+                    builder = auth(builder, databases.primary());
+                }
                 let resolver = ServiceResolver::from_source(
                     &services,
                     source,
@@ -680,39 +682,34 @@ impl SchedulePolicy<'_> {
     }
 }
 
-type InstallAuth<F> = Box<dyn FnOnce(ConfigRuntimeBuilder, F) -> ConfigRuntimeBuilder>;
+type InstallAuth<B> = Box<dyn FnOnce(ConfigRuntimeBuilder, B) -> ConfigRuntimeBuilder>;
 
 /// Application-owned authentication factories for HTTP and optional delegated jobs.
 #[must_use]
-pub struct AuthSpec<B: AuthBackend, F = fn(Db) -> B> {
-    make: F,
-    install: InstallAuth<F>,
-    backend: PhantomData<fn() -> B>,
+pub struct AuthSpec<B: AuthBackend> {
+    make: Box<dyn FnOnce(Db) -> B>,
+    install: InstallAuth<B>,
 }
 
-impl<B: AuthBackend, F: FnOnce(Db) -> B + 'static> AuthSpec<B, F> {
-    /// Uses the app's auth settings with the supplied primary-database backend factory.
-    pub fn custom(make: F) -> Self {
+impl<B: AuthBackend> AuthSpec<B> {
+    /// Builds the backend on the primary database at startup.
+    pub fn custom(make: impl FnOnce(Db) -> B + 'static) -> Self {
         Self {
-            make,
-            install: Box::new(ConfigRuntimeBuilder::auth_from_config::<B, F>),
-            backend: PhantomData,
+            make: Box::new(make),
+            install: Box::new(|builder, backend| builder.auth_from_config(move |_| backend)),
         }
     }
 
-    /// Uses the same backend factory for HTTP and delegated job authentication.
-    /// The factory builds a backend for each consumer.
+    /// Shares the built backend with delegated jobs.
     pub fn delegated(mut self) -> Self
     where
-        B: DelegatedAuthBackend<B>,
-        F: Fn(Db) -> B,
+        B: Clone + DelegatedAuthBackend<B>,
     {
-        self.install = Box::new(|builder, make| {
-            let make = Rc::new(make);
-            let make_http = Rc::clone(&make);
+        self.install = Box::new(|builder, backend| {
+            let delegated = backend.clone();
             builder
-                .auth_from_config(move |db| make_http(db))
-                .delegated_auth_from_db::<B, B, _>(move |db| make(db))
+                .auth_from_config(move |_| backend)
+                .delegated_auth::<B, B>(delegated)
         });
         self
     }
@@ -722,16 +719,19 @@ impl<B: AuthBackend, F: FnOnce(Db) -> B + 'static> AuthSpec<B, F> {
         mut self,
         make: impl FnOnce(Db) -> D + 'static,
     ) -> Self {
-        self.install = Box::new(move |builder, make_http| {
+        self.install = Box::new(move |builder, backend| {
             builder
-                .auth_from_config(make_http)
+                .auth_from_config(move |_| backend)
                 .delegated_auth_from_db::<B, D, _>(make)
         });
         self
     }
+}
 
-    fn install(self, builder: ConfigRuntimeBuilder) -> ConfigRuntimeBuilder {
-        (self.install)(builder, self.make)
+impl<E: crate::ExecAuthBackend> AuthSpec<crate::DbAuth<E>> {
+    /// Adapts executor-based authentication storage to the primary database.
+    pub fn exec(backend: E) -> Self {
+        Self::custom(move |db| crate::DbAuth::new(db, backend))
     }
 }
 

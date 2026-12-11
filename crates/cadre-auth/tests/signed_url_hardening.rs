@@ -381,9 +381,10 @@ impl AuthBackend for Backend {
         }))
     }
 
-    async fn load_bearer(&self, hash: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> {
+    async fn load_bearer(&self, hash: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> {
         Ok(
             (*hash == BearerHash::from_raw(BEARER)).then_some(BearerRecord {
+                binding: Default::default(),
                 user: 8,
                 grant: (),
                 expires_at: None,

@@ -1026,7 +1026,7 @@ impl AuthBackend for MemAuthBackend {
     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<TestUser>>> {
         Ok(None)
     }
-    async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<TestUser, ()>>> {
+    async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<TestUser, (), u64>>> {
         Ok(None)
     }
     async fn load_membership(&self, tid: &u64, user: &TestUser) -> Result<Option<TestRole>> {

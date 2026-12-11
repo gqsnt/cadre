@@ -172,6 +172,7 @@ enum ResolvedCredential<B: AuthBackend> {
     },
     Bearer {
         token_hash: BearerHash,
+        tenant: Option<B::TenantId>,
         grant: B::BearerGrant,
     },
 }
@@ -184,6 +185,16 @@ struct ResolvedAuth<B: AuthBackend> {
 impl<B: AuthBackend> ResolvedAuth<B> {
     fn user(&self) -> &B::User {
         &self.user
+    }
+
+    fn permits_tenant(&self, target: Option<&B::TenantId>) -> bool {
+        match &self.credential {
+            ResolvedCredential::Bearer {
+                tenant: Some(bound),
+                ..
+            } => Some(bound) == target,
+            _ => true,
+        }
     }
 
     fn grant(&self) -> CredentialGrant<'_, B::BearerGrant> {
@@ -625,6 +636,7 @@ impl<B: AuthBackend> Auth<B> {
     async fn reload_live_credential<Tx: ?Sized>(
         frame: &AuthFrame<B>,
         tx: &mut Tx,
+        target: Option<&B::TenantId>,
     ) -> Result<(B::User, LiveGrant<B::BearerGrant>)>
     where
         B: AuthRecheck<Tx>,
@@ -654,6 +666,15 @@ impl<B: AuthBackend> Auth<B> {
                 let now = frame.inner.clock.now_utc();
                 if rec.revoked_at.is_some() || rec.expires_at.is_some_and(|exp| now >= exp) {
                     return Err(unauthorized().into());
+                }
+                if rec
+                    .binding
+                    .tenant
+                    .as_ref()
+                    .is_some_and(|bound| Some(bound) != target)
+                    || !resolved.permits_tenant(target)
+                {
+                    return Err(forbidden().into());
                 }
                 Ok((rec.user, LiveGrant::Bearer(rec.grant)))
             }
@@ -708,7 +729,8 @@ impl<B: AuthBackend> Auth<B> {
             return Err(not_found().into());
         }
 
-        let (live_user, live_grant) = Self::reload_live_credential(frame, tx).await?;
+        let (live_user, live_grant) =
+            Self::reload_live_credential(frame, tx, resource.tenant_id()).await?;
         let live_membership = match &frame.tenant_id {
             Some(tid) => {
                 let m = frame
@@ -763,7 +785,8 @@ impl<B: AuthBackend> Auth<B> {
             Error::msg("authorize_tenant_in_tx called on a route that is not tenant-bound")
         })?;
 
-        let (live_user, live_grant) = Self::reload_live_credential(frame, tx).await?;
+        let (live_user, live_grant) =
+            Self::reload_live_credential(frame, tx, Some(tenant_id)).await?;
         let live_membership = frame
             .inner
             .backend
@@ -805,6 +828,9 @@ impl<B: AuthBackend> Auth<B> {
             && resource.tenant_id() != Some(route_tenant)
         {
             return Err(not_found().into());
+        }
+        if !resolved.permits_tenant(resource.tenant_id()) {
+            return Err(forbidden().into());
         }
         let membership = frame.current_membership();
         decision_to_result(action.decide(resolved.user(), membership, resolved.grant(), resource))?;
@@ -862,6 +888,9 @@ impl<B: AuthBackend> Auth<B> {
         if let Some(route_tenant) = &frame.tenant_id
             && resource.tenant_id() != Some(route_tenant)
         {
+            return Ok(false);
+        }
+        if !resolved.permits_tenant(resource.tenant_id()) {
             return Ok(false);
         }
         Ok(matches!(
@@ -1830,6 +1859,7 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
                             user: rec.user,
                             credential: ResolvedCredential::Bearer {
                                 token_hash,
+                                tenant: rec.binding.tenant,
                                 grant: rec.grant,
                             },
                         })
@@ -1857,6 +1887,9 @@ impl<B: AuthBackend> Layer for AuthLayer<B> {
             // Step 7: Enforce tenant membership (missing membership -> 404 Not Found).
             let membership = match (&tenant_id, &resolved) {
                 (Some(tid), Some(res)) => {
+                    if !res.permits_tenant(Some(tid)) {
+                        return Err(forbidden().into());
+                    }
                     let m = self
                         .inner
                         .backend

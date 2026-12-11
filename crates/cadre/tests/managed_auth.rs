@@ -371,6 +371,16 @@ auto_schema = true
     assert!(set_cookie(&response).contains("Max-Age=60"));
     let cookie = cookie_pair(&response);
     assert!(cookie.starts_with("__Host-managed_session="));
+    let logged_in = request(
+        &app,
+        Method::GET,
+        "/account",
+        &[("cookie", &cookie)],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(body(logged_in).await, "1:true");
+    clock.advance(SignedDuration::from_secs(2));
     let rotated = change_session(&app, "/rotate", &cookie, &body(response).await).await;
     assert_eq!(rotated.status(), StatusCode::OK);
     let cookie = cookie_pair(&rotated);
@@ -393,8 +403,23 @@ auto_schema = true
             .unwrap(),
         ProcessOutcome::Acked { .. }
     ));
-    clock.advance(SignedDuration::from_secs(10));
+    clock.advance(SignedDuration::from_secs(8));
     assert_eq!(body(account().await).await, "1:false");
+    let session = Cookie::parse_encoded(cookie.clone()).unwrap();
+    let hash = cadre::topcoat::session::Token::decode(session.value())
+        .unwrap()
+        .hash();
+    let backend = ManagedAuth::new(app.db().db(), TestIdentity);
+    let mut handle = app.db();
+    let mut tx = handle.begin().await.unwrap();
+    assert!(
+        backend
+            .mark_reauthenticated_in_tx(&mut tx, &hash, cadre::Clock::now_utc(&clock))
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(body(account().await).await, "1:true");
     user.update()
         .password_hash("changed")
         .exec(&mut app.db())

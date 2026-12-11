@@ -33,10 +33,55 @@ impl<U: fmt::Debug> fmt::Debug for SessionRecord<U> {
     }
 }
 
+/// A printable ASCII label for managing bearer tokens.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct BearerLabel(String);
+
+impl BearerLabel {
+    pub fn new(value: impl Into<String>) -> Result<Self> {
+        let value = value.into();
+        if !(1..=128).contains(&value.len())
+            || value.trim() != value
+            || !value.bytes().all(|b| (b' '..=b'~').contains(&b))
+        {
+            return Err(topcoat::Error::msg("invalid bearer label"));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for BearerLabel {
+    type Err = topcoat::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+/// Optional tenant restriction and management label of a bearer token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BearerBinding<T = ()> {
+    pub tenant: Option<T>,
+    pub label: Option<BearerLabel>,
+}
+
+impl<T> Default for BearerBinding<T> {
+    fn default() -> Self {
+        Self {
+            tenant: None,
+            label: None,
+        }
+    }
+}
+
 /// A persisted Bearer token row loaded by [`AuthBackend::load_bearer`] or
 /// [`AuthRecheck::recheck_bearer_in_tx`].
 #[derive(Debug, Clone)]
-pub struct BearerRecord<U, G> {
+pub struct BearerRecord<U, G, T = ()> {
+    pub binding: BearerBinding<T>,
     pub user: U,
     pub grant: G,
     pub expires_at: Option<Timestamp>,
@@ -91,6 +136,12 @@ pub trait Resource: Send + Sync + 'static {
     fn tenant_id(&self) -> Option<&Self::TenantId>;
 }
 
+type BackendBearer<B> = BearerRecord<
+    <B as AuthBackend>::User,
+    <B as AuthBackend>::BearerGrant,
+    <B as AuthBackend>::TenantId,
+>;
+
 /// Application-supplied persistence adapter for request-admission lookups and
 /// commit-first session lifecycle operations.
 ///
@@ -121,7 +172,7 @@ pub trait AuthBackend: Send + Sync + 'static {
     fn load_bearer(
         &self,
         token_hash: &BearerHash,
-    ) -> impl Future<Output = Result<Option<BearerRecord<Self::User, Self::BearerGrant>>>> + Send;
+    ) -> impl Future<Output = Result<Option<BackendBearer<Self>>>> + Send;
 
     /// Loads a user's membership in `tenant_id` during request admission.
     fn load_membership(
@@ -214,7 +265,7 @@ pub trait AuthRecheck<Tx: ?Sized>: AuthBackend {
         &self,
         tx: &mut Tx,
         token_hash: &BearerHash,
-    ) -> impl Future<Output = Result<Option<BearerRecord<Self::User, Self::BearerGrant>>>> + Send;
+    ) -> impl Future<Output = Result<Option<BackendBearer<Self>>>> + Send;
 
     /// Authoritatively reloads a user's tenant membership inside the caller's open write transaction `tx`.
     fn load_membership_in_tx(
@@ -223,4 +274,22 @@ pub trait AuthRecheck<Tx: ?Sized>: AuthBackend {
         tenant_id: &Self::TenantId,
         user: &Self::User,
     ) -> impl Future<Output = Result<Option<Self::Membership>>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BearerLabel;
+
+    #[test]
+    fn label_requires_trimmed_printable_ascii() {
+        for invalid in ["", " ", " padded", "padded ", "a\tb", "café", "a\x7f"] {
+            assert!(BearerLabel::new(invalid).is_err());
+        }
+        assert!(BearerLabel::new("x".repeat(129)).is_err());
+        assert_eq!(
+            BearerLabel::new("x".repeat(128)).unwrap().as_str().len(),
+            128
+        );
+        assert!(BearerLabel::new("deploy key").is_ok());
+    }
 }

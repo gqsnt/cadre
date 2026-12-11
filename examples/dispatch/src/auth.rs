@@ -40,6 +40,7 @@ pub struct DispatchBearerGrant {
     pub scopes: DispatchScopes,
 }
 
+#[derive(Clone)]
 pub struct DispatchAuth;
 
 impl DispatchAuth {
@@ -128,7 +129,7 @@ async fn load_session(
 async fn load_bearer(
     exec: &mut dyn Executor,
     token_hash: &BearerHash,
-) -> Result<Option<BearerRecord<Account, DispatchBearerGrant>>> {
+) -> Result<Option<BearerRecord<Account, DispatchBearerGrant, TenantId>>> {
     let Some(row) = DispatchApiKeyRow::filter(
         DispatchApiKeyRow::fields()
             .token_hash()
@@ -143,7 +144,14 @@ async fn load_bearer(
     let Some(user) = enabled_account(exec, row.account_id).await? else {
         return Ok(None);
     };
+    let Ok(label) = cadre::BearerLabel::new(row.label) else {
+        return Ok(None);
+    };
     Ok(Some(BearerRecord {
+        binding: cadre::BearerBinding {
+            tenant: row.tenant_id,
+            label: Some(label),
+        },
         user,
         grant: DispatchBearerGrant {
             tenant_id: row.tenant_id,
@@ -233,7 +241,7 @@ impl ExecAuthBackend for DispatchAuth {
     type BearerGrant = DispatchBearerGrant;
     type SessionMeta = DispatchSessionMeta;
 
-    fn rate_limit_user_key(&self, _: &mut dyn Executor, user: &Account) -> Option<String> {
+    fn rate_limit_user_key(&self, user: &Account) -> Option<String> {
         Some(user.id.to_string())
     }
 
@@ -249,7 +257,7 @@ impl ExecAuthBackend for DispatchAuth {
         &self,
         exec: &mut dyn Executor,
         token_hash: &BearerHash,
-    ) -> Result<Option<BearerRecord<Account, DispatchBearerGrant>>> {
+    ) -> Result<Option<BearerRecord<Account, DispatchBearerGrant, TenantId>>> {
         load_bearer(exec, token_hash).await
     }
 

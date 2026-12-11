@@ -76,17 +76,29 @@ pub(super) async fn managed_auth(mut db: Db, now: Timestamp, expiry: Timestamp) 
         .await?
         .unwrap();
     assert_eq!((bearer.user.id(), bearer.expires_at), (7, Some(expiry)));
+    let label = cadre::BearerLabel::new("deploy")?;
     let issue = |tenant_id| BearerTokenMetadata {
         tenant_id,
-        label: Some("deploy"),
+        label: Some(label.clone()),
     };
     let mut hashes = Vec::new();
-    for tenant in [Some("tenant-a"), Some("tenant-a"), Some("tenant-b"), None] {
+    for tenant in [Some(1), Some(1), Some(2), None] {
         let raw = auth
             .issue_bearer_with_metadata(&mut db, &user, &(), None, now, issue(tenant))
             .await?;
         hashes.push(BearerHash::from_raw(&raw));
     }
+    let expired = auth
+        .issue_bearer_with_metadata(&mut db, &user, &(), Some(now), now, issue(Some(1)))
+        .await?;
+    let binding = auth.load_bearer(&hashes[0]).await?.unwrap().binding;
+    assert_eq!(binding.tenant, Some(1));
+    assert_eq!(binding.label.as_ref(), Some(&label));
+    assert_eq!(
+        auth.revoke_bearer_by_label(&mut db, Some(&1), Some(&8), &label, now)
+            .await?,
+        0
+    );
     let tokens = CadreBearerToken::all().exec(&mut db).await?;
     let token_with_hash = |hash: &BearerHash| {
         tokens
@@ -102,18 +114,25 @@ pub(super) async fn managed_auth(mut db: Db, now: Timestamp, expiry: Timestamp) 
     let labeled = token_with_hash(&hashes[0]);
     assert_eq!(
         (labeled.tenant_id.as_deref(), labeled.label.as_deref()),
-        (Some("tenant-a"), Some("deploy"))
+        (Some("1"), Some("deploy"))
     );
 
     assert_eq!(
-        auth.revoke_bearer_by_label(&mut db, Some("tenant-a"), "deploy", now)
+        auth.revoke_bearer_by_label(&mut db, Some(&1), Some(&7), &label, now)
             .await?,
         2
     );
     assert_eq!(
-        auth.revoke_bearer_by_label(&mut db, Some("tenant-a"), "deploy", expiry)
+        auth.revoke_bearer_by_label(&mut db, Some(&1), Some(&7), &label, expiry)
             .await?,
         0
+    );
+    assert_eq!(
+        auth.load_bearer(&BearerHash::from_raw(&expired))
+            .await?
+            .unwrap()
+            .revoked_at,
+        None
     );
     for (hash, revoked_at) in hashes.iter().zip([Some(now), Some(now), None, None]) {
         assert_eq!(
@@ -122,11 +141,18 @@ pub(super) async fn managed_auth(mut db: Db, now: Timestamp, expiry: Timestamp) 
         );
     }
     assert_eq!(
-        auth.revoke_bearer_by_label(&mut db, None, "deploy", now)
+        auth.revoke_bearer_by_label(&mut db, None, None, &label, now)
             .await?,
         1
     );
     assert!(auth.revoke_bearer(&mut db, &hashes[2], now).await?);
     assert!(!auth.revoke_bearer(&mut db, &hashes[2], expiry).await?);
+    cadre::exec_sql_with_placeholders(
+        &mut db,
+        "UPDATE cadre_bearer_tokens SET tenant_id = {1} WHERE token_hash = {2}",
+        ["invalid tenant".into(), hashes[0].to_hex().into()],
+    )
+    .await?;
+    assert!(auth.load_bearer(&hashes[0]).await?.is_none());
     Ok(())
 }

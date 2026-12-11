@@ -28,7 +28,7 @@
 //!     type BearerGrant = ();
 //!     type SessionMeta = ();
 //!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
 //!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
 //!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
 //!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
@@ -70,7 +70,7 @@
 //!     type BearerGrant = ();
 //!     type SessionMeta = ();
 //!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
 //!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
 //!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
 //!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
@@ -78,7 +78,7 @@
 //! }
 //! impl AuthRecheck<RealTx<'_>> for Backend {
 //!     async fn recheck_session_in_tx(&self, _: &mut RealTx<'_>, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn recheck_bearer_in_tx(&self, _: &mut RealTx<'_>, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn recheck_bearer_in_tx(&self, _: &mut RealTx<'_>, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
 //!     async fn load_membership_in_tx(&self, _: &mut RealTx<'_>, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
 //! }
 //!
@@ -117,7 +117,7 @@
 //!     type BearerGrant = ();
 //!     type SessionMeta = ();
 //!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
 //!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
 //!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
 //!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
@@ -161,7 +161,7 @@
 //!     type BearerGrant = ();
 //!     type SessionMeta = ();
 //!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
 //!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
 //!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
 //!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
@@ -193,7 +193,7 @@
 //!     type BearerGrant = ();
 //!     type SessionMeta = ();
 //!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
 //!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
 //!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
 //!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
@@ -221,7 +221,7 @@
 //!     type BearerGrant = ();
 //!     type SessionMeta = RequiredMeta;
 //!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
 //!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
 //!     async fn create_session(&self, _: NewSession<'_, u64, RequiredMeta>) -> Result<()> { Ok(()) }
 //!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, RequiredMeta>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
@@ -248,7 +248,7 @@
 //!     type BearerGrant = ();
 //!     type SessionMeta = ();
 //!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
 //!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
 //!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
 //!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
@@ -256,7 +256,7 @@
 //! }
 //! impl AuthRecheck<FakeTx> for Backend {
 //!     async fn recheck_session_in_tx(&self, _: &mut FakeTx, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn recheck_bearer_in_tx(&self, _: &mut FakeTx, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn recheck_bearer_in_tx(&self, _: &mut FakeTx, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
 //!     async fn load_membership_in_tx(&self, _: &mut FakeTx, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
 //! }
 //! struct Item(u64);
@@ -290,7 +290,7 @@
 //!     type BearerGrant = ();
 //!     type SessionMeta = ();
 //!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
 //!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
 //!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
 //!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
@@ -327,7 +327,7 @@
 //!     type BearerGrant = ();
 //!     type SessionMeta = ();
 //!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, ()>>> { Ok(None) }
+//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
 //!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
 //!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
 //!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
@@ -353,8 +353,8 @@ pub use action::{
     TenantProof, TenantReadProof, Write,
 };
 pub use backend::{
-    AuthBackend, AuthRecheck, AuthSessionTx, BearerRecord, NewSession, Resource, RotateOutcome,
-    SessionRecord,
+    AuthBackend, AuthRecheck, AuthSessionTx, BearerBinding, BearerLabel, BearerRecord, NewSession,
+    Resource, RotateOutcome, SessionRecord,
 };
 pub use cadre_core::{
     AfterCommit, Clock, CommitWitness, Format, Profile, SystemClock, TestClock, VerifiedSignedQuery,

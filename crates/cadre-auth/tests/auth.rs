@@ -109,7 +109,7 @@ impl Resource for Order {
 #[derive(Default)]
 struct StoreState {
     sessions: HashMap<String, SessionRecord<TestUser>>,
-    bearers: HashMap<String, BearerRecord<TestUser, BearerScopes>>,
+    bearers: HashMap<String, BearerRecord<TestUser, BearerScopes, OrgId>>,
     memberships: HashMap<(OrgId, u64), Role>,
     fail_next_create: bool,
 }
@@ -139,7 +139,7 @@ impl AuthBackend for MemBackend {
     async fn load_bearer(
         &self,
         token_hash: &BearerHash,
-    ) -> Result<Option<BearerRecord<TestUser, BearerScopes>>> {
+    ) -> Result<Option<BearerRecord<TestUser, BearerScopes, OrgId>>> {
         let s = self.state.lock().await;
         Ok(s.bearers.get(&token_hash.to_hex()).cloned())
     }
@@ -220,7 +220,7 @@ impl AuthRecheck<FakeTx<'_>> for MemBackend {
         &self,
         tx: &mut FakeTx<'_>,
         token_hash: &BearerHash,
-    ) -> Result<Option<BearerRecord<TestUser, BearerScopes>>> {
+    ) -> Result<Option<BearerRecord<TestUser, BearerScopes, OrgId>>> {
         Ok(tx.0.bearers.get(&token_hash.to_hex()).cloned())
     }
 
@@ -575,6 +575,7 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
     backend.state.lock().await.bearers.insert(
         BearerHash::from_raw("tok_live").to_hex(),
         BearerRecord {
+            binding: Default::default(),
             user: TestUser::normal(1, "Ada"),
             grant: BearerScopes { can_refund: true },
             expires_at: None,
@@ -1215,6 +1216,7 @@ async fn one_target_cross_tenant_and_recheck_catch_revocation_demotion_and_scope
     backend.state.lock().await.bearers.insert(
         BearerHash::from_raw("tok_race").to_hex(),
         BearerRecord {
+            binding: Default::default(),
             user: TestUser::normal(1, "Ada"),
             grant: BearerScopes { can_refund: true },
             expires_at: None,
@@ -1258,6 +1260,14 @@ async fn one_target_cross_tenant_and_recheck_catch_revocation_demotion_and_scope
         let mut guard = backend.state.lock().await;
         let mut live_order = Order { org_id, paid: true };
         match mode.as_str() {
+            "rebind" => {
+                guard
+                    .bearers
+                    .get_mut(&BearerHash::from_raw("tok_race").to_hex())
+                    .unwrap()
+                    .binding
+                    .tenant = Some(OrgId(2));
+            }
             "demote" => {
                 guard.memberships.insert((org_id, 1), Role::Staff);
             }
@@ -1320,6 +1330,8 @@ async fn one_target_cross_tenant_and_recheck_catch_revocation_demotion_and_scope
     // revocation (401), AND live resource state change (403)!
     for (mode, expected) in [
         ("ok", StatusCode::OK),
+        ("rebind", StatusCode::FORBIDDEN),
+        ("wrong-tenant", StatusCode::FORBIDDEN),
         ("demote", StatusCode::FORBIDDEN),
         ("remove-member", StatusCode::NOT_FOUND),
         ("narrow-bearer", StatusCode::FORBIDDEN),
@@ -1334,6 +1346,11 @@ async fn one_target_cross_tenant_and_recheck_catch_revocation_demotion_and_scope
                 .bearers
                 .get_mut(&BearerHash::from_raw("tok_race").to_hex())
                 .unwrap();
+            b.binding.tenant = Some(if mode == "wrong-tenant" {
+                OrgId(2)
+            } else {
+                OrgId(1)
+            });
             b.grant.can_refund = true;
             b.revoked_at = None;
         }
@@ -1365,6 +1382,7 @@ async fn proof_recheck_matches_authorize_on_non_tenant_superadmin_route() {
     backend.state.lock().await.bearers.insert(
         BearerHash::from_raw("tok_root").to_hex(),
         BearerRecord {
+            binding: Default::default(),
             user: superadmin,
             grant: BearerScopes { can_refund: true },
             expires_at: None,

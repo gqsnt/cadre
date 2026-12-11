@@ -35,10 +35,10 @@ pub use toasty::codegen_support::core as toasty_core;
 pub use topcoat;
 
 pub use auth::{
-    Access, Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BindingPolicyExt,
-    CredentialGrant, Decision, Guard, Identity, PasswordHasher, PolicyGroup, Proof, Read,
-    ReadProof, Resource, SessionCookie, SignedHref, SignedUrlConfig, Write, guest_csrf_token,
-    verify_guest_csrf,
+    Access, Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BearerBinding, BearerLabel,
+    BindingPolicyExt, CredentialGrant, Decision, Guard, Identity, PasswordHasher, PolicyGroup,
+    Proof, Read, ReadProof, Resource, SessionCookie, SignedHref, SignedUrlConfig, Write,
+    guest_csrf_token, verify_guest_csrf,
 };
 pub use config::{
     AppConfig, AuthConfig, Config, ConfigDocument, ConfigError, ConfigSection, CronSectionConfig,
