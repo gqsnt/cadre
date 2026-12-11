@@ -71,14 +71,17 @@ url = "${secret:connections.main}"
     )
     .unwrap();
     let config = Config::load_from_dir(&dir.0).unwrap();
-    assert_eq!(config.profile, Profile::Development);
-    assert_eq!(config.server.bind, "127.0.0.1:9090");
+    assert_eq!(config.profile(), Profile::Development);
+    assert_eq!(config.server().bind, "127.0.0.1:9090");
     assert_eq!(
-        config.server.public_origin.as_deref(),
+        config.server().public_origin.as_deref(),
         Some("http://localhost:8080")
     );
-    assert!(config.database.auto_schema);
-    assert_eq!(config.database.url.unwrap().expose(), "database-from-file");
+    assert!(config.database().auto_schema);
+    assert_eq!(
+        config.database().url.as_ref().unwrap().expose(),
+        "database-from-file"
+    );
 
     let override_path = dir.0.join("override.toml");
     fs::write(
@@ -88,7 +91,7 @@ url = "${secret:connections.main}"
     .unwrap();
     let config = Config::load_files(&base, Some(&override_path)).unwrap();
     assert_eq!(
-        config.database.url.unwrap().expose(),
+        config.database().url.as_ref().unwrap().expose(),
         "database-from-override"
     );
 }
@@ -110,7 +113,10 @@ url = "${{secret:db.main-password}}"
             }
         })
         .unwrap();
-    assert_eq!(config.database.url.unwrap().expose(), "database-from-ci");
+    assert_eq!(
+        config.database().url.as_ref().unwrap().expose(),
+        "database-from-ci"
+    );
 }
 
 #[test]
@@ -410,13 +416,13 @@ backoff_max_secs = 15
 "#,
         "",
     );
-    let mail = &config.jobs.queues["mail"];
+    let mail = &config.jobs().queues["mail"];
     assert_eq!(mail.backoff_base_secs, Some(2));
     assert_eq!(mail.backoff_max_secs, Some(12));
     let backoff = mail.to_worker_config("mail").unwrap().backoff;
     assert_eq!(backoff.base, SignedDuration::from_secs(2));
     assert_eq!(backoff.max, SignedDuration::from_secs(12));
-    let backoff = config.jobs.queues["default"]
+    let backoff = config.jobs().queues["default"]
         .to_worker_config("default")
         .unwrap()
         .backoff;
@@ -457,7 +463,7 @@ fn hkdf_key_separation_and_signed_url_rotation() {
         ),
         "",
     );
-    let keys = rotated.derived_keys;
+    let keys = rotated.derived_keys();
     assert_ne!(keys.cursor_key.expose(), keys.flash_key.expose());
     assert_eq!(
         keys.cursor_key,
@@ -465,17 +471,17 @@ fn hkdf_key_separation_and_signed_url_rotation() {
             &format!("profile = 'test'\n[secrets]\nmaster_key = '{MASTER}'"),
             ""
         )
-        .derived_keys
+        .derived_keys()
         .cursor_key,
     );
     assert_ne!(
-        Config::test().derived_keys.cursor_key,
-        Config::test().derived_keys.cursor_key,
+        Config::test().derived_keys().cursor_key,
+        Config::test().derived_keys().cursor_key,
     );
 
     let ttl = SignedDuration::from_secs(30);
-    let old = SignedUrlConfig::new("app", old.derived_keys.signed_url_keys, ttl).unwrap();
-    let current = SignedUrlConfig::new("app", keys.signed_url_keys, ttl).unwrap();
+    let old = SignedUrlConfig::new("app", old.derived_keys().signed_url_keys.clone(), ttl).unwrap();
+    let current = SignedUrlConfig::new("app", keys.signed_url_keys.clone(), ttl).unwrap();
     let old_link = sign_url(&old, &SystemClock, Method::GET, "leaf", "/files", ttl).unwrap();
     let new_link = sign_url(&current, &SystemClock, Method::GET, "leaf", "/files", ttl).unwrap();
 
@@ -537,31 +543,33 @@ renew_interval_secs = 15
 poll_interval_ms = 80
 "#;
     let config = load(base, "");
-    assert_eq!(config.app.name, "reports");
-    assert_eq!(config.profile, Profile::Development);
+    assert_eq!(config.app().name, "reports");
+    assert_eq!(config.profile(), Profile::Development);
     assert_eq!(config.public_origin(), Some("https://reports.test"));
-    assert_eq!(config.server.drain_timeout_secs, 25);
-    assert_eq!(config.server.readiness_grace_secs, 0);
+    assert_eq!(config.server().drain_timeout_secs, 25);
+    assert_eq!(config.server().readiness_grace_secs, 0);
     assert_eq!(
-        config.server.hsts_policy(),
+        config.server().hsts_policy(),
         HstsPolicy::Enabled {
             max_age_secs: 86400,
             include_subdomains: true,
         }
     );
-    assert_eq!(config.databases.len(), 2);
-    assert!(config.databases["main"].memory);
-    assert_eq!(config.databases["main"].driver, DatabaseDriver::Sqlite);
-    let analytics = &config.databases["analytics"];
+    assert_eq!(config.databases().len(), 2);
+    assert!(config.databases()["main"].memory);
+    assert_eq!(config.databases()["main"].driver, DatabaseDriver::Sqlite);
+    let analytics = &config.databases()["analytics"];
     assert_eq!(analytics.path, Some(PathBuf::from("analytics.db")));
     assert_eq!(analytics.max_pool_size, Some(8));
     assert_eq!(analytics.table_name_prefix.as_deref(), Some("stats_"));
-    assert_eq!(config.jobs.queues.len(), 2);
+    assert_eq!(config.jobs().queues.len(), 2);
     assert_eq!(
-        config.jobs.queues["default"].concurrency,
+        config.jobs().queues["default"].concurrency,
         QueueConfig::default().concurrency
     );
-    let mail = config.jobs.queues["mail"].to_worker_config("mail").unwrap();
+    let mail = config.jobs().queues["mail"]
+        .to_worker_config("mail")
+        .unwrap();
     assert_eq!(mail.queue, "mail");
     assert_eq!(mail.concurrency, 2);
     assert_eq!(mail.lease_duration, SignedDuration::from_secs(60));
@@ -584,15 +592,15 @@ poll_interval_ms = 80
         (name == "CADRE_PROFILE").then(|| "test".into())
     })
     .unwrap();
-    assert_eq!(config.profile, Profile::Test);
-    assert_eq!(config.app.profile, None);
+    assert_eq!(config.profile(), Profile::Test);
+    assert_eq!(config.app().profile, Some(Profile::Test));
 
     let config = Config::test().with_database("analytics", DatabaseConfig::default());
-    assert_eq!(config.profile, Profile::Test);
-    assert_eq!(config.app.name, "test");
+    assert_eq!(config.profile(), Profile::Test);
+    assert_eq!(config.app().name, "test");
     assert_eq!(config.public_origin(), Some("https://app.test"));
-    assert!(config.databases["main"].memory);
-    assert!(config.databases.contains_key("analytics"));
+    assert!(config.databases()["main"].memory);
+    assert!(config.databases().contains_key("analytics"));
 }
 
 #[derive(Debug, Deserialize)]
@@ -811,7 +819,7 @@ enabled = false
     };
     let old_app = build(old);
     let current_app = build(current);
-    assert_eq!(current_app.config().unwrap().app.name, "downloads");
+    assert_eq!(current_app.config().unwrap().app().name, "downloads");
     assert_eq!(current_app.bind_addr(), "127.0.0.1:8080");
     assert_eq!(current_app.profile(), Profile::Test);
     let signing = SignedUrlConfig::new(
@@ -819,7 +827,7 @@ enabled = false
         current_app
             .config()
             .unwrap()
-            .derived_keys
+            .derived_keys()
             .signed_url_keys
             .clone(),
         SignedDuration::from_hours(1),
@@ -866,4 +874,84 @@ enabled = false
             .await;
         assert_eq!(response.status(), other_status);
     }
+}
+
+#[test]
+fn profile_and_parse_diagnostics_are_structured_and_redacted() {
+    for profile in ["", " ", "unknown-profile"] {
+        let error = Config::from_toml_str_with_env("profile = 'test'", None, |name| {
+            (name == "CADRE_PROFILE").then(|| profile.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), cadre::ConfigErrorKind::InvalidProfile);
+        assert_eq!(error.path(), "CADRE_PROFILE");
+    }
+    let error = Config::from_toml_str_with_env("# settings\nkey = sensitive-value", None, |_| None)
+        .unwrap_err();
+    assert_eq!(error.kind(), cadre::ConfigErrorKind::InvalidToml);
+    let location = error.source_location().unwrap();
+    assert_eq!(location.origin, "base configuration");
+    assert_eq!(location.line, Some(2));
+    assert_eq!(location.column, Some(7));
+    assert!(!format!("{error:?}").contains("sensitive-value"));
+}
+
+#[test]
+fn secret_slots_only_decode_through_secret_fields() {
+    #[derive(Debug, Deserialize)]
+    enum Label {
+        Private,
+    }
+    #[derive(Debug, Deserialize)]
+    struct Slot<T> {
+        token: T,
+    }
+    impl<T: serde::de::DeserializeOwned + Send + Sync + 'static> ConfigSection for Slot<T> {
+        const PATH: &'static str = "services.slot";
+    }
+    for profile in ["test", "development", "production"] {
+        let base = format!(
+            "profile = '{profile}'\n{PRODUCTION}\n[services.slot]\ntoken = '${{secret:token}}'"
+        );
+        let secrets = format!("master = '{MASTER}'\ntoken = 'Private'");
+        let config = load(&base, &secrets);
+        assert_eq!(
+            config
+                .require::<Slot<Secret<String>>>()
+                .unwrap()
+                .token
+                .expose(),
+            "Private"
+        );
+        for error in [
+            config.require::<Slot<String>>().unwrap_err(),
+            config.require::<Slot<toml::Value>>().unwrap_err(),
+            config.require::<Slot<Label>>().unwrap_err(),
+        ] {
+            assert_eq!(error.path(), "services.slot.token");
+            assert!(!format!("{error:?}").contains("Private"));
+        }
+        let blank = secrets.replace("Private", "   ");
+        let error = Config::from_toml_str_with_env(&base, blank.as_str(), |_| None).unwrap_err();
+        assert_eq!(error.path(), "services.slot.token");
+    }
+}
+
+#[test]
+fn enum_payloads_preserve_nested_secret_provenance() {
+    #[derive(Debug, Deserialize)]
+    enum Channel {
+        Mail { token: Secret<String> },
+    }
+    impl ConfigSection for Channel {
+        const PATH: &'static str = "services.channel";
+    }
+    let source = format!("{PRODUCTION}\n[services.channel.Mail]\ntoken = '${{secret:token}}'");
+    let secrets = format!("master = '{MASTER}'\ntoken = 'resolved'");
+    let Channel::Mail { token } = load(&source, &secrets).require::<Channel>().unwrap();
+    assert_eq!(token.expose(), "resolved");
+    let error = load(&source.replace("${secret:token}", "literal"), &secrets)
+        .require::<Channel>()
+        .unwrap_err();
+    assert_eq!(error.path(), "services.channel.Mail.token");
 }

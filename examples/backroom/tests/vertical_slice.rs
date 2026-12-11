@@ -19,7 +19,7 @@ use backroom::{
 use cadre::toasty_core::driver::operation::TransactionMode;
 use cadre::{
     Access, ActorId, AuthBackend, BindingPolicyExt, CancellationToken, Clock, Config,
-    ConfigDocument, Cx, Data, Database, DatabaseConfig, DatabaseDriver, DefaultQueue, Guard,
+    ConfigDocument, Cx, Data, DatabaseConfig, DatabaseDriver, DefaultQueue, Guard,
     IdempotencyEntry, Job, JobEnqueueOptions, ManagedAuth, PasswordHasher, Profile,
     PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, Result, Router, RouterBuilderExt, Scope,
     TestClock,
@@ -44,10 +44,10 @@ fn test_backroom() -> cadre::TestLoader<'static> {
         .test()
         .replace(MailProvider::new())
         .config(|config| {
-            config.app.name = "backroom".into();
-            config.app.public_origin = Some(ORIGIN.into());
-            config.auth.cookie_base = Some(SESSION_COOKIE_BASE.into());
-            let mail = config.jobs.queues.get_mut(MailQueue::NAME).unwrap();
+            config.set_app_name("backroom".into());
+            config.set_public_origin(Some(ORIGIN.into()));
+            config.auth_mut().cookie_base = Some(SESSION_COOKIE_BASE.into());
+            let mail = config.jobs_mut().queues.get_mut(MailQueue::NAME).unwrap();
             mail.concurrency = 2;
             mail.lease_duration_secs = 60;
         })
@@ -2330,7 +2330,7 @@ master_key = "${secret:master}"
         let base = format!("{BASE}key_id = '{kid}'\n{previous}");
         let secrets =
             format!("master = '{master}'\nold = '{OLD_MASTER}'\nmail = 'resolved-mail-key'");
-        Config::from_toml_str(&base, secrets.as_str()).unwrap()
+        ConfigDocument::from_toml_str_with_env(&base, secrets.as_str(), |_| None).unwrap()
     };
     let old = load("old", OLD_MASTER, "");
     let rotated = load(
@@ -2339,24 +2339,17 @@ master_key = "${secret:master}"
         "[secrets.previous_keys]\nold = '${secret:old}'",
     );
     let same_master = load("old", OLD_MASTER, "");
-    let old_keys = &old.derived_keys;
-    assert_eq!(
-        old_keys.cursor_key.expose(),
-        same_master.derived_keys.cursor_key.expose()
-    );
-    assert_eq!(
-        old_keys.flash_key.expose(),
-        same_master.derived_keys.flash_key.expose()
-    );
+    let old_keys = old.derived_keys().unwrap();
+    let same_keys = same_master.derived_keys().unwrap();
+    let rotated_keys = rotated.derived_keys().unwrap();
+    assert_eq!(old_keys.cursor_key.expose(), same_keys.cursor_key.expose());
+    assert_eq!(old_keys.flash_key.expose(), same_keys.flash_key.expose());
     assert_ne!(old_keys.cursor_key.expose(), old_keys.flash_key.expose());
     assert_ne!(
         old_keys.cursor_key.expose(),
-        rotated.derived_keys.cursor_key.expose()
+        rotated_keys.cursor_key.expose()
     );
-    assert_ne!(
-        old_keys.flash_key.expose(),
-        rotated.derived_keys.flash_key.expose()
-    );
+    assert_ne!(old_keys.flash_key.expose(), rotated_keys.flash_key.expose());
     assert!(!format!("{old_keys:?}").contains(OLD_MASTER));
 
     let directory = tempfile::tempdir().unwrap();
@@ -2382,8 +2375,7 @@ master_key = "${secret:master}"
     assert!(orders.iter().any(|order| order.id == seeded.order.id));
 
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
-    let build = async |config: Config| {
-        let config = config.with_database(PrimaryDb::NAME, database.clone());
+    let build = async |config: ConfigDocument<'static>| {
         let mail = config.require::<MailConfig>().unwrap();
         assert_eq!(mail.api_key.expose(), "resolved-mail-key");
         assert!(format!("{mail:?}").contains("[REDACTED]"));
@@ -2391,7 +2383,8 @@ master_key = "${secret:master}"
         backroom::app()
             .test()
             .clock(clock.clone())
-            .config(|settings| *settings = config)
+            .database_at::<PrimaryDb>(&path)
+            .config_document(config)
             .open()
             .await
             .unwrap()
@@ -2421,8 +2414,8 @@ master_key = "${secret:master}"
     ] {
         let config = app.config().unwrap();
         let signing = cadre::SignedUrlConfig::new(
-            &config.app.name,
-            config.derived_keys.signed_url_keys.clone(),
+            &config.app().name,
+            config.derived_keys().signed_url_keys.clone(),
             SignedDuration::from_hours(1),
         )
         .unwrap();
@@ -2450,22 +2443,23 @@ master_key = "${secret:master}"
 #[tokio::test]
 async fn committed_backroom_config_loads_and_builds_the_app() {
     let directory = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let mut config = Config::load_from_dir(directory).unwrap();
-    assert_eq!(config.app.name, "backroom");
-    assert_eq!(config.profile, Profile::Development);
+    let config = Config::load_from_dir(&directory).unwrap();
+    let source = directory.join("cadre.toml");
+    assert_eq!(config.app().name, "backroom");
+    assert_eq!(config.profile(), Profile::Development);
     assert_eq!(config.public_origin(), Some("http://127.0.0.1:3000"));
-    assert_eq!(config.server.drain_timeout_secs, 25);
-    let database = &config.databases["main"];
+    assert_eq!(config.server().drain_timeout_secs, 25);
+    let database = &config.databases()["main"];
     assert_eq!(database.driver, DatabaseDriver::Sqlite);
     assert_eq!(database.path.as_deref(), Some(Path::new("backroom.db")));
     assert!(database.auto_schema);
     assert_eq!(
-        config.auth.cookie_base.as_deref(),
+        config.auth().cookie_base.as_deref(),
         Some(SESSION_COOKIE_BASE)
     );
     for (queue, concurrency, lease) in [("default", 4, 30), ("mail", 2, 60)] {
-        assert_eq!(config.jobs.queues[queue].concurrency, concurrency);
-        assert_eq!(config.jobs.queues[queue].lease_duration_secs, lease);
+        assert_eq!(config.jobs().queues[queue].concurrency, concurrency);
+        assert_eq!(config.jobs().queues[queue].lease_duration_secs, lease);
     }
 
     let mail = MailProvider::from_config(config.require::<MailConfig>().unwrap());
@@ -2473,25 +2467,19 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
     assert_eq!(mail_config.from, "receipts@backroom.example");
     assert_eq!(mail_config.api_key.expose(), "dev-local-mail-key");
     let directory = tempfile::tempdir().unwrap();
-    config.databases.get_mut(PrimaryDb::NAME).unwrap().path =
-        Some(directory.path().join("backroom.db"));
-    let app = backroom::app()
-        .test()
-        .config(|settings| *settings = config.clone())
-        .open()
-        .await
-        .unwrap();
+    let build = || {
+        backroom::app()
+            .test()
+            .config_document(ConfigDocument::load_files(&source, None).unwrap())
+            .database_at::<PrimaryDb>(directory.path().join("backroom.db"))
+    };
+    let app = build().open().await.unwrap();
     assert_eq!(app.bind_addr(), "127.0.0.1:3000");
     assert_eq!(app.queue_names(), ["default", "mail"]);
     let seeded = seed(&mut app.db_for::<PrimaryDb>().unwrap().db()).await;
     drop(app);
 
-    let restarted = backroom::app()
-        .test()
-        .config(|settings| *settings = config)
-        .open()
-        .await
-        .unwrap();
+    let restarted = build().open().await.unwrap();
     let orders = Order::all().exec(&mut restarted.db()).await.unwrap();
     assert!(orders.iter().any(|order| order.id == seeded.order.id));
 }
@@ -2499,14 +2487,13 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
 #[tokio::test]
 async fn committed_branding_config_renders_on_the_home_page() {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let mut config = Config::load_from_dir(manifest).unwrap();
+    let config = Config::load_from_dir(&manifest).unwrap();
     let directory = tempfile::tempdir().unwrap();
-    config.databases.get_mut(PrimaryDb::NAME).unwrap().path =
-        Some(directory.path().join("backroom.db"));
     let origin = config.public_origin().unwrap().to_owned();
     let app = backroom::app()
         .test()
-        .config(|settings| *settings = config)
+        .database_at::<PrimaryDb>(directory.path().join("backroom.db"))
+        .config_document(ConfigDocument::load_files(manifest.join("cadre.toml"), None).unwrap())
         .open()
         .await
         .unwrap();

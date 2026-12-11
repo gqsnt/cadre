@@ -450,7 +450,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
             .auth
             .cookie_base
             .clone()
-            .unwrap_or_else(|| format!("{}_session", config.app.name));
+            .unwrap_or_else(|| format!("{}_session", config.app().name));
         if cookie_base.is_empty()
             || cookie_base.starts_with("__Host-")
             || cookie_base.starts_with("cadre_dev_")
@@ -500,8 +500,8 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
 
     fn configure(self, config: Config) -> Self {
         let mut builder = self
-            .cursor_key(*config.derived_keys.cursor_key.expose())
-            .flash_key(*config.derived_keys.flash_key.expose())
+            .cursor_key(*config.derived_keys().cursor_key.expose())
+            .flash_key(*config.derived_keys().flash_key.expose())
             .hsts_policy(config.server.hsts_policy())
             .drain_timeout(Duration::from_secs(config.server.drain_timeout_secs))
             .readiness_grace(Duration::from_secs(config.server.readiness_grace_secs));
@@ -519,12 +519,12 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
             .auth
             .signed_url_audience
             .as_deref()
-            .unwrap_or(&config.app.name);
+            .unwrap_or(&config.app().name);
         let max_ttl = positive_seconds(config.auth.signed_url_max_ttl_secs.unwrap_or(3600));
         match max_ttl {
             Some(ttl) => match SignedUrlConfig::new(
                 audience,
-                config.derived_keys.signed_url_keys.clone(),
+                config.derived_keys().signed_url_keys.clone(),
                 ttl,
             ) {
                 Ok(signed_urls) => builder.configured_signed_urls = Some(signed_urls),
@@ -555,7 +555,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
             builder = builder.without_flash();
         }
 
-        let hasher_config = match config.profile {
+        let hasher_config = match config.profile() {
             Profile::Test => PasswordHasherConfig::fast_for_test(),
             Profile::Development | Profile::Production => PasswordHasherConfig::default(),
         };
@@ -761,14 +761,11 @@ impl ConfigRuntimeBuilder {
 
     /// Opens the declared databases and builds the application.
     pub async fn build(self) -> Result<Runtime, StartupErrors> {
-        let schema_profile = Some(self.config.as_ref().unwrap().profile);
-        self.build_with_setup(schema_profile, |builder, _| Ok(builder))
-            .await
+        self.build_with_setup(|builder, _| Ok(builder)).await
     }
 
     pub(crate) async fn build_with_setup(
         mut self,
-        schema_profile: Option<Profile>,
         setup: impl FnOnce(Self, DatabaseMap) -> Result<Self, StartupErrors>,
     ) -> Result<Runtime, StartupErrors> {
         let config = self
@@ -812,12 +809,12 @@ impl ConfigRuntimeBuilder {
         for declaration in &self.databases {
             let name = declaration.name;
             let database = declaration
-                .open(config.databases[name].clone(), schema_profile)
+                .open(config.databases[name].clone(), Some(config.profile()))
                 .await
                 .map_err(|error| StartupErrors::from(vec![error.to_string()]))?;
             let db = &database.db;
             let http_app = http.take().unwrap_or_else(|| {
-                CadreApp::new(db.clone(), config.profile)
+                CadreApp::new(db.clone(), config.profile())
                     .with_clock(SharedClock(Arc::new(SystemClock)))
             });
             http = Some((declaration.register)(http_app, db.clone()));
@@ -899,7 +896,7 @@ impl Runtime {
 
     /// Starts an application from typed settings and an already connected database.
     pub fn from_config_with_db(config: Config, db: Db) -> RuntimeBuilder {
-        Self::builder(db, config.profile).configure(config)
+        Self::builder(db, config.profile()).configure(config)
     }
 
     /// Returns the loaded settings for applications assembled from configuration.

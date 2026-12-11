@@ -1,7 +1,7 @@
 use cadre::PrimaryDb;
 use cadre::{
-    BindingFormatExt, BindingPolicyExt, Clock, Config, ConfigDocument, Cx, Format, Guard,
-    Mountable, Result, RouteTree, RouterBuilderExt, Runtime, Scope, TestClock, auth::Access,
+    BindingFormatExt, BindingPolicyExt, Clock, ConfigDocument, Cx, Format, Guard, Mountable,
+    Result, RouteTree, RouterBuilderExt, Runtime, Scope, TestClock, auth::Access,
     data::OutboxEntry,
 };
 use dispatch::{
@@ -48,17 +48,15 @@ async fn fixture(
     clock: TestClock,
 ) -> Result<(tempfile::TempDir, Runtime, PaymentGateway, AuditSink)> {
     let dir = tempfile::tempdir()?;
-    let mut config = Config::from_toml_str_with_env(CONFIG, None, |_| None)?;
-    for database in config.databases.values_mut() {
-        database.path = Some(dir.path().join(database.path.as_ref().unwrap()));
-    }
+    let config = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None)?;
     let payments = PaymentGateway::new(config.require()?);
     let audit = AuditSink::new(config.require()?);
     let app = app()
         .routes(|_| Ok(CarrierProbe(Scope::root())))
         .test()
-        .profile(config.profile)
-        .config(move |test| *test = config)
+        .config_document(config)
+        .database_at::<PrimaryDb>(dir.path().join("dispatch_main.db"))
+        .database_at::<AnalyticsDb>(dir.path().join("dispatch_analytics.db"))
         .replace(payments.clone())
         .replace(audit.clone())
         .clock(clock)

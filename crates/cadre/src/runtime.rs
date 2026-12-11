@@ -254,7 +254,9 @@ impl<'env> RuntimeLoader<'env> {
 pub struct TestLoader<'configure> {
     blueprint: App,
     clock: SharedClock,
-    profile: Profile,
+    profile: Option<Profile>,
+    document: Option<ConfigDocument<'configure>>,
+    sections: Vec<(&'static str, toml::Table)>,
     overrides: ServiceOverrides,
     configure: Vec<ConfigureTest<'configure>>,
     paths: HashMap<TypeId, (&'static str, PathBuf)>,
@@ -269,7 +271,25 @@ impl<'configure> TestLoader<'configure> {
     }
 
     pub fn profile(mut self, profile: Profile) -> Self {
-        self.profile = profile;
+        self.profile = Some(profile);
+        self
+    }
+
+    /// Replaces the table at the typed section's path with the parsed TOML body.
+    /// Section overrides apply to the supplied document or the synthesized test defaults.
+    pub fn section_toml<S: crate::ConfigSection>(
+        mut self,
+        body: &str,
+    ) -> std::result::Result<Self, crate::ConfigError> {
+        self.sections
+            .push((S::PATH, crate::config::parse_table(body, S::PATH)?));
+        Ok(self)
+    }
+
+    /// Uses the document's profile and settings with isolated test databases.
+    /// An explicit `profile` takes precedence before validating secrets and deriving keys.
+    pub fn config_document(mut self, document: ConfigDocument<'configure>) -> Self {
+        self.document = Some(document);
         self
     }
 
@@ -297,19 +317,31 @@ impl<'configure> TestLoader<'configure> {
             overrides,
             configure,
             mut paths,
+            document,
+            sections,
         } = self;
-        let mut config = Config::test();
-        config.profile = profile;
-        config.app.profile = Some(profile);
+        let mut document = match document {
+            Some(document) => document,
+            None => ConfigDocument::from_toml_str_with_env(
+                "[app]\nname = 'test'\nprofile = 'test'\npublic_origin = 'https://app.test'",
+                None,
+                |_| None,
+            )?,
+        };
+        for (path, body) in sections {
+            document.insert_section(path, body)?;
+        }
+        let profile = profile.unwrap_or(document.profile());
+        document.set_profile(profile);
+        let mut config = blueprint.resolve_config(&document, &overrides)?;
         config.databases.clear();
-        config.jobs.queues.clear();
         blueprint.default_queue_configs(&mut config);
         for declaration in &blueprint.databases {
             let path = paths.remove(&declaration.marker).map(|(_, path)| path);
             let database = DatabaseConfig {
                 memory: path.is_none(),
                 path,
-                auto_schema: true,
+                auto_schema: profile != Profile::Production,
                 ..DatabaseConfig::default()
             };
             if declaration.is_primary {
@@ -323,16 +355,12 @@ impl<'configure> TestLoader<'configure> {
         for apply in configure {
             apply(&mut config);
         }
-        Ok(blueprint
-            .build(
-                config.clone(),
-                ServiceConfig::Resolved(&config),
-                overrides,
-                clock.0,
-                Profile::Test,
-                true,
-            )
-            .await?)
+        if config.profile() != profile {
+            return Err(Error::msg(
+                "configured profile must match the TestLoader profile",
+            ));
+        }
+        Ok(blueprint.build(config, overrides, clock.0).await?)
     }
 }
 
@@ -410,7 +438,9 @@ impl App {
         TestLoader {
             blueprint: self,
             clock: SharedClock(Arc::new(SystemClock)),
-            profile: Profile::Test,
+            profile: None,
+            document: None,
+            sections: Vec::new(),
             overrides: ServiceOverrides::new(),
             configure: Vec::new(),
             paths: HashMap::new(),
@@ -443,12 +473,7 @@ impl App {
                 .await;
         }
         let runtime = self
-            .build_document(
-                &document,
-                ServiceOverrides::new(),
-                Arc::new(SystemClock),
-                true,
-            )
+            .build_with_document(&document, ServiceOverrides::new(), Arc::new(SystemClock))
             .await?;
         drop(document);
         runtime.run_mode(mode, out).await

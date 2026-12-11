@@ -284,7 +284,7 @@ async fn removed_commands_are_rejected_before_loading_config() {
 #[tokio::test]
 async fn describe_omits_disabled_cron_schedules() {
     let mut config = Config::test();
-    config.cron.enabled = false;
+    config.cron_mut().enabled = false;
     let app = Runtime::from_config_with_db(config, db_fixture().await)
         .queue::<DefaultQueue>()
         .cron(|cron| cron.flash_purge(ScheduleExpr::every(SignedDuration::from_secs(60)).unwrap()))
@@ -340,7 +340,7 @@ async fn queue_must_use_the_primary_database() {
     }
 
     let mut config = Config::test();
-    config.databases.get_mut("main").unwrap().auto_schema = true;
+    config.databases_mut().get_mut("main").unwrap().auto_schema = true;
     let config = config.with_database(
         ReportsDb::NAME,
         DatabaseConfig {

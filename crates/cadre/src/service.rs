@@ -26,6 +26,11 @@ pub trait ServiceInputs {
 
     fn resolve(resolver: &ServiceResolver<'_>) -> Result<Self::Values>;
 
+    /// Lists typed configuration sections consumed by these inputs.
+    fn sections() -> Vec<&'static str> {
+        Vec::new()
+    }
+
     /// Lists peer services in input order for graph validation.
     fn dependencies() -> Vec<TypeId> {
         Vec::new()
@@ -58,6 +63,9 @@ impl ServiceInputs for () {
 
 impl<C: ConfigSection> ServiceInputs for Section<C> {
     type Values = C;
+    fn sections() -> Vec<&'static str> {
+        vec![C::PATH]
+    }
 
     fn resolve(resolver: &ServiceResolver<'_>) -> Result<C> {
         Ok(match resolver.config {
@@ -69,6 +77,9 @@ impl<C: ConfigSection> ServiceInputs for Section<C> {
 
 impl<C: ConfigSection> ServiceInputs for OptionalSection<C> {
     type Values = Option<C>;
+    fn sections() -> Vec<&'static str> {
+        vec![C::PATH]
+    }
 
     fn resolve(resolver: &ServiceResolver<'_>) -> Result<Option<C>> {
         Ok(match resolver.config {
@@ -122,6 +133,8 @@ macro_rules! tuple_inputs {
                 Ok(($($input::resolve(resolver)?,)+))
             }
 
+            fn sections() -> Vec<&'static str> { [$($input::sections(),)+].into_iter().flatten().collect() }
+
             fn dependencies() -> Vec<TypeId> {
                 [$($input::dependencies(),)+].into_iter().flatten().collect()
             }
@@ -156,6 +169,7 @@ fn install<S: Clone + Send + Sync + 'static>(
 struct Declaration {
     name: &'static str,
     dependencies: Vec<TypeId>,
+    sections: Vec<&'static str>,
     databases: Vec<(TypeId, &'static str)>,
     boot: fn(&ServiceResolver<'_>) -> Result<Value>,
     install: InstallService,
@@ -183,6 +197,7 @@ impl ServiceGraph {
                 entry.insert(Declaration {
                     name: type_name::<S>(),
                     dependencies: S::Inputs::dependencies(),
+                    sections: S::Inputs::sections(),
                     databases: S::Inputs::database_dependencies(),
                     boot: |resolver| Ok(Arc::new(S::boot(S::Inputs::resolve(resolver)?)?)),
                     install: install::<S>,
@@ -208,6 +223,23 @@ impl ServiceGraph {
         } else {
             Err(errors.into())
         }
+    }
+
+    pub(crate) fn section_usage(
+        &self,
+        overrides: &ServiceOverrides,
+        http_sections: &[&'static str],
+    ) -> (Vec<&'static str>, Vec<&'static str>) {
+        let mut active = http_sections.to_vec();
+        let mut skipped = Vec::new();
+        for (id, declaration) in &self.declarations {
+            if overrides.values.contains_key(id) {
+                skipped.extend_from_slice(&declaration.sections);
+            } else {
+                active.extend_from_slice(&declaration.sections);
+            }
+        }
+        (active, skipped)
     }
 
     pub(crate) fn requested_databases(

@@ -395,8 +395,13 @@ async fn startup_rejects_missing_migration_history_and_pending_migrations() {
         path: Some(file.0.clone()),
         ..DatabaseConfig::default()
     };
-    let mut settings = config().with_database("main", cfg.clone());
-    settings.profile = Profile::Production;
+    let settings = Config::from_toml_str_with_env(
+        "[app]\npublic_origin = 'https://app.test'\n[secrets]\nmaster_key = '${secret:master}'",
+        "master = '0123456789abcdef0123456789abcdef'",
+        |_| None,
+    )
+    .unwrap()
+    .with_database("main", cfg.clone());
     let start = || {
         Runtime::from_config(settings.clone())
             .primary(LEDGER_SCHEMA)
@@ -450,7 +455,7 @@ async fn auto_schema_applies_migrations_and_is_rejected_in_production() {
     verify_framework_migrations_applied(&db).await.unwrap();
     verify_migrations_applied(&db, &V2).await.unwrap();
 
-    let err = prepare_database_schema(&db, &config().databases["main"], Profile::Production, &V2)
+    let err = prepare_database_schema(&db, &config().databases()["main"], Profile::Production, &V2)
         .await
         .unwrap_err();
     assert!(
@@ -461,7 +466,8 @@ async fn auto_schema_applies_migrations_and_is_rejected_in_production() {
 
 #[tokio::test]
 async fn domain_only_migrations_support_framework_writes() -> Result<()> {
-    let cfg = &config().databases["main"];
+    let settings = config();
+    let cfg = &settings.databases()["main"];
     let mut db = connect_database(cfg, with_framework_models(ModelSet::new())?).await?;
     let report = migrate_primary_database_locked(cfg, &db, &V1).await?;
     assert_eq!((report.applied(), report.skipped()), (1, 0));
@@ -519,7 +525,8 @@ async fn domain_only_migrations_support_framework_writes() -> Result<()> {
 
 #[tokio::test]
 async fn adopts_existing_framework_tables_and_pushes_missing_domain_schema() -> Result<()> {
-    let cfg = &config().databases["main"];
+    let settings = config();
+    let cfg = &settings.databases()["main"];
     let mut db = connect_database(cfg, with_framework_models((PRIMARY_SCHEMA.models)())?).await?;
     sql::statement(
         "CREATE TABLE cadre_cron_cursors (schedule_id TEXT PRIMARY KEY, last_scheduled_for_utc TEXT,
@@ -596,7 +603,8 @@ path = '{}'
 async fn bearer_metadata_migration_preserves_existing_v1_rows() -> Result<()> {
     use cadre::data::CadreBearerToken;
 
-    let cfg = &config().databases["main"];
+    let settings = config();
+    let cfg = &settings.databases()["main"];
     let mut db = connect_database(cfg, with_framework_models(ModelSet::new())?).await?;
     for statement in [
         "CREATE TABLE __cadre_migrations (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",

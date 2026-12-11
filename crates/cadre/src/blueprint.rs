@@ -57,6 +57,7 @@ pub struct App {
     auth: Option<AuthStep>,
     duplicate_auth: bool,
     http: Vec<BootStep>,
+    http_sections: Vec<&'static str>,
 }
 
 impl App {
@@ -135,6 +136,7 @@ impl App {
 
     /// Installs HTTP policies using typed startup dependencies.
     pub fn extend<X: HttpExtension>(mut self) -> Self {
+        self.http_sections.extend(X::Inputs::sections());
         self.http.push(Box::new(|boot| {
             let mut policies = HttpPolicies::default();
             X::Inputs::resolve(&boot.services)
@@ -165,34 +167,15 @@ impl App {
         config: Config,
         overrides: ServiceOverrides,
     ) -> std::result::Result<Runtime, StartupErrors> {
-        let schema_profile = config.profile;
-        self.build(
-            config.clone(),
-            ServiceConfig::Resolved(&config),
-            overrides,
-            Arc::new(SystemClock),
-            schema_profile,
-            false,
-        )
-        .await
+        self.build(config, overrides, Arc::new(SystemClock)).await
     }
 
-    /// Assembles a runtime with a supplied clock and lazy service configuration.
+    /// Assembles a runtime with a supplied clock and all declared services.
     pub async fn build_with_document(
         self,
         document: &ConfigDocument<'_>,
         overrides: ServiceOverrides,
         clock: Arc<dyn Clock>,
-    ) -> std::result::Result<Runtime, StartupErrors> {
-        self.build_document(document, overrides, clock, false).await
-    }
-
-    pub(crate) async fn build_document(
-        self,
-        document: &ConfigDocument<'_>,
-        overrides: ServiceOverrides,
-        clock: Arc<dyn Clock>,
-        all_services: bool,
     ) -> std::result::Result<Runtime, StartupErrors> {
         let names = document.database_names().map_err(startup_error)?;
         let unknown: Vec<_> = names
@@ -203,27 +186,26 @@ impl App {
         if !unknown.is_empty() {
             return Err(unknown.into());
         }
-        let config = document.framework_config().map_err(startup_error)?;
-        let schema_profile = config.profile;
-        self.build(
-            config,
-            ServiceConfig::Document(document),
-            overrides,
-            clock,
-            schema_profile,
-            all_services,
-        )
-        .await
+        let config = self
+            .resolve_config(document, &overrides)
+            .map_err(startup_error)?;
+        self.build(config, overrides, clock).await
+    }
+
+    pub(crate) fn resolve_config(
+        &self,
+        document: &ConfigDocument<'_>,
+        overrides: &ServiceOverrides,
+    ) -> std::result::Result<Config, crate::ConfigError> {
+        let (active, skipped) = self.services.section_usage(overrides, &self.http_sections);
+        document.framework_config(&active, &skipped)
     }
 
     pub(crate) async fn build(
         self,
         mut config: Config,
-        source: ServiceConfig<'_>,
         overrides: ServiceOverrides,
         clock: Arc<dyn Clock>,
-        schema_profile: Profile,
-        all_services: bool,
     ) -> std::result::Result<Runtime, StartupErrors> {
         let Self {
             databases,
@@ -319,7 +301,8 @@ impl App {
             return Err(errors.into());
         }
 
-        let profile = config.profile;
+        let profile = config.profile();
+        let service_config = config.clone();
         let mut builder = Runtime::from_config(config).shared_clock(Arc::clone(&clock));
         for declare in databases {
             builder = builder.register_database(declare);
@@ -335,20 +318,18 @@ impl App {
                 .fold(builder, |builder, schedule| builder.schedule(schedule))
         });
         builder
-            .build_with_setup(Some(schema_profile), move |mut builder, databases| {
+            .build_with_setup(move |mut builder, databases| {
                 if let Some(auth) = auth {
                     builder = auth(builder, databases.primary());
                 }
                 let resolver = ServiceResolver::from_source(
                     &services,
-                    source,
+                    ServiceConfig::Resolved(&service_config),
                     ScopedDatabases::full(databases),
                     Arc::clone(&clock),
                     &overrides,
                 );
-                if all_services {
-                    resolver.resolve_all()?;
-                }
+                resolver.resolve_all()?;
                 let boot = Boot {
                     profile,
                     clock,

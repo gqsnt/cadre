@@ -2,11 +2,11 @@
 
 pub use crate::{
     App, AppConfig, Auth, AuthBackend, AuthConfig, AuthUser, BindingFormatExt, BindingPolicyExt,
-    BodyLimit, ClearStaleDecision, Clock, Config, ConfigDocument, ConfigError,
-    ConfigRuntimeBuilder, ConfigSection, CorsPolicy, CronSectionConfig, Cx, CxExt, Database,
-    DatabaseConfig, DatabaseDriver, DatabaseHandle, DatabaseMap, Db, DefaultQueue, DelegatedAction,
-    Delivery, DerivedKeys, Endpoint, Error, Flash, FlashConfig, FlashView, Format, Get,
-    IdempotencyConflictError, IdempotencyEntry, IdempotencyKey, IdempotencyScope, Identity,
+    BodyLimit, ClearStaleDecision, Clock, Config, ConfigDocument, ConfigError, ConfigErrorKind,
+    ConfigLocation, ConfigRuntimeBuilder, ConfigSection, CorsPolicy, CronSectionConfig, Cx, CxExt,
+    Database, DatabaseConfig, DatabaseDriver, DatabaseHandle, DatabaseMap, Db, DefaultQueue,
+    DelegatedAction, Delivery, DerivedKeys, Endpoint, Error, Flash, FlashConfig, FlashView, Format,
+    Get, IdempotencyConflictError, IdempotencyEntry, IdempotencyKey, IdempotencyScope, Identity,
     IdentityLoader, IdentityRecentAuth, IntoProblem, Job, JobCx, JobEnqueueOptions, JobsConfig,
     ManagedAuth, MigrationFile, MigrationReport, MigrationSet, Mountable, Post, PrimaryDb, Problem,
     Profile, PublicOrigin, PurgeExpiredIdempotency, Queue, QueueConfig, RequestId, Result,

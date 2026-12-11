@@ -51,7 +51,7 @@ fn blueprint_macro_captures_the_declaring_crate_in_debug_builds() {
 
 #[derive(Deserialize)]
 struct AuditConfig {
-    label: String,
+    label: Secret<String>,
 }
 
 impl ConfigSection for AuditConfig {
@@ -69,7 +69,7 @@ impl Service for Audit {
 
     fn boot((config, clock): (AuditConfig, Arc<dyn Clock>)) -> Result<Self> {
         Ok(Self {
-            label: config.label.into(),
+            label: config.label.into_inner().into(),
             clock,
         })
     }
@@ -229,18 +229,29 @@ key = '${{secret:unavailable}}'
             )
             .await
             .unwrap();
+        let config = app.config().unwrap();
+        assert_eq!(
+            config.require::<AuditConfig>().unwrap().label.expose(),
+            "audit"
+        );
+        assert_eq!(
+            config.optional::<MailConfig>().err().unwrap().path(),
+            "services.mail.key"
+        );
         assert_eq!(app.database_names(), ["main", "reporting"]);
     }
     assert_eq!(lookups.load(Ordering::SeqCst), 2);
 
-    // None of these declarations is a service root in this runtime.
+    // A script with no requested services skips all their inputs.
     app!()
         .primary(cadre::Schema::default())
         .database::<ReportingDb>()
         .service::<Report>()
         .service::<Mailer>()
         .service::<Audit>()
-        .build_with_document(&doc, ServiceOverrides::new(), clock)
+        .runtime()
+        .config_document(doc)
+        .open()
         .await
         .unwrap();
     assert_eq!(lookups.load(Ordering::SeqCst), 2);
@@ -343,7 +354,7 @@ async fn lowers_typed_queues_and_applies_retry_backoff() {
     };
     assert_eq!(next_run_at, clock.now_utc().checked_add(delay).unwrap());
     assert_eq!(
-        app.config().unwrap().jobs.queues["mail"].concurrency,
+        app.config().unwrap().jobs().queues["mail"].concurrency,
         QueueConfig::default().concurrency
     );
 }
@@ -644,4 +655,26 @@ async fn custom_auth_infers_backend_and_extension_receives_injected_inputs() {
         );
     }
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn both_full_builds_require_inputs_for_unreferenced_services() {
+    let blueprint = || {
+        App::new()
+            .primary(cadre::Schema::default())
+            .service::<Mailer>()
+    };
+    let config = Config::from_toml_str(CONFIG, None).unwrap();
+    let document = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None).unwrap();
+    let from_config = blueprint()
+        .build_with_config(config, ServiceOverrides::new())
+        .await
+        .unwrap_err();
+    let from_document = blueprint()
+        .build_with_document(&document, ServiceOverrides::new(), test_clock())
+        .await
+        .unwrap_err();
+    for error in [from_config, from_document] {
+        assert!(error.to_string().contains("services.mail"), "{error}");
+    }
 }

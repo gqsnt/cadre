@@ -36,14 +36,8 @@ fn config() -> Result<Config> {
 }
 
 fn fixture(clock: impl Clock) -> Result<TestLoader<'static>> {
-    let settings = config()?;
-    Ok(app().test().clock(clock).config(move |test| {
-        let databases = std::mem::take(&mut test.databases);
-        let database = test.database.clone();
-        *test = settings;
-        test.databases = databases;
-        test.database = database;
-    }))
+    let document = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None)?;
+    Ok(app().test().clock(clock).config_document(document))
 }
 
 async fn open_ops(temp: &tempfile::TempDir, clock: TestClock) -> Result<RuntimeScope> {
@@ -77,7 +71,7 @@ async fn registers_dispatch_queues_jobs_and_cron() -> Result<()> {
         app.queue_names(),
         ["analytics", "critical", "default", "notifications"]
     );
-    let worker = app.config().unwrap().jobs.queues["critical"].to_worker_config("critical")?;
+    let worker = app.config().unwrap().jobs().queues["critical"].to_worker_config("critical")?;
     assert_eq!(worker.concurrency, 2);
     assert_eq!(worker.lease_duration, SignedDuration::from_secs(60));
     assert_ne!(worker.backoff, BackoffPolicy::default());

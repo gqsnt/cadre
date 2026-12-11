@@ -41,8 +41,9 @@ pub use auth::{
     guest_csrf_token, verify_guest_csrf,
 };
 pub use config::{
-    AppConfig, AuthConfig, Config, ConfigDocument, ConfigError, ConfigSection, CronSectionConfig,
-    DatabaseConfig, DerivedKeys, FlashConfig, JobsConfig, QueueConfig, SecretsConfig, ServerConfig,
+    AppConfig, AuthConfig, Config, ConfigDocument, ConfigError, ConfigErrorKind, ConfigLocation,
+    ConfigSection, CronSectionConfig, DatabaseConfig, DerivedKeys, FlashConfig, JobsConfig,
+    QueueConfig, SecretsConfig, ServerConfig,
 };
 pub use core::{
     AfterCommit, Clock, Format, Profile, PublicOrigin, RequestId, Secret, SharedClock, SystemClock,

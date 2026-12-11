@@ -1,5 +1,5 @@
 use cadre::{
-    Action, ActorId, AuthBackend, AuthSessionTx, Config, ConfigDocument, CredentialGrant, Database,
+    Action, ActorId, AuthBackend, AuthSessionTx, ConfigDocument, CredentialGrant, Database,
     DatabaseHandle, DbAuth, Decision, PrimaryDb, Result,
     auth::{BearerHash, NewSession, RotateOutcome, authorize_delegated, token_hash_hex},
     verify_framework_migrations_applied, verify_migrations_applied,
@@ -217,18 +217,9 @@ async fn payment_and_carrier_retries_reuse_provider_results() -> Result<()> {
 }
 
 async fn database() -> Result<(DatabaseHandle, Account)> {
-    let config = Config::from_toml_str_with_env(include_str!("../cadre.toml"), None, |_| None)?;
-    let app = app()
-        .test()
-        .config(move |test| {
-            let databases = std::mem::take(&mut test.databases);
-            let database = test.database.clone();
-            *test = config;
-            test.databases = databases;
-            test.database = database;
-        })
-        .open()
-        .await?;
+    let config =
+        ConfigDocument::from_toml_str_with_env(include_str!("../cadre.toml"), None, |_| None)?;
+    let app = app().test().config_document(config).open().await?;
     let mut db = app.db_for::<PrimaryDb>()?;
     let account = Account::create()
         .email("test@dispatch.example")

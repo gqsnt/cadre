@@ -64,7 +64,7 @@ async fn starter_cli_and_http_round_trip() {
     let app = starter::app()
         .test()
         .profile(Profile::Development)
-        .config(|config| config.app.public_origin = Some(ORIGIN.into()))
+        .config(|config| config.set_public_origin(Some(ORIGIN.into())))
         .open()
         .await
         .unwrap();

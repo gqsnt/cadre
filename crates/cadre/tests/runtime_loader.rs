@@ -551,7 +551,7 @@ async fn test_loader_synthesizes_databases_and_queues_and_injects_dependencies()
     let loader: TestLoader<'_> = blueprint()
         .cron(Cron::housekeeping())
         .routes(move |boot| {
-            assert_eq!(boot.profile(), Profile::Production);
+            assert_eq!(boot.profile(), Profile::Test);
             assert_eq!(boot.clock().now_utc(), route_clock.now_utc());
             assert_eq!(boot.service::<Mailer>()?.0.expose(), "replacement");
             assert_eq!(
@@ -561,18 +561,18 @@ async fn test_loader_synthesizes_databases_and_queues_and_injects_dependencies()
             Ok(EmptyRoutes(Scope::root()))
         })
         .test()
-        .profile(Profile::Production)
+        .profile(Profile::Test)
         .clock(clock.clone())
         .replace(Mailer(Secret::new("replacement".to_owned())))
         .database_at::<AnalyticsDb>(&analytics)
         .config(|config| {
-            assert!(config.databases["main"].memory);
-            assert!(config.databases["main"].auto_schema);
-            assert!(config.jobs.queues.contains_key("default"));
-            config.server.bind.clone_from(&bind);
+            assert!(config.databases()["main"].memory);
+            assert!(config.databases()["main"].auto_schema);
+            assert!(config.jobs().queues.contains_key("default"));
+            config.server_mut().bind.clone_from(&bind);
         });
     let app = loader.open().await.unwrap();
-    assert_eq!(app.profile(), Profile::Production);
+    assert_eq!(app.profile(), Profile::Test);
     assert_eq!(app.bind_addr(), bind);
     assert_eq!(app.clock().now_utc(), clock.now_utc());
     assert_eq!(app.database_names(), ["analytics", "main"]);
@@ -588,4 +588,43 @@ async fn test_loader_synthesizes_databases_and_queues_and_injects_dependencies()
         .exec(&mut analytics)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn test_loader_checks_production_keys_and_schema() {
+    let error = App::new()
+        .test()
+        .profile(Profile::Production)
+        .open()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("secrets.master_key"));
+    let document = ConfigDocument::from_toml_str_with_env(
+        "[secrets]\nmaster_key = '${secret:master}'",
+        "master = '0123456789abcdef0123456789abcdef'",
+        |_| None,
+    )
+    .unwrap();
+    let error = App::new()
+        .primary(PRIMARY_SCHEMA)
+        .test()
+        .config_document(document)
+        .config(|config| config.databases_mut().get_mut("main").unwrap().auto_schema = true)
+        .open()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("auto_schema"), "{error}");
+}
+
+#[tokio::test]
+async fn test_loader_accepts_typed_section_bodies() {
+    let runtime = blueprint()
+        .test()
+        .section_toml::<MailConfig>("key = 'mailer'")
+        .unwrap()
+        .open()
+        .await
+        .unwrap();
+    let section = runtime.config().unwrap().require::<MailConfig>().unwrap();
+    assert_eq!(section.key.expose(), "mailer");
 }
