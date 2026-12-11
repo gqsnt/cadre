@@ -8,28 +8,21 @@ pub use handlers::{CreateNoteForm, api_notes, create_note, home};
 pub use models::{Note, NoteId};
 pub use routes::AppRoutes;
 
-use cadre::{Database, Db, MigrationFile, MigrationSet, Result, begin_write_raw};
+use cadre::{Db, MigrationFile, MigrationSet, Result, begin_write_raw};
 use jiff::Timestamp;
 
-pub struct MainDb;
-
-impl Database for MainDb {
-    const NAME: &'static str = "main";
-
-    fn models() -> toasty::ModelSet {
-        toasty::models!(Note)
-    }
-
-    fn migrations() -> MigrationSet {
+pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
+    models: || toasty::models!(Note),
+    migrations: |_| {
         const INITIAL: MigrationFile =
             MigrationFile::new(1, "initial", include_str!("../migrations/0001_initial.sql"));
         MigrationSet::new(&[INITIAL])
-    }
-}
+    },
+};
 
 pub fn app() -> cadre::App {
     cadre::app!()
-        .database::<MainDb>()
+        .primary(PRIMARY_SCHEMA)
         .routes(|_| Ok(AppRoutes::new()))
 }
 

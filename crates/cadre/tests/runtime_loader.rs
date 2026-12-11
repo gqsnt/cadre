@@ -23,25 +23,19 @@ use serde::{Deserialize, Serialize};
 mod test_dir;
 use test_dir::TestDir;
 
-struct MainDb;
 struct AnalyticsDb;
 
-impl Database for MainDb {
-    const NAME: &'static str = "main";
-
-    fn models() -> ModelSet {
-        ModelSet::new()
-    }
-
-    fn migrations() -> MigrationSet {
+const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
+    models: ModelSet::new,
+    migrations: |_| {
         const MIGRATIONS: &[MigrationFile] = &[MigrationFile::new(
             1,
             "accounts",
             "CREATE TABLE accounts (id INTEGER PRIMARY KEY);",
         )];
         MigrationSet::new(MIGRATIONS)
-    }
-}
+    },
+};
 
 impl Database for AnalyticsDb {
     const NAME: &'static str = "analytics";
@@ -50,7 +44,7 @@ impl Database for AnalyticsDb {
         ModelSet::new()
     }
 
-    fn migrations() -> MigrationSet {
+    fn migrations(_: cadre::DatabaseDriver) -> MigrationSet {
         const MIGRATIONS: &[MigrationFile] = &[MigrationFile::new(
             1,
             "visits",
@@ -112,7 +106,7 @@ impl RouteTree for EmptyRoutes {
 
 fn blueprint() -> App {
     App::new()
-        .database::<MainDb>()
+        .primary(PRIMARY_SCHEMA)
         .database::<AnalyticsDb>()
         .service::<Mailer>()
         .service::<Reporting>()
@@ -382,7 +376,7 @@ async fn selective_scope_does_not_open_or_resolve_unrequested_resources() {
         .open()
         .await
         .unwrap();
-    assert!(rt.db::<MainDb>().is_err());
+    assert!(rt.primary_db().is_err());
     assert!(rt.db::<PrimaryDb>().is_err());
     assert!(rt.primary_db().is_err());
     assert!(rt.jobs().is_err());
@@ -470,7 +464,7 @@ auto_schema = true
         .queue::<DefaultQueue>(|queue| queue.job::<ReportJob>())
         .routes(|_| -> Result<EmptyRoutes> { panic!("scoped startup built HTTP routes") })
         .runtime()
-        .database::<MainDb>()
+        .database::<PrimaryDb>()
         .jobs()
         .clock(clock.clone())
         .config_document(document)
@@ -479,7 +473,7 @@ auto_schema = true
         .unwrap();
     assert_eq!(rt.clock().now_utc(), clock.now_utc());
     assert_eq!(rt.shared_clock().now_utc(), clock.now_utc());
-    let mut db = rt.db::<MainDb>().unwrap();
+    let mut db = rt.db::<PrimaryDb>().unwrap();
     let mut tx = rt.begin_write::<PrimaryDb>(&mut db).await.unwrap();
     assert_eq!(tx.now_utc(), clock.now_utc());
     rt.jobs()
@@ -535,7 +529,7 @@ fn script_wrapper_skips_schema_checks_on_request() {
         .skip_schema_check();
     loader
         .run(|rt| async move {
-            assert!(rt.db::<MainDb>().is_ok());
+            assert!(rt.db::<PrimaryDb>().is_ok());
             assert!(rt.db::<AnalyticsDb>().is_err());
             assert!(
                 verify_framework_migrations_applied(&rt.primary_db()?)
@@ -584,7 +578,7 @@ async fn test_loader_synthesizes_databases_and_queues_and_injects_dependencies()
     assert_eq!(app.database_names(), ["analytics", "main"]);
     assert_eq!(app.queue_names(), ["default"]);
     assert!(analytics.exists());
-    let mut main = app.db_for::<MainDb>().unwrap();
+    let mut main = app.db_for::<PrimaryDb>().unwrap();
     let mut analytics = app.db_for::<AnalyticsDb>().unwrap();
     sql::query("SELECT id FROM accounts")
         .exec(&mut main)

@@ -1,3 +1,4 @@
+use cadre::PrimaryDb;
 use cadre::{
     BindingFormatExt, BindingPolicyExt, Clock, Config, ConfigDocument, Cx, Format, Guard,
     Mountable, Result, RouteTree, RouterBuilderExt, Runtime, Scope, TestClock, auth::Access,
@@ -5,7 +6,7 @@ use cadre::{
 };
 use dispatch::{
     Account, AnalyticsDb, AuditSink, CarrierGatewayError, DailyMetric, DispatchAuth,
-    DispatchScopes, Invoice, MainDb, PaymentGateway, Shipment, Tenant, app, seed_demo,
+    DispatchScopes, Invoice, PaymentGateway, Shipment, Tenant, app, seed_demo,
 };
 use http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
@@ -83,7 +84,7 @@ async fn seed(dir: &tempfile::TempDir) -> Result<()> {
             None,
             |_| None,
         )?)
-        .database::<MainDb>()
+        .database::<PrimaryDb>()
         .database::<AnalyticsDb>()
         .clock(TestClock::new(now()))
         .open()

@@ -118,7 +118,8 @@ pub use auth_store::{
 };
 pub use cadre_auth::{PasswordHasher, SignedUrlConfig};
 pub use cadre_core::{
-    AfterCommit, AfterCommitError, Clock, CommitWitness, PublicOrigin, SystemClock, TestClock,
+    AfterCommit, AfterCommitError, Clock, CommitWitness, PublicOrigin, SharedClock, SystemClock,
+    TestClock,
 };
 pub use cadre_http::{
     BucketCheck, HstsPolicy, LimitDecision, LimitFuture, LimitKey, LocalRateLimiter, RateLimit,
@@ -154,8 +155,8 @@ pub use sql::{
     exec_sql_with_placeholders, sql, sql_query,
 };
 pub use tx::{
-    Data, Tx, begin, begin_for, begin_immediate, begin_write, begin_write_for, begin_write_raw, db,
-    db_for, now_utc,
+    Data, Tx, begin, begin_for, begin_immediate, begin_write, begin_write_for, begin_write_raw,
+    database, db, db_for, now_utc,
 };
 
 /// Internal transactional outbox support for Cadre crates.

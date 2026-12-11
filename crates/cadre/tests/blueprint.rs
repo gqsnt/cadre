@@ -204,7 +204,7 @@ key = '${{secret:unavailable}}'
     for _ in 0..2 {
         let clock_for_routes = Arc::clone(&clock);
         let app = app!()
-            .database::<PrimaryDb>()
+            .primary(cadre::Schema::default())
             .database::<ReportingDb>()
             .service::<Report>()
             .service::<Mailer>()
@@ -235,7 +235,7 @@ key = '${{secret:unavailable}}'
 
     // None of these declarations is a service root in this runtime.
     app!()
-        .database::<PrimaryDb>()
+        .primary(cadre::Schema::default())
         .database::<ReportingDb>()
         .service::<Report>()
         .service::<Mailer>()
@@ -318,7 +318,7 @@ async fn lowers_typed_queues_and_applies_retry_backoff() {
     let doc = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None).unwrap();
     let delay = SignedDuration::from_millis(750);
     let app = app!()
-        .database::<PrimaryDb>()
+        .primary(cadre::Schema::default())
         .queue::<MailQueue>(|queue| queue.job::<RetryMail>().backoff(delay, delay))
         .build_with_document(&doc, ServiceOverrides::new(), clock.clone())
         .await
@@ -354,7 +354,7 @@ async fn lowers_typed_queues_and_applies_retry_backoff() {
 async fn rejects_unknown_toml_queue() {
     let config = Config::from_toml_str(&format!("{CONFIG}\n[jobs.queues.unknown]"), None).unwrap();
     let error = app!()
-        .database::<PrimaryDb>()
+        .primary(cadre::Schema::default())
         .build_with_config(config, ServiceOverrides::new())
         .await
         .unwrap_err();
@@ -370,29 +370,18 @@ async fn rejects_undeclared_databases_before_resolving_their_secrets() {
     })
     .unwrap();
     let error = app!()
-        .database::<PrimaryDb>()
+        .primary(cadre::Schema::default())
         .build_with_document(&document, ServiceOverrides::new(), test_clock())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("database `unknown`"));
 }
 
-struct RenamedPrimary;
-
-impl Database for RenamedPrimary {
-    const NAME: &'static str = "renamed";
-
-    fn models() -> ModelSet {
-        ModelSet::new()
-    }
-}
-
 #[tokio::test]
 async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
-    let source = CONFIG.replace("databases.main", "databases.renamed");
-    let config = Config::from_toml_str(&source, None).unwrap();
+    let config = Config::from_toml_str(CONFIG, None).unwrap();
     let app = app!()
-        .database::<RenamedPrimary>()
+        .primary(cadre::Schema::default())
         .queue::<DefaultQueue>(|queue| queue.job::<PurgeExpiredIdempotency>())
         .queue::<MailQueue>(|queue| queue.job::<RetryMail>())
         .cron(Cron::housekeeping().with(|schedules| {
@@ -439,7 +428,7 @@ async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
     let config =
         Config::from_toml_str(&format!("{CONFIG}\n[flash]\nenabled = false"), None).unwrap();
     let app = app!()
-        .database::<PrimaryDb>()
+        .primary(cadre::Schema::default())
         .cron(Cron::housekeeping())
         .build_with_config(config, ServiceOverrides::new())
         .await
@@ -454,7 +443,7 @@ async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
 async fn invalid_schedules_report_all_errors_without_panicking() {
     let config = Config::from_toml_str(CONFIG, None).unwrap();
     let error = app!()
-        .database::<PrimaryDb>()
+        .primary(cadre::Schema::default())
         .cron(Cron::custom(|schedules| {
             schedules
                 .every_minutes("bad_interval", 0, |_| RetryMail)
@@ -606,7 +595,7 @@ async fn custom_auth_infers_backend_and_extension_receives_injected_inputs() {
         App::new().auth_managed::<Loader>(),
     ] {
         let app = blueprint
-            .database::<PrimaryDb>()
+            .primary(cadre::Schema::default())
             .service::<Audit>()
             .queue::<DefaultQueue>(|queue| queue.job::<Review>())
             .extend::<Extension>()

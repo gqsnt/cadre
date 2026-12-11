@@ -14,6 +14,7 @@ pub mod service;
 pub use app::{ConfigRuntimeBuilder, Runtime, RuntimeBuilder};
 pub use blueprint::{
     App, AuthSpec, Boot, Cron, HttpExtension, HttpPolicies, QueueSpec, SchedulePolicy, Schedules,
+    Schema,
 };
 pub use cadre_auth as auth;
 pub use cadre_core as core;
@@ -53,9 +54,9 @@ pub use data::{
     DatabaseHandle, DatabaseMap, DbAuth, ExecAuthBackend, ExecDelegatedActor,
     IdempotencyConflictError, IdempotencyEntry, IdempotencyKey, IdempotencyScope, IdentityLoader,
     ManagedAuth, Paged, PerPage, PrimaryDb, StartupErrors, Tx, begin, begin_for, begin_immediate,
-    begin_write, begin_write_for, begin_write_raw, db, db_for, exec_sql_with_placeholders,
-    framework_models, idempotency_key, now_utc, password_hasher, public_origin,
-    purge_expired_idempotency, rate_limiter, sql, sql_query, try_idempotency_key,
+    begin_write, begin_write_for, begin_write_raw, database, db, db_for,
+    exec_sql_with_placeholders, framework_models, idempotency_key, now_utc, password_hasher,
+    public_origin, purge_expired_idempotency, rate_limiter, sql, sql_query, try_idempotency_key,
     with_framework_models,
 };
 pub use database::{

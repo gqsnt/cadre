@@ -11,8 +11,8 @@ use std::{
 
 use async_trait::async_trait;
 use cadre_core::{
-    AfterCommit, Clock, CommitWitness, Profile, SavepointGuard, SystemClock, TxTracker,
-    TxTrackerGuard,
+    AfterCommit, Clock, CommitWitness, Profile, SavepointGuard, SharedClock, SystemClock,
+    TxTracker, TxTrackerGuard,
 };
 use cadre_route::Mountable;
 use jiff::Timestamp;
@@ -32,27 +32,17 @@ use topcoat::{
 };
 
 use crate::{
-    database::{Database, DatabaseMap, PrimaryDb},
+    database::{Database, DatabaseHandle, DatabaseMap, PrimaryDb},
     models::{MissingFrameworkModelsError, verify_db_models},
 };
 
 #[derive(Clone, Copy)]
 pub(crate) struct DataLayerMounted;
 
-trait DynClock: Send + Sync + 'static {
-    fn now_utc_dyn(&self) -> Timestamp;
-}
-
-impl<C: Clock> DynClock for C {
-    fn now_utc_dyn(&self) -> Timestamp {
-        self.now_utc()
-    }
-}
-
 #[derive(Clone)]
 struct DataConfig {
     databases: DatabaseMap,
-    clock: Arc<dyn DynClock>,
+    clock: Arc<dyn Clock>,
     cursor_key: [u8; 32],
     explicit_cursor_key: bool,
 }
@@ -73,7 +63,7 @@ impl DataFrame {
     }
 
     pub(crate) fn now_utc(&self) -> Timestamp {
-        self.config.clock.now_utc_dyn()
+        self.config.clock.now_utc()
     }
 }
 
@@ -238,21 +228,13 @@ impl Mountable for &Data {
     }
 }
 
-fn acquire_tx_guard(
-    cx: &Cx,
+fn enter_tracker(
+    tracker: &TxTracker,
     caller: &'static Location<'static>,
-) -> Result<(TxTrackerGuard, TxTracker, Arc<dyn DynClock>)> {
-    let frame = data_frame(cx)?;
-    let guard = frame.tx_tracker.enter(caller).map_err(|started_at| {
-        Error::msg(format!(
-            "nested `cadre_data::begin*` at {caller} while transaction started at {started_at} is still active; use `tx.savepoint()` or pass `&mut tx` instead"
-        ))
-    })?;
-    Ok((
-        guard,
-        frame.tx_tracker.clone(),
-        Arc::clone(&frame.config.clock),
-    ))
+) -> Result<TxTrackerGuard> {
+    tracker.enter(caller).map_err(|started_at| Error::msg(format!(
+        "nested `cadre_data::begin*` at {caller} while transaction started at {started_at} is still active; use `tx.savepoint()` or pass `&mut tx` instead"
+    )))
 }
 
 /// Returns an owned [`toasty::Db`] handle for the primary database.
@@ -268,6 +250,12 @@ pub fn db(cx: &Cx) -> Result<toasty::Db> {
 /// Returns the handle registered for `D`, with the same active-transaction guard as [`db`].
 #[track_caller]
 pub fn db_for<D: Database>(cx: &Cx) -> Result<toasty::Db> {
+    Ok(database::<D>(cx)?.db)
+}
+
+/// Gets a typed handle with the current request's clock and transaction guard.
+#[track_caller]
+pub fn database<D: Database>(cx: &Cx) -> Result<DatabaseHandle<D>> {
     let caller = Location::caller();
     let frame = data_frame(cx)?;
     if let Some(started_at) = frame.tx_tracker.active_location() {
@@ -275,11 +263,13 @@ pub fn db_for<D: Database>(cx: &Cx) -> Result<toasty::Db> {
             "cannot call `cadre_data::db(cx)` or `cadre_data::db_for(cx)` at {caller} while transaction started at {started_at} is active; pass `&mut tx` instead"
         )));
     }
-    frame
+    let mut handle = frame
         .config
         .databases
-        .db_for::<D>()
-        .ok_or_else(|| Error::msg(format!("database `{}` is not registered on Data", D::NAME)))
+        .handle::<D>(SharedClock(frame.config.clock.clone()))
+        .ok_or_else(|| Error::msg(format!("database `{}` is not registered on Data", D::NAME)))?;
+    handle.tracker = Some(frame.tx_tracker.clone());
+    Ok(handle)
 }
 
 /// Returns the current UTC timestamp from the [`Clock`] installed on [`Data`].
@@ -304,7 +294,7 @@ pub fn now_utc(cx: &Cx) -> Result<Timestamp> {
 pub struct Tx<'a, D: Database = PrimaryDb> {
     database: PhantomData<fn() -> D>,
     inner: Transaction<'a>,
-    clock: Arc<dyn DynClock>,
+    clock: Arc<dyn Clock>,
     tx_id: Option<u64>,
     is_savepoint: bool,
     tracker: Option<TxTracker>,
@@ -378,7 +368,7 @@ impl<'a, D: Database> Tx<'a, D> {
     /// Returns the current UTC timestamp from the injected [`Clock`].
     #[must_use]
     pub fn now_utc(&self) -> Timestamp {
-        self.clock.now_utc_dyn()
+        self.clock.now_utc()
     }
 
     /// Starts a nested savepoint inside this transaction without clearing the outer request guard.
@@ -494,6 +484,55 @@ impl<D: Database> Executor for Tx<'_, D> {
     }
 }
 
+#[async_trait]
+impl<D: Database> Executor for DatabaseHandle<D> {
+    async fn transaction(&mut self) -> toasty::Result<Transaction<'_>> {
+        self.db.transaction().await
+    }
+
+    async fn exec_untyped(&mut self, stmt: stmt::Statement) -> toasty::Result<ExecResponse> {
+        self.db.exec_untyped(stmt).await
+    }
+
+    async fn exec_raw_sql(&mut self, raw: RawSql) -> toasty::Result<ExecResponse> {
+        self.db.exec_raw_sql(raw).await
+    }
+
+    fn capability(&mut self) -> &Capability {
+        self.db.capability()
+    }
+
+    fn schema(&mut self) -> &Arc<Schema> {
+        Executor::schema(&mut self.db)
+    }
+}
+
+impl<D: Database> DatabaseHandle<D> {
+    /// Begins a write transaction, acquiring the SQLite write lock immediately.
+    #[track_caller]
+    pub fn begin(&mut self) -> impl Future<Output = Result<Tx<'_, D>>> + Send {
+        start_transaction(
+            &mut self.db,
+            self.clock.0.clone(),
+            self.tracker.clone(),
+            Mode::Write,
+            Location::caller(),
+        )
+    }
+
+    /// Begins a read-only transaction on this database.
+    #[track_caller]
+    pub fn begin_read(&mut self) -> impl Future<Output = Result<Tx<'_, D>>> + Send {
+        start_transaction(
+            &mut self.db,
+            self.clock.0.clone(),
+            self.tracker.clone(),
+            Mode::ReadOnly,
+            Location::caller(),
+        )
+    }
+}
+
 /// Begins a standard transaction on the primary database, guarded by the request frame.
 ///
 /// Use [`begin_write`] for SQLite read-then-write flows that need the write lock up front.
@@ -564,21 +603,47 @@ async fn begin_guarded<'a, D: Database>(
     write: bool,
     caller: &'static Location<'static>,
 ) -> Result<Tx<'a, D>> {
-    let (guard, tracker, clock) = acquire_tx_guard(cx, caller)?;
-    let tx_id = guard.tx_id();
-    let inner = if write {
-        begin_write_raw(db).await?
-    } else {
-        db.transaction().await?
+    let frame = data_frame(cx)?;
+    start_transaction(
+        db,
+        frame.config.clock.clone(),
+        Some(frame.tx_tracker.clone()),
+        if write { Mode::Write } else { Mode::Standard },
+        caller,
+    )
+    .await
+}
+
+enum Mode {
+    Standard,
+    ReadOnly,
+    Write,
+}
+
+async fn start_transaction<'a, D: Database>(
+    db: &'a mut toasty::Db,
+    clock: Arc<dyn Clock>,
+    tracker: Option<TxTracker>,
+    mode: Mode,
+    caller: &'static Location<'static>,
+) -> Result<Tx<'a, D>> {
+    let guard = tracker
+        .as_ref()
+        .map(|t| enter_tracker(t, caller))
+        .transpose()?;
+    let inner = match mode {
+        Mode::Standard => db.transaction().await?,
+        Mode::ReadOnly => db.transaction_builder().read_only(true).begin().await?,
+        Mode::Write => begin_write_raw(db).await?,
     };
     Ok(Tx {
         database: PhantomData,
         inner,
         clock,
-        tx_id: Some(tx_id),
+        tx_id: guard.as_ref().map(TxTrackerGuard::tx_id),
         is_savepoint: false,
-        tracker: Some(tracker),
-        _guard: Some(guard),
+        tracker,
+        _guard: guard,
         _savepoint_guard: None,
     })
 }

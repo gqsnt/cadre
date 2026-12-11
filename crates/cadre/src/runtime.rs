@@ -58,14 +58,14 @@ impl RuntimeScope {
 
     pub fn primary_db(&self) -> Result<Db> {
         self.databases
-            .handle_for::<PrimaryDb>()
+            .handle::<PrimaryDb>(self.shared_clock())
             .map(|handle| handle.db())
             .ok_or_else(|| Error::msg("primary database was not requested"))
     }
 
     pub fn database<D: Database>(&self) -> Result<DatabaseHandle<D>> {
         self.databases
-            .handle_for::<D>()
+            .handle::<D>(self.shared_clock())
             .ok_or_else(|| Error::msg(format!("database `{}` was not requested", D::NAME)))
     }
 
@@ -194,13 +194,6 @@ impl<'env> RuntimeLoader<'env> {
         if jobs {
             databases.insert(TypeId::of::<PrimaryDb>(), PrimaryDb::NAME);
         }
-        if let Some(name) = databases.remove(&TypeId::of::<PrimaryDb>()) {
-            let primary = blueprint
-                .databases
-                .first()
-                .ok_or_else(|| Error::msg(format!("undeclared primary database `{name}`")))?;
-            databases.insert(primary.marker, primary.name);
-        }
         for (&marker, &name) in &databases {
             if !blueprint.databases.iter().any(|db| db.marker == marker) {
                 return Err(Error::msg(format!("undeclared database `{name}`")));
@@ -209,14 +202,13 @@ impl<'env> RuntimeLoader<'env> {
         blueprint.validate_database_declarations()?;
 
         let mut opened = ScopedDatabases::default();
-        for (index, declaration) in blueprint.databases.iter().enumerate() {
+        for declaration in &blueprint.databases {
             if all_databases || databases.contains_key(&declaration.marker) {
-                let primary = index == 0;
                 let config = document.database(declaration.name)?;
                 let database = declaration
-                    .open(config, primary, check_schema.then_some(profile))
+                    .open(config, check_schema.then_some(profile))
                     .await?;
-                opened.register(declaration, database.db, primary);
+                opened.register(declaration, database.db);
             }
         }
 
@@ -307,18 +299,13 @@ impl<'configure> TestLoader<'configure> {
             configure,
             mut paths,
         } = self;
-        if let Some((_, path)) = paths.remove(&TypeId::of::<PrimaryDb>())
-            && let Some(primary) = blueprint.databases.first()
-        {
-            paths.entry(primary.marker).or_insert((primary.name, path));
-        }
         let mut config = Config::test();
         config.profile = profile;
         config.app.profile = Some(profile);
         config.databases.clear();
         config.jobs.queues.clear();
         blueprint.default_queue_configs(&mut config);
-        for (index, declaration) in blueprint.databases.iter().enumerate() {
+        for declaration in &blueprint.databases {
             let path = paths.remove(&declaration.marker).map(|(_, path)| path);
             let database = DatabaseConfig {
                 memory: path.is_none(),
@@ -326,7 +313,7 @@ impl<'configure> TestLoader<'configure> {
                 auto_schema: true,
                 ..DatabaseConfig::default()
             };
-            if index == 0 {
+            if declaration.is_primary {
                 config.database = database.clone();
             }
             config.databases.insert(declaration.name.into(), database);
@@ -496,18 +483,23 @@ impl App {
 
     fn validate_database_declarations(&self) -> Result<()> {
         let mut names = HashSet::new();
-        for (index, declaration) in self.databases.iter().enumerate() {
+        for declaration in &self.databases {
             if !names.insert(declaration.name) {
                 return Err(Error::msg(format!(
                     "duplicate database declaration for `{}`",
                     declaration.name
                 )));
             }
-            if index != 0 && declaration.marker == TypeId::of::<PrimaryDb>() {
+            if !declaration.is_primary && declaration.name == PrimaryDb::NAME {
                 return Err(Error::msg(
-                    "PrimaryDb is reserved for the first database declaration",
+                    "database `main` is reserved for .primary(Schema)",
                 ));
             }
+        }
+        if !self.databases.is_empty() && !self.databases.iter().any(|db| db.is_primary) {
+            return Err(Error::msg(
+                "declare a primary database via .primary(Schema)",
+            ));
         }
         Ok(())
     }
@@ -519,22 +511,22 @@ impl App {
         mut out: impl Write,
     ) -> Result<()> {
         self.validate_database_declarations()?;
+        if self.databases.is_empty() {
+            return Err(Error::msg(
+                "declare a primary database via .primary(Schema)",
+            ));
+        }
         if let Some(name) = target
             && !self.databases.iter().any(|db| db.name == name)
         {
             return Err(Error::msg(format!("undeclared database `{name}`")));
         }
-        if self.databases.is_empty() {
-            return Err(Error::msg(
-                "declare a primary database via .database::<D>()",
-            ));
-        }
         let mut opened = Vec::new();
-        for (index, declaration) in self.databases.iter().enumerate() {
+        for declaration in &self.databases {
             if target.is_none_or(|name| name == declaration.name) {
                 let config = document.database(declaration.name)?;
-                let db = declaration.open(config, index == 0, None).await?;
-                opened.push((declaration.name, index == 0, db));
+                let db = declaration.open(config, None).await?;
+                opened.push((declaration.name, declaration.is_primary, db));
             }
         }
         for (name, primary, db) in opened {
@@ -628,12 +620,12 @@ fn tokio_runtime() -> io::Result<tokio::runtime::Runtime> {
 #[cfg(test)]
 mod tests {
     use super::{Mode, parse_mode};
-    use crate::{App, PrimaryDb, Supervisor};
+    use crate::{App, Schema, Supervisor};
 
     #[tokio::test]
     async fn supervisor_modes_reject_a_draining_runtime() {
         let runtime = App::new()
-            .database::<PrimaryDb>()
+            .primary(Schema::default())
             .test()
             .open()
             .await

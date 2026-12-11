@@ -120,6 +120,17 @@ pub enum ClearStaleDecision {
 }
 
 /// Toasty-backed auth adapter with application-owned identity and membership loading.
+///
+/// Session writes and authorization rechecks require a primary transaction.
+///
+/// ```compile_fail,E0277
+/// use cadre_auth::{AuthRecheck, AuthSessionTx};
+/// use cadre_data::{Database, ManagedAuth, IdentityLoader, Tx};
+/// fn secondary<L: IdentityLoader, SecondaryDb: Database>() {
+///     fn require<T: AuthRecheck<U> + AuthSessionTx<U>, U>() {}
+///     require::<ManagedAuth<L>, Tx<'_, SecondaryDb>>();
+/// }
+/// ```
 #[derive(Clone)]
 pub struct ManagedAuth<L: IdentityLoader> {
     db: toasty::Db,

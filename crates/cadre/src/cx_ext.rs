@@ -11,9 +11,9 @@ use topcoat::{
 };
 
 use crate::{
-    Auth, Cx, Database, Db, Error, FlashView, Get, Head, IdempotencyKey, Identity, IdentityLoader,
-    ManagedAuth, PasswordHasher, RequestId, Result, RouteUrl, SafeRedirect, SignedHref, auth, data,
-    http,
+    Auth, Cx, Database, DatabaseHandle, Db, Error, FlashView, Get, Head, IdempotencyKey, Identity,
+    IdentityLoader, ManagedAuth, PasswordHasher, RequestId, Result, RouteUrl, SafeRedirect,
+    SignedHref, auth, data, http,
 };
 
 /// Ergonomic access to Cadre services and request state from a Topcoat handler.
@@ -23,6 +23,10 @@ pub trait CxExt {
 
     /// Gets a database handle for the given marker, subject to its transaction guard.
     fn db_for<D: Database>(&self) -> Result<Db>;
+
+    /// Gets a typed database handle carrying the request transaction guard.
+    #[track_caller]
+    fn database<D: Database>(&self) -> Result<DatabaseHandle<D>>;
 
     /// Borrows a typed service registered with the application.
     fn service<T: Send + Sync + 'static>(&self) -> Result<&T>;
@@ -78,6 +82,10 @@ impl CxExt for Cx {
 
     fn db_for<D: Database>(&self) -> Result<Db> {
         data::db_for::<D>(self)
+    }
+
+    fn database<D: Database>(&self) -> Result<DatabaseHandle<D>> {
+        data::database(self)
     }
 
     fn service<T: Send + Sync + 'static>(&self) -> Result<&T> {

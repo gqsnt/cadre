@@ -1,11 +1,11 @@
-use backroom::MainDb;
+use cadre::PrimaryDb;
 
 fn main() -> cadre::Result<()> {
     backroom::app()
         .runtime()
-        .database::<MainDb>()
+        .database::<PrimaryDb>()
         .run(async |rt| {
             rt.require_non_production()?;
-            backroom::seed_demo(rt.db::<MainDb>()?, rt.clock().now_utc()).await
+            backroom::seed_demo(rt.db::<PrimaryDb>()?, rt.clock().now_utc()).await
         })
 }

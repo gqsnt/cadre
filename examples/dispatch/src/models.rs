@@ -187,12 +187,8 @@ pub struct DailyMetric {
     pub revenue_cents: i64,
 }
 
-pub struct MainDb;
-
-impl Database for MainDb {
-    const NAME: &'static str = "main";
-
-    fn models() -> toasty::ModelSet {
+pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
+    models: || {
         toasty::models!(
             Tenant,
             Account,
@@ -202,9 +198,8 @@ impl Database for MainDb {
             DispatchSessionRow,
             DispatchApiKeyRow
         )
-    }
-
-    fn migrations() -> MigrationSet {
+    },
+    migrations: |_| {
         const INITIAL: MigrationFile = MigrationFile::new(
             1,
             "initial",
@@ -216,8 +211,8 @@ impl Database for MainDb {
             include_str!("../migrations/main/0002_api_key_tenant.sql"),
         );
         MigrationSet::new(&[INITIAL, API_KEY_TENANT])
-    }
-}
+    },
+};
 
 pub struct AnalyticsDb;
 
@@ -228,7 +223,7 @@ impl Database for AnalyticsDb {
         toasty::models!(TelemetryEvent, DailyMetric)
     }
 
-    fn migrations() -> MigrationSet {
+    fn migrations(_: cadre::DatabaseDriver) -> MigrationSet {
         const INITIAL: MigrationFile = MigrationFile::new(
             1,
             "initial",

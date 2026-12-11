@@ -1,7 +1,8 @@
+use cadre::PrimaryDb;
 mod common;
 
 use cadre::Result;
-use dispatch::{AnalyticsDb, MainDb, TenantId};
+use dispatch::{AnalyticsDb, TenantId};
 
 fn main() -> Result<()> {
     let Some(options) = common::options(
@@ -15,7 +16,7 @@ fn main() -> Result<()> {
     let days = common::value(&options, "--days", Some(7))?;
     dispatch::app()
         .runtime()
-        .database::<MainDb>()
+        .database::<PrimaryDb>()
         .database::<AnalyticsDb>()
         .run(async move |runtime| dispatch::backfill_metrics(&runtime, tenant_id, days).await)
 }

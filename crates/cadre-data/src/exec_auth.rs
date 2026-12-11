@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use toasty::{Db, Executor};
 use topcoat::{Result, session::TokenHash};
 
-use crate::{Database, Tx, begin_write_raw};
+use crate::{PrimaryDb, Tx, begin_write_raw};
 
 /// A live delegated actor and its optional bearer grant.
 pub type ExecDelegatedActor<U, G> = (U, Option<G>);
@@ -84,6 +84,17 @@ pub trait ExecAuthBackend: Send + Sync + 'static {
 }
 
 /// Adapts executor-based storage to Cadre's request, transaction, and job auth traits.
+///
+/// Session writes and authorization rechecks require a primary transaction.
+///
+/// ```compile_fail,E0277
+/// use cadre_auth::{AuthRecheck, AuthSessionTx};
+/// use cadre_data::{Database, DbAuth, ExecAuthBackend, Tx};
+/// fn secondary<E: ExecAuthBackend, SecondaryDb: Database>() {
+///     fn require<T: AuthRecheck<U> + AuthSessionTx<U>, U>() {}
+///     require::<DbAuth<E>, Tx<'_, SecondaryDb>>();
+/// }
+/// ```
 #[derive(Clone)]
 pub struct DbAuth<E> {
     db: Db,
@@ -166,10 +177,10 @@ impl<E: ExecAuthBackend> AuthBackend for DbAuth<E> {
     }
 }
 
-impl<E: ExecAuthBackend, D: Database> AuthSessionTx<Tx<'_, D>> for DbAuth<E> {
+impl<E: ExecAuthBackend> AuthSessionTx<Tx<'_, PrimaryDb>> for DbAuth<E> {
     async fn create_session_in_tx(
         &self,
-        tx: &mut Tx<'_, D>,
+        tx: &mut Tx<'_, PrimaryDb>,
         session: NewSession<'_, E::User, E::SessionMeta>,
     ) -> Result<()> {
         self.inner.create_session(tx, session).await
@@ -177,7 +188,7 @@ impl<E: ExecAuthBackend, D: Database> AuthSessionTx<Tx<'_, D>> for DbAuth<E> {
 
     async fn rotate_session_in_tx(
         &self,
-        tx: &mut Tx<'_, D>,
+        tx: &mut Tx<'_, PrimaryDb>,
         old_hash: &TokenHash,
         replacement: NewSession<'_, E::User, E::SessionMeta>,
         now: Timestamp,
@@ -196,7 +207,7 @@ impl<E: ExecAuthBackend, D: Database> AuthSessionTx<Tx<'_, D>> for DbAuth<E> {
 
     async fn revoke_session_in_tx(
         &self,
-        tx: &mut Tx<'_, D>,
+        tx: &mut Tx<'_, PrimaryDb>,
         token_hash: &TokenHash,
         now: Timestamp,
     ) -> Result<bool> {
@@ -204,10 +215,10 @@ impl<E: ExecAuthBackend, D: Database> AuthSessionTx<Tx<'_, D>> for DbAuth<E> {
     }
 }
 
-impl<E: ExecAuthBackend, D: Database> AuthRecheck<Tx<'_, D>> for DbAuth<E> {
+impl<E: ExecAuthBackend> AuthRecheck<Tx<'_, PrimaryDb>> for DbAuth<E> {
     async fn recheck_session_in_tx(
         &self,
-        tx: &mut Tx<'_, D>,
+        tx: &mut Tx<'_, PrimaryDb>,
         token_hash: &TokenHash,
     ) -> Result<Option<SessionRecord<E::User>>> {
         self.inner.load_session(tx, token_hash).await
@@ -215,7 +226,7 @@ impl<E: ExecAuthBackend, D: Database> AuthRecheck<Tx<'_, D>> for DbAuth<E> {
 
     async fn recheck_bearer_in_tx(
         &self,
-        tx: &mut Tx<'_, D>,
+        tx: &mut Tx<'_, PrimaryDb>,
         token_hash: &BearerHash,
     ) -> Result<Option<BearerRecord<E::User, E::BearerGrant>>> {
         self.inner.load_bearer(tx, token_hash).await
@@ -223,7 +234,7 @@ impl<E: ExecAuthBackend, D: Database> AuthRecheck<Tx<'_, D>> for DbAuth<E> {
 
     async fn load_membership_in_tx(
         &self,
-        tx: &mut Tx<'_, D>,
+        tx: &mut Tx<'_, PrimaryDb>,
         tenant_id: &E::TenantId,
         user: &E::User,
     ) -> Result<Option<E::Membership>> {

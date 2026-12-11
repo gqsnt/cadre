@@ -18,7 +18,7 @@ use cadre::{
 use dispatch::{
     Account, AnalyticsDb, AuditSink, CancelShipment, CarrierClient, ChargeInvoice,
     CreateShippingLabel, DailyMetric, DispatchApiKeyRow, Invoice, InvoiceStatus, IssueRefund,
-    MailerService, MainDb, Membership, PaymentGateway, PaymentOperation, ProcessPaymentWebhook,
+    MailerService, Membership, PaymentGateway, PaymentOperation, ProcessPaymentWebhook,
     PruneAuditTrail, Role, RollupDailyMetrics, SendInvoiceEmail, SendShipmentAlert, Shipment,
     ShipmentStatus, SyncCarrierTracking, Tenant, TrackingStatus, app, audit_summary,
     backfill_metrics, enqueue_sync, reconcile_dead, rotate_api_key,
@@ -542,7 +542,7 @@ async fn api_key_rotation_preserves_scopes_from_latest_active_key() -> Result<()
     let temp = tempfile::tempdir()?;
     let clock = TestClock::new(now());
     let app = fixture(clock.clone())?
-        .database_at::<MainDb>(temp.path().join("main.db"))
+        .database_at::<PrimaryDb>(temp.path().join("main.db"))
         .open()
         .await?;
     let runtime = open_ops(&temp, clock).await?;
@@ -596,7 +596,7 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
     let clock = TestClock::new(now());
     let temp = tempfile::tempdir()?;
     let app = fixture(clock.clone())?
-        .database_at::<MainDb>(temp.path().join("main.db"))
+        .database_at::<PrimaryDb>(temp.path().join("main.db"))
         .database_at::<AnalyticsDb>(temp.path().join("analytics.db"))
         .open()
         .await?;

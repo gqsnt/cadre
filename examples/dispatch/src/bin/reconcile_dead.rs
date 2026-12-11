@@ -1,7 +1,7 @@
 mod common;
 
+use cadre::PrimaryDb;
 use cadre::Result;
-use dispatch::MainDb;
 
 fn main() -> Result<()> {
     let Some(mut options) = common::options(
@@ -15,6 +15,6 @@ fn main() -> Result<()> {
     let limit = common::value(&options, "--limit", Some(50))?;
     dispatch::app()
         .runtime()
-        .database::<MainDb>()
+        .database::<PrimaryDb>()
         .run(async move |runtime| dispatch::reconcile_dead(&runtime, queue, limit).await)
 }

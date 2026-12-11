@@ -29,6 +29,22 @@ use crate::{
 type BuilderStep = Box<dyn FnOnce(ConfigRuntimeBuilder) -> ConfigRuntimeBuilder>;
 type BootStep = Box<dyn FnOnce(&Boot<'_>) -> Result<BuilderStep>>;
 
+/// Application models and backend-specific migrations for the primary database.
+#[derive(Clone, Copy)]
+pub struct Schema {
+    pub models: fn() -> toasty::ModelSet,
+    pub migrations: fn(crate::DatabaseDriver) -> crate::MigrationSet,
+}
+
+impl Default for Schema {
+    fn default() -> Self {
+        Self {
+            models: PrimaryDb::models,
+            migrations: PrimaryDb::migrations,
+        }
+    }
+}
+
 /// An I/O-free set of declarations for an application runtime.
 #[derive(Default)]
 #[must_use]
@@ -61,7 +77,14 @@ impl App {
         self.debug_fallback_dir.map(Path::new)
     }
 
-    /// Declares a database. The first declaration is the primary database.
+    /// Declares the schema for the primary database, named `main`.
+    pub fn primary(mut self, schema: Schema) -> Self {
+        self.databases
+            .insert(0, DatabaseDeclaration::primary(schema));
+        self
+    }
+
+    /// Declares a secondary database.
     pub fn database<D: Database>(mut self) -> Self {
         self.databases.push(DatabaseDeclaration::new::<D>());
         self
@@ -488,7 +511,7 @@ impl<Q: Queue> QueueSpec<Q> {
         QueueDeclaration {
             name: Q::NAME,
             marker: TypeId::of::<Q>(),
-            install: ConfigRuntimeBuilder::blueprint_queue::<Q>,
+            install: ConfigRuntimeBuilder::queue_with::<Q>,
             jobs: self.jobs,
             backoff: self.backoff,
         }

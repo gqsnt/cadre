@@ -175,17 +175,13 @@ struct Visit {
     id: i64,
 }
 
-struct PgMainDb;
-impl Database for PgMainDb {
-    const NAME: &'static str = "main";
-    fn models() -> ModelSet {
-        toasty::models!(Account)
-    }
-    fn migrations_for(driver: DatabaseDriver) -> MigrationSet {
+const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
+    models: || toasty::models!(Account),
+    migrations: |driver| {
         assert_eq!(driver, DatabaseDriver::Postgres);
         ACCOUNTS
-    }
-}
+    },
+};
 
 struct PgAnalyticsDb;
 impl Database for PgAnalyticsDb {
@@ -207,13 +203,13 @@ async fn multidb(main: DatabaseConfig, analytics: DatabaseConfig) -> Result<()> 
             .with_database("analytics", analytics);
     let endpoint = Scope::root().lit("visit").get();
     let app = Runtime::from_config(config)
-        .database::<PgMainDb>()
+        .primary(PRIMARY_SCHEMA)
         .database::<PgAnalyticsDb>()
         .mount(endpoint.route(visit).format(Format::Html))
         .build()
         .await?;
     assert_eq!(app.database_names(), ["analytics", "main"]);
-    let mut main = app.db_for::<PgMainDb>()?;
+    let mut main = app.db_for::<PrimaryDb>()?;
     let mut analytics = app.db_for::<PgAnalyticsDb>()?;
     verify_framework_migrations_applied(&main).await?;
     verify_migrations_applied(&main, &ACCOUNTS).await?;

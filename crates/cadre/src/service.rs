@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     Clock, Config, ConfigDocument, ConfigRuntimeBuilder, ConfigSection, Database, DatabaseHandle,
-    DatabaseMap, Db, Error, PrimaryDb, Result, StartupErrors, app::DatabaseDeclaration,
+    DatabaseMap, Db, Error, Result, SharedClock, StartupErrors, app::DatabaseDeclaration,
 };
 
 /// An application service constructed from typed startup inputs.
@@ -84,7 +84,7 @@ impl<D: Database> ServiceInputs for DatabaseInput<D> {
     fn resolve(resolver: &ServiceResolver<'_>) -> Result<Self::Values> {
         resolver
             .databases
-            .handle_for::<D>()
+            .handle::<D>(SharedClock(resolver.clock.clone()))
             .ok_or_else(|| Error::msg(format!("undeclared database input `{}`", D::NAME)))
     }
 
@@ -303,41 +303,46 @@ pub(crate) enum ServiceConfig<'a> {
     Resolved(&'a Config),
 }
 
-// DatabaseMap requires a primary handle even when a scope opens only secondary databases.
+// A partial runtime can request only secondaries. Build a full DatabaseMap
+// only when the primary declaration was opened.
 #[derive(Default)]
 pub(crate) struct ScopedDatabases {
     map: Option<DatabaseMap>,
-    has_primary: bool,
+    secondaries: HashMap<TypeId, Db>,
 }
 
 impl ScopedDatabases {
     pub(crate) fn full(map: DatabaseMap) -> Self {
         Self {
             map: Some(map),
-            has_primary: true,
+            ..Self::default()
         }
     }
 
-    pub(crate) fn register(&mut self, declaration: &DatabaseDeclaration, db: Db, primary: bool) {
-        let map = self
-            .map
-            .take()
-            .unwrap_or_else(|| DatabaseMap::new(db.clone()));
-        self.map = Some((declaration.register_map)(map, db));
-        self.has_primary |= primary;
+    pub(crate) fn register(&mut self, declaration: &DatabaseDeclaration, db: Db) {
+        if declaration.is_primary {
+            self.map = Some(DatabaseMap::new(db));
+        } else if let Some(map) = self.map.take() {
+            self.map = Some((declaration.register_map)(map, db));
+        } else {
+            self.secondaries.insert(declaration.marker, db);
+        }
     }
 
-    pub(crate) fn handle_for<D: Database>(&self) -> Option<DatabaseHandle<D>> {
-        if TypeId::of::<D>() == TypeId::of::<PrimaryDb>() && !self.has_primary {
-            return None;
+    pub(crate) fn handle<D: Database>(&self, clock: SharedClock) -> Option<DatabaseHandle<D>> {
+        match &self.map {
+            Some(map) => map.handle(clock),
+            None => self
+                .secondaries
+                .get(&TypeId::of::<D>())
+                .cloned()
+                .map(|db| DatabaseHandle::new(db, clock)),
         }
-        self.map.as_ref()?.handle_for::<D>()
     }
 
     pub(crate) fn primary_map(&self) -> Result<&DatabaseMap> {
         self.map
             .as_ref()
-            .filter(|_| self.has_primary)
             .ok_or_else(|| Error::msg("primary database was not requested"))
     }
 }

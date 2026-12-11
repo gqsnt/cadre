@@ -36,16 +36,12 @@ struct Visit {
     id: i64,
 }
 
-struct MainDb;
 struct AnalyticsDb;
 
-impl Database for MainDb {
-    const NAME: &'static str = "main";
-
-    fn models() -> ModelSet {
-        toasty::models!(Account)
-    }
-}
+const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
+    models: || toasty::models!(Account),
+    migrations: |_| Default::default(),
+};
 
 impl Database for AnalyticsDb {
     const NAME: &'static str = "analytics";
@@ -99,7 +95,7 @@ async fn postgresql_requires_a_url() {
 async fn get_visit(cx: &Cx) -> Result<String> {
     let mut analytics = db_for::<AnalyticsDb>(cx)?;
     let visit = Visit::get_by_id(&mut analytics, 7).await?;
-    let mut main = db_for::<MainDb>(cx)?;
+    let mut main = db(cx)?;
     let mut primary = db_for::<PrimaryDb>(cx)?;
     assert_eq!(Account::get_by_id(&mut main, 13).await?.id, 13);
     assert_eq!(Account::get_by_id(&mut primary, 13).await?.id, 13);
@@ -110,7 +106,7 @@ async fn get_visit(cx: &Cx) -> Result<String> {
 async fn configured_databases_are_isolated_and_available_in_http() {
     let settings = config().with_database("analytics", analytics_config());
     let app = Runtime::from_config(settings)
-        .database::<MainDb>()
+        .primary(PRIMARY_SCHEMA)
         .database::<AnalyticsDb>()
         .mount(
             Scope::root()
@@ -124,9 +120,9 @@ async fn configured_databases_are_isolated_and_available_in_http() {
         .unwrap();
 
     assert_eq!(app.database_names(), ["analytics", "main"]);
-    let mut main = app.db_for::<MainDb>().unwrap();
+    let mut main = app.db_for::<PrimaryDb>().unwrap();
     let mut analytics = app.db_for::<AnalyticsDb>().unwrap();
-    let primary = app.db_for::<PrimaryDb>().unwrap();
+    let primary = app.db();
     verify_framework_migrations_applied(&primary).await.unwrap();
     assert!(
         verify_framework_migrations_applied(&analytics)
@@ -222,7 +218,7 @@ async fn configured_app_workers_use_the_open_secondary_database() {
         .with_database("analytics", analytics_config())
         .with_queue("default", QueueConfig::default());
     let app = Runtime::from_config(settings)
-        .database::<MainDb>()
+        .primary(PRIMARY_SCHEMA)
         .database::<AnalyticsDb>()
         .queue::<DefaultQueue>()
         .jobs(|jobs| jobs.register::<RecordVisit>())
@@ -254,10 +250,34 @@ async fn configured_app_workers_use_the_open_secondary_database() {
 }
 
 #[tokio::test]
+async fn primary_declaration_reserves_the_main_database() {
+    struct OtherMain;
+    impl Database for OtherMain {
+        const NAME: &'static str = "main";
+        fn models() -> ModelSet {
+            ModelSet::new()
+        }
+    }
+
+    for app in [
+        App::new().database::<PrimaryDb>(),
+        App::new().database::<OtherMain>(),
+        App::new().primary(PRIMARY_SCHEMA).primary(PRIMARY_SCHEMA),
+    ] {
+        let error = app.test().open().await.unwrap_err().to_string();
+        assert!(
+            error.contains("database `main` is reserved")
+                || error.contains("duplicate database declaration for `main`"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn database_mirror_rejects_configuration_without_a_declaration() {
     let settings = config().with_database("analytics", analytics_config());
     let err = Runtime::from_config(settings)
-        .database::<MainDb>()
+        .primary(PRIMARY_SCHEMA)
         .build()
         .await
         .unwrap_err();
@@ -270,7 +290,7 @@ async fn database_mirror_rejects_configuration_without_a_declaration() {
 #[tokio::test]
 async fn database_mirror_rejects_declaration_without_configuration() {
     let err = Runtime::from_config(config())
-        .database::<MainDb>()
+        .primary(PRIMARY_SCHEMA)
         .database::<AnalyticsDb>()
         .build()
         .await
@@ -344,19 +364,10 @@ async fn migrations_upgrade_a_populated_database() {
     );
 }
 
-struct LedgerDb;
-
-impl Database for LedgerDb {
-    const NAME: &'static str = "main";
-
-    fn models() -> ModelSet {
-        ModelSet::new()
-    }
-
-    fn migrations() -> MigrationSet {
-        V2
-    }
-}
+const LEDGER_SCHEMA: cadre::Schema = cadre::Schema {
+    models: ModelSet::new,
+    migrations: |_| V2,
+};
 
 struct TempDb(PathBuf);
 
@@ -390,10 +401,12 @@ async fn startup_rejects_missing_migration_history_and_pending_migrations() {
     settings.profile = Profile::Production;
     let start = || {
         Runtime::from_config(settings.clone())
-            .database::<LedgerDb>()
+            .primary(LEDGER_SCHEMA)
             .build()
     };
-    let db = connect_database(&cfg, LedgerDb::models()).await.unwrap();
+    let db = connect_database(&cfg, (LEDGER_SCHEMA.models)())
+        .await
+        .unwrap();
 
     let err = start().await.unwrap_err().to_string();
     assert!(err.contains("__cadre_migrations"), "{err}");
@@ -431,11 +444,11 @@ async fn startup_rejects_missing_migration_history_and_pending_migrations() {
 #[tokio::test]
 async fn auto_schema_applies_migrations_and_is_rejected_in_production() {
     let app = Runtime::from_config(config())
-        .database::<LedgerDb>()
+        .primary(LEDGER_SCHEMA)
         .build()
         .await
         .unwrap();
-    let db = app.db_for::<LedgerDb>().unwrap();
+    let db = app.db_for::<PrimaryDb>().unwrap();
     verify_framework_migrations_applied(&db).await.unwrap();
     verify_migrations_applied(&db, &V2).await.unwrap();
 
@@ -509,7 +522,7 @@ async fn domain_only_migrations_support_framework_writes() -> Result<()> {
 #[tokio::test]
 async fn adopts_existing_framework_tables_and_pushes_missing_domain_schema() -> Result<()> {
     let cfg = &config().databases["main"];
-    let mut db = connect_database(cfg, with_framework_models(MainDb::models())?).await?;
+    let mut db = connect_database(cfg, with_framework_models((PRIMARY_SCHEMA.models)())?).await?;
     sql::statement(
         "CREATE TABLE cadre_cron_cursors (schedule_id TEXT PRIMARY KEY, last_scheduled_for_utc TEXT,
          lease_owner TEXT, lease_until TEXT, updated_at TEXT NOT NULL)",
@@ -557,11 +570,11 @@ path = '{}'
         "master = '0123456789abcdef0123456789abcdef'",
     );
     let config = Config::load_files(&config_file, Some(&secrets_file))?;
-    let builder = || Runtime::from_config(config.clone()).database::<PrimaryDb>();
+    let builder = || Runtime::from_config(config.clone()).primary(cadre::Schema::default());
     let error = builder().build().await.unwrap_err();
     assert!(error.to_string().contains("__cadre_migrations"), "{error}");
     App::new()
-        .database::<PrimaryDb>()
+        .primary(cadre::Schema::default())
         .run_with(
             [
                 "app",

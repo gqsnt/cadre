@@ -327,6 +327,30 @@ async fn database_markers_select_registered_handles() {
         let missing = db_for::<UnregisteredDb>(cx).expect_err("unregistered database must fail");
         assert!(missing.to_string().contains(UnregisteredDb::NAME));
 
+        let mut typed = cadre_data::database::<AnalyticsDb>(cx)?;
+        let mut other = cadre_data::database::<PrimaryDb>(cx)?;
+        let tx: Tx<'_, AnalyticsDb> = typed.begin().await?;
+        assert_eq!(tx.now_utc(), now_utc(cx)?);
+        assert!(other.begin_read().await.is_err());
+        assert!(db(cx).is_err());
+        tx.rollback().await?;
+
+        let mut read = typed.begin_read().await?;
+        assert!(other.begin().await.is_err());
+        assert!(
+            Item::filter(Item::fields().version().eq(1))
+                .exec(&mut read)
+                .await?
+                .is_empty()
+        );
+        read.commit().await?;
+        assert!(
+            Item::filter(Item::fields().version().eq(1))
+                .exec(&mut typed)
+                .await?
+                .is_empty()
+        );
+
         let mut analytics = db_for::<AnalyticsDb>(cx)?;
         let mut tx: Tx<'_, AnalyticsDb> =
             begin_write_for::<AnalyticsDb>(cx, &mut analytics).await?;
@@ -359,8 +383,9 @@ async fn database_markers_select_registered_handles() {
         Ok("ok")
     }
 
-    let data =
-        Data::new(connect_memory().await).with_database::<AnalyticsDb>(connect_memory().await);
+    let data = Data::new(connect_memory().await)
+        .with_clock(TestClock::new(Timestamp::UNIX_EPOCH))
+        .with_database::<AnalyticsDb>(connect_memory().await);
     let endpoint = Scope::root().lit("databases").get();
     let router = Router::builder()
         .mount(&data)

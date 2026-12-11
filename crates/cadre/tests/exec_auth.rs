@@ -1,6 +1,6 @@
 use cadre::{
-    AuthBackend, AuthRecheck, AuthSessionTx, Database, Db, DbAuth, DelegatedAuthBackend,
-    ExecAuthBackend, PrimaryDb, Result, TestClock, Tx,
+    AuthBackend, AuthRecheck, AuthSessionTx, Db, DbAuth, DelegatedAuthBackend, ExecAuthBackend,
+    PrimaryDb, Result, TestClock, Tx,
     auth::{
         ActorId, BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord,
         generate_token, token_hash_hex,
@@ -23,12 +23,8 @@ struct Session {
     revoked_at: Option<Timestamp>,
 }
 
-struct MainDb;
-impl Database for MainDb {
-    const NAME: &'static str = "custom";
-    fn models() -> ModelSet {
-        toasty::models!(Session)
-    }
+fn models() -> ModelSet {
+    toasty::models!(Session)
 }
 
 struct Store;
@@ -142,7 +138,7 @@ impl ExecAuthBackend for Store {
 #[tokio::test]
 async fn executor_backend_supports_admission_transactions_and_delegation() -> Result<()> {
     let mut db = Db::builder()
-        .models(MainDb::models())
+        .models(models())
         .connect("sqlite::memory:")
         .await?;
     db.push_schema().await?;
@@ -175,7 +171,7 @@ async fn executor_backend_supports_admission_transactions_and_delegation() -> Re
         RotateOutcome::Rotated,
     );
 
-    let mut tx = Tx::<MainDb>::begin_write_detached(&mut db, clock.clone()).await?;
+    let mut tx = Tx::<PrimaryDb>::begin_write_detached(&mut db, clock.clone()).await?;
     assert_eq!(
         auth.rotate_session_in_tx(&mut tx, &old, session(&last), now)
             .await?,

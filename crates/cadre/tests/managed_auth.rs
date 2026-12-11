@@ -7,11 +7,11 @@ use cadre::{
     jiff::SignedDuration,
     jobs::ProcessOutcome,
     prelude::{
-        Auth, BindingFormatExt, BindingPolicyExt, Config, Cx, Database, Db, DefaultQueue,
-        DelegatedAction, Delivery, Format, IdentityLoader, IdentityRecentAuth, Job, JobCx,
-        JobEnqueueOptions, ManagedAuth, Profile, PublicOrigin, Result, Runtime, RuntimeBuilder,
-        Scope, begin_write, clear_stale_session_response, db, enqueue_in, guest_csrf_token,
-        verify_guest_csrf, with_framework_models,
+        Auth, BindingFormatExt, BindingPolicyExt, Config, Cx, Db, DefaultQueue, DelegatedAction,
+        Delivery, Format, IdentityLoader, IdentityRecentAuth, Job, JobCx, JobEnqueueOptions,
+        ManagedAuth, Profile, PublicOrigin, Result, Runtime, RuntimeBuilder, Scope, begin_write,
+        clear_stale_session_response, db, enqueue_in, guest_csrf_token, verify_guest_csrf,
+        with_framework_models,
     },
     toasty::{self, Executor},
     topcoat::{
@@ -77,14 +77,10 @@ impl IdentityLoader for TestIdentity {
     }
 }
 
-struct MainDb;
-impl Database for MainDb {
-    const NAME: &'static str = "main";
-
-    fn models() -> toasty::ModelSet {
-        toasty::models!(Account)
-    }
-}
+const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
+    models: || toasty::models!(Account),
+    migrations: |_| Default::default(),
+};
 
 struct Record(u64);
 
@@ -267,7 +263,7 @@ async fn seed(mut db: Db) -> Account {
 
 async fn ready_app() -> Runtime {
     let db = Db::builder()
-        .models(with_framework_models(MainDb::models()).unwrap())
+        .models(with_framework_models((PRIMARY_SCHEMA.models)()).unwrap())
         .connect("sqlite::memory:")
         .await
         .unwrap();
@@ -363,7 +359,7 @@ auto_schema = true
     let clock = TestClock::new("2026-07-01T10:00:00Z".parse().unwrap());
     let app = routes(
         Runtime::from_config(config)
-            .database::<MainDb>()
+            .primary(PRIMARY_SCHEMA)
             .clock(clock.clone()),
     )
     .build()

@@ -151,7 +151,7 @@ async fn describe_reads_materialized_route_and_service_metadata() {
     let args = ["app", "--config", config.to_str().unwrap()];
     let declare = || {
         App::new()
-            .database::<PrimaryDb>()
+            .primary(cadre::Schema::default())
             .auth_managed::<Users>()
             .queue::<DefaultQueue>(|queue| queue.job::<PurgeExpiredFlash>())
             .cron(Cron::custom(|schedules| {
@@ -243,7 +243,7 @@ async fn check_and_worker_use_the_builtin_runner() {
     let dir = TestDir::new();
     let config = dir.write("cadre.toml", TEST_CONFIG);
     let args = ["app", "--config", config.to_str().unwrap()];
-    let declare = || App::new().database::<PrimaryDb>();
+    let declare = || App::new().primary(cadre::Schema::default());
     let mut output = Vec::new();
     declare()
         .run_with(args.into_iter().chain(["check"]), &mut output)
@@ -299,7 +299,7 @@ async fn worker_requires_queues() {
     let config = dir.write("cadre.toml", TEST_CONFIG);
     let error = tokio::time::timeout(
         Duration::from_secs(1),
-        App::new().database::<PrimaryDb>().run_with(
+        App::new().primary(cadre::Schema::default()).run_with(
             ["app", "--config", config.to_str().unwrap(), "worker"],
             Vec::new(),
         ),
@@ -310,7 +310,6 @@ async fn worker_requires_queues() {
     assert!(error.to_string().contains("no worker queues configured"));
 }
 
-struct MainDb;
 const CREATE_LEDGER: MigrationFile = MigrationFile::new(
     1,
     "create_ledger",
@@ -318,17 +317,10 @@ const CREATE_LEDGER: MigrationFile = MigrationFile::new(
 );
 const MIGRATIONS: MigrationSet = MigrationSet::new(&[CREATE_LEDGER]);
 
-impl Database for MainDb {
-    const NAME: &'static str = "main";
-
-    fn models() -> ModelSet {
-        ModelSet::new()
-    }
-
-    fn migrations() -> MigrationSet {
-        MIGRATIONS
-    }
-}
+const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema {
+    models: ModelSet::new,
+    migrations: |_| MIGRATIONS,
+};
 
 #[tokio::test]
 async fn queue_must_use_the_primary_database() {
@@ -339,6 +331,12 @@ async fn queue_must_use_the_primary_database() {
         fn models() -> ModelSet {
             ModelSet::new()
         }
+    }
+
+    struct ReportsQueue;
+    impl Queue for ReportsQueue {
+        type Db = ReportsDb;
+        const NAME: &'static str = "default";
     }
 
     let mut config = Config::test();
@@ -353,15 +351,15 @@ async fn queue_must_use_the_primary_database() {
     );
     let error = Runtime::from_config(config)
         .database::<ReportsDb>()
-        .database::<MainDb>()
-        .queue::<DefaultQueue>()
+        .primary(PRIMARY_SCHEMA)
+        .queue::<ReportsQueue>()
         .build()
         .await
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("queue `default` uses database `main`")
-            && error.contains("primary database `reports`"),
+        error.contains("queue `default` uses database `reports`")
+            && error.contains("primary database `main`"),
         "{error}"
     );
 }
@@ -399,7 +397,7 @@ path = '{}'
     ];
     let declare = || {
         App::new()
-            .database::<MainDb>()
+            .primary(PRIMARY_SCHEMA)
             .queue::<DefaultQueue>(|queue| queue)
     };
     let document = ConfigDocument::load_files(&config, Some(&secrets)).unwrap();

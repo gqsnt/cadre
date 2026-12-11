@@ -11,15 +11,15 @@ use jiff::{SignedDuration, tz::TimeZone};
 
 use crate::{
     Account, AnalyticsDb, DailyMetric, DispatchApiKeyRow, DispatchScopes, Invoice, InvoiceStatus,
-    MainDb, Membership, Role, Shipment, ShipmentId, ShipmentStatus, SyncCarrierTracking,
-    TelemetryEvent, Tenant, TenantId,
+    Membership, Role, Shipment, ShipmentId, ShipmentStatus, SyncCarrierTracking, TelemetryEvent,
+    Tenant, TenantId,
     metrics::{utc_midnight, write_daily_metric},
 };
 
 /// Seeds the demo tenant and its initial metric in a non-production runtime.
 pub async fn seed_demo(runtime: &RuntimeScope) -> Result<()> {
     runtime.require_non_production()?;
-    let mut main = runtime.db::<MainDb>()?;
+    let mut main = runtime.db::<PrimaryDb>()?;
     let mut analytics = runtime.db::<AnalyticsDb>()?;
     let now = runtime.clock().now_utc();
     const TENANT_NAME: &str = "Dispatch Demo";
@@ -28,7 +28,7 @@ pub async fn seed_demo(runtime: &RuntimeScope) -> Result<()> {
     const INVOICE_REFERENCE: &str = "DEMO-INVOICE";
     const TOTAL_CENTS: i64 = 10_000;
 
-    let mut tx = runtime.begin_write::<MainDb>(&mut main).await?;
+    let mut tx = runtime.begin_write::<PrimaryDb>(&mut main).await?;
     let tenant = match Tenant::filter(Tenant::fields().name().eq(TENANT_NAME))
         .order_by(Tenant::fields().id().asc())
         .first()
@@ -142,8 +142,8 @@ pub async fn reconcile_dead(
         return Ok(());
     }
 
-    let mut db = runtime.db::<MainDb>()?;
-    let mut tx = runtime.begin_write::<MainDb>(&mut db).await?;
+    let mut db = runtime.db::<PrimaryDb>()?;
+    let mut tx = runtime.begin_write::<PrimaryDb>(&mut db).await?;
     let now = runtime.clock().now_utc();
     let fields = OutboxEntry::fields();
     let mut jobs = OutboxEntry::filter(fields.state().eq(OutboxState::Dead)).filter(
@@ -181,7 +181,7 @@ pub async fn backfill_metrics(
     days: u32,
 ) -> Result<()> {
     tenant_id.as_i64()?;
-    let mut main = runtime.db::<MainDb>()?;
+    let mut main = runtime.db::<PrimaryDb>()?;
     let mut analytics = runtime.db::<AnalyticsDb>()?;
     let mut end = utc_midnight(runtime.clock().now_utc())?;
     let mut tx = runtime.begin_write::<AnalyticsDb>(&mut analytics).await?;
@@ -199,7 +199,7 @@ pub async fn audit_summary(
     limit: usize,
     mut output: impl Write,
 ) -> Result<()> {
-    let mut main = runtime.db::<MainDb>()?;
+    let mut main = runtime.db::<PrimaryDb>()?;
     let mut analytics = runtime.db::<AnalyticsDb>()?;
     let shipments = Shipment::all().count().exec(&mut main).await?;
     let invoices = Invoice::all().count().exec(&mut main).await?;
@@ -236,8 +236,8 @@ pub async fn rotate_api_key(
     label: String,
 ) -> Result<String> {
     tenant_id.as_i64()?;
-    let mut main = runtime.db::<MainDb>()?;
-    let mut tx = runtime.begin_write::<MainDb>(&mut main).await?;
+    let mut main = runtime.db::<PrimaryDb>()?;
+    let mut tx = runtime.begin_write::<PrimaryDb>(&mut main).await?;
     if Tenant::filter(Tenant::fields().id().eq(tenant_id))
         .first()
         .exec(&mut tx)

@@ -1,7 +1,8 @@
+use cadre::PrimaryDb;
 mod common;
 
 use cadre::Result;
-use dispatch::{AnalyticsDb, MainDb};
+use dispatch::AnalyticsDb;
 
 fn main() -> Result<()> {
     let Some(options) = common::options("dispatch-audit-summary [--limit N]", &["--limit"])? else {
@@ -10,7 +11,7 @@ fn main() -> Result<()> {
     let limit = common::value(&options, "--limit", Some(20))?;
     dispatch::app()
         .runtime()
-        .database::<MainDb>()
+        .database::<PrimaryDb>()
         .database::<AnalyticsDb>()
         .run(async move |runtime| dispatch::audit_summary(&runtime, limit, std::io::stdout()).await)
 }

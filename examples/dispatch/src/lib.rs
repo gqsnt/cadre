@@ -24,7 +24,7 @@ use cadre::{AuthSpec, Cron, Db, DbAuth};
 /// Declares Dispatch's databases, services, job queues, schedules, and HTTP application.
 pub fn app() -> cadre::App {
     cadre::app!()
-        .database::<MainDb>()
+        .primary(PRIMARY_SCHEMA)
         .database::<AnalyticsDb>()
         .service::<MailerService>()
         .service::<PaymentGateway>()

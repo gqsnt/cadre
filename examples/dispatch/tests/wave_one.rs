@@ -6,8 +6,8 @@ use cadre::{
 };
 use dispatch::{
     Account, AnalyticsDb, ApproveRefund, AuditSink, CarrierClient, DispatchAuth, DispatchScopes,
-    DispatchSessionMeta, DispatchSessionRow, Invoice, InvoiceStatus, MailerService, MainDb,
-    Membership, PaymentGateway, Role, ShipmentId, Tenant, TrackingStatus, app,
+    DispatchSessionMeta, DispatchSessionRow, Invoice, InvoiceStatus, MailerService, Membership,
+    PaymentGateway, Role, ShipmentId, Tenant, TrackingStatus, app,
 };
 use jiff::{SignedDuration, Timestamp};
 use topcoat::session::TokenHash;
@@ -229,7 +229,7 @@ async fn database() -> Result<(Db, Account)> {
         })
         .open()
         .await?;
-    let mut db = app.db_for::<MainDb>()?;
+    let mut db = app.db_for::<PrimaryDb>()?;
     let account = Account::create()
         .email("test@dispatch.example")
         .name("Test account")
@@ -271,10 +271,18 @@ async fn development_config_and_both_migrations() -> Result<()> {
         runtime.service::<AuditSink>()?.config().environment,
         "development"
     );
-    let main = runtime.db::<MainDb>()?;
+    let main = runtime.db::<PrimaryDb>()?;
     let analytics = runtime.db::<AnalyticsDb>()?;
-    verify_migrations_applied(&main, &MainDb::migrations()).await?;
-    verify_migrations_applied(&analytics, &AnalyticsDb::migrations()).await?;
+    verify_migrations_applied(
+        &main,
+        &(dispatch::PRIMARY_SCHEMA.migrations)(cadre::DatabaseDriver::Sqlite),
+    )
+    .await?;
+    verify_migrations_applied(
+        &analytics,
+        &AnalyticsDb::migrations(cadre::DatabaseDriver::Sqlite),
+    )
+    .await?;
     verify_framework_migrations_applied(&main).await?;
     assert!(
         verify_framework_migrations_applied(&analytics)
@@ -361,6 +369,6 @@ async fn production_migrate_only_resolves_database_secrets() -> Result<()> {
     assert_eq!(runtime.profile(), cadre::Profile::Production);
     assert!(runtime.require_non_production().is_err());
     assert!(runtime.service::<PaymentGateway>().is_err());
-    verify_framework_migrations_applied(&runtime.db::<MainDb>()?).await?;
+    verify_framework_migrations_applied(&runtime.db::<PrimaryDb>()?).await?;
     Ok(())
 }

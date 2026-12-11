@@ -2,7 +2,7 @@
 
 use std::{any::TypeId, collections::HashMap, fmt, marker::PhantomData, sync::Arc};
 
-use cadre_core::Clock;
+use cadre_core::{Clock, SharedClock, SystemClock, TxTracker};
 use serde::Deserialize;
 use toasty::{Db, migration::MigrationSet};
 
@@ -39,14 +39,9 @@ pub trait Database: Send + Sync + 'static {
     /// Application models for this database.
     fn models() -> toasty::ModelSet;
 
-    /// Embedded migrations for this database.
-    fn migrations() -> MigrationSet {
-        MigrationSet::default()
-    }
-
     /// Embedded migrations for the selected backend.
-    fn migrations_for(_driver: DatabaseDriver) -> MigrationSet {
-        Self::migrations()
+    fn migrations(_driver: DatabaseDriver) -> MigrationSet {
+        MigrationSet::default()
     }
 }
 
@@ -62,9 +57,11 @@ impl Database for PrimaryDb {
 }
 
 /// An opened database associated with its registered marker.
-pub struct DatabaseHandle<D: Database> {
-    db: Db,
-    marker: PhantomData<D>,
+pub struct DatabaseHandle<D: Database = PrimaryDb> {
+    pub(crate) db: Db,
+    pub(crate) clock: SharedClock,
+    pub(crate) tracker: Option<TxTracker>,
+    marker: PhantomData<fn() -> D>,
 }
 
 impl<D: Database> fmt::Debug for DatabaseHandle<D> {
@@ -76,6 +73,16 @@ impl<D: Database> fmt::Debug for DatabaseHandle<D> {
 }
 
 impl<D: Database> DatabaseHandle<D> {
+    /// Wraps an opened database with its transaction clock.
+    pub fn new(db: Db, clock: SharedClock) -> Self {
+        Self {
+            db,
+            clock,
+            tracker: None,
+            marker: PhantomData,
+        }
+    }
+
     /// Returns another handle to this database.
     #[must_use]
     pub fn db(&self) -> Db {
@@ -129,9 +136,11 @@ impl DatabaseMap {
     /// Returns a typed handle for marker `D`, if registered.
     #[must_use]
     pub fn handle_for<D: Database>(&self) -> Option<DatabaseHandle<D>> {
-        self.db_for::<D>().map(|db| DatabaseHandle {
-            db,
-            marker: PhantomData,
-        })
+        self.handle(SharedClock(Arc::new(SystemClock)))
+    }
+
+    /// Returns a typed handle using the supplied transaction clock.
+    pub fn handle<D: Database>(&self, clock: SharedClock) -> Option<DatabaseHandle<D>> {
+        self.db_for::<D>().map(|db| DatabaseHandle::new(db, clock))
     }
 }

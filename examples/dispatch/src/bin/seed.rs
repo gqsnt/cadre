@@ -1,5 +1,6 @@
+use cadre::PrimaryDb;
 use cadre::{Error, Result};
-use dispatch::{AnalyticsDb, MainDb};
+use dispatch::AnalyticsDb;
 
 fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
@@ -12,7 +13,7 @@ fn main() -> Result<()> {
     }
     dispatch::app()
         .runtime()
-        .database::<MainDb>()
+        .database::<PrimaryDb>()
         .database::<AnalyticsDb>()
         .run(async |runtime| dispatch::seed_demo(&runtime).await)
 }

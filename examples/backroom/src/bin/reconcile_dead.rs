@@ -1,4 +1,4 @@
-use backroom::MainDb;
+use cadre::PrimaryDb;
 use cadre::{Error, Result};
 
 fn main() -> Result<()> {
@@ -19,8 +19,8 @@ fn main() -> Result<()> {
 
     backroom::app()
         .runtime()
-        .database::<MainDb>()
+        .database::<PrimaryDb>()
         .run(async |rt| {
-            backroom::reconcile_dead(rt.db::<MainDb>()?, rt.clock().now_utc(), limit).await
+            backroom::reconcile_dead(rt.db::<PrimaryDb>()?, rt.clock().now_utc(), limit).await
         })
 }

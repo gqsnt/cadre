@@ -14,8 +14,7 @@ use cadre_auth::{AuthBackend, PasswordHasher, PasswordHasherConfig, SignedUrlCon
 use cadre_core::{Clock, Profile, PublicOrigin, SharedClock, SystemClock};
 pub use cadre_data::StartupErrors;
 use cadre_data::{
-    CadreApp, Database, DatabaseDriver, DatabaseMap, IdentityLoader, ManagedAuth, PrimaryDb,
-    with_framework_models,
+    CadreApp, Database, DatabaseMap, IdentityLoader, ManagedAuth, PrimaryDb, with_framework_models,
 };
 use cadre_forms::{ErrorMapper, ErrorObserver, FlashErrorObserver, HtmlErrorRenderer, IntoProblem};
 use cadre_http::{HstsPolicy, RateLimiter};
@@ -26,11 +25,11 @@ use cadre_jobs::{
 };
 use cadre_route::{Get, Mountable, Params, RouteTree, RouteUrl, Scope};
 use jiff::SignedDuration;
-use toasty::{Db, ModelSet};
+use toasty::Db;
 use topcoat::router::{Listener, Router, RouterBuilder, TrustedProxies};
 
 use crate::{
-    Error,
+    Error, Schema,
     config::{Config, DEFAULT_BIND_ADDR, DatabaseConfig},
     database::{
         MigrationReport, MigrationSet, connect_database, migrate_database_locked,
@@ -56,8 +55,8 @@ enum HttpAssembly {
 pub(crate) struct DatabaseDeclaration {
     pub(crate) name: &'static str,
     pub(crate) marker: TypeId,
-    models: fn() -> ModelSet,
-    migrations_for: fn(DatabaseDriver) -> MigrationSet,
+    schema: Schema,
+    pub(crate) is_primary: bool,
     register_jobs: fn(JobRegistryBuilder, Db) -> JobRegistryBuilder,
     register: fn(HttpApp, Db) -> HttpApp,
     pub(crate) register_map: fn(DatabaseMap, Db) -> DatabaseMap,
@@ -68,21 +67,31 @@ impl DatabaseDeclaration {
         Self {
             name: D::NAME,
             marker: TypeId::of::<D>(),
-            models: D::models,
-            migrations_for: D::migrations_for,
+            schema: Schema {
+                models: D::models,
+                migrations: D::migrations,
+            },
+            is_primary: false,
             register_jobs: JobRegistryBuilder::with_database::<D>,
             register: HttpApp::with_database::<D>,
             register_map: DatabaseMap::with_database::<D>,
         }
     }
 
+    pub(crate) fn primary(schema: Schema) -> Self {
+        Self {
+            schema,
+            is_primary: true,
+            ..Self::new::<PrimaryDb>()
+        }
+    }
+
     pub(crate) async fn open(
         &self,
         config: DatabaseConfig,
-        is_primary: bool,
         schema_profile: Option<Profile>,
     ) -> crate::Result<OpenDatabase> {
-        self.open_inner(config, is_primary, schema_profile)
+        self.open_inner(config, schema_profile)
             .await
             .map_err(|error| Error::msg(format!("database `{}`: {error}", self.name)))
     }
@@ -90,25 +99,23 @@ impl DatabaseDeclaration {
     async fn open_inner(
         &self,
         config: DatabaseConfig,
-        is_primary: bool,
         schema_profile: Option<Profile>,
     ) -> crate::Result<OpenDatabase> {
-        let mut models = (self.models)();
-        if is_primary {
+        let mut models = (self.schema.models)();
+        if self.is_primary {
             models = with_framework_models(models)?;
         }
         let db = connect_database(&config, models).await?;
-        let migrations = (self.migrations_for)(config.driver);
+        let migrations = (self.schema.migrations)(config.driver);
         if let Some(profile) = schema_profile {
-            if is_primary {
+            if self.is_primary {
                 prepare_primary_database_schema(&db, &config, profile, &migrations).await?;
             } else {
                 prepare_database_schema(&db, &config, profile, &migrations).await?;
             }
         }
         Ok(OpenDatabase {
-            marker: self.marker,
-            is_primary,
+            is_primary: self.is_primary,
             db,
             config,
             migrations,
@@ -117,7 +124,6 @@ impl DatabaseDeclaration {
 }
 
 pub(crate) struct OpenDatabase {
-    marker: TypeId,
     is_primary: bool,
     pub(crate) db: Db,
     config: DatabaseConfig,
@@ -235,15 +241,11 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
     }
 
     /// Declares a queue with custom worker settings. The queue type supplies its name.
-    pub fn queue_with<Q: Queue>(self, config: WorkerConfig) -> Self {
-        self.queue_on::<Q>(Q::Db::NAME, config)
-    }
-
-    fn queue_on<Q: Queue>(mut self, database: &'static str, mut config: WorkerConfig) -> Self {
+    pub fn queue_with<Q: Queue>(mut self, mut config: WorkerConfig) -> Self {
         match self.queues.entry(Q::NAME) {
             btree_map::Entry::Vacant(entry) => {
                 config.queue = Q::NAME.to_owned();
-                entry.insert((database, config));
+                entry.insert((Q::Db::NAME, config));
             }
             btree_map::Entry::Occupied(_) => self
                 .errors
@@ -582,7 +584,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
     fn finish(self, mut http: HttpApp) -> Result<Runtime, StartupErrors> {
         let Self {
             http: _,
-            databases,
+            databases: _,
             config,
             configured_signed_urls: _,
             mut jobs,
@@ -596,7 +598,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
             readiness_grace,
             hsts_policy,
         } = self;
-        let primary_name = databases.first().map_or(PrimaryDb::NAME, |db| db.name);
+        let primary_name = PrimaryDb::NAME;
         if let Some(config) = &config {
             for name in config.jobs.queues.keys() {
                 if !queues.contains_key(name.as_str()) {
@@ -688,7 +690,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
         Ok(Runtime {
             router,
             config,
-            db,
+            handles: DatabaseMap::new(db),
             databases: BTreeMap::new(),
             profile,
             clock,
@@ -724,15 +726,6 @@ impl RuntimeBuilder {
 }
 
 impl ConfigRuntimeBuilder {
-    pub(crate) fn blueprint_queue<Q: Queue>(self, config: WorkerConfig) -> Self {
-        let database = if TypeId::of::<Q::Db>() == TypeId::of::<PrimaryDb>() {
-            self.databases.first().map_or(PrimaryDb::NAME, |db| db.name)
-        } else {
-            Q::Db::NAME
-        };
-        self.queue_on::<Q>(database, config)
-    }
-
     /// Registers a delegated job auth backend built from the primary database at startup.
     pub fn delegated_auth_from_db<B, D, F>(mut self, make_backend: F) -> Self
     where
@@ -746,13 +739,22 @@ impl ConfigRuntimeBuilder {
         self
     }
 
-    /// Declares a configured database. The first declaration is the primary database.
+    /// Declares the schema for the primary database.
+    pub fn primary(self, schema: Schema) -> Self {
+        self.register_database(DatabaseDeclaration::primary(schema))
+    }
+
+    /// Declares a configured secondary database.
     pub fn database<D: Database>(self) -> Self {
         self.register_database(DatabaseDeclaration::new::<D>())
     }
 
     pub(crate) fn register_database(mut self, declaration: DatabaseDeclaration) -> Self {
-        self.databases.push(declaration);
+        if declaration.is_primary {
+            self.databases.insert(0, declaration);
+        } else {
+            self.databases.push(declaration);
+        }
         self
     }
 
@@ -773,14 +775,14 @@ impl ConfigRuntimeBuilder {
             .as_ref()
             .expect("ConfigRuntimeBuilder has configuration");
         let mut declared = BTreeSet::new();
-        for (index, db) in self.databases.iter().enumerate() {
+        for db in &self.databases {
             if !declared.insert(db.name) {
                 self.errors
                     .push(format!("duplicate database declaration for `{}`", db.name));
             }
-            if index != 0 && db.marker == TypeId::of::<PrimaryDb>() {
+            if !db.is_primary && db.name == PrimaryDb::NAME {
                 self.errors
-                    .push("PrimaryDb is reserved for the first database declaration".into());
+                    .push("database `main` is reserved for .primary(Schema)".into());
             }
             if !config.databases.contains_key(db.name) {
                 self.errors.push(format!(
@@ -796,9 +798,9 @@ impl ConfigRuntimeBuilder {
                 ));
             }
         }
-        if self.databases.is_empty() {
+        if !self.databases.iter().any(|db| db.is_primary) {
             self.errors
-                .push("declare a primary database via .database::<D>()".into());
+                .push("declare a primary database via .primary(Schema)".into());
         }
         if !self.errors.is_empty() {
             return Err(self.errors.into());
@@ -806,10 +808,10 @@ impl ConfigRuntimeBuilder {
 
         let mut opened = BTreeMap::new();
         let mut http = None;
-        for (index, declaration) in self.databases.iter().enumerate() {
+        for declaration in &self.databases {
             let name = declaration.name;
             let database = declaration
-                .open(config.databases[name].clone(), index == 0, schema_profile)
+                .open(config.databases[name].clone(), schema_profile)
                 .await
                 .map_err(|error| StartupErrors::from(vec![error.to_string()]))?;
             let db = &database.db;
@@ -828,7 +830,7 @@ impl ConfigRuntimeBuilder {
             .fold(DatabaseMap::new(http.db()), |map, declaration| {
                 (declaration.register_map)(map, opened[declaration.name].db.clone())
             });
-        self = setup(self, databases)?;
+        self = setup(self, databases.clone())?;
         let HttpAssembly::Deferred(steps) =
             std::mem::replace(&mut self.http, HttpAssembly::Deferred(Vec::new()))
         else {
@@ -839,6 +841,7 @@ impl ConfigRuntimeBuilder {
         }
         let mut app = self.finish(http)?;
         app.databases = opened;
+        app.handles = databases;
         Ok(app)
     }
 
@@ -854,7 +857,7 @@ impl ConfigRuntimeBuilder {
 pub struct Runtime {
     router: Router,
     config: Option<Config>,
-    db: Db,
+    handles: DatabaseMap,
     databases: BTreeMap<&'static str, OpenDatabase>,
     profile: Profile,
     clock: Arc<dyn Clock>,
@@ -919,24 +922,17 @@ impl Runtime {
     }
 
     pub fn db(&self) -> Db {
-        self.db.clone()
+        self.handles.primary()
     }
 
     /// Returns a handle to the database registered for the given marker.
     pub fn db_for<D: Database>(&self) -> crate::Result<Db> {
-        if TypeId::of::<D>() == TypeId::of::<PrimaryDb>() {
-            return Ok(self.db());
-        }
-        self.databases
-            .get(D::NAME)
-            .filter(|database| database.marker == TypeId::of::<D>())
-            .map(|database| database.db.clone())
-            .ok_or_else(|| {
-                Error::msg(format!(
-                    "database `{}` is not registered on Runtime",
-                    D::NAME
-                ))
-            })
+        self.handles.db_for::<D>().ok_or_else(|| {
+            Error::msg(format!(
+                "database `{}` is not registered on Runtime",
+                D::NAME
+            ))
+        })
     }
 
     /// Returns database names in lexicographic order.

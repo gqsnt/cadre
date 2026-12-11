@@ -1,3 +1,4 @@
+use cadre::PrimaryDb;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -6,7 +7,7 @@ use std::{
 };
 
 use backroom::{
-    ArchiveOrder, MailConfig, MailProvider, MailQueue, MainDb,
+    ArchiveOrder, MailConfig, MailProvider, MailQueue,
     auth::{
         AppAuth, BackroomAuth, BackroomIdentity, BearerScopes, RefundOrder, SESSION_COOKIE_BASE,
         SessionMeta,
@@ -173,7 +174,7 @@ async fn cli_checks_describes_and_seeds_backroom() {
         path: Some(cwd.join("backroom.db")),
         ..DatabaseConfig::default()
     };
-    let mut db = cadre::connect_database(&config, MainDb::models())
+    let mut db = cadre::connect_database(&config, (backroom::PRIMARY_SCHEMA.models)())
         .await
         .unwrap();
     let orgs = Org::all().exec(&mut db).await.unwrap();
@@ -242,7 +243,7 @@ master_key = "${secret:master}"
         auto_schema: false,
         ..DatabaseConfig::default()
     };
-    let mut db = cadre::connect_database(&database, MainDb::models())
+    let mut db = cadre::connect_database(&database, (backroom::PRIMARY_SCHEMA.models)())
         .await
         .unwrap();
     assert!(Order::all().exec(&mut db).await.unwrap().is_empty());
@@ -252,7 +253,7 @@ master_key = "${secret:master}"
 async fn reconcile_dead_requeues_only_the_requested_batch() {
     let directory = tempfile::tempdir().unwrap();
     let mut db = test_backroom()
-        .database_at::<MainDb>(directory.path().join("backroom.db"))
+        .database_at::<PrimaryDb>(directory.path().join("backroom.db"))
         .open()
         .await
         .unwrap()
@@ -1124,7 +1125,7 @@ async fn two_connection_sqlite_immediate_writer_exclusion() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("contention.db");
     let db = test_backroom()
-        .database_at::<MainDb>(&db_path)
+        .database_at::<PrimaryDb>(&db_path)
         .open()
         .await
         .unwrap()
@@ -1318,7 +1319,7 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("recheck_race.db");
     let mut db_a = test_backroom()
-        .database_at::<MainDb>(&db_path)
+        .database_at::<PrimaryDb>(&db_path)
         .open()
         .await
         .unwrap()
@@ -2369,7 +2370,7 @@ master_key = "${secret:master}"
         path: Some(path.clone()),
         ..DatabaseConfig::default()
     };
-    let models = cadre::with_framework_models(MainDb::models()).unwrap();
+    let models = cadre::with_framework_models((backroom::PRIMARY_SCHEMA.models)()).unwrap();
     let mut db = cadre::connect_database(&database, models).await.unwrap();
     db.push_schema().await.unwrap();
     let seeded = seed(&mut db).await;
@@ -2377,7 +2378,7 @@ master_key = "${secret:master}"
 
     // Register the baseline for a database provisioned before Backroom used migrations.
     let mut db = test_backroom()
-        .database_at::<MainDb>(&path)
+        .database_at::<PrimaryDb>(&path)
         .open()
         .await
         .unwrap()
@@ -2387,7 +2388,7 @@ master_key = "${secret:master}"
 
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse().unwrap());
     let build = async |config: Config| {
-        let config = config.with_database(MainDb::NAME, database.clone());
+        let config = config.with_database(PrimaryDb::NAME, database.clone());
         let mail = config.require::<MailConfig>().unwrap();
         assert_eq!(mail.api_key.expose(), "resolved-mail-key");
         assert!(format!("{mail:?}").contains("[REDACTED]"));
@@ -2477,7 +2478,7 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
     assert_eq!(mail_config.from, "receipts@backroom.example");
     assert_eq!(mail_config.api_key.expose(), "dev-local-mail-key");
     let directory = tempfile::tempdir().unwrap();
-    config.databases.get_mut(MainDb::NAME).unwrap().path =
+    config.databases.get_mut(PrimaryDb::NAME).unwrap().path =
         Some(directory.path().join("backroom.db"));
     let app = backroom::app()
         .test()
@@ -2487,7 +2488,7 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
         .unwrap();
     assert_eq!(app.bind_addr(), "127.0.0.1:3000");
     assert_eq!(app.queue_names(), ["default", "mail"]);
-    let seeded = seed(&mut app.db_for::<MainDb>().unwrap()).await;
+    let seeded = seed(&mut app.db_for::<PrimaryDb>().unwrap()).await;
     drop(app);
 
     let restarted = backroom::app()
@@ -2505,7 +2506,7 @@ async fn committed_branding_config_renders_on_the_home_page() {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let mut config = Config::load_from_dir(manifest).unwrap();
     let directory = tempfile::tempdir().unwrap();
-    config.databases.get_mut(MainDb::NAME).unwrap().path =
+    config.databases.get_mut(PrimaryDb::NAME).unwrap().path =
         Some(directory.path().join("backroom.db"));
     let origin = config.public_origin().unwrap().to_owned();
     let app = backroom::app()
@@ -2556,7 +2557,7 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
     ] {
         let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
         let app = test_backroom().clock(clock.clone()).open().await.unwrap();
-        let mut db = app.db_for::<MainDb>().unwrap();
+        let mut db = app.db_for::<PrimaryDb>().unwrap();
         let s = seed(&mut db).await;
         let order = match authority {
             Authority::OtherTenant => s.foreign_order,

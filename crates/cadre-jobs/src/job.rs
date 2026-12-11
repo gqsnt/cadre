@@ -564,7 +564,7 @@ impl JobCx {
     /// Returns a typed handle for the database registered for marker `D`.
     pub fn database<D: Database>(&self) -> Result<DatabaseHandle<D>> {
         self.databases
-            .handle_for::<D>()
+            .handle::<D>(SharedClock(self.clock.clone()))
             .ok_or_else(missing_database::<D>)
     }
 
@@ -1148,6 +1148,17 @@ impl JobRegistryBuilder {
 /// - `JobRegistry` was not mounted on `CadreApp` / `Router`,
 /// - `J` was not registered on the `JobRegistry`, or
 /// - `options` violates `J::MAX_AGE` / `run_at < deadline_utc`.
+///
+/// ```compile_fail,E0308
+/// use cadre_data::{Database, PrimaryDb, Tx};
+/// use cadre_jobs::{Job, Queue, enqueue_in};
+/// use topcoat::context::Cx;
+/// async fn wrong_database<SecondaryDb: Database, J: Job<Queue: Queue<Db = PrimaryDb>>>(
+///     cx: &Cx, tx: &mut Tx<'_, SecondaryDb>, job: J,
+/// ) {
+///     enqueue_in(cx, tx, job, Default::default()).await.unwrap();
+/// }
+/// ```
 pub async fn enqueue_in<J: Job>(
     cx: &Cx,
     tx: &mut Tx<'_, <J::Queue as Queue>::Db>,

@@ -1,9 +1,10 @@
+use cadre::PrimaryDb;
 mod common;
 
 use std::io::{self, Write};
 
 use cadre::Result;
-use dispatch::{MainDb, TenantId};
+use dispatch::TenantId;
 
 fn main() -> Result<()> {
     let Some(options) = common::options(
@@ -17,7 +18,7 @@ fn main() -> Result<()> {
     let label = common::value::<String>(&options, "--label", None)?;
     dispatch::app()
         .runtime()
-        .database::<MainDb>()
+        .database::<PrimaryDb>()
         .run(async move |runtime| {
             let raw = dispatch::rotate_api_key(&runtime, tenant_id, label).await?;
             writeln!(io::stdout().lock(), "{raw}")?;
