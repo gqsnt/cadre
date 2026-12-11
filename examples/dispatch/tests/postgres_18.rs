@@ -1,3 +1,6 @@
+mod support;
+#[path = "support/targets.rs"]
+mod targets;
 use std::{path::Path, sync::Arc};
 
 use cadre::{ConfigDocument, DatabaseConfig, Driver, Result, SystemClock, connect_database};
@@ -6,96 +9,13 @@ use dispatch::{
 };
 use toasty::{ModelSet, sql, stmt::Value};
 
-const PG_BIN: &str = "/usr/lib/postgresql/18/bin";
-
-struct LocalPostgres(tempfile::TempDir);
-
-impl LocalPostgres {
-    fn command(&self, name: &str) -> std::process::Command {
-        let mut cmd = std::process::Command::new(Path::new(PG_BIN).join(name));
-        cmd.current_dir(self.0.path()).args(["-D", "data"]);
-        cmd
-    }
-
-    fn start() -> Result<Option<Self>> {
-        let required = std::env::var("CADRE_REQUIRE_POSTGRES").as_deref() == Ok("1");
-        if !required && !Path::new(PG_BIN).join("pg_ctl").is_file() {
-            eprintln!("Skipping Dispatch PostgreSQL suite: pg_ctl is unavailable");
-            return Ok(None);
-        }
-        let cluster = Self(tempfile::tempdir_in("/tmp")?);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(cluster.0.path(), std::fs::Permissions::from_mode(0o700))?;
-        }
-        let options = format!(r#"-k {} -h "" -F"#, cluster.0.path().display());
-        for (command, args) in [
-            (
-                "initdb",
-                &["-U", "postgres", "--auth=trust", "--no-sync"][..],
-            ),
-            (
-                "pg_ctl",
-                &["-l", "pg.log", "-o", &options, "-t", "10", "start"][..],
-            ),
-        ] {
-            let result = cluster.command(command).args(args).output()?;
-            if !result.status.success() {
-                let log =
-                    std::fs::read_to_string(cluster.0.path().join("pg.log")).unwrap_or_default();
-                let message = format!(
-                    "{command}: {}\n{log}",
-                    String::from_utf8_lossy(&result.stderr)
-                );
-                if !required
-                    && [
-                        "Permission denied",
-                        "Operation not permitted",
-                        "could not create Unix-domain socket",
-                    ]
-                    .iter()
-                    .any(|cause| message.contains(cause))
-                {
-                    eprintln!("Skipping Dispatch PostgreSQL suite: {message}");
-                    return Ok(None);
-                }
-                return Err(cadre::Error::msg(message));
-            }
-        }
-        Ok(Some(cluster))
-    }
-}
-
-impl Drop for LocalPostgres {
-    fn drop(&mut self) {
-        if self.0.path().join("data/postmaster.pid").exists() {
-            let _ = self
-                .command("pg_ctl")
-                .args(["-m", "immediate", "stop"])
-                .output();
-        }
-    }
-}
-
 #[tokio::test]
 async fn production_overlay_migrates_and_boots_on_postgres_18() -> Result<()> {
-    let cluster;
-    let url = match std::env::var("CADRE_TEST_POSTGRES_URL") {
-        Ok(url) => url,
-        Err(_) => {
-            let Some(local) = LocalPostgres::start()? else {
-                return Ok(());
-            };
-            cluster = local;
-            format!(
-                "postgresql:///postgres?host={}&user=postgres",
-                cluster.0.path().display()
-            )
-        }
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
     };
     let config = DatabaseConfig {
-        url: Some(url.clone().into()),
+        url: Some(pg.url.clone().into()),
         ..Default::default()
     };
     let mut admin = connect_database(Driver::Postgres, &config, ModelSet::new()).await?;
@@ -105,27 +25,16 @@ async fn production_overlay_migrates_and_boots_on_postgres_18() -> Result<()> {
     assert!(matches!(&version[..], [Value::Record(row)] if row[..] == [Value::I64(18)]));
 
     let dir = tempfile::tempdir()?;
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let main = format!("dispatch_main_{nonce}");
-    let analytics = format!("dispatch_analytics_{nonce}");
-    let mut tx = admin.transaction().await?;
-    for schema in [&main, &analytics] {
-        sql::statement(format!("CREATE SCHEMA {schema}"))
-            .exec(&mut tx)
-            .await?;
+    for (schema, framework) in [
+        (dispatch::PRIMARY_SCHEMA, true),
+        (dispatch::ANALYTICS_SCHEMA, false),
+    ] {
+        cadre::verify_schema_matches_migrations(&schema, &config, framework).await?;
     }
-    tx.commit().await?;
-    let separator = if url.contains('?') { '&' } else { '?' };
-    let target = |schema: &str| format!("{url}{separator}options=-c%20search_path%3D{schema}");
-    let result = migrate_and_boot(dir.path(), &target(&main), &target(&analytics)).await;
-    for schema in [&main, &analytics] {
-        sql::statement(format!("DROP SCHEMA {schema} CASCADE"))
-            .exec(&mut admin)
-            .await?;
-    }
-    result
+    targets::with_empty_targets(&pg.url, async |main, analytics| {
+        migrate_and_boot(dir.path(), main, analytics).await
+    })
+    .await
 }
 
 async fn migrate_and_boot(dir: &Path, main: &str, analytics: &str) -> Result<()> {
@@ -133,24 +42,11 @@ async fn migrate_and_boot(dir: &Path, main: &str, analytics: &str) -> Result<()>
     let secrets = dir.join("cadre.secrets.toml");
     std::fs::write(
         &base,
-        include_str!("../cadre.toml")
-            .lines()
-            .filter(|line| !line.starts_with("path ="))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .replace("profile = 'development'", "profile = 'production'"),
+        include_str!("../cadre.toml").replace("profile = 'development'", "profile = 'production'"),
     )?;
     std::fs::write(
         dir.join("cadre.production.toml"),
-        include_str!("../cadre.production.toml")
-            .replace(
-                "[databases.main]",
-                "[databases.main]\nurl = '${secret:main_db_url}'",
-            )
-            .replace(
-                "[databases.analytics]",
-                "[databases.analytics]\nurl = '${secret:analytics_db_url}'",
-            ),
+        include_str!("../cadre.production.toml"),
     )?;
     std::fs::write(
         &secrets,
@@ -166,13 +62,13 @@ async fn migrate_and_boot(dir: &Path, main: &str, analytics: &str) -> Result<()>
         assert!(config.url.is_some());
         assert!(!config.auto_schema);
     }
-    dispatch::postgres_app()
+    app()
         .run_with(
             ["dispatch", "--config", base.to_str().unwrap(), "migrate"],
             Vec::new(),
         )
         .await?;
-    let app = dispatch::postgres_app()
+    let app = app()
         .build_with_document(&document, Default::default(), Arc::new(SystemClock))
         .await?;
     let mut primary = app.db();
@@ -213,10 +109,18 @@ async fn migrate_and_boot(dir: &Path, main: &str, analytics: &str) -> Result<()>
 }
 
 #[tokio::test]
-async fn filtered_update_counts_on_sqlite() -> Result<()> {
+async fn filtered_update_counts_on_postgres() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
     let document =
         ConfigDocument::from_toml_str_with_env(include_str!("../cadre.toml"), None, |_| None)?;
-    let app = app().test().config_document(document).open().await?;
+    let app = app()
+        .test()
+        .postgres(&pg.url)
+        .config_document(document)
+        .open()
+        .await?;
     let tenant = Tenant::create().name("test").exec(&mut app.db()).await?;
     check_filtered_update(&app, tenant.id).await
 }
@@ -248,5 +152,25 @@ async fn check_filtered_update(app: &cadre::Runtime, tenant: dispatch::TenantId)
     let saved = Invoice::get_by_id(&mut db, invoice.id).await?;
     assert_eq!(saved.version, invoice.version + 1);
     assert_eq!(saved.status, InvoiceStatus::Refunded);
+    Ok(())
+}
+
+#[test]
+fn all_migration_files_are_embedded() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let schemas = [
+        ("main", dispatch::PRIMARY_SCHEMA),
+        ("analytics", dispatch::ANALYTICS_SCHEMA),
+    ];
+    assert_eq!(root.read_dir()?.count(), schemas.len());
+    for (name, schema) in schemas {
+        let dir = root.join(name);
+        let files = schema.migrations();
+        assert_eq!(dir.read_dir()?.count(), files.migrations().len(), "{name}");
+        for file in files.migrations() {
+            let path = dir.join(format!("{:04}_{}.sql", file.id(), file.name()));
+            assert_eq!(std::fs::read_to_string(path)?, file.sql());
+        }
+    }
     Ok(())
 }

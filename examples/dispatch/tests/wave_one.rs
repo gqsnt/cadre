@@ -1,8 +1,13 @@
+mod support;
+#[path = "support/targets.rs"]
+mod targets;
+#[path = "support/config.rs"]
+mod test_config;
 use std::path::{Path, PathBuf};
 
 use cadre::{
     Action, ActorId, AuthBackend, AuthSessionTx, BearerLabel, ConfigDocument, CredentialGrant,
-    DatabaseHandle, Decision, ManagedAuth, PrimaryDb, Result,
+    Decision, ManagedAuth, PrimaryDb, Result,
     auth::{BearerHash, NewSession, RotateOutcome, authorize_delegated, token_hash_hex},
     data::CadreSession,
     verify_framework_migrations_applied, verify_migrations_applied,
@@ -17,7 +22,11 @@ use topcoat::session::TokenHash;
 
 #[tokio::test]
 async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()> {
-    let (mut db, account) = database().await?;
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (app, account) = database(&pg.url).await?;
+    let mut db = app.db();
     let auth = ManagedAuth::new(db.db(), DispatchIdentity);
     let now = Timestamp::UNIX_EPOCH;
     let expires_at = now + SignedDuration::from_hours(1);
@@ -117,7 +126,11 @@ async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()>
 
 #[tokio::test]
 async fn bearer_and_delegated_refunds_use_current_tenant_membership() -> Result<()> {
-    let (mut db, account) = database().await?;
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (app, account) = database(&pg.url).await?;
+    let mut db = app.db();
     let auth = ManagedAuth::new(db.db(), DispatchIdentity);
     let now = Timestamp::UNIX_EPOCH;
     let tenant = Tenant::create().name("Test tenant").exec(&mut db).await?;
@@ -185,7 +198,7 @@ async fn bearer_and_delegated_refunds_use_current_tenant_membership() -> Result<
             .is_ok()
     );
 
-    toasty::sql::statement("UPDATE memberships SET role = 'viewer' WHERE id = ?1")
+    toasty::sql::statement("UPDATE memberships SET role = 'viewer' WHERE id = $1")
         .bind(member.id.get())
         .exec(&mut db)
         .await?;
@@ -277,10 +290,15 @@ async fn payment_and_carrier_retries_reuse_provider_results() -> Result<()> {
     Ok(())
 }
 
-async fn database() -> Result<(DatabaseHandle, Account)> {
+async fn database(url: &str) -> Result<(cadre::Runtime, Account)> {
     let config =
         ConfigDocument::from_toml_str_with_env(include_str!("../cadre.toml"), None, |_| None)?;
-    let app = app().test().config_document(config).open().await?;
+    let app = app()
+        .test()
+        .postgres(url)
+        .config_document(config)
+        .open()
+        .await?;
     let mut db = app.db_for::<PrimaryDb>()?;
     let account = Account::create()
         .email("test@dispatch.example")
@@ -288,21 +306,16 @@ async fn database() -> Result<(DatabaseHandle, Account)> {
         .password_hash("example-password-hash")
         .exec(&mut db)
         .await?;
-    Ok((db, account))
+    Ok((app, account))
 }
 
 #[tokio::test]
 async fn development_config_and_both_migrations() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let source = include_str!("../cadre.toml")
-        .replace(
-            "dispatch_main.db",
-            dir.path().join("main.db").to_str().unwrap(),
-        )
-        .replace(
-            "dispatch_analytics.db",
-            dir.path().join("analytics.db").to_str().unwrap(),
-        );
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (owner, _) = database(&pg.url).await?;
+    let source = test_config::for_runtime(&owner);
     let runtime = app()
         .runtime()
         .config_document(ConfigDocument::from_toml_str_with_env(
@@ -338,20 +351,23 @@ async fn development_config_and_both_migrations() -> Result<()> {
 
 #[tokio::test]
 async fn production_migrate_only_resolves_database_secrets() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    targets::with_empty_targets(&pg.url, production_migrate).await
+}
+
+async fn production_migrate(main: &str, analytics: &str) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let base = dir.path().join("cadre.toml");
     let overlay = dir.path().join("cadre.production.toml");
     let secrets = dir.path().join("secrets.toml");
-    let main = dir.path().join("main.db");
-    let config = include_str!("../cadre.toml")
-        .replace("profile = 'development'", "profile = 'production'")
-        .replace("dispatch_analytics.db", "analytics.db");
     std::fs::write(
         &base,
-        config.replace("path = 'dispatch_main.db'", "url = '${secret:main_db_url}'"),
+        include_str!("../cadre.toml").replace("profile = 'development'", "profile = 'production'"),
     )?;
     std::fs::write(&overlay, include_str!("../cadre.production.toml"))?;
-    std::fs::write(&secrets, "")?;
+    std::fs::write(&secrets, format!("analytics_db_url = {analytics:?}"))?;
     let args = [
         "dispatch",
         "--config",
@@ -367,14 +383,17 @@ async fn production_migrate_only_resolves_database_secrets() -> Result<()> {
             &mut output,
         )
         .await?;
-    assert!(!main.exists());
+    assert!(schema_tables(main).await?.is_empty());
     assert_eq!(
         String::from_utf8(output)?,
         "analytics: 1 app migrations applied, 0 skipped
 "
     );
 
-    std::fs::write(&base, config.replace("dispatch_main.db", "main.db"))?;
+    std::fs::write(
+        &secrets,
+        format!("main_db_url = {main:?}\nanalytics_db_url = {analytics:?}"),
+    )?;
     let mut output = Vec::new();
     app()
         .run_with(args.into_iter().chain(["migrate"]), &mut output)
@@ -435,11 +454,32 @@ fn example_bin() -> PathBuf {
     fallback
 }
 
-#[test]
-fn migrate_uses_the_config_directory_from_different_working_directories() -> Result<()> {
+async fn schema_tables(url: &str) -> Result<Vec<toasty::stmt::Value>> {
+    let cfg = cadre::DatabaseConfig {
+        url: Some(url.to_owned().into()),
+        ..Default::default()
+    };
+    let mut db =
+        cadre::connect_database(cadre::Driver::Postgres, &cfg, toasty::ModelSet::new()).await?;
+    Ok(toasty::sql::query(
+        "SELECT tablename::text FROM pg_tables WHERE schemaname = current_schema()",
+    )
+    .exec(&mut db)
+    .await?)
+}
+
+#[tokio::test]
+async fn migrate_uses_the_config_directory_from_different_working_directories() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    targets::with_empty_targets(&pg.url, migrate_from_directories).await
+}
+
+async fn migrate_from_directories(main: &str, analytics: &str) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = dir.path().join("cadre.toml");
-    std::fs::write(&config, include_str!("../cadre.toml"))?;
+    std::fs::write(&config, test_config::with_targets(main, analytics))?;
     for (cwd, expected) in [
         ("first", "2 app migrations applied"),
         ("second", "0 app migrations applied"),
@@ -457,8 +497,11 @@ fn migrate_uses_the_config_directory_from_different_working_directories() -> Res
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8(output.stdout)?.contains(&format!("main: {expected}")));
+        for target in [main, analytics] {
+            assert!(!schema_tables(target).await?.is_empty());
+        }
         for file in ["dispatch_main.db", "dispatch_analytics.db"] {
-            assert!(dir.path().join(file).is_file());
+            assert!(!dir.path().join(file).exists());
             assert!(!cwd.join(file).exists());
         }
     }

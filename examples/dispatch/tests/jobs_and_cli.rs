@@ -1,3 +1,7 @@
+mod support;
+#[path = "support/config.rs"]
+mod test_config;
+
 use std::{
     num::NonZeroU32,
     sync::{
@@ -35,21 +39,17 @@ fn config() -> Result<Config> {
     Ok(Config::from_toml_str_with_env(CONFIG, None, |_| None)?)
 }
 
-fn fixture(clock: impl Clock) -> Result<TestLoader<'static>> {
+fn fixture(url: &str, clock: impl Clock) -> Result<TestLoader<'static>> {
     let document = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None)?;
-    Ok(app().test().clock(clock).config_document(document))
+    Ok(app()
+        .test()
+        .postgres(url)
+        .clock(clock)
+        .config_document(document))
 }
 
-async fn open_ops(temp: &tempfile::TempDir, clock: TestClock) -> Result<RuntimeScope> {
-    let source = CONFIG
-        .replace(
-            "dispatch_main.db",
-            temp.path().join("main.db").to_str().unwrap(),
-        )
-        .replace(
-            "dispatch_analytics.db",
-            temp.path().join("analytics.db").to_str().unwrap(),
-        );
+async fn open_ops(app_runtime: &Runtime, clock: TestClock) -> Result<RuntimeScope> {
+    let source = test_config::for_runtime(app_runtime);
     app()
         .runtime()
         .config_document(ConfigDocument::from_toml_str_with_env(
@@ -66,7 +66,10 @@ async fn open_ops(temp: &tempfile::TempDir, clock: TestClock) -> Result<RuntimeS
 
 #[tokio::test]
 async fn registers_dispatch_queues_jobs_and_cron() -> Result<()> {
-    let app = fixture(TestClock::new(now()))?.open().await?;
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let app = fixture(&pg.url, TestClock::new(now()))?.open().await?;
     assert_eq!(
         app.queue_names(),
         ["analytics", "critical", "default", "notifications"]
@@ -225,12 +228,15 @@ async fn outbox(app: &Runtime, id: JobId) -> Result<OutboxEntry> {
 
 #[tokio::test]
 async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
     let config = config()?;
     let payments = PaymentGateway::new(config.require()?)?;
     let carrier = CarrierClient::new(config.require()?);
     let mailer = MailerService::new(config.require()?);
     let audit = AuditSink::new(config.require()?);
-    let app = fixture(TestClock::new(now()))?
+    let app = fixture(&pg.url, TestClock::new(now()))?
         .replace(payments.clone())
         .replace(carrier.clone())
         .replace(mailer.clone())
@@ -429,7 +435,10 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
 
 #[tokio::test]
 async fn rollup_catch_up_uses_the_scheduled_day() -> Result<()> {
-    let app = fixture(TestClock::new(now()))?.open().await?;
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let app = fixture(&pg.url, TestClock::new(now()))?.open().await?;
     let (tenant, _, _, _) = records(&app).await?;
     let scheduler = app.cron_scheduler().unwrap();
     let schedule = scheduler
@@ -486,11 +495,14 @@ impl Clock for DeadlineClock {
 
 #[tokio::test]
 async fn jobs_crossing_delivery_deadline_do_not_call_providers() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
     let clock = DeadlineClock::default();
     let config = config()?;
     let payments = PaymentGateway::new(config.require()?)?;
     let mailer = MailerService::new(config.require()?);
-    let app = fixture(clock)?
+    let app = fixture(&pg.url, clock)?
         .replace(payments.clone())
         .replace(mailer.clone())
         .open()
@@ -541,13 +553,16 @@ async fn jobs_crossing_delivery_deadline_do_not_call_providers() -> Result<()> {
 
 #[tokio::test]
 async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
     use cadre::{Action, AuthBackend, CredentialGrant, Decision, auth::TenantAction};
     use dispatch::{
         ApproveRefund, CancelShipmentAction, CreateShipmentAction, DailyMetricId, DispatchIdentity,
         DispatchScopes, ReadAnalyticsAction,
     };
 
-    let app = fixture(TestClock::new(now()))?.open().await?;
+    let app = fixture(&pg.url, TestClock::new(now()))?.open().await?;
     let (tenant_a, owner, mut shipment, mut invoice) = records(&app).await?;
     invoice.status = InvoiceStatus::Paid;
     let mut db = app.db();
@@ -634,15 +649,14 @@ async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
 
 #[tokio::test]
 async fn api_key_rotation_preserves_scopes_from_latest_active_key() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
     use dispatch::DispatchScopes;
 
-    let temp = tempfile::tempdir()?;
     let clock = TestClock::new(now());
-    let app = fixture(clock.clone())?
-        .database_at::<PrimaryDb>(temp.path().join("main.db"))
-        .open()
-        .await?;
-    let runtime = open_ops(&temp, clock).await?;
+    let app = fixture(&pg.url, clock.clone())?.open().await?;
+    let runtime = open_ops(&app, clock).await?;
     let (tenant, owner, _, _) = records(&app).await?;
     let mut db = app.db();
     let default_scopes = serde_json::to_string(&DispatchScopes::default())?;
@@ -690,14 +704,13 @@ async fn api_key_rotation_preserves_scopes_from_latest_active_key() -> Result<()
 
 #[tokio::test]
 async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
     let clock = TestClock::new(now());
-    let temp = tempfile::tempdir()?;
-    let app = fixture(clock.clone())?
-        .database_at::<PrimaryDb>(temp.path().join("main.db"))
-        .database_at::<AnalyticsDb>(temp.path().join("analytics.db"))
-        .open()
-        .await?;
-    let runtime = open_ops(&temp, clock.clone()).await?;
+
+    let app = fixture(&pg.url, clock.clone())?.open().await?;
+    let runtime = open_ops(&app, clock.clone()).await?;
     assert!(runtime.service::<PaymentGateway>().is_err());
     let (tenant, owner, shipment, mut invoice) = records(&app).await?;
     let mut main = app.db();
@@ -862,13 +875,17 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
 
 #[tokio::test]
 async fn filtered_analytics_worker_delivers_without_payment_secrets() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
     struct UnrelatedDb;
     impl cadre::Database for UnrelatedDb {
         const NAME: &'static str = "unrelated";
     }
 
     let temp = tempfile::tempdir()?;
-    let scope = open_ops(&temp, TestClock::new(cadre::SystemClock.now_utc())).await?;
+    let app = fixture(&pg.url, TestClock::new(now()))?.open().await?;
+    let scope = open_ops(&app, TestClock::new(cadre::SystemClock.now_utc())).await?;
     let mut main = scope.db()?;
     Tenant::create()
         .name("analytics tenant")
@@ -881,28 +898,20 @@ async fn filtered_analytics_worker_delivers_without_payment_secrets() -> Result<
         .await?;
     tx.commit().await?;
 
-    let source = CONFIG
-        .replace(
-            "dispatch_main.db",
-            temp.path().join("main.db").to_str().unwrap(),
-        )
-        .replace(
-            "dispatch_analytics.db",
-            temp.path().join("analytics.db").to_str().unwrap(),
-        )
-        .replace("dev-payments-key", "${secret:unused_payment_key}");
-    let unrelated = temp.path().join("unrelated.db");
+    let source =
+        test_config::for_runtime(&app).replace("dev-payments-key", "${secret:unused_payment_key}");
+    let unrelated = temp.path().join("unrelated-socket");
     let config = temp.path().join("cadre.toml");
     std::fs::write(
         &config,
         format!(
-            "{source}\n[databases.unrelated]\npath='{}'\n",
+            "{source}\n[databases.unrelated]\nurl='postgresql:///postgres?host={}'\n",
             unrelated.display()
         ),
     )?;
     std::fs::write(temp.path().join("cadre.secrets.toml"), "invalid TOML [[[")?;
-    let worker = app()
-        .database::<UnrelatedDb>(cadre::Schema::sqlite(
+    let worker = dispatch::app()
+        .database::<UnrelatedDb>(cadre::Schema::postgres(
             toasty::ModelSet::new,
             Default::default(),
         ))
@@ -940,28 +949,38 @@ async fn filtered_analytics_worker_delivers_without_payment_secrets() -> Result<
 
 #[tokio::test]
 async fn cron_records_a_cursor_with_only_the_primary_database() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
     let temp = tempfile::tempdir()?;
-    let analytics = temp.path().join("analytics.db");
-    let source = CONFIG
-        .replace(
-            "dispatch_main.db",
-            temp.path().join("main.db").to_str().unwrap(),
-        )
-        .replace("dispatch_analytics.db", analytics.to_str().unwrap())
-        .replace("dev-payments-key", "${secret:unused_payment_key}");
+    let app = fixture(&pg.url, TestClock::new(now()))?.open().await?;
+    let analytics = temp.path().join("unused-socket");
+    let main = app
+        .config()
+        .unwrap()
+        .database()
+        .url
+        .as_ref()
+        .unwrap()
+        .expose();
+    let source = test_config::with_targets(
+        main,
+        &format!("postgresql:///postgres?host={}", analytics.display()),
+    )
+    .replace("dev-payments-key", "${secret:unused_payment_key}");
     let config = temp.path().join("cadre.toml");
     std::fs::write(&config, source)?;
     std::fs::write(temp.path().join("cadre.secrets.toml"), "invalid TOML [[[")?;
     let document =
         ConfigDocument::from_toml_str_with_env(&std::fs::read_to_string(&config)?, None, |_| None)?;
-    let scope = app()
+    let scope = dispatch::app()
         .runtime()
         .config_document(document)
         .database::<PrimaryDb>()
         .open()
         .await?;
     let mut db = scope.db()?;
-    let cron = app().run_with(
+    let cron = dispatch::app().run_with(
         ["dispatch", "--config", config.to_str().unwrap(), "cron"],
         Vec::new(),
     );

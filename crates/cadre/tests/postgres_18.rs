@@ -663,6 +663,24 @@ async fn postgres_test_loader_isolates_and_removes_schemas() -> Result<()> {
         .await?;
     assert!(matches!(&version[..], [Value::Record(row)] if row[..] == [Value::I64(18)]));
 
+    cadre::verify_schema_matches_migrations(&PRIMARY_SCHEMA, &config, true).await?;
+    const INCOMPLETE_ENUM: MigrationSet = MigrationSet::new(&[MigrationFile::new(
+        1,
+        "initial",
+        "CREATE TYPE parcel_state AS ENUM ('ready');
+-- #[toasty::breakpoint]
+CREATE TABLE parcels (id BIGINT PRIMARY KEY, state parcel_state NOT NULL);",
+    )]);
+    let incomplete = Schema::postgres(|| toasty::models!(Parcel), INCOMPLETE_ENUM);
+    let error = cadre::verify_schema_matches_migrations(&incomplete, &config, false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("enum parcel_state") && error.contains("sent"),
+        "{error}"
+    );
+
     assert_eq!(PRIMARY_SCHEMA.driver(), Driver::Postgres);
     let open = || {
         App::new()

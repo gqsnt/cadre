@@ -196,21 +196,12 @@ pub async fn rotate_api_key(
     let auth = ManagedAuth::new(main.db(), DispatchIdentity);
     let mut tx = main.begin().await?;
     // Serialize concurrent rotations, including the first rotation for a new label.
-    // SQLite already holds the write lock from begin().
-    let tenant_exists = if toasty::Executor::capability(&mut tx).select_for_update {
-        !toasty::sql::query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")
-            .bind(tenant_id.get())
-            .exec(&mut tx)
-            .await?
-            .is_empty()
-    } else {
-        Tenant::filter(Tenant::fields().id().eq(tenant_id))
-            .first()
-            .exec(&mut tx)
-            .await?
-            .is_some()
-    };
-    if !tenant_exists {
+    if toasty::sql::query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")
+        .bind(tenant_id.get())
+        .exec(&mut tx)
+        .await?
+        .is_empty()
+    {
         return Err(Error::msg("tenant not found"));
     }
 

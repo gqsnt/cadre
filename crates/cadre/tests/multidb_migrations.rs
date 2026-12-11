@@ -839,3 +839,34 @@ async fn driver_field_mismatches_fail_before_any_pool_opens() {
         assert!(!main_file.exists());
     }
 }
+
+#[tokio::test]
+async fn framework_models_match_sqlite_migrations() -> Result<()> {
+    let schema = Schema::sqlite(ModelSet::new, MigrationSet::default());
+    cadre::verify_schema_matches_migrations(&schema, &DatabaseConfig::default(), true).await
+}
+
+#[tokio::test]
+async fn unmigrated_model_column_names_the_table_and_column() {
+    #[derive(Debug, toasty::Model)]
+    #[table = "accounts"]
+    struct UpdatedAccount {
+        #[key]
+        id: i64,
+        display_name: String,
+    }
+
+    const MIGRATIONS: MigrationSet = MigrationSet::new(&[MigrationFile::new(
+        1,
+        "initial",
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY)",
+    )]);
+    let schema = Schema::sqlite(|| toasty::models!(UpdatedAccount), MIGRATIONS);
+    let err = cadre::verify_schema_matches_migrations(&schema, &DatabaseConfig::default(), false)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("accounts") && err.to_string().contains("display_name"),
+        "{err}"
+    );
+}

@@ -151,19 +151,15 @@ fn analytics_models() -> toasty::ModelSet {
     toasty::models!(TelemetryEvent, DailyMetric)
 }
 
-pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema::sqlite(primary_models, MAIN_SQLITE);
-pub const ANALYTICS_SCHEMA: cadre::Schema =
-    cadre::Schema::sqlite(analytics_models, ANALYTICS_SQLITE);
-pub(crate) const PG_PRIMARY: cadre::Schema = cadre::Schema::postgres(primary_models, MAIN_POSTGRES);
-pub(crate) const PG_ANALYTICS: cadre::Schema =
-    cadre::Schema::postgres(analytics_models, ANALYTICS_POSTGRES);
+pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema::postgres(primary_models, MAIN);
+pub const ANALYTICS_SCHEMA: cadre::Schema = cadre::Schema::postgres(analytics_models, ANALYTICS);
 
 pub struct AnalyticsDb;
 impl Database for AnalyticsDb {
     const NAME: &'static str = "analytics";
 }
 
-const MAIN_SQLITE: MigrationSet = MigrationSet::new(&[
+const MAIN: MigrationSet = MigrationSet::new(&[
     MigrationFile::new(
         1,
         "initial",
@@ -176,29 +172,10 @@ const MAIN_SQLITE: MigrationSet = MigrationSet::new(&[
     ),
 ]);
 
-const MAIN_POSTGRES: MigrationSet = MigrationSet::new(&[
-    MigrationFile::new(
-        1,
-        "initial",
-        include_str!("../migrations/main_postgres/0001_initial.sql"),
-    ),
-    MigrationFile::new(
-        2,
-        "api_key_tenant",
-        include_str!("../migrations/main_postgres/0002_api_key_tenant.sql"),
-    ),
-]);
-
-const ANALYTICS_SQLITE: MigrationSet = MigrationSet::new(&[MigrationFile::new(
+const ANALYTICS: MigrationSet = MigrationSet::new(&[MigrationFile::new(
     1,
     "initial",
     include_str!("../migrations/analytics/0001_initial.sql"),
-)]);
-
-const ANALYTICS_POSTGRES: MigrationSet = MigrationSet::new(&[MigrationFile::new(
-    1,
-    "initial",
-    include_str!("../migrations/analytics_postgres/0001_initial.sql"),
 )]);
 
 impl cadre::TenantOwned for Invoice {

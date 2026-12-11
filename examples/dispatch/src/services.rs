@@ -432,34 +432,30 @@ mod tests {
         Account, CriticalQueue, Invoice, InvoiceStatus, IssueRefund, Membership, Role, Tenant,
     };
     use cadre::{
-        ActorId, CancellationToken, ConfigDocument, JobEnqueueOptions, PrimaryDb,
-        jobs::ProcessOutcome,
+        ActorId, CancellationToken, ConfigDocument, JobEnqueueOptions, jobs::ProcessOutcome,
     };
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn refund_provider_runs_without_a_write_transaction() -> Result<()> {
         let config =
             ConfigDocument::from_toml_str_with_env(include_str!("../cadre.toml"), None, |_| None)?;
-        let temp = tempfile::tempdir()?;
-        let path = temp.path().join("main.db");
-        let probe_path = path.clone();
+        let Some(pg) = crate::test_postgres::Postgres::start()? else {
+            return Ok(());
+        };
+        let probe_db = Arc::new(std::sync::OnceLock::<toasty::Db>::new());
+        let probe = probe_db.clone();
         let handle = tokio::runtime::Handle::current();
         let mut gateway = PaymentGateway::new(config.require()?)?;
         gateway.on_refund = Some(Arc::new(move || {
-            // BEGIN IMMEDIATE on an independent connection requires an available writer lock.
+            // Any still-open transaction that read invoices would conflict with this lock.
             tokio::task::block_in_place(|| {
                 handle.block_on(async {
-                    let mut db = toasty::Db::builder()
-                        .connect(&format!("sqlite://{}", probe_path.display()))
+                    let mut db = probe.get().unwrap().clone();
+                    let mut tx = db.transaction().await.unwrap();
+                    toasty::sql::statement("LOCK TABLE invoices IN ACCESS EXCLUSIVE MODE NOWAIT")
+                        .exec(&mut tx)
                         .await
-                        .unwrap();
-                    let tx = tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        cadre::begin_write_raw(&mut db),
-                    )
-                    .await
-                    .expect("refund provider blocked by a write transaction")
-                    .unwrap();
+                        .expect("refund provider blocked by an invoice transaction");
                     tx.rollback().await.unwrap();
                 })
             });
@@ -467,10 +463,11 @@ mod tests {
         let app = crate::app()
             .test()
             .config_document(config)
-            .database_at::<PrimaryDb>(path)
+            .postgres(&pg.url)
             .replace(gateway.clone())
             .open()
             .await?;
+        probe_db.set(app.db().db()).ok().unwrap();
         let mut db = app.db();
         let mut tx = db.begin().await?;
         let tenant = Tenant::create().name("test").exec(&mut tx).await?;

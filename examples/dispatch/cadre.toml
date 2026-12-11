@@ -9,11 +9,11 @@ drain_timeout_secs = 30
 readiness_grace_secs = 2
 
 [databases.main]
-path = 'dispatch_main.db'
+url = 'postgresql://localhost/dispatch_main'
 auto_schema = true
 
 [databases.analytics]
-path = 'dispatch_analytics.db'
+url = 'postgresql://localhost/dispatch_analytics'
 auto_schema = true
 
 [auth]

@@ -9,9 +9,11 @@ public_origin = 'https://dispatch.example'
 bind = '0.0.0.0:4000'
 
 [databases.main]
+url = '${secret:main_db_url}'
 auto_schema = false
 
 [databases.analytics]
+url = '${secret:analytics_db_url}'
 auto_schema = false
 
 [secrets]

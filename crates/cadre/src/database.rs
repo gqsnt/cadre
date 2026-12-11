@@ -700,3 +700,129 @@ pub async fn prepare_database_schema(
     }
     Ok(())
 }
+
+/// Replays migrations in isolation and compares model columns and PostgreSQL enums
+/// against Toasty's DDL. SQLite uses private memory databases. PostgreSQL uses
+/// temporary, separately owned schemas and requires CREATE on the configured database.
+pub async fn verify_schema_matches_migrations(
+    schema: &crate::Schema,
+    cfg: &DatabaseConfig,
+    include_framework: bool,
+) -> Result<()> {
+    let driver = schema.driver();
+    let scratch = async || {
+        let mut cfg = cfg.clone();
+        let guard = match driver {
+            Driver::Sqlite => {
+                cfg.path = None;
+                cfg.url = None;
+                cfg.memory = true;
+                cfg.max_pool_size = Some(1);
+                None
+            }
+            Driver::Postgres => {
+                let server = postgres_url(&cfg)?;
+                let (name, url) = crate::runtime::TestSchema::target(server)?;
+                let guard = crate::runtime::TestSchema::create(server, name).await?;
+                cfg.url = Some(url.into());
+                Some(guard)
+            }
+        };
+        let models = if include_framework {
+            with_framework_models(schema.models())?
+        } else {
+            schema.models()
+        };
+        Ok::<_, Error>((connect_database(driver, &cfg, models).await?, guard))
+    };
+    let (mut migrated, _migration_guard) = scratch().await?;
+    if include_framework {
+        migrate_framework_migrations(&migrated, driver).await?;
+    }
+    migrate_database(&migrated, &schema.migrations()).await?;
+
+    let (mut expected, _model_guard) = scratch().await?;
+    expected.push_schema().await?;
+    let columns = match driver {
+        Driver::Sqlite => "SELECT t.name, c.name,
+            (CASE WHEN upper(c.type) LIKE '%INT%' THEN 'INTEGER' ELSE upper(c.type) END)
+            || CASE WHEN c.[notnull] OR (c.pk AND upper(c.type) = 'INTEGER') THEN ' NOT NULL' ELSE '' END
+            || CASE WHEN c.pk THEN ' PK ' || c.pk ELSE '' END
+            FROM sqlite_schema t JOIN pragma_table_info(t.name) c
+            WHERE t.type = 'table' AND t.name NOT GLOB 'sqlite_*'",
+        Driver::Postgres => "SELECT t.relname::text, c.attname::text,
+            format_type(c.atttypid, CASE WHEN c.atttypmod = -1 AND c.atttypid IN
+                ('time'::regtype, 'timetz'::regtype, 'timestamp'::regtype, 'timestamptz'::regtype)
+                THEN 6 ELSE c.atttypmod END) || CASE WHEN c.attnotnull THEN ' NOT NULL' ELSE '' END
+            || CASE WHEN c.attidentity <> '' THEN ' IDENTITY ' || c.attidentity::text ELSE '' END
+            || CASE WHEN c.attnum = ANY(pk.conkey) THEN ' PK ' || array_position(pk.conkey, c.attnum) ELSE '' END
+            FROM pg_class t JOIN pg_attribute c ON c.attrelid = t.oid
+            LEFT JOIN pg_constraint pk ON pk.conrelid = t.oid AND pk.contype = 'p'
+            WHERE t.relnamespace = current_schema()::regnamespace AND t.relkind IN ('r', 'p')
+            AND c.attnum > 0 AND NOT c.attisdropped",
+    };
+    if driver == Driver::Postgres {
+        let variants = "SELECT t.typname::text, e.enumlabel::text,
+            (row_number() OVER (PARTITION BY t.oid ORDER BY e.enumsortorder))::text
+            FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid
+            WHERE t.typnamespace = current_schema()::regnamespace";
+        compare_catalog(&mut expected, &mut migrated, variants, "enum", "variant").await?;
+    }
+    compare_catalog(&mut expected, &mut migrated, columns, "table", "column").await
+}
+
+type Catalog = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
+async fn read_catalog(db: &mut Db, query: &str) -> Result<Catalog> {
+    let mut catalog = Catalog::new();
+    for row in sql::query(query).exec(db).await? {
+        if let Value::Record(fields) = row
+            && let [
+                Value::String(name),
+                Value::String(member),
+                Value::String(description),
+            ] = &fields[..]
+        {
+            catalog
+                .entry(name.clone())
+                .or_default()
+                .insert(member.clone(), description.clone());
+        } else {
+            return Err(Error::msg("invalid database catalog row"));
+        }
+    }
+    Ok(catalog)
+}
+
+async fn compare_catalog(
+    expected: &mut Db,
+    migrated: &mut Db,
+    query: &str,
+    object: &str,
+    member: &str,
+) -> Result<()> {
+    let actual = read_catalog(migrated, query).await?;
+    for (name, members) in read_catalog(expected, query).await? {
+        let found = actual
+            .get(&name)
+            .ok_or_else(|| Error::msg(format!("missing {object} {name}")))?;
+        for key in members.keys() {
+            if !found.contains_key(key) {
+                return Err(Error::msg(format!(
+                    "{object} {name}: missing {member} {key}"
+                )));
+            }
+        }
+        for (key, value) in found {
+            let expected = members
+                .get(key)
+                .ok_or_else(|| Error::msg(format!("{object} {name}: unexpected {member} {key}")))?;
+            if value != expected {
+                return Err(Error::msg(format!(
+                    "{object} {name}, {member} {key}: expected {expected}, found {value}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}

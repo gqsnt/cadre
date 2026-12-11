@@ -3167,3 +3167,21 @@ async fn m5_5_runtime_upgrade_origin_rejects_foreign_origin() {
     let problem: ProblemBody = serde_json::from_str(&body_string(res).await).unwrap();
     assert_eq!(problem.code, "runtime_upgrade_origin_denied");
 }
+
+#[tokio::test]
+async fn model_schema_matches_migrations() -> cadre::Result<()> {
+    cadre::verify_schema_matches_migrations(&backroom::PRIMARY_SCHEMA, &Default::default(), true)
+        .await
+}
+
+#[test]
+fn all_migration_files_are_embedded() -> cadre::Result<()> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let files = backroom::PRIMARY_SCHEMA.migrations();
+    assert_eq!(dir.read_dir()?.count(), files.migrations().len());
+    for file in files.migrations() {
+        let path = dir.join(format!("{:04}_{}.sql", file.id(), file.name()));
+        assert_eq!(std::fs::read_to_string(path)?, file.sql());
+    }
+    Ok(())
+}

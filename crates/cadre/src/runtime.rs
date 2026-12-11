@@ -370,16 +370,7 @@ impl<'configure> TestLoader<'configure> {
                 let server = server.as_deref().filter(|url| !url.is_empty()).ok_or_else(||
                     Error::msg(format!("PostgreSQL database `{name}` needs a server URL via postgres() or CADRE_TEST_POSTGRES_URL"))
                 )?;
-                let nonce =
-                    getrandom::u64().map_err(|_| Error::msg("cannot generate test schema name"))?;
-                let schema = format!("cadre_test_{nonce:016x}");
-                if server.contains('#') {
-                    return Err(Error::msg(
-                        "PostgreSQL test server URL cannot contain a fragment",
-                    ));
-                }
-                let separator = if server.contains('?') { '&' } else { '?' };
-                let url = format!("{server}{separator}options=-c%20search_path%3D{schema}");
+                let (schema, url) = TestSchema::target(server)?;
                 pending_schemas.push((declaration, server, schema, url.clone()));
                 Some(url.into())
             } else {
@@ -445,6 +436,19 @@ pub(crate) struct TestSchema {
 }
 
 impl TestSchema {
+    pub(crate) fn target(server: &str) -> Result<(String, String)> {
+        let nonce = getrandom::u64().map_err(|_| Error::msg("cannot generate test schema name"))?;
+        let schema = format!("cadre_test_{nonce:016x}");
+        if server.contains('#') {
+            return Err(Error::msg(
+                "PostgreSQL test server URL cannot contain a fragment",
+            ));
+        }
+        let separator = if server.contains('?') { '&' } else { '?' };
+        let url = format!("{server}{separator}options=-c%20search_path%3D{schema}");
+        Ok((schema, url))
+    }
+
     async fn admin(server: &str) -> Result<Db> {
         let config = DatabaseConfig {
             url: Some(server.to_owned().into()),
@@ -453,7 +457,7 @@ impl TestSchema {
         crate::connect_database(Driver::Postgres, &config, toasty::ModelSet::new()).await
     }
 
-    async fn create(server: &str, name: String) -> Result<Self> {
+    pub(crate) async fn create(server: &str, name: String) -> Result<Self> {
         let mut admin = Self::admin(server).await?;
         toasty::sql::statement(format!("CREATE SCHEMA {name}"))
             .exec(&mut admin)

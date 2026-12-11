@@ -1,3 +1,7 @@
+mod support;
+#[path = "support/config.rs"]
+mod test_config;
+
 use cadre::{BearerLabel, ManagedAuth, PrimaryDb};
 use cadre::{
     BindingFormatExt, BindingPolicyExt, Clock, ConfigDocument, Cx, Format, Guard, Mountable,
@@ -44,37 +48,25 @@ impl RouteTree for CarrierProbe {
     }
 }
 
-async fn fixture(
-    clock: TestClock,
-) -> Result<(tempfile::TempDir, Runtime, PaymentGateway, AuditSink)> {
-    let dir = tempfile::tempdir()?;
+async fn fixture(url: &str, clock: TestClock) -> Result<(Runtime, PaymentGateway, AuditSink)> {
     let config = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None)?;
     let payments = PaymentGateway::new(config.require()?)?;
     let audit = AuditSink::new(config.require()?);
     let app = app()
         .routes(|_| Ok(CarrierProbe(Scope::root())))
         .test()
+        .postgres(url)
         .config_document(config)
-        .database_at::<PrimaryDb>(dir.path().join("dispatch_main.db"))
-        .database_at::<AnalyticsDb>(dir.path().join("dispatch_analytics.db"))
         .replace(payments.clone())
         .replace(audit.clone())
         .clock(clock)
         .open()
         .await?;
-    Ok((dir, app, payments, audit))
+    Ok((app, payments, audit))
 }
 
-async fn seed(dir: &tempfile::TempDir) -> Result<()> {
-    let source = CONFIG
-        .replace(
-            "dispatch_main.db",
-            dir.path().join("dispatch_main.db").to_str().unwrap(),
-        )
-        .replace(
-            "dispatch_analytics.db",
-            dir.path().join("dispatch_analytics.db").to_str().unwrap(),
-        );
+async fn seed(runtime_app: &Runtime) -> Result<()> {
+    let source = test_config::for_runtime(runtime_app);
     let runtime = app()
         .runtime()
         .config_document(ConfigDocument::from_toml_str_with_env(
@@ -132,9 +124,12 @@ fn attribute_after<'a>(html: &'a str, marker: &str) -> &'a str {
 
 #[tokio::test]
 async fn seeded_browser_flow_handles_guest_csrf_flash_cursors_and_signed_labels() -> Result<()> {
-    let (dir, app, _, _) = fixture(TestClock::new(now())).await?;
-    seed(&dir).await?;
-    seed(&dir).await?;
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (app, _, _) = fixture(&pg.url, TestClock::new(now())).await?;
+    seed(&app).await?;
+    seed(&app).await?;
 
     let mut db = app.db();
     let tenant = Tenant::all().first().exec(&mut db).await?.unwrap();
@@ -299,8 +294,11 @@ async fn seeded_browser_flow_handles_guest_csrf_flash_cursors_and_signed_labels(
 
 #[tokio::test]
 async fn bearer_routes_enforce_policies_and_enqueue_once_per_idempotency_scope() -> Result<()> {
-    let (dir, app, payments, _) = fixture(TestClock::new(now())).await?;
-    seed(&dir).await?;
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (app, payments, _) = fixture(&pg.url, TestClock::new(now())).await?;
+    seed(&app).await?;
     let mut db = app.db();
     let tenant = Tenant::all().first().exec(&mut db).await?.unwrap();
     let owner = Account::all().first().exec(&mut db).await?.unwrap();
@@ -443,7 +441,10 @@ async fn bearer_routes_enforce_policies_and_enqueue_once_per_idempotency_scope()
 #[tokio::test]
 async fn extension_hooks_report_rate_denials_and_correlated_gateway_errors() -> Result<()> {
     let clock = TestClock::new(now());
-    let (_dir, app, _, audit) = fixture(clock.clone()).await?;
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (app, _, audit) = fixture(&pg.url, clock.clone()).await?;
     let router = app.router();
     let response = router
         .handle(request("GET", "/login").body(Body::empty())?)

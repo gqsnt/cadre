@@ -155,3 +155,21 @@ async fn body_string(response: Response) -> String {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     String::from_utf8(bytes.to_vec()).unwrap()
 }
+
+#[tokio::test]
+async fn model_schema_matches_migrations() -> cadre::Result<()> {
+    cadre::verify_schema_matches_migrations(&starter::PRIMARY_SCHEMA, &Default::default(), true)
+        .await
+}
+
+#[test]
+fn all_migration_files_are_embedded() -> cadre::Result<()> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let files = starter::PRIMARY_SCHEMA.migrations();
+    assert_eq!(dir.read_dir()?.count(), files.migrations().len());
+    for file in files.migrations() {
+        let path = dir.join(format!("{:04}_{}.sql", file.id(), file.name()));
+        assert_eq!(std::fs::read_to_string(path)?, file.sql());
+    }
+    Ok(())
+}

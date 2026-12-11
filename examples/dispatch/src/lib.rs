@@ -45,17 +45,9 @@ use cadre::Cron;
 
 /// Declares Dispatch's databases, services, job queues, schedules, and HTTP application.
 pub fn app() -> cadre::App {
-    with_databases(PRIMARY_SCHEMA, ANALYTICS_SCHEMA)
-}
-
-pub fn postgres_app() -> cadre::App {
-    with_databases(models::PG_PRIMARY, models::PG_ANALYTICS)
-}
-
-fn with_databases(main: cadre::Schema, analytics: cadre::Schema) -> cadre::App {
     cadre::app!()
-        .database::<cadre::PrimaryDb>(main)
-        .database::<AnalyticsDb>(analytics)
+        .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
+        .database::<AnalyticsDb>(ANALYTICS_SCHEMA)
         .service::<MailerService>()
         .service::<PaymentGateway>()
         .service::<CarrierClient>()
@@ -79,3 +71,7 @@ fn with_databases(main: cadre::Schema, analytics: cadre::Schema) -> cadre::App {
         .extend::<DispatchHttp>()
         .routes(|_| Ok(AppRoutes::new()))
 }
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_postgres;
