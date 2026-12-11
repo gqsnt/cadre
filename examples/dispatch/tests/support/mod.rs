@@ -41,9 +41,8 @@ impl Postgres {
             return Ok(Some(Self { url, _local: None }));
         }
         let bin = Path::new(BIN);
-        if !bin.join("pg_ctl").is_file()
-            && std::env::var("CADRE_REQUIRE_POSTGRES").as_deref() != Ok("1")
-        {
+        let required = std::env::var("CADRE_REQUIRE_POSTGRES").as_deref() == Ok("1");
+        if !bin.join("pg_ctl").is_file() && !required {
             eprintln!("Skipping PostgreSQL test because pg_ctl is unavailable");
             return Ok(None);
         }
@@ -55,7 +54,27 @@ impl Postgres {
         let cluster = match local.upgrade() {
             Some(cluster) => cluster,
             None => {
-                let cluster = Arc::new(Cluster::start()?);
+                let cluster = match Cluster::start() {
+                    Ok(cluster) => Arc::new(cluster),
+                    Err(error) => {
+                        let message = error.to_string();
+                        if !required
+                            && [
+                                "Permission denied",
+                                "Operation not permitted",
+                                "could not create Unix-domain socket",
+                            ]
+                            .iter()
+                            .any(|reason| message.contains(reason))
+                        {
+                            eprintln!(
+                                "Skipping PostgreSQL test because socket setup failed: {message}"
+                            );
+                            return Ok(None);
+                        }
+                        return Err(error);
+                    }
+                };
                 *local = Arc::downgrade(&cluster);
                 cluster
             }

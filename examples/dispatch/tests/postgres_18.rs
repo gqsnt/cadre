@@ -157,7 +157,8 @@ async fn check_filtered_update(app: &cadre::Runtime, tenant: dispatch::TenantId)
 
 #[test]
 fn all_migration_files_are_embedded() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
+    let root = Path::new(&manifest_dir).join("migrations");
     let schemas = [
         ("main", dispatch::PRIMARY_SCHEMA),
         ("analytics", dispatch::ANALYTICS_SCHEMA),
