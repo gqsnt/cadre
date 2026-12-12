@@ -112,6 +112,13 @@ fn check_sources(dir: &Path, example: &str) {
             }
         };
         forbid(&[
+            "impl Queue",
+            "On<",
+            "BackroomWork",
+            "DispatchWork",
+            "fn schedules(",
+            ".routes(|_| Ok(AppRoutes::new()))",
+            "Jobs::", // Includes Jobs::<...>::from_http in handlers.
             ".queue::",
             ".cron(",
             "fn needs(",
@@ -122,19 +129,23 @@ fn check_sources(dir: &Path, example: &str) {
             "reconcile_dead",
             "const OPEN_DATABASES",
         ]);
+        if path.ends_with("src/lib.rs") {
+            assert!(
+                code.contains(".routes::<AppRoutes>()"),
+                "{example} must finalize with .routes::<AppRoutes>()"
+            );
+        }
         if path.ends_with("main.rs") {
             forbid(&["#[rustfmt::skip]", "env::var"]);
         }
         if example == "dispatch" {
             forbid(&[
-                "DispatchWork",
                 "CriticalQueue",
                 "AnalyticsQueue",
                 "NotificationsQueue",
                 "DefaultQueue",
                 ".work::",
                 ".housekeeping(",
-                "Jobs::",
                 "JobEnqueueOptions",
                 "JobSchedules",
                 "CronTick",
@@ -165,11 +176,9 @@ fn check_sources(dir: &Path, example: &str) {
         }
         if example == "backroom" {
             forbid(&[
-                "BackroomWork",
                 "MailQueue",
                 ".work::",
                 ".housekeeping(",
-                "Jobs::",
                 "JobEnqueueOptions",
             ]);
             if path.ends_with("src/handlers.rs") {
@@ -208,6 +217,12 @@ fn check_database_layout(dir: &Path) {
         } else if name.starts_with("cadre.") && name.ends_with(".toml") {
             let config = fs::read_to_string(&path).unwrap();
             for line in config.lines() {
+                let header: String = line.split_whitespace().collect();
+                assert!(
+                    !header.starts_with("[jobs.queues."),
+                    "legacy queue configuration in {}",
+                    path.display()
+                );
                 if let Some((key, _)) = line.split_once('=') {
                     assert_ne!(
                         key.trim(),

@@ -1,6 +1,6 @@
 # Cadre
 
-Cadre is a Rust application framework built on Topcoat for HTTP and Toasty for persistence. An application declares its schema, routes, services, queues, and schedules on a single `cadre::App`. The same declaration drives HTTP serving, background processes, migrations, and integration tests.
+Cadre is a Rust application framework built on Topcoat for HTTP and Toasty for persistence. In v2, one pure-Rust declaration defines the databases, services, routes, and background work for a `cadre::App`. The same declaration drives HTTP serving, workers, migrations, and integration tests.
 
 ## Run an example
 
@@ -8,17 +8,55 @@ From the workspace root, use Rust 1.99 or later. Each command prints the applica
 
 | Example | What to look for | Command |
 | --- | --- | --- |
-| [Starter](examples/starter) | Create a note through a validated HTML form, display flash feedback, and list notes as JSON. | `cargo run -p starter -- describe` |
-| [Backroom](examples/backroom) | Follow an order refund through tenant authorization, an idempotent API, and an outbox mail job. | `cargo run -p backroom -- describe` |
-| [Dispatch](examples/dispatch) | Explore a PostgreSQL-only multi-database app with dedicated fulfillment and billing queues and a separate analytics database. | `cargo run -p dispatch -- describe` |
+| [Starter](examples/starter) | Start with SQLite, a validated notes form, flash feedback, and a JSON endpoint. Starter needs no application jobs or routines. | `cargo run -p starter -- describe` |
+| [Backroom](examples/backroom) | Follow a tenant-authorized, idempotent refund into the SQLite outbox. Refund and welcome emails share the Mailer limit. | `cargo run -p backroom -- describe` |
+| [Dispatch](examples/dispatch) | Explore two PostgreSQL databases, shared payment, carrier and mail limits, and routines for shipment tracking, daily rollups and audit pruning. | `cargo run -p dispatch -- describe` |
 
 Replace `describe` with `serve` to start the application with its development configuration. Starter and Backroom both default to port 3000. Dispatch uses port 4000. The debug binaries find their example's `cadre.toml` when run from the workspace root. The [raw Backroom baseline](examples/backroom-raw) shows the original Topcoat and Toasty implementation used to derive the framework boundaries.
 
 ## Application declarations
 
-Each database has one driver and one set of migrations. Choose the driver with `Schema::sqlite(models, migrations)` or `Schema::postgres(models, migrations)`. Use the same `App::database::<D>(schema)` call for a primary database and a named database such as Dispatch’s `AnalyticsDb`. The corresponding configuration section supplies the connection URL.
+[Starter](examples/starter/src/lib.rs) shows the smallest declaration in the examples.
 
-Register a work catalog and its housekeeping policy together with `App::work::<Work>(Housekeeping::Enabled)`. Each job declares the services and databases it needs through `Job::Inputs` and any recurring schedules through `Job::schedules`.
+```rust
+pub fn app() -> cadre::App {
+    cadre::app!()
+        .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
+        .routes::<AppRoutes>()
+}
+```
+
+The typestate builder `AppBuilder<Provided, Required>` tracks the databases, services and managed auth you provide and the dependencies declared by typed inputs. Rust infers an additional proof parameter. Finalizing with `.routes::<AppRoutes>()` requires all declared inputs to be satisfied at compile time and builds the route tree using `Default`.
+
+Choose a driver and migrations in Rust with `Schema::sqlite(models, migrations)` or `Schema::postgres(models, migrations)`. Use `.database::<D>(schema)` for both the primary database and named databases such as Dispatch’s `AnalyticsDb`. The corresponding configuration section supplies the path or connection URL.
+
+### Choosing background work
+
+- Use a `Job` for durable work. Register it with `.job::<J>()` and declare dependencies in `Job::Inputs`. In a handler, `cx.jobs()?.enqueue_in(&mut tx, job).await?` writes to the outbox in the same transaction as the business change. Both commit or roll back together.
+- Use a `Routine` for recurring work. Register it with `.routine::<R>()`. The routine defines its cadence, lease and cursor policy. For example, [Dispatch’s TrackingSweep](examples/dispatch/src/jobs.rs) runs every five minutes and enqueues a `SyncShipment` job for each labeled shipment in an atomic tick.
+- Use `cx.background()?.spawn("refresh", async move { refresh().await })?` for supervised, process-local work that can be lost on restart. The runtime can reject a spawn when capacity is full or shutdown has begun.
+
+Auto-housekeeping registers routines to purge expired flash and idempotency records by default. Use `.housekeeping(Housekeeping::Disabled)` to opt out.
+
+### Sharing capacity
+
+A one-line `Limit` implementation names a resource. Use `.share::<L>(n, ...)` to cap concurrent jobs across a group in each process. [Backroom](examples/backroom/src/lib.rs) gives refund notifications higher priority while allowing at most two mail jobs in total per process.
+
+```rust
+use cadre::prelude::*;
+
+pub struct Mailer;
+impl Limit for Mailer { const NAME: &'static str = "mailer"; }
+```
+
+```rust
+.share::<Mailer>(2, |mail| {
+    mail.job::<NotifyRefund>(Priority::High)
+        .job::<SendWelcomeEmail>(Priority::Normal)
+})
+```
+
+### Routes and forms
 
 Declare `HealthRoutes::under(&root)` alongside the application's typed endpoints. Mount the JSON probes at `/livez` and `/readyz` explicitly with `builder.mount(health)`. Applications using the auth layer can use `health.mount_public(builder)` or supply their own guard and access policy with `health.mount_protected(builder, guard, access)`.
 
@@ -30,10 +68,10 @@ The default mode is `serve`. Put global options such as `--config PATH` and `--s
 
 | Mode | Work performed | Database effects | Secrets resolved |
 | --- | --- | --- | --- |
-| `serve` | Serves HTTP and runs configured worker pools and cron. | Opens all declared databases and prepares or verifies their schemas. | Full runtime, including HTTP keys and active services. |
+| `serve` | Serves HTTP and runs jobs and routines. | Opens all declared databases and prepares or verifies their schemas. | Full runtime, including HTTP keys and active services. |
 | `serve-http` | Serves HTTP only. | Same database startup as `serve`. | Full runtime. |
-| `worker --queues default,mail` | Processes jobs in the named queues. Omit the filter for all queues. | Opens the primary outbox and the databases needed by the selected jobs and their services. | Only configuration needed by the selected workload. |
-| `cron` | Enqueues scheduled jobs. | Opens the primary database for scheduling and the outbox. | Primary database and scheduler settings. |
+| `worker --only limit:mailer` | Runs selected work by job, limit or routine name. Omit the filter to process all jobs. | Opens the primary outbox and the databases needed by the selected tasks and their services. | Only configuration needed by the selected workload. |
+| `cron` | Runs routines. Use `--only routine:dispatch.tracking_sweep` to select one. | Opens the primary database and databases required by the routines. | Settings for the selected work. |
 | `migrate` | Applies pending migrations under a migration lock. | Migrates all declared databases, or one with `--database NAME`. Framework migrations belong to the primary database. | Selected database settings. Reads the configured secrets file without booting HTTP or services. |
 | `check` | Validates runtime startup and probes database connectivity. | Opens all declared databases and verifies migrations without applying them. | Full runtime. |
 | `describe` | Prints the application plan. Use `--json` for machine-readable output. | Opens no databases. | Reads the base configuration and profile overlay without loading secrets. |
@@ -55,6 +93,6 @@ Run the deployed application binary with `migrate` under the production profile 
 | `cadre-data` | Database handles, transactions, managed identity storage, tenant access, and idempotency records. |
 | `cadre-forms` | Validated extractors, flash feedback, and HTML or JSON problem responses. |
 | `cadre-http` | HTTP policies including body limits, CORS, rate limits, tracing, and webhook verification. |
-| `cadre-jobs` | Transactional enqueue, durable workers, cron, and supervised shutdown. |
+| `cadre-jobs` | Transactional outbox, durable workers, shared limits, routines, and supervised background tasks. |
 
 Routes are ordinary Rust built with `Scope`, `Endpoint`, and `Mountable`. The proposed `router!` and `subrouter!` proc-macro DSL is explicitly deferred to M7. The [north star](docs/0-north-star.md) explains the raw-first design process, and the [upstream seams](docs/seams.md) document how Cadre uses Topcoat and Toasty.

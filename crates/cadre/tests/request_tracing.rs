@@ -1,9 +1,9 @@
 use std::str;
 
 use cadre::{
-    CancellationToken, Db, Profile, RequestId, Runtime, TraceLayer, WorkerPool,
+    CancellationToken, Db, DefaultQueue, Profile, RequestId, Runtime, TraceLayer, WorkerPool,
     data::OutboxEntry,
-    db,
+    db, enqueue_in,
     forms::ProblemBody,
     jobs::ProcessOutcome,
     prelude::*,

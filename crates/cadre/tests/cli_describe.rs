@@ -1,9 +1,9 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use cadre::{
-    Access, AuthUser, Config, ConfigDocument, CorsPolicy, Database, DatabaseConfig, Db, Guard,
-    MigrationFile, MigrationSet, PurgeExpiredFlash, RateLimit, Runtime, ScheduleExpr, Secret,
-    SystemClock, WebhookVerifier,
+    Access, AuthUser, Config, ConfigDocument, CorsPolicy, Database, DatabaseConfig, Db,
+    DefaultQueue, Guard, MigrationFile, MigrationSet, On, PurgeExpiredFlash, Queue, RateLimit,
+    Runtime, ScheduleExpr, Secret, SystemClock, WebhookVerifier,
     jiff::SignedDuration,
     prelude::*,
     toasty::{Executor, ModelSet},

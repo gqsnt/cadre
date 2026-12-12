@@ -9,10 +9,10 @@ use std::{
 };
 
 use cadre::{
-    CancellationToken, Db, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Runtime,
-    RuntimeBuilder, ScheduleExpr, TestClock, WorkerConfig,
+    CancellationToken, Db, DefaultQueue, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency,
+    Queue, Runtime, RuntimeBuilder, ScheduleExpr, TestClock, WorkerConfig,
     data::{FlashEntry, OutboxEntry, OutboxState},
-    db,
+    db, enqueue_in,
     jiff::{SignedDuration, Timestamp},
     jobs::ProcessOutcome,
     prelude::*,

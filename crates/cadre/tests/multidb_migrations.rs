@@ -4,8 +4,8 @@ use std::{
 };
 
 use cadre::{
-    Config, CronConfig, CronSchedule, CronScheduler, Database, DatabaseConfig, Driver,
-    JobEnqueueOptions, JobRegistry, MigrationFile, MigrationReport, MigrationSet, Profile,
+    Config, CronConfig, CronSchedule, CronScheduler, Database, DatabaseConfig, DefaultQueue,
+    Driver, JobEnqueueOptions, JobRegistry, MigrationFile, MigrationReport, MigrationSet, Profile,
     PurgeExpiredFlash, QueueConfig, Runtime, ScheduleExpr, TestClock, connect_database,
     data::{CronTick, OutboxEntry, ToastyFlashStore},
     db, db_for,

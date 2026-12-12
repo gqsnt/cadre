@@ -1,5 +1,5 @@
 use cadre::{
-    ConfigDocument,
+    ConfigDocument, DefaultQueue, On, Queue,
     jobs::{JobAuthKind, ProcessOutcome},
     topcoat::router::{Body, request::Request},
 };
