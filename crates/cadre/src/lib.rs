@@ -17,7 +17,9 @@ pub mod runtime;
 pub mod service;
 
 pub use app::{ConfigRuntimeBuilder, Runtime, RuntimeBuilder};
-pub use blueprint::{App, AppBuilder, AuthSpec, Boot, HttpExtension, HttpPolicies, JobGroup};
+pub use blueprint::{
+    App, AppBuilder, AuthSpec, Boot, HttpExtension, HttpPolicies, JobGroup, JobSlot,
+};
 pub use cadre_auth as auth;
 pub use cadre_core as core;
 pub use cadre_data as data;

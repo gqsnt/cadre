@@ -169,7 +169,7 @@ fn build<R: TypedRouteTree<Needs = RouteNeeds<Enqueue<cadre::PurgeExpiredFlash>>
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `R`",
-        ".job::<PurgeExpiredFlash>() or inside .share::<_>(...)",
+        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...)",
     );
 }
 
@@ -223,7 +223,7 @@ where
     L: Limit,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    cadre::app!().share::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
+    cadre::app!().concurrency::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
 }
 "#,
         "missing service `std::string::String` required by `J`",
@@ -328,4 +328,37 @@ fn mount<L: IdentityLoader>(router: CheckedRouter<RouteNeeds<Conn>>, scope: Scop
             "note: add `AuthCx<cadre::ManagedAuth<L>>` to `type Needs = RouteNeeds<(...)>`",
         ],
     );
+}
+
+#[test]
+fn max_concurrent_requires_an_adjacent_uncapped_job() {
+    for (case, chain) in [
+        ("before_job", "max_concurrent(2)"),
+        ("twice", "job::<J>().max_concurrent(2).max_concurrent(1)"),
+        ("after_provider", "job::<J>().provide(42).max_concurrent(2)"),
+        (
+            "after_housekeeping",
+            "job::<J>().housekeeping(Housekeeping::Disabled).max_concurrent(2)",
+        ),
+        (
+            "before_member",
+            "concurrency::<L>(4, |g| g.max_concurrent(2))",
+        ),
+        (
+            "twice_in_group",
+            "concurrency::<L>(4, |g| g.job::<J>(Priority::Low).max_concurrent(2).max_concurrent(1))",
+        ),
+        (
+            "after_group",
+            "concurrency::<L>(4, |g| g.job::<J>(Priority::Low)).max_concurrent(1)",
+        ),
+    ] {
+        compile_fail(
+            case,
+            &format!(
+                "fn build<J: Job<Inputs = ()>, L: Limit>() {{ let _ = cadre::app!().{chain}; }}"
+            ),
+            &["error[E0599]", "no method named `max_concurrent`"],
+        );
+    }
 }

@@ -32,9 +32,17 @@ use cadre_jobs::{Limit, Priority, RoutineRegistry, WorkPlan};
 /// The third parameter is inferred from the final dependency proof and the
 /// result of each shared group. This keeps the turbofish free for user types.
 #[must_use]
-pub struct AppBuilder<Provided = Env, Required = Nil, Proof = Nil> {
+pub struct AppBuilder<Provided = Env, Required = Nil, Proof = Nil, Slot = ()> {
+    slot: Slot,
     app: App,
     state: PhantomData<(Provided, Required, Proof)>,
+}
+
+/// The exact registration eligible for a one-shot concurrency override.
+#[doc(hidden)]
+pub struct JobSlot {
+    queue: usize,
+    job: usize,
 }
 
 impl<I> AppBuilder<Env, Nil, I> {
@@ -50,12 +58,16 @@ type WithProvided<Dbs, Svcs, Jobs, Auths, R, I, S> =
     AppBuilder<Env<Dbs, Cons<S, Svcs>, Jobs, Auths>, R, I>;
 type WithService<Dbs, Svcs, Jobs, Auths, R, I, S> =
     WithProvided<Dbs, Svcs, Jobs, Auths, WithInputs<R, <S as Service>::Inputs, S>, I, S>;
-type WithJob<Dbs, Svcs, Jobs, Auths, R, I, J> =
-    AppBuilder<Env<Dbs, Svcs, Cons<J, Jobs>, Auths>, WithInputs<R, <J as Job>::Inputs, J>, I>;
+type WithJob<Dbs, Svcs, Jobs, Auths, R, I, J> = AppBuilder<
+    Env<Dbs, Svcs, Cons<J, Jobs>, Auths>,
+    WithInputs<R, <J as Job>::Inputs, J>,
+    I,
+    JobSlot,
+>;
 type WithAuth<Dbs, Svcs, Jobs, Auths, R, I, L> =
     AppBuilder<Env<Dbs, Svcs, Jobs, Cons<crate::ManagedAuth<L>, Auths>>, R, I>;
 
-impl<Dbs, Svcs, Jobs, Auths, R: List, I> AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I> {
+impl<Dbs, Svcs, Jobs, Auths, R: List, I, Slot> AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot> {
     pub fn database<D: Database>(
         self,
         schema: crate::Schema,
@@ -82,14 +94,19 @@ impl<Dbs, Svcs, Jobs, Auths, R: List, I> AppBuilder<Env<Dbs, Svcs, Jobs, Auths>,
     where
         J::Inputs: InputNeeds,
     {
-        self.app.record_job::<J>(None, Priority::Normal, None);
-        AppBuilder::wrap(self.app)
+        let slot = self.app.record_job::<J>(None, Priority::Normal, Some(1));
+        AppBuilder {
+            app: self.app,
+            slot,
+            state: PhantomData,
+        }
     }
-    pub fn job_max<J: Job>(mut self, max: usize) -> WithJob<Dbs, Svcs, Jobs, Auths, R, I, J>
-    where
-        J::Inputs: InputNeeds,
-    {
-        self.app.record_job::<J>(None, Priority::Normal, Some(max));
+}
+
+impl<P, R: List, I> AppBuilder<P, R, I, JobSlot> {
+    /// Override this job's per-process default of one. Zero pauses it.
+    pub fn max_concurrent(mut self, max: usize) -> AppBuilder<P, R, I> {
+        self.app.queues[self.slot.queue].jobs[self.slot.job].cap = Some(max);
         AppBuilder::wrap(self.app)
     }
 }
@@ -98,30 +115,33 @@ impl<P, R: List, I> AppBuilder<P, R, I> {
     fn wrap(app: App) -> Self {
         Self {
             app,
+            slot: (),
             state: PhantomData,
         }
     }
+}
 
+impl<P, R: List, I, Slot> AppBuilder<P, R, I, Slot> {
     pub fn extend<E: HttpExtension>(self) -> AppBuilder<P, WithInputs<R, E::Inputs, E>, I>
     where
         E::Inputs: InputNeeds,
     {
         AppBuilder::wrap(self.app.extend::<E>())
     }
-    pub fn error_type<E: IntoProblem>(self) -> Self {
-        Self::wrap(self.app.error_type::<E>())
+    pub fn error_type<E: IntoProblem>(self) -> AppBuilder<P, R, I> {
+        AppBuilder::wrap(self.app.error_type::<E>())
     }
     /// Legacy catalogs supply their own housekeeping jobs and schedules.
-    pub fn work<C: Catalog>(mut self, housekeeping: Housekeeping) -> Self {
+    pub fn work<C: Catalog>(mut self, housekeeping: Housekeeping) -> AppBuilder<P, R, I> {
         self.app
             .routine_housekeeping
             .get_or_insert(Housekeeping::Disabled);
-        Self::wrap(self.app.work::<C>(housekeeping))
+        AppBuilder::wrap(self.app.work::<C>(housekeeping))
     }
-    pub fn housekeeping(mut self, setting: Housekeeping) -> Self {
+    pub fn housekeeping(mut self, setting: Housekeeping) -> AppBuilder<P, R, I> {
         self.app.housekeeping = false;
         self.app.routine_housekeeping = Some(setting);
-        self
+        AppBuilder::wrap(self.app)
     }
     pub fn routine<T: cadre_jobs::Routine>(
         mut self,
@@ -144,7 +164,7 @@ impl<P, R: List, I> AppBuilder<P, R, I> {
     }
 }
 
-impl<P, Req: List, I> AppBuilder<P, Req, I> {
+impl<P, Req: List, I, Slot> AppBuilder<P, Req, I, Slot> {
     /// Check both application inputs and the route tree's dependencies.
     /// Legacy trees can still be built with [`Self::routes_with`].
     ///
@@ -163,7 +183,7 @@ impl<P, Req: List, I> AppBuilder<P, Req, I> {
     }
 }
 
-impl<P, Req: List> AppBuilder<P, Req, Nil> {
+impl<P, Req: List, Slot> AppBuilder<P, Req, Nil, Slot> {
     /// Build a checked route tree using boot-time state.
     pub fn routes_typed_with<R, I>(self, f: impl FnOnce(&Boot<'_>) -> Result<R> + 'static) -> App
     where
@@ -174,7 +194,7 @@ impl<P, Req: List> AppBuilder<P, Req, Nil> {
     }
 }
 
-impl<P, R: List, I> AppBuilder<P, R, I> {
+impl<P, R: List, I, Slot> AppBuilder<P, R, I, Slot> {
     pub fn routes_with<T: RouteTree + 'static>(
         self,
         make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,
@@ -192,54 +212,65 @@ impl<P, R: List, I> AppBuilder<P, R, I> {
     }
 }
 
-type GroupStep = Box<dyn FnOnce(&mut App, &'static str)>;
-type WithGroupJob<R, P, J> = JobGroup<WithInputs<R, <J as Job>::Inputs, J>, Cons<J, P>>;
+struct GroupStep {
+    register: fn(&mut App, Option<&'static str>, Priority, Option<usize>) -> JobSlot,
+    priority: Priority,
+    cap: Option<usize>,
+}
+type WithGroupJob<R, P, J> = JobGroup<WithInputs<R, <J as Job>::Inputs, J>, Cons<J, P>, usize>;
 /// Return the completed group so both its inputs and registered jobs are checked.
 #[must_use]
-pub struct JobGroup<R, P = Nil> {
+pub struct JobGroup<R, P = Nil, Slot = ()> {
     steps: Vec<GroupStep>,
+    slot: Slot,
     state: PhantomData<(R, P)>,
 }
-impl<R: List, P> JobGroup<R, P> {
-    pub fn job<J: Job>(self, priority: Priority) -> WithGroupJob<R, P, J>
+impl<R: List, P, Slot> JobGroup<R, P, Slot> {
+    /// Register a job that inherits the group's concurrency limit.
+    pub fn job<J: Job>(mut self, priority: Priority) -> WithGroupJob<R, P, J>
     where
         J::Inputs: InputNeeds,
     {
-        self.add::<J>(priority, None)
-    }
-    pub fn job_max<J: Job>(self, priority: Priority, max: usize) -> WithGroupJob<R, P, J>
-    where
-        J::Inputs: InputNeeds,
-    {
-        self.add::<J>(priority, Some(max))
-    }
-    fn add<J: Job>(mut self, priority: Priority, max: Option<usize>) -> WithGroupJob<R, P, J>
-    where
-        J::Inputs: InputNeeds,
-    {
-        self.steps.push(Box::new(move |app, limit| {
-            app.record_job::<J>(Some(limit), priority, max)
-        }));
+        let slot = self.steps.len();
+        self.steps.push(GroupStep {
+            register: App::record_job::<J>,
+            priority,
+            cap: None,
+        });
         JobGroup {
             steps: self.steps,
+            slot,
             state: PhantomData,
         }
     }
 }
-impl<Dbs, Svcs, Jobs: List, Auths, R: List, N: List, G: List, I>
-    AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, (N, G, I)>
+impl<R, P> JobGroup<R, P, usize> {
+    /// Cap this job within the shared limit. Zero pauses it.
+    pub fn max_concurrent(mut self, max: usize) -> JobGroup<R, P> {
+        self.steps[self.slot].cap = Some(max);
+        JobGroup {
+            steps: self.steps,
+            slot: (),
+            state: PhantomData,
+        }
+    }
+}
+impl<Dbs, Svcs, Jobs: List, Auths, R: List, N: List, G: List, I, Slot, End>
+    AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, (N, G, End, I), Slot>
 {
+    /// Share a per-process limit across jobs, with weighted priority within the group.
     #[expect(
         clippy::type_complexity,
         reason = "show both list joins in the group proof"
     )]
-    pub fn share<L: Limit>(
+    pub fn concurrency<L: Limit>(
         mut self,
         max: usize,
-        configure: impl FnOnce(JobGroup<Nil>) -> JobGroup<N, G>,
+        configure: impl FnOnce(JobGroup<Nil>) -> JobGroup<N, G, End>,
     ) -> AppBuilder<Env<Dbs, Svcs, G::Join<Jobs>, Auths>, R::Join<N>, I> {
         let group = configure(JobGroup {
             steps: vec![],
+            slot: (),
             state: PhantomData,
         });
         self.app.limits.push(LimitDecl {
@@ -254,7 +285,7 @@ impl<Dbs, Svcs, Jobs: List, Auths, R: List, N: List, G: List, I>
             },
         });
         for step in group.steps {
-            step(&mut self.app, L::NAME);
+            (step.register)(&mut self.app, Some(L::NAME), step.priority, step.cap);
         }
         AppBuilder::wrap(self.app)
     }
@@ -386,35 +417,37 @@ impl App {
         limit: Option<&'static str>,
         priority: Priority,
         cap: Option<usize>,
-    ) {
+    ) -> JobSlot {
         let mut job = JobDeclaration::new::<J>();
         job.v2 = true;
         job.limit = limit;
         job.priority = priority;
         job.cap = cap;
-        self.register_default::<J>(job);
+        self.register_default::<J>(job)
     }
 
-    fn register_default<J: Job>(&mut self, job: JobDeclaration) {
+    fn register_default<J: Job>(&mut self, job: JobDeclaration) -> JobSlot {
         self.registry = std::mem::take(&mut self.registry).register_on::<DefaultQueue, J>();
-        if !self
+        let queue = self
             .queues
             .iter()
-            .any(|q| q.marker == TypeId::of::<DefaultQueue>())
-        {
-            let mut queue = QueueDeclaration::new::<DefaultQueue>();
-            queue.implicit = true;
-            self.queues.push(queue);
-        }
-        self.queues
-            .iter_mut()
-            .find(|q| q.marker == TypeId::of::<DefaultQueue>())
-            .unwrap()
-            .jobs
-            .push(job);
+            .position(|q| q.marker == TypeId::of::<DefaultQueue>())
+            .unwrap_or_else(|| {
+                let mut queue = QueueDeclaration::new::<DefaultQueue>();
+                queue.implicit = true;
+                self.queues.push(queue);
+                self.queues.len() - 1
+            });
+        let jobs = &mut self.queues[queue].jobs;
+        let slot = JobSlot {
+            queue,
+            job: jobs.len(),
+        };
+        jobs.push(job);
         let (entries, errors) = JobSchedules::<J>::collect();
         self.schedules.extend(entries);
         self.schedule_errors.extend(errors);
+        slot
     }
 
     fn legacy_housekeeping(&mut self, flash: bool) {

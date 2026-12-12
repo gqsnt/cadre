@@ -76,9 +76,10 @@ impl Routine for Refresh {
 #[tokio::test]
 async fn reverse_wiring_and_group_inputs() {
     let runtime = cadre::app!()
-        .share::<Budget>(2, |g| {
+        .concurrency::<Budget>(2, |g| {
             g.job::<Message>(Priority::High)
-                .job_max::<cadre::PurgeExpiredFlash>(Priority::Low, 1)
+                .job::<cadre::PurgeExpiredFlash>(Priority::Low)
+                .max_concurrent(1)
         })
         .routine::<Refresh>()
         .service::<Client>()
@@ -110,7 +111,8 @@ async fn automatic_housekeeping_and_opt_out() {
     clock.advance(cadre::jiff::SignedDuration::from_secs(3600));
     assert_eq!(runner.tick_once().await.unwrap(), 2);
     let runtime = cadre::app!()
-        .job_max::<Message>(1)
+        .job::<Message>()
+        .max_concurrent(1)
         .provide(Client("fake".into()))
         .database::<PrimaryDb>(SCHEMA)
         .housekeeping(Housekeeping::Disabled)
@@ -243,7 +245,7 @@ fn configured() -> App {
     cadre::app!()
         .database::<PrimaryDb>(SCHEMA)
         .provide(Client("fake".into()))
-        .share::<Budget>(4, |g| {
+        .concurrency::<Budget>(4, |g| {
             g.job::<Message>(Priority::High).job::<Trace>(Priority::Low)
         })
         .routine::<Refresh>()
@@ -258,6 +260,74 @@ fn document(body: &str) -> ConfigDocument<'static> {
         |_| None,
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn standalone_caps_are_independent_and_policy_can_pause_a_job() -> Result<()> {
+    for (policy, expected) in [
+        ("", [1, 3]),
+        (
+            "[jobs.policy.message]\nconcurrency=2\n[jobs.policy.trace]\nconcurrency=0",
+            [2, 0],
+        ),
+    ] {
+        let runtime = cadre::app!()
+            .database::<PrimaryDb>(SCHEMA)
+            .provide(Client("fake".into()))
+            .job::<Message>()
+            .job::<Trace>()
+            .max_concurrent(3)
+            .routes::<Routes>()
+            .test()
+            .config_document(document(policy))
+            .open()
+            .await?;
+        let desc = runtime.describe();
+        assert_eq!(desc.jobs.len(), 2);
+        for (name, cap) in [Message::NAME, Trace::NAME].into_iter().zip(expected) {
+            let job = desc.jobs.iter().find(|job| job.name == name).unwrap();
+            assert_eq!(job.cap, Some(cap));
+            assert_eq!(job.limit, None);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn caps_stay_with_their_members_across_groups() -> Result<()> {
+    struct Cleanup;
+    impl Limit for Cleanup {
+        const NAME: &'static str = "cleanup";
+    }
+
+    let runtime = cadre::app!()
+        .database::<PrimaryDb>(SCHEMA)
+        .provide(Client("fake".into()))
+        .concurrency::<Budget>(4, |g| {
+            g.job::<Message>(Priority::Low)
+                .max_concurrent(2)
+                .job::<Trace>(Priority::High)
+        })
+        .concurrency::<Cleanup>(3, |g| {
+            g.job::<cadre::PurgeExpiredFlash>(Priority::Normal)
+                .max_concurrent(0)
+        })
+        .routes::<Routes>()
+        .test()
+        .open()
+        .await?;
+    let desc = runtime.describe();
+    assert_eq!(desc.limits.len(), 2);
+    assert_eq!(desc.jobs.len(), 3);
+    for (name, limit, cap) in [
+        (Message::NAME, Budget::NAME, 2),
+        (Trace::NAME, Budget::NAME, 4),
+        (<cadre::PurgeExpiredFlash as Job>::NAME, Cleanup::NAME, 0),
+    ] {
+        let job = desc.jobs.iter().find(|job| job.name == name).unwrap();
+        assert_eq!((job.limit, job.cap), (Some(limit), Some(cap)));
+    }
+    Ok(())
 }
 
 const OVERRIDES: &str = r#"
@@ -307,6 +377,7 @@ async fn work_config_and_description() -> Result<()> {
         .await?;
     let desc = runtime.describe();
     assert_eq!(desc.jobs[0].cap, Some(2));
+    assert_eq!(desc.jobs[1].cap, Some(1));
     assert_eq!(desc.jobs[0].priority, "high");
     assert_eq!(desc.jobs[0].execution, "async");
     assert_eq!(desc.jobs[0].limit, Some("budget"));
@@ -378,7 +449,7 @@ async fn narrow_workers_skip_unused_secrets() -> Result<()> {
             .database::<PrimaryDb>(SCHEMA)
             .service::<Payment>()
             .provide(Client("fake".into()))
-            .share::<Budget>(1, |g| g.job::<Message>(Priority::Normal))
+            .concurrency::<Budget>(1, |g| g.job::<Message>(Priority::Normal))
             .job::<Charge>()
             .routine::<Refresh>()
             .routes::<Routes>()

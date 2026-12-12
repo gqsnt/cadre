@@ -57,21 +57,23 @@ fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::
         .service::<CarrierClient>()
         .service::<FraudScorer>()
         .service::<AuditSink>()
-        .share::<Payments>(2, |p| {
+        .concurrency::<Payments>(2, |p| {
             p.job::<ProcessPaymentWebhook>(High)
                 .job::<IssueRefund>(High)
                 .job::<ChargeInvoice>(Normal)
         })
-        .share::<Carrier>(4, |c| {
+        .concurrency::<Carrier>(4, |c| {
             c.job::<CreateShippingLabel>(High)
-                .job_max::<SyncShipment>(Low, 2)
+                .job::<SyncShipment>(Low)
+                .max_concurrent(2)
         })
-        .share::<Mailer>(2, |m| {
+        .concurrency::<Mailer>(2, |m| {
             m.job::<SendShipmentAlert>(High)
                 .job::<SendInvoiceEmail>(Normal)
         })
         .job::<CancelShipment>()
-        .job_max::<RollupDayMetrics>(1)
+        .job::<RollupDayMetrics>()
+        .max_concurrent(1)
         .routine::<TrackingSweep>()
         .routine::<DailyRollupTrigger>()
         .routine::<PruneAuditTrail>()

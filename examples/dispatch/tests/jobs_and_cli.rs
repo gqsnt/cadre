@@ -115,7 +115,10 @@ async fn registers_dispatch_limits_jobs_and_routines() -> Result<()> {
         if name == SyncShipment::NAME {
             assert_eq!(job.cap, Some(2));
         }
-        if name == RollupDayMetrics::NAME {
+        if name == CreateShippingLabel::NAME {
+            assert_eq!(job.cap, Some(4));
+        }
+        if name == RollupDayMetrics::NAME || name == CancelShipment::NAME {
             assert_eq!(job.cap, Some(1));
         }
     }

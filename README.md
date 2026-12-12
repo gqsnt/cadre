@@ -55,23 +55,35 @@ The prelude keeps HTTP request helpers and `cx.background()` available through `
 
 Auto-housekeeping registers routines to purge expired flash and idempotency records by default. Use `.housekeeping(Housekeeping::Disabled)` to opt out.
 
-### Sharing capacity
+### Job concurrency
 
-A one-line `Limit` implementation names a resource. Use `.share::<L>(n, ...)` to cap concurrent jobs across a group in each process. [Backroom](examples/backroom/src/lib.rs) gives refund notifications higher priority while allowing at most two mail jobs in total per process.
-
-```rust
-use cadre::prelude::*;
-
-pub struct Mailer;
-impl Limit for Mailer { const NAME: &'static str = "mailer"; }
-```
+Each standalone job type defaults to one running job per process. Two different types can run at the same time. Each worker process has its own limits, so adding replicas increases total capacity. Use `.max_concurrent(n)` once, immediately after the job it caps.
 
 ```rust
-.share::<Mailer>(2, |mail| {
-    mail.job::<NotifyRefund>(Priority::High)
-        .job::<SendWelcomeEmail>(Priority::Normal)
-})
+cadre::app!()
+    .job::<CancelShipment>()
+    .job::<RollupDayMetrics>().max_concurrent(1)
 ```
+
+Use a named `Limit` when jobs compete for the same resource. In [Dispatch](examples/dispatch/src/lib.rs), shipping labels and shipment syncs share four slots per process.
+
+```rust
+use cadre::{Limit, Priority::{High, Low}};
+
+pub struct Carrier;
+impl Limit for Carrier { const NAME: &'static str = "carrier"; }
+
+cadre::app!()
+    .concurrency::<Carrier>(4, |c| {
+        c.job::<CreateShippingLabel>(High)
+            .job::<SyncShipment>(Low)
+            .max_concurrent(2)
+    })
+```
+
+An uncapped member inherits the group limit. Labels can use all four slots when syncs are idle. Syncs can use at most two, so two slots can sit idle when only syncs are waiting. Priority applies only within a group. When jobs compete, High, Normal and Low have weights of 3, 2 and 1 respectively. These weights guide selection without reserving slots.
+
+In TOML, `concurrency` under `[jobs.policy.<job>]` overrides the individual cap. `max` under `[limits.carrier]` overrides the shared total and the cap inherited by uncapped members. Individual overrides still respect the shared total. Zero pauses the job or group.
 
 ### Routes and forms
 

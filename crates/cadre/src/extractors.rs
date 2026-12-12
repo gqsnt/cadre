@@ -132,7 +132,7 @@ impl<S: Clone + Send + Sync + 'static> Svc<S> {
 /// use cadre::prelude::*;
 /// fn missing<L: Limit, R: TypedRouteTree<Needs = RouteNeeds<Enqueue<cadre::PurgeExpiredFlash>>> + Default + 'static>() {
 ///     cadre::app!()
-///         .share::<L>(1, |g| g.job::<cadre::PurgeExpiredIdempotency>(Priority::Low))
+///         .concurrency::<L>(1, |g| g.job::<cadre::PurgeExpiredIdempotency>(Priority::Low))
 ///         .routes::<R>();
 /// }
 /// ```
@@ -148,7 +148,7 @@ impl<S: Clone + Send + Sync + 'static> Svc<S> {
 ///     R: TypedRouteTree<Needs = RouteNeeds<Enqueue<J>>> + Default + 'static,
 /// {
 ///     cadre::app!()
-///         .share::<L>(1, |g| g.job::<J>(Priority::High))
+///         .concurrency::<L>(1, |g| g.job::<J>(Priority::High))
 ///         .routes::<R>();
 /// }
 /// ```

@@ -5,7 +5,7 @@
 //! use cadre::prelude::*;
 //! fn wired<J: Job<Inputs = Shared<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() -> App {
 //!     cadre::app!()
-//!         .share::<L>(2, |g| g.job::<J>(Priority::High))
+//!         .concurrency::<L>(2, |g| g.job::<J>(Priority::High))
 //!         .provide(String::new())
 //!         .routes::<R>()
 //! }
@@ -57,7 +57,7 @@
 //! ```compile_fail,E0277
 //! use cadre::prelude::*;
 //! fn missing<J: Job<Inputs = Shared<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
-//!     let _ = cadre::app!().share::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
+//!     let _ = cadre::app!().concurrency::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
 //! }
 //! ```
 use crate::{AppClock, ConfigSection, DatabaseInput, Delegated, OptionalSection, Section, Shared};

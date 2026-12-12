@@ -43,7 +43,7 @@ pub fn app() -> cadre::App {
         .service::<MailProvider>()
         .service::<BrandService>()
         .job::<ArchiveOrder>()
-        .share::<Mailer>(2, |mail| {
+        .concurrency::<Mailer>(2, |mail| {
             mail.job::<NotifyRefund>(Priority::High)
                 .job::<SendWelcomeEmail>(Priority::Normal)
         })

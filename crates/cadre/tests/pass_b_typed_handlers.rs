@@ -112,7 +112,7 @@ impl TypedRouteTree for AppRoutes {
 #[tokio::test]
 async fn validated_refund_and_notification_commit_together() -> Result<()> {
     let runtime = cadre::app!()
-        .share::<Budget>(2, |g| g.job::<Notify>(Priority::High))
+        .concurrency::<Budget>(2, |g| g.job::<Notify>(Priority::High))
         .service::<Brand>()
         .database::<PrimaryDb>(SCHEMA)
         .routes::<AppRoutes>()
@@ -170,12 +170,13 @@ async fn standalone_and_capped_registrations_provide_the_job() -> Result<()> {
         cadre::app!()
             .database::<PrimaryDb>(SCHEMA)
             .service::<Brand>()
-            .job_max::<Notify>(1)
+            .job::<Notify>()
+            .max_concurrent(1)
             .routes::<AppRoutes>(),
         cadre::app!()
             .database::<PrimaryDb>(SCHEMA)
             .service::<Brand>()
-            .share::<Budget>(2, |g| g.job_max::<Notify>(Priority::Normal, 1))
+            .concurrency::<Budget>(2, |g| g.job::<Notify>(Priority::Normal).max_concurrent(1))
             .routes::<AppRoutes>(),
     ];
     for app in apps {

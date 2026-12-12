@@ -63,7 +63,7 @@ where
 
 #[diagnostic::on_unimplemented(
     message = "unregistered job `{Self}` required by `{Owner}`",
-    note = "register it with .job::<{Self}>() or inside .share::<_>(...) before finalizing routes"
+    note = "register it with .job::<{Self}>() or inside .concurrency::<_>(...) before finalizing routes"
 )]
 pub trait RegisteredJob<Jobs, Owner, I> {}
 #[diagnostic::do_not_recommend]
