@@ -23,15 +23,26 @@ Paging reduces compiler recursion depth but lookup still scans pages and the com
 | `AuthCx<ManagedAuth<L>>` | `Delegated<ManagedAuth<L>>` in jobs | `.auth_managed::<L>()` for that loader |
 | `Enqueue<J>` | `Enqueue<J>` in jobs and routines | `.job::<J>()` or add that job inside `.concurrency::<L>(...)` |
 
-### D11 experiment in Dispatch domain composition
+### D12 experiment in Dispatch composition
 
-[Dispatch's root](../examples/dispatch/src/lib.rs) uses two crate-private implementations of the experimental [Module trait](../crates/cadre/src/blueprint/modules.rs). In `app_with_schemas`, `.module::<Shipping>()` and `.module::<Audit>()` apply their `Registrations` tuples in order. Rust infers the resulting builder type and checks all accumulated inputs at `routes` or `routes_typed_with`. Neither module finalizes the app or maintains a separate list of requirements.
+[Dispatch's root](../examples/dispatch/src/lib.rs) opts into the experimental [AppPlan](../crates/cadre/src/blueprint/modules.rs) with `cadre::app!().plan()` before any registrations. Import `use cadre::blueprint::modules::PlanRoutes;` explicitly for `.routes::<AppRoutes>()` or `.routes_typed_with(...)`. The trait is outside the prelude. Starter and Backroom keep their fluent builders.
+
+Each binding's type records the steps installed so far. The first two steps are `.database::<cadre::PrimaryDb>(primary)` and `.database::<AnalyticsDb>(analytics)`. Their markers are distinct keys. The plan carries the caller's actual `Schema` values at runtime, so tests can substitute schemas without changing the type. The proof checks marker registration only. It cannot verify model ownership or database configuration.
+
+Private Rust types implement `Module` with a concrete `Registrations` type. Dispatch installs the following fragments in order.
+
+- `.root::<SharedServices>()` and `.root::<Billing>()` for the shared services and Payments group.
+- `.module::<Shipping>()` for the Shipping domain.
+- `.root::<Notifications>()` and `.root::<Reporting>()` for Mailer, the rollup job and its trigger.
+- `.module::<Audit>()` for the Audit domain.
+
+A root fragment adds no label to `describe --tree`. A named domain labels only its own registrations. Labels impose no scheduling or visibility rules. Managed auth, the error type and the HTTP extension follow Audit.
+
+At route finalization the plan replays the steps in order through the ordinary builder. The same registrations supply both the runtime graph and the paged dependency proof. No separate list of module requirements is needed. A later `.provide(value)` can satisfy an earlier input. The plan supports a subset of builder operations. Put individual services, jobs, groups and routines in fragments, or use the ordinary builder for direct calls and raw routes. Compact intermediate types still require the full proof at finalization and remain subject to compiler limits.
 
 [Shipping](../examples/dispatch/src/shipping.rs) registers `ServiceOf<CarrierClient>`, the whole Carrier group, `JobOf<CancelShipment>` and `RoutineOf<TrackingSweep>`. The group shares four slots between `High<CreateShippingLabel>` and `Capped<Low<SyncShipment>, 2>`. Standalone jobs default to one slot. Use `Capped<JobOf<J>, N>` to override one standalone job, with zero pausing it. The root owns the shared Mailer group, both schemas, managed auth for cancellation, routes, HTTP extensions and the remaining work and providers.
 
 [Audit](../examples/dispatch/src/audit.rs) registers only `AuditSink` and `PruneAuditTrail`. Either installation order works. A smaller app can use `.provide(sink)` in place of Audit if it does not need pruning. Without a sink, `SyncShipment` lacks a shared service. Without that job, `TrackingSweep` lacks its enqueue target. These checks apply to the complete builder even when a worker will run only the sweep.
-
-This is a local organization choice. Starter and Backroom keep their flat registration chains. The private modules label their registrations for inspection. The label ends with the module, and a pending job cap cannot cross either boundary. These labels carry no scheduling or visibility rules.
 
 The concrete `Registrations` type lets rustc compute which providers and needs a module adds to the builder. An opaque return such as `impl Module` hides that associated type unless the signature exposes it. Downstream code then lacks the information to apply the tuple and prove the final route requirements.
 
@@ -101,7 +112,7 @@ python3 -B examples/measure_modules.py --sizes 20 100 300 --repeats 3 --timeout 
 
 The second command uses the default sizes, repeats and seconds per Cargo command. The tool creates a temporary downstream workspace under ignored `target/measure-modules`, copies the repository lockfile for offline resolution and computes the Cadre path from the checkout. It removes the workspace on exit and keeps a dedicated build directory for reuse. Run one benchmark at a time on an otherwise idle machine.
 
-The domain library defines distinct services. Each service in the second half takes a different first-half provider via `Shared`. Three clients register the same services in order and finalize with typed routes. The flat control uses direct calls. The grouped control invokes declarative macros that wrap those calls in `.domain("Group…", |app| …)`. Named mode calls `.module::<domains::Group0>()`, then `.module::<domains::Group10>()` and so on. Both grouped forms use ten services per group with a shorter final group when needed. The compiler uses its normal recursion limit and diagnostics.
+The domain library defines distinct services. Each service in the second half takes a different first-half provider via `Shared`. Four clients register the same services in order and finalize with typed routes. The flat control uses direct calls. The grouped control invokes declarative macros that wrap those calls in `.domain("Group…", |app| …)`. Named mode calls `.module::<domains::Group0>()`, then `.module::<domains::Group10>()` and so on. Plan mode imports `PlanRoutes`, starts with `cadre::app!().plan()` and installs the same named modules. All three grouped modes use ten services per group with a shorter final group when needed. The synthetic clients exercise shared services only. They do not measure Dispatch's databases or mixed job groups. The compiler uses its normal recursion limit and diagnostics.
 
 For each size the tool warms the domain library and its dependencies. Each repeat cleans only the client package. JSON includes individual wall seconds and medians for three offline `cargo check` samples, including Cargo startup.
 
@@ -113,18 +124,22 @@ Cargo must report a rebuilt client for every sample and a rebuilt domain library
 
 Each mode also omits only `S0` from the original registrations. At size 20 expect a single E0277 naming provider `S0` and owner `S10`. JSON records the first error message, primary location, codes and total rendered error lines and UTF-8 bytes. If rustc emits no error record the size covers Cargo stderr. A timeout, overflow, other compile failure, unexpected diagnostic or diagnostic exceeding 32 lines or 1,900 bytes marks the size failed. Inspect each mode even when another fails. The tool continues through the sizes and exits nonzero for failures.
 
-### Probe IDE navigation
+### Probe D12 IDE navigation
 
 Open the repository root with rust-analyzer 1.100.1, enable test code and wait for indexing. Record each destination, any manual steps and the hover text. Compiler checks alone cannot establish navigation quality.
 
 1. In [app_with_schemas](../examples/dispatch/src/lib.rs), use Go to Definition on `Shipping` in `.module::<Shipping>()`. In [Shipping::Registrations](../examples/dispatch/src/shipping.rs), follow `SyncShipment` in `Capped<Low<SyncShipment>, 2>` and `TrackingSweep` in `RoutineOf<TrackingSweep>` to [jobs.rs](../examples/dispatch/src/jobs.rs). Compare with navigation from `Enqueue<SyncShipment>` in the routine's inputs.
 2. Follow `CarrierClient` to [services.rs](../examples/dispatch/src/services.rs). Repeat from `.module::<Audit>()` through [Audit::Registrations](../examples/dispatch/src/audit.rs) to `AuditSink`. Locate both `impl Service` blocks.
 3. In [inline_shipping](../examples/dispatch/tests/support/composition.rs), repeat the Shipping lookups from the inline `.domain("Shipping", …)` closure. For `CarrierClient`, `CreateShippingLabel`, `SyncShipment`, `CancelShipment` and `TrackingSweep`, compare definition, references, rename preview, completion and implementation in both declarations.
-4. Compare hovers on the `let app` bindings immediately before and after Shipping. Record truncation or missing type information. Production uses `.routes::<AppRoutes>()`. Only the inline control uses `.routes_typed_with(|_| Ok(AppRoutes::default()))`. Both check dependencies at finalization. Since both the declaration and finalizer differ, this comparison cannot isolate either effect. The offline test `named_and_inline_shipping_describe_the_same_app` checks flat and tree JSON equality.
+4. Request completion after the dot before `plan()` on `cadre::app!()`. Follow `Billing` and `Notifications` from their root calls to the private declarations and then to the group members. Check completion for `routes` with `PlanRoutes` in scope.
+5. Hover each of the three `let app` bindings in `app_with_schemas`. Check for both database markers, SharedServices and Billing before Shipping. The next binding should add only `Domain<Shipping>`. The third should add Notifications, Reporting and Audit. Record truncation, missing information or leaked job names and proof types such as `Env` or `Page`.
+6. Compare the before- and after-Shipping hovers with `inline_shipping`. For inlay hints, record default `textDocument/inlayHint` labels containing `AppPlan`, `AppBuilder` or `JobGroup` separately in each function and in the module declarations. Production uses `.routes::<AppRoutes>()` and the inline control uses `.routes_typed_with(|_| Ok(AppRoutes::default()))`. Both composition and finalization differ, so this comparison cannot isolate either effect. Run `cargo test --offline -p dispatch --lib composition::` for the flat and tree JSON comparison and the reverse-order plan with a route factory.
+
+### Historical D11 observations and earlier control
 
 For the earlier comparison on `c8380a4`, the director's rust-analyzer 1.100.1 protocol probe with test cfg enabled found all five operations worked for all five symbols in both declarations. Both used `routes`, and both post-Shipping `app` hovers measured 1,575 characters.
 
-### D11 decision on `3f80ff7`
+#### Historical D11 decision on `3f80ff7`
 
 Keep experimental named modules in Dispatch for domain composition and existing fluent calls for small apps. Registrations remain the single source of truth. Rust checks dependencies at compile time when the app is finalized. Defer public stabilization until builder hovers and inlay hints are easier to read.
 

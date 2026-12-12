@@ -44,7 +44,9 @@ pub use services::{
 };
 
 use audit::Audit;
-use cadre::Priority::{High, Normal};
+use cadre::blueprint::modules::{
+    Capped, Concurrency, High, JobOf, Module, Normal, PlanRoutes, RoutineOf, ServiceOf,
+};
 use shipping::Shipping;
 
 /// Declares Dispatch's databases, services, jobs, routines, and HTTP application.
@@ -54,30 +56,60 @@ pub fn app() -> cadre::App {
 
 fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::App {
     let app = cadre::app!()
+        .plan()
         .database::<cadre::PrimaryDb>(primary)
         .database::<AnalyticsDb>(analytics)
-        .service::<MailerService>()
-        .service::<PaymentGateway>()
-        .service::<FraudScorer>()
-        .concurrency::<Payments>(2, |p| {
-            p.job::<ProcessPaymentWebhook>(High)
-                .job::<IssueRefund>(High)
-                .job::<ChargeInvoice>(Normal)
-        });
+        .root::<SharedServices>()
+        .root::<Billing>();
     let app = app.module::<Shipping>();
     let app = app
-        .concurrency::<Mailer>(2, |m| {
-            m.job::<SendShipmentAlert>(High)
-                .job::<SendInvoiceEmail>(Normal)
-        })
-        .job::<RollupDayMetrics>()
-        .max_concurrent(1)
-        .routine::<DailyRollupTrigger>();
-    app.module::<Audit>()
-        .auth_managed::<DispatchIdentity>()
+        .root::<Notifications>()
+        .root::<Reporting>()
+        .module::<Audit>();
+    app.auth_managed::<DispatchIdentity>()
         .error_type::<DispatchError>()
         .extend::<DispatchHttp>()
         .routes::<AppRoutes>()
+}
+
+struct SharedServices;
+
+impl Module for SharedServices {
+    type Registrations = (
+        ServiceOf<MailerService>,
+        ServiceOf<PaymentGateway>,
+        ServiceOf<FraudScorer>,
+    );
+}
+
+struct Billing;
+
+impl Module for Billing {
+    type Registrations = Concurrency<
+        Payments,
+        2,
+        (
+            High<ProcessPaymentWebhook>,
+            High<IssueRefund>,
+            Normal<ChargeInvoice>,
+        ),
+    >;
+}
+
+struct Notifications;
+
+impl Module for Notifications {
+    type Registrations =
+        Concurrency<Mailer, 2, (High<SendShipmentAlert>, Normal<SendInvoiceEmail>)>;
+}
+
+struct Reporting;
+
+impl Module for Reporting {
+    type Registrations = (
+        Capped<JobOf<RollupDayMetrics>, 1>,
+        RoutineOf<DailyRollupTrigger>,
+    );
 }
 
 #[cfg(test)]

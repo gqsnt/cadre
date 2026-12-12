@@ -46,6 +46,18 @@ fn fragments_compose_in_either_order() {
 }
 
 #[test]
+fn compact_plan_accepts_audit_before_shipping_with_a_route_factory() {
+    use cadre::blueprint::modules::PlanRoutes;
+
+    let _ = cadre::app!()
+        .plan()
+        .module::<Audit>()
+        .module::<Shipping>()
+        .auth_managed::<DispatchIdentity>()
+        .routes_typed_with(|_| Ok(Routes::default()));
+}
+
+#[test]
 fn shipping_accepts_a_provided_sink() -> Result<()> {
     let sink = AuditSink::boot(AuditConfig {
         retention_days: 1,

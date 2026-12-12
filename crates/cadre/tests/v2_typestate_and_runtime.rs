@@ -178,10 +178,8 @@ async fn plan_bindings_show_only_installed_steps() -> Result<()> {
         assert_eq!(boot.service::<Client>()?.0, "fake");
         Ok(Routes::default())
     });
-    assert_eq!(
-        app.debug_fallback_dir(),
-        cfg!(debug_assertions).then_some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
-    );
+    assert_eq!(app.debug_fallback_dir(), cadre::app!().debug_fallback_dir());
+    assert_eq!(app.debug_fallback_dir().is_some(), cfg!(debug_assertions));
     let runtime = app
         .test()
         .config_document(document(

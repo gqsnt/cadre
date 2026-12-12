@@ -242,8 +242,9 @@ pub struct Extend<E>(PhantomData<E>);
 pub struct ErrorType<E>(PhantomData<E>);
 pub struct Provide<S>(S);
 
+#[doc(hidden)]
 impl AppBuilder<Env, Nil, Nil> {
-    #[doc(hidden)]
+    /// Start an experimental compact plan that replays registrations at route finalization.
     pub fn plan(self) -> AppPlan {
         AppPlan {
             app: self.app,

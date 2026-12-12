@@ -883,3 +883,81 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + 'static>(routes: R) {
         ".service::<Audit>() or .provide(...)",
     );
 }
+
+#[test]
+fn plan_primary_does_not_cover_analytics() {
+    missing_dependency(
+        "plan_primary_only",
+        r#"
+use cadre::blueprint::modules::{JobOf, Module, PlanRoutes};
+struct AnalyticsDb;
+impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
+struct Reporting<J>(std::marker::PhantomData<J>);
+impl<J> Module for Reporting<J> {
+    type Registrations = JobOf<J>;
+}
+fn build<Rollup, R>(schema: cadre::Schema)
+where
+    Rollup: Job<Inputs = (DatabaseInput<PrimaryDb>, DatabaseInput<AnalyticsDb>)>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    let app = cadre::app!().plan()
+        .database::<PrimaryDb>(schema)
+        .root::<Reporting<Rollup>>();
+    app.routes::<R>();
+}
+"#,
+        "missing database `AnalyticsDb` required by `Rollup`",
+        ".database::<AnalyticsDb>(...)",
+    );
+}
+
+#[test]
+fn plan_missing_job_names_shipping_routine() {
+    missing_dependency(
+        "plan_missing_sync",
+        r#"
+use cadre::blueprint::modules::{Module, PlanRoutes, RoutineOf};
+struct Shipping<T>(std::marker::PhantomData<T>);
+impl<T> Module for Shipping<T> {
+    type Registrations = RoutineOf<T>;
+}
+fn build<SyncShipment, TrackingSweep, R>(routes: R)
+where
+    SyncShipment: Job<Inputs = ()>,
+    TrackingSweep: Routine<Inputs = Enqueue<SyncShipment>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + 'static,
+{
+    let app = cadre::app!().plan().module::<Shipping<TrackingSweep>>();
+    app.routes_typed_with(move |_| Ok(routes));
+}
+"#,
+        "unregistered job `SyncShipment` required by `TrackingSweep`",
+        ".job::<SyncShipment>() or inside .concurrency::<_>(...)",
+    );
+}
+
+#[test]
+fn plan_missing_managed_auth_names_shipping_job() {
+    missing_dependency(
+        "plan_missing_managed_auth",
+        r#"
+use cadre::blueprint::modules::{JobOf, Module, PlanRoutes};
+struct Shipping<J>(std::marker::PhantomData<J>);
+impl<J> Module for Shipping<J> {
+    type Registrations = JobOf<J>;
+}
+fn build<L, CancelShipment, R>()
+where
+    L: IdentityLoader,
+    CancelShipment: Job<Inputs = Delegated<ManagedAuth<L>>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    let app = cadre::app!().plan().module::<Shipping<CancelShipment>>();
+    app.routes::<R>();
+}
+"#,
+        "missing auth backend `cadre::ManagedAuth<L>` required by `CancelShipment`",
+        ".auth_managed::<...>()",
+    );
+}
