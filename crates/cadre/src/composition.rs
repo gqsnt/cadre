@@ -2,7 +2,7 @@
 //! original labels even when a registration cannot be identified uniquely.
 use std::{any::type_name, collections::BTreeSet, io::Write};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::{AppDescription, DependencyKind, Result, Satisfies};
 
@@ -82,9 +82,23 @@ impl Node {
 struct Edge {
     owner: &'static str,
     owner_domain: Option<&'static str>,
+    #[serde(serialize_with = "serialize_dependency_kind")]
     kind: DependencyKind,
     target: &'static str,
     target_domain: Option<&'static str>,
+}
+
+fn serialize_dependency_kind<S: Serializer>(
+    kind: &DependencyKind,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let name = match kind {
+        DependencyKind::Database => "database",
+        DependencyKind::Service => "service",
+        DependencyKind::Auth => "auth",
+        DependencyKind::Enqueue => "enqueue",
+    };
+    serializer.serialize_str(name)
 }
 
 #[derive(Default, Serialize)]
@@ -271,5 +285,30 @@ fn label(path: &str) -> &str {
         path
     } else {
         path.rsplit("::").next().unwrap_or(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DependencyKind, Edge};
+
+    #[test]
+    fn serializes_all_edge_kind_names() {
+        for (kind, expected) in [
+            (DependencyKind::Database, "database"),
+            (DependencyKind::Service, "service"),
+            (DependencyKind::Auth, "auth"),
+            (DependencyKind::Enqueue, "enqueue"),
+        ] {
+            let edge = Edge {
+                owner: "Owner",
+                owner_domain: None,
+                kind,
+                target: "Target",
+                target_domain: None,
+            };
+            let json = serde_json::to_value(edge).unwrap();
+            assert_eq!(json["kind"], expected);
+        }
     }
 }

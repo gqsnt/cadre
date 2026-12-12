@@ -4,8 +4,7 @@
 use std::{any::type_name, marker::PhantomData};
 
 #[doc(hidden)]
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DependencyKind {
     Database,
     Service,
