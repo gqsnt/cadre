@@ -8,6 +8,7 @@ use crate::{
 };
 use cadre::Priority::{High, Low, Normal};
 use cadre::prelude::*;
+use std::{ffi::OsStr, path::PathBuf};
 
 struct Routes(Scope);
 
@@ -93,28 +94,29 @@ fn inline_shipping() -> cadre::App {
         .auth_managed::<DispatchIdentity>()
         .error_type::<DispatchError>()
         .extend::<DispatchHttp>()
-        .routes::<AppRoutes>()
+        .routes_typed_with(|_| Ok(AppRoutes::default()))
 }
 
 #[tokio::test]
 async fn named_and_inline_shipping_describe_the_same_app() -> Result<()> {
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .filter(|dir| !dir.is_empty())
+        .expect("Cargo must supply CARGO_MANIFEST_DIR at test runtime");
+    let config = PathBuf::from(manifest).join("cadre.toml");
+    let args = [
+        OsStr::new("dispatch"),
+        OsStr::new("--config"),
+        config.as_os_str(),
+        OsStr::new("--secrets"),
+        OsStr::new("missing.toml"),
+        OsStr::new("describe"),
+    ];
     for flags in [&["--json"][..], &["--tree", "--json"]] {
         let mut named = Vec::new();
         let mut inline = Vec::new();
-        let args = [
-            "dispatch",
-            "--config",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/cadre.toml"),
-            "--secrets",
-            "missing.toml",
-            "describe",
-        ];
-        crate::app()
-            .run_with(args.into_iter().chain(flags.iter().copied()), &mut named)
-            .await?;
-        inline_shipping()
-            .run_with(args.into_iter().chain(flags.iter().copied()), &mut inline)
-            .await?;
+        let args = args.into_iter().chain(flags.iter().map(OsStr::new));
+        crate::app().run_with(args.clone(), &mut named).await?;
+        inline_shipping().run_with(args, &mut inline).await?;
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&named)?,
             serde_json::from_slice::<serde_json::Value>(&inline)?

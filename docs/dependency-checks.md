@@ -23,7 +23,7 @@ Paging reduces compiler recursion depth but lookup still scans pages and the com
 | `AuthCx<ManagedAuth<L>>` | `Delegated<ManagedAuth<L>>` in jobs | `.auth_managed::<L>()` for that loader |
 | `Enqueue<J>` | `Enqueue<J>` in jobs and routines | `.job::<J>()` or add that job inside `.concurrency::<L>(...)` |
 
-### Composing Dispatch domains
+### D11 experiment in Dispatch domain composition
 
 [Dispatch's root](../examples/dispatch/src/lib.rs) uses two crate-private implementations of the experimental [Module trait](../crates/cadre/src/blueprint/modules.rs). In `app_with_schemas`, `.module::<Shipping>()` and `.module::<Audit>()` apply their `Registrations` tuples in order. Rust infers the resulting builder type and checks all accumulated inputs at `routes` or `routes_typed_with`. Neither module finalizes the app or maintains a separate list of requirements.
 
@@ -32,6 +32,10 @@ Paging reduces compiler recursion depth but lookup still scans pages and the com
 [Audit](../examples/dispatch/src/audit.rs) registers only `AuditSink` and `PruneAuditTrail`. Either installation order works. A smaller app can use `.provide(sink)` in place of Audit if it does not need pruning. Without a sink, `SyncShipment` lacks a shared service. Without that job, `TrackingSweep` lacks its enqueue target. These checks apply to the complete builder even when a worker will run only the sweep.
 
 This is a local organization choice. Starter and Backroom keep their flat registration chains. The private modules label their registrations for inspection. The label ends with the module, and a pending job cap cannot cross either boundary. These labels carry no scheduling or visibility rules.
+
+The concrete `Registrations` type lets rustc compute which providers and needs a module adds to the builder. An opaque return such as `impl Module` hides that associated type unless the signature exposes it. Downstream code then lacks the information to apply the tuple and prove the final route requirements.
+
+Group membership and priority come from the typed declaration. TOML can change the shared maximum (`[limits.budget]` with `max`) and override even an explicit member cap (`[jobs.policy.trace]` with `concurrency`). These settings leave membership and dependency proofs unchanged. Duplicate unused jobs still fail runtime validation as they do inline.
 
 ### Reading the dependency tree
 
@@ -115,7 +119,10 @@ Open the repository root with rust-analyzer 1.100.1, enable test code and wait f
 
 1. In [app_with_schemas](../examples/dispatch/src/lib.rs), use Go to Definition on `Shipping` in `.module::<Shipping>()`. In [Shipping::Registrations](../examples/dispatch/src/shipping.rs), follow `SyncShipment` in `Capped<Low<SyncShipment>, 2>` and `TrackingSweep` in `RoutineOf<TrackingSweep>` to [jobs.rs](../examples/dispatch/src/jobs.rs). Compare with navigation from `Enqueue<SyncShipment>` in the routine's inputs.
 2. Follow `CarrierClient` to [services.rs](../examples/dispatch/src/services.rs). Repeat from `.module::<Audit>()` through [Audit::Registrations](../examples/dispatch/src/audit.rs) to `AuditSink`. Locate both `impl Service` blocks.
-3. In [inline_shipping](../examples/dispatch/tests/support/composition.rs), repeat the Shipping lookups from the inline `.domain("Shipping", …)` closure. Compare hovers on the `let app` bindings immediately before and after Shipping in both builders. Record truncation or missing type information. The test `named_and_inline_shipping_describe_the_same_app` compares the flat and tree JSON offline.
+3. In [inline_shipping](../examples/dispatch/tests/support/composition.rs), repeat the Shipping lookups from the inline `.domain("Shipping", …)` closure. For `CarrierClient`, `CreateShippingLabel`, `SyncShipment`, `CancelShipment` and `TrackingSweep`, compare definition, references, rename preview, completion and implementation in both declarations.
+4. Compare hovers on the `let app` bindings immediately before and after Shipping. Record truncation or missing type information. Production uses `.routes::<AppRoutes>()`. Only the inline control uses `.routes_typed_with(|_| Ok(AppRoutes::default()))`. Both check dependencies at finalization. Since both the declaration and finalizer differ, this comparison cannot isolate either effect. The offline test `named_and_inline_shipping_describe_the_same_app` checks flat and tree JSON equality.
+
+For the earlier comparison on `c8380a4`, the director's rust-analyzer 1.100.1 protocol probe with test cfg enabled found all five operations worked for all five symbols in both declarations. Both used `routes`, and both post-Shipping `app` hovers measured 1,575 characters. The changed control has no IDE measurements yet. Manual IDE feedback is pending.
 
 ### D8 decision on `ae9ea2b`
 

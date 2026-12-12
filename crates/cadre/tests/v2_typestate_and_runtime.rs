@@ -389,6 +389,81 @@ fn document(body: &str) -> ConfigDocument<'static> {
 }
 
 #[tokio::test]
+async fn repeated_module_rejects_duplicate_jobs_like_inline_registration() {
+    struct Tracing;
+    impl Module for Tracing {
+        type Registrations = JobOf<Trace>;
+    }
+
+    for app in [
+        cadre::app!()
+            .database::<PrimaryDb>(SCHEMA)
+            .module::<Tracing>()
+            .module::<Tracing>()
+            .routes::<Routes>(),
+        cadre::app!()
+            .database::<PrimaryDb>(SCHEMA)
+            .job::<Trace>()
+            .job::<Trace>()
+            .routes::<Routes>(),
+    ] {
+        let Err(error) = app.test().open().await else {
+            panic!("duplicate trace job was accepted");
+        };
+        let startup = error.downcast_ref::<cadre::StartupErrors>().unwrap();
+        assert_eq!(startup.errors(), ["duplicate admission job name: trace"]);
+    }
+}
+
+#[tokio::test]
+async fn toml_overrides_named_and_inline_group_limits_and_caps() -> Result<()> {
+    for app in [
+        cadre::app!()
+            .database::<PrimaryDb>(SCHEMA)
+            .provide(Client("fake".into()))
+            .module::<Shipping>()
+            .routes::<Routes>(),
+        cadre::app!()
+            .database::<PrimaryDb>(SCHEMA)
+            .provide(Client("fake".into()))
+            .concurrency::<Budget>(4, |g| {
+                g.job::<Message>(Priority::High)
+                    .job::<Trace>(Priority::Low)
+                    .max_concurrent(2)
+                    .job::<cadre::PurgeExpiredFlash>(Priority::Normal)
+                    .max_concurrent(0)
+            })
+            .routine::<Refresh>()
+            .job::<cadre::PurgeExpiredIdempotency>()
+            .routes::<Routes>(),
+    ] {
+        let runtime = app
+            .test()
+            .config_document(document(
+                "[limits.budget]\nmax=3\n[jobs.policy.trace]\nconcurrency=1",
+            ))
+            .open()
+            .await?;
+        let desc = runtime.describe();
+        assert_eq!(desc.limits.len(), 1);
+        assert_eq!((desc.limits[0].name, desc.limits[0].max), (Budget::NAME, 3));
+        assert_eq!(desc.jobs.len(), 4);
+        for (name, priority, cap) in [
+            (Message::NAME, "high", 3),
+            (Trace::NAME, "low", 1),
+            (<cadre::PurgeExpiredFlash as Job>::NAME, "normal", 0),
+        ] {
+            let job = desc.jobs.iter().find(|job| job.name == name).unwrap();
+            assert_eq!(
+                (job.limit, job.priority, job.cap),
+                (Some(Budget::NAME), priority, Some(cap))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn named_standalone_caps_apply_only_to_their_jobs() -> Result<()> {
     struct Standalone;
     impl Module for Standalone {
