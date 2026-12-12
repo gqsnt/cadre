@@ -20,9 +20,10 @@ use cadre_data::{
 use cadre_forms::{ErrorMapper, ErrorObserver, FlashErrorObserver, HtmlErrorRenderer, IntoProblem};
 use cadre_http::{HstsPolicy, RateLimiter};
 use cadre_jobs::{
-    CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler, DEFAULT_DRAIN_TIMEOUT,
-    DelegatedAuthBackend, JobRegistry, JobRegistryBuilder, Queue, ShutdownReport, Supervisor,
-    SupervisorHandle, WorkerConfig, WorkerPool,
+    AdmissionArbiter, AdmissionConfig, CronConfig, CronSchedule, CronScheduleBuilder,
+    CronScheduler, DEFAULT_DRAIN_TIMEOUT, DefaultQueue, DelegatedAuthBackend, JobRegistry,
+    JobRegistryBuilder, Queue, RoutineRegistry, RoutineRunner, ShutdownReport, Supervisor,
+    SupervisorHandle, WorkPlan, WorkerConfig, WorkerPool,
 };
 use cadre_route::{Get, Mountable, Params, RouteTree, RouteUrl, Scope};
 use jiff::SignedDuration;
@@ -162,6 +163,8 @@ pub struct RuntimeBuilder<const OPEN_DATABASES: bool = false> {
     databases: Vec<DatabaseDeclaration>,
     config: Option<Config>,
     configured_signed_urls: Option<SignedUrlConfig>,
+    pub(crate) work_plan: WorkPlan,
+    pub(crate) routines: RoutineRegistry,
     jobs: JobRegistryBuilder,
     db_job_steps: Vec<DbJobStep>,
     services: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
@@ -187,6 +190,8 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
             databases: Vec::new(),
             config: None,
             configured_signed_urls: None,
+            work_plan: WorkPlan::new(),
+            routines: RoutineRegistry::new(),
             jobs: JobRegistry::builder(),
             db_job_steps: Vec::new(),
             services: HashMap::new(),
@@ -642,6 +647,8 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
             config,
             configured_signed_urls: _,
             mut jobs,
+            mut work_plan,
+            routines,
             db_job_steps,
             services,
             queues,
@@ -679,6 +686,8 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
         let handle = SupervisorHandle::new();
         let mut pools = BTreeMap::new();
         let mut scheduler = None;
+        let mut admission = None;
+        let mut runner = None;
         let mut cron_schedules = Vec::new();
         let mut queue_descriptions = Vec::new();
         let service_ids: BTreeSet<_> = services.keys().copied().collect();
@@ -719,6 +728,24 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
                         name: queue.to_owned(),
                         concurrency: config.concurrency,
                     });
+                    if queue == DefaultQueue::NAME && !work_plan.is_empty() {
+                        match AdmissionArbiter::bind(
+                            db.clone(),
+                            clock.clone(),
+                            std::mem::take(&mut work_plan),
+                            registry.clone(),
+                            AdmissionConfig {
+                                worker: config.clone(),
+                                ..Default::default()
+                            },
+                        ) {
+                            Ok(arbiter) => {
+                                http = http.with(arbiter.producer());
+                                admission = Some(arbiter);
+                            }
+                            Err(err) => errors.push(format!("admission: {err}")),
+                        }
+                    }
                     match WorkerPool::from_shared_clock(
                         db.clone(),
                         clock.clone(),
@@ -729,6 +756,18 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
                             pools.insert(queue, pool);
                         }
                         Err(err) => errors.push(format!("queue `{queue}`: {err}")),
+                    }
+                }
+                if cron_enabled && !routines.is_empty() {
+                    match RoutineRunner::from_shared_clock(
+                        db.clone(),
+                        clock.clone(),
+                        registry.clone(),
+                        routines,
+                        cron_config.clone(),
+                    ) {
+                        Ok(r) => runner = Some(r),
+                        Err(err) => errors.push(format!("routine configuration: {err}")),
                     }
                 }
                 if cron_enabled && !schedules.is_empty() {
@@ -770,6 +809,8 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
             clock,
             handle,
             pools,
+            admission,
+            runner,
             queue_descriptions,
             scheduler,
             cron_schedules,
@@ -968,6 +1009,8 @@ pub struct Runtime {
     clock: Arc<dyn Clock>,
     jobs: JobRegistry,
     handle: SupervisorHandle,
+    admission: Option<AdmissionArbiter>,
+    runner: Option<RoutineRunner>,
     pools: BTreeMap<&'static str, WorkerPool>,
     pub(crate) queue_descriptions: Vec<QueueDescription>,
     scheduler: Option<CronScheduler>,
@@ -1111,6 +1154,14 @@ impl Runtime {
         self.worker_pool(Q::NAME)
     }
 
+    pub fn routine_runner(&self) -> Option<&RoutineRunner> {
+        self.runner.as_ref()
+    }
+
+    pub fn admission(&self) -> Option<&AdmissionArbiter> {
+        self.admission.as_ref()
+    }
+
     pub fn cron_scheduler(&self) -> Option<&CronScheduler> {
         self.scheduler.as_ref()
     }
@@ -1129,12 +1180,12 @@ impl Runtime {
         listener: impl Listener,
         signal: impl Future<Output = ()>,
     ) -> io::Result<ShutdownReport> {
-        let supervisor = self
-            .configure_supervisor(Supervisor::with_handle(
-                self.router.clone(),
-                self.handle.clone(),
-            ))
-            .worker_pools(self.pools.values().cloned());
+        let supervisor = self.configure_supervisor(Supervisor::with_handle(
+            self.router.clone(),
+            self.handle.clone(),
+        ));
+        let supervisor = self.with_workers(supervisor, None);
+        let supervisor = self.with_routines(supervisor);
         let supervisor = match &self.scheduler {
             Some(cron) => supervisor.cron(cron.clone()),
             None => supervisor,
@@ -1192,12 +1243,35 @@ impl Runtime {
         }
         let supervisor =
             self.configure_supervisor(Supervisor::background_only(self.handle.clone()));
+        Ok(self
+            .with_workers(supervisor, queues_filter)
+            .run_until(signal)
+            .await)
+    }
+
+    fn with_routines(&self, supervisor: Supervisor) -> Supervisor {
+        match &self.runner {
+            Some(runner) => supervisor.routines(runner.clone()),
+            None => supervisor,
+        }
+    }
+    fn with_workers(
+        &self,
+        mut supervisor: Supervisor,
+        queues_filter: Option<&[&str]>,
+    ) -> Supervisor {
+        if let Some(arbiter) = &self.admission
+            && queues_filter.is_none_or(|names| names.contains(&DefaultQueue::NAME))
+        {
+            supervisor = supervisor.admission(arbiter.clone());
+        }
         let pools = self
             .pools
             .iter()
+            .filter(|(name, _)| self.admission.is_none() || **name != DefaultQueue::NAME)
             .filter(|(name, _)| queues_filter.is_none_or(|names| names.contains(name)))
             .map(|(_, pool)| pool.clone());
-        Ok(supervisor.worker_pools(pools).run_until(signal).await)
+        supervisor.worker_pools(pools)
     }
 
     /// Runs only the declared queue named by `Q`.
@@ -1222,6 +1296,10 @@ impl Runtime {
     ) -> io::Result<ShutdownReport> {
         let supervisor =
             self.configure_supervisor(Supervisor::background_only(self.handle.clone()));
+        let supervisor = self.with_routines(supervisor);
+        if self.scheduler.is_none() && self.runner.is_some() {
+            return Ok(supervisor.run_until(signal).await);
+        }
         let cron = self.scheduler.clone().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "no cron schedules configured")
         })?;

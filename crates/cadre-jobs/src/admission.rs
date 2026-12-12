@@ -11,7 +11,7 @@ use tracing::warn;
 
 use crate::{
     ActorId, CancellationToken, ClaimOutcome, Clock, DefaultQueue, Execution, Job,
-    JobEnqueueOptions, JobId, JobRegistry, JobRegistryBuilder, OutboxEngine, ProcessOutcome,
+    JobEnqueueOptions, JobId, JobRegistry, JobRegistryBuilder, OutboxEngine, ProcessOutcome, Queue,
     WorkerConfig, WorkerPool, job::redacted_error_string,
 };
 
@@ -84,6 +84,15 @@ pub struct WorkPlan {
 }
 
 impl WorkPlan {
+    /// Integrate catalog jobs and resources before the application builds its registry.
+    pub fn registry_mut(&mut self) -> &mut JobRegistryBuilder {
+        &mut self.registry
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty() && self.groups.is_empty()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -274,12 +283,40 @@ impl AdmissionArbiter {
         plan: WorkPlan,
         config: AdmissionConfig,
     ) -> Result<Self> {
+        let mut plan = plan;
+        let registry = std::mem::take(&mut plan.registry).build()?;
+        Self::bind(db, clock, plan, registry, config)
+    }
+
+    /// Use the resolved application registry, including any catalog jobs on
+    /// the default queue that would otherwise lose their worker.
+    pub fn bind(
+        db: toasty::Db,
+        clock: Arc<dyn Clock>,
+        mut plan: WorkPlan,
+        registry: JobRegistry,
+        config: AdmissionConfig,
+    ) -> Result<Self> {
+        for (name, version, queue) in registry.registered_jobs() {
+            if queue == DefaultQueue::NAME && !plan.members.iter().any(|m| m.name == name) {
+                plan.members.push(Member {
+                    name,
+                    execution: registry
+                        .lookup(name, version)
+                        .expect("registered job")
+                        .execution,
+                    priority: Priority::Normal,
+                    max: None,
+                    group: None,
+                });
+            }
+        }
         if config.reconcile_interval.is_zero() || config.reconcile_limit == 0 {
             return Err(Error::msg(
                 "reconciliation interval and limit must be positive",
             ));
         }
-        let registry = plan.registry.build()?;
+
         let pool =
             WorkerPool::from_shared_clock(db, clock, registry.clone(), config.worker.clone())?;
         let mut names = HashSet::new();

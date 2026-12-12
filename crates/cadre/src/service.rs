@@ -159,6 +159,7 @@ macro_rules! tuple_inputs {
     };
 }
 
+tuple_inputs!(A);
 tuple_inputs!(A, B);
 tuple_inputs!(A, B, C);
 tuple_inputs!(A, B, C, D);
@@ -179,12 +180,13 @@ fn install<S: Clone + Send + Sync + 'static>(
     )
 }
 
+type ServiceFactory = dyn Fn(&ServiceResolver<'_>) -> Result<Value> + Send + Sync;
 struct Declaration {
     name: &'static str,
     dependencies: Vec<(TypeId, &'static str)>,
     sections: Vec<&'static str>,
     databases: Vec<(TypeId, &'static str)>,
-    boot: fn(&ServiceResolver<'_>) -> Result<Value>,
+    boot: Box<ServiceFactory>,
     install: InstallService,
 }
 
@@ -203,18 +205,34 @@ impl ServiceGraph {
 
     /// Declares a service. Duplicate types are reported when the graph is validated.
     pub fn register<S: Service>(&mut self) {
+        self.insert::<S>(Declaration {
+            name: type_name::<S>(),
+            dependencies: S::Inputs::named_dependencies(),
+            sections: S::Inputs::sections(),
+            databases: S::Inputs::database_dependencies(),
+            boot: Box::new(|resolver| Ok(Arc::new(S::boot(S::Inputs::resolve(resolver)?)?))),
+            install: install::<S>,
+        });
+    }
+
+    pub(crate) fn provide<S: Clone + Send + Sync + 'static>(&mut self, value: S) {
+        let value: Value = Arc::new(value);
+        self.insert::<S>(Declaration {
+            name: type_name::<S>(),
+            dependencies: vec![],
+            sections: vec![],
+            databases: vec![],
+            boot: Box::new(move |_| Ok(value.clone())),
+            install: install::<S>,
+        });
+    }
+
+    fn insert<S: 'static>(&mut self, declaration: Declaration) {
         let id = TypeId::of::<S>();
         match self.declarations.entry(id) {
             Entry::Vacant(entry) => {
                 self.order.push(id);
-                entry.insert(Declaration {
-                    name: type_name::<S>(),
-                    dependencies: S::Inputs::named_dependencies(),
-                    sections: S::Inputs::sections(),
-                    databases: S::Inputs::database_dependencies(),
-                    boot: |resolver| Ok(Arc::new(S::boot(S::Inputs::resolve(resolver)?)?)),
-                    install: install::<S>,
-                });
+                entry.insert(declaration);
             }
             Entry::Occupied(_) => self.errors.push((
                 id,

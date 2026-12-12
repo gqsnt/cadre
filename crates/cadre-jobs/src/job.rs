@@ -890,6 +890,7 @@ type JobDispatchFn = Arc<
 
 #[derive(Clone)]
 pub(crate) struct RegisteredJob {
+    pub(crate) execution: Execution,
     database: TypeId,
     pub(crate) type_id: TypeId,
     pub(crate) name: &'static str,
@@ -1205,6 +1206,7 @@ impl JobRegistryBuilder {
         self.by_key.insert(
             key,
             RegisteredJob {
+                execution: J::EXECUTION,
                 database: TypeId::of::<Q::Db>(),
                 type_id: TypeId::of::<J>(),
                 name: J::NAME,

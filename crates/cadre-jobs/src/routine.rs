@@ -102,6 +102,8 @@ impl Cadence {
 /// fn bad<B: cadre_auth::AuthBackend>() { check::<(Shared<String>,((),Delegated<B>))>(); }
 /// ```
 pub trait RoutineInputs {
+    /// Resources needed by a standalone scheduler.
+    fn describe(_needs: &mut crate::JobNeeds) {}
     type Values: Send;
     #[doc(hidden)]
     fn resolve(cx: &RoutineCx) -> Result<Self::Values>;
@@ -113,6 +115,9 @@ impl RoutineInputs for () {
     }
 }
 impl<S: Clone + Send + Sync + 'static> RoutineInputs for Shared<S> {
+    fn describe(needs: &mut crate::JobNeeds) {
+        needs.service::<S>();
+    }
     type Values = S;
     fn resolve(cx: &RoutineCx) -> Result<S> {
         cx.jobs
@@ -124,6 +129,9 @@ impl<S: Clone + Send + Sync + 'static> RoutineInputs for Shared<S> {
     }
 }
 impl<D: Database> RoutineInputs for DatabaseInput<D> {
+    fn describe(needs: &mut crate::JobNeeds) {
+        needs.database::<D>();
+    }
     type Values = DatabaseHandle<D>;
     fn resolve(cx: &RoutineCx) -> Result<Self::Values> {
         cx.jobs
@@ -135,6 +143,7 @@ impl<D: Database> RoutineInputs for DatabaseInput<D> {
 macro_rules! inputs {
     ($($t:ident),+) => {
         impl<$($t:RoutineInputs),+> RoutineInputs for ($($t,)+){
+            fn describe(needs:&mut crate::JobNeeds){$($t::describe(needs);)+}
             type Values=($($t::Values,)+);
             fn resolve(cx:&RoutineCx)->Result<Self::Values>{Ok(($($t::resolve(cx)?,)+))}
         }
@@ -296,6 +305,8 @@ impl<R: Routine> Instance for R {
 }
 type Boot = fn(&RoutineCx) -> Result<Box<dyn Instance>>;
 struct Declaration {
+    marker: TypeId,
+    needs: fn(&mut crate::JobNeeds),
     name: &'static str,
     lease: Lease,
     cursor: Cursor,
@@ -305,12 +316,32 @@ struct Declaration {
 #[derive(Default)]
 pub struct RoutineRegistry(Vec<Declaration>);
 impl RoutineRegistry {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn describe_inputs(&self, needs: &mut crate::JobNeeds) {
+        for declaration in &self.0 {
+            (declaration.needs)(needs);
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
     #[must_use]
+    pub fn register_default<R: Routine>(self) -> Self {
+        if self.0.iter().any(|d| d.marker == TypeId::of::<R>()) {
+            self
+        } else {
+            self.register::<R>()
+        }
+    }
+
+    #[must_use]
     pub fn register<R: Routine>(mut self) -> Self {
         self.0.push(Declaration {
+            marker: TypeId::of::<R>(),
+            needs: R::Inputs::describe,
             name: R::NAME,
             lease: R::LEASE,
             cursor: R::CURSOR,
@@ -334,11 +365,12 @@ struct State {
     last: Timestamp,
     startup: bool,
 }
+#[derive(Clone)]
 pub struct RoutineRunner {
     cx: RoutineCx,
     scheduler: CronScheduler,
     config: CronConfig,
-    entries: Vec<Entry>,
+    entries: Arc<[Entry]>,
 }
 impl RoutineRunner {
     pub fn new(
@@ -398,7 +430,7 @@ impl RoutineRunner {
             cx,
             scheduler,
             config,
-            entries,
+            entries: entries.into(),
         })
     }
     pub async fn seed_cursor(&self, name: &str, last: Timestamp) -> Result<()> {
@@ -411,7 +443,7 @@ impl RoutineRunner {
     /// Evaluate each available routine once using the injected clock.
     pub async fn tick_once(&self) -> Result<usize> {
         let mut count = 0;
-        for entry in &self.entries {
+        for entry in self.entries.iter() {
             count += self.evaluate(entry, &self.cx).await?;
         }
         Ok(count)

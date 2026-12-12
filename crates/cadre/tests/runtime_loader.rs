@@ -204,7 +204,7 @@ key = '${{secret:mailer_key}}'
     let declare = || {
         blueprint()
             .work::<(cadre::On<DefaultQueue, (ReportJob,)>,)>(cadre::Housekeeping::Disabled)
-            .routes(|boot| {
+            .routes_with(|boot| {
                 assert_eq!(
                     boot.service::<Reporting>()?.mailer.0.expose(),
                     "test mailer"
@@ -269,8 +269,9 @@ async fn production_migrate_only_resolves_database_secrets() {
         secrets.to_str().unwrap(),
     ];
     let mut output = Vec::new();
-    let blueprint =
-        || blueprint().routes(|_| -> Result<EmptyRoutes> { panic!("migrate built HTTP routes") });
+    let blueprint = || {
+        blueprint().routes_with(|_| -> Result<EmptyRoutes> { panic!("migrate built HTTP routes") })
+    };
     blueprint()
         .run_with(
             args.into_iter()
@@ -461,7 +462,7 @@ auto_schema = true
     let clock = clock();
     let rt = blueprint()
         .work::<(cadre::On<DefaultQueue, (ReportJob,)>,)>(cadre::Housekeeping::Disabled)
-        .routes(|_| -> Result<EmptyRoutes> { panic!("scoped startup built HTTP routes") })
+        .routes_with(|_| -> Result<EmptyRoutes> { panic!("scoped startup built HTTP routes") })
         .runtime()
         .database::<PrimaryDb>()
         .jobs()
@@ -549,7 +550,7 @@ async fn test_loader_synthesizes_databases_and_queues_and_injects_dependencies()
     let bind = "127.0.0.1:0".to_owned();
     let loader: TestLoader<'_> = blueprint()
         .work::<()>(cadre::Housekeeping::Enabled)
-        .routes(move |boot| {
+        .routes_with(move |boot| {
             assert_eq!(boot.profile(), Profile::Test);
             assert_eq!(boot.clock().now_utc(), route_clock.now_utc());
             assert_eq!(boot.service::<Mailer>()?.0.expose(), "replacement");

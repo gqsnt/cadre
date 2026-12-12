@@ -174,7 +174,7 @@ async fn describe_reads_materialized_route_and_service_metadata() {
             .auth_managed::<Users>()
             .service::<WebhookKey>()
             .work::<()>(Housekeeping::Enabled)
-            .routes(|_| Ok(Routes(Scope::root())))
+            .routes_with(|_| Ok(Routes(Scope::root())))
     };
     let document = ConfigDocument::load_files(&config, None).unwrap();
     let app = declare()

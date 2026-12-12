@@ -50,5 +50,5 @@ pub fn app() -> cadre::App {
         .work::<BackroomWork>(Housekeeping::Enabled)
         .auth_managed::<BackroomIdentity>()
         .error_type::<BackroomError>()
-        .routes(|_| Ok(AppRoutes::new()))
+        .routes::<AppRoutes>()
 }

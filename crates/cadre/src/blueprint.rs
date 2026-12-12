@@ -3,6 +3,7 @@
 use std::{
     any::{TypeId, type_name},
     collections::BTreeSet,
+    marker::PhantomData,
     path::Path,
     sync::Arc,
 };
@@ -24,6 +25,193 @@ use crate::{
     jobs::{Catalog, CatalogVisitor, Housekeeping},
     service::{ScopedDatabases, ServiceConfig},
 };
+
+use crate::env::{AuthKey, Cons, DbKey, InputNeeds, List, Nil, Satisfies, SvcKey};
+use cadre_jobs::{Limit, Priority, RoutineRegistry, WorkPlan};
+
+/// The third parameter is inferred from the final dependency proof and the
+/// result of each shared group. This keeps the turbofish free for user types.
+#[must_use]
+pub struct AppBuilder<Provided = Nil, Required = Nil, Proof = Nil> {
+    app: App,
+    state: PhantomData<(Provided, Required, Proof)>,
+}
+
+impl<I> AppBuilder<Nil, Nil, I> {
+    #[doc(hidden)]
+    pub fn with_debug_fallback_dir(dir: Option<&'static str>) -> Self {
+        Self::wrap(App::with_debug_fallback_dir(dir))
+    }
+}
+type WithService<P, R, I, S> =
+    AppBuilder<Cons<SvcKey<S>, P>, WithInputs<R, <S as Service>::Inputs>, I>;
+type WithInputs<R, T> = <R as List>::Join<<T as InputNeeds>::Needs>;
+impl<P, R: List, I> AppBuilder<P, R, I> {
+    fn wrap(app: App) -> Self {
+        Self {
+            app,
+            state: PhantomData,
+        }
+    }
+
+    pub fn database<D: Database>(
+        self,
+        schema: crate::Schema,
+    ) -> AppBuilder<Cons<DbKey<D>, P>, R, I> {
+        AppBuilder::wrap(self.app.database::<D>(schema))
+    }
+    pub fn service<S: Service>(self) -> WithService<P, R, I, S>
+    where
+        S::Inputs: InputNeeds,
+    {
+        AppBuilder::wrap(self.app.service::<S>())
+    }
+    pub fn provide<S: Clone + Send + Sync + 'static>(
+        mut self,
+        fake: S,
+    ) -> AppBuilder<Cons<SvcKey<S>, P>, R, I> {
+        self.app.services.provide(fake);
+        AppBuilder::wrap(self.app)
+    }
+    pub fn auth_managed<L: IdentityLoader>(
+        self,
+    ) -> AppBuilder<Cons<AuthKey<crate::ManagedAuth<L>>, P>, R, I> {
+        AppBuilder::wrap(self.app.auth_managed::<L>())
+    }
+    pub fn extend<E: HttpExtension>(self) -> AppBuilder<P, WithInputs<R, E::Inputs>, I>
+    where
+        E::Inputs: InputNeeds,
+    {
+        AppBuilder::wrap(self.app.extend::<E>())
+    }
+    pub fn error_type<E: IntoProblem>(self) -> Self {
+        Self::wrap(self.app.error_type::<E>())
+    }
+    /// Legacy catalogs supply their own housekeeping jobs and schedules.
+    pub fn work<C: Catalog>(mut self, housekeeping: Housekeeping) -> Self {
+        self.app
+            .routine_housekeeping
+            .get_or_insert(Housekeeping::Disabled);
+        Self::wrap(self.app.work::<C>(housekeeping))
+    }
+    pub fn housekeeping(mut self, setting: Housekeeping) -> Self {
+        self.app.housekeeping = false;
+        self.app.routine_housekeeping = Some(setting);
+        self
+    }
+    pub fn job<J: Job>(mut self) -> AppBuilder<P, WithInputs<R, J::Inputs>, I>
+    where
+        J::Inputs: InputNeeds,
+    {
+        self.app.record_job::<J>();
+        self.app.work_plan = self.app.work_plan.job::<J>();
+        AppBuilder::wrap(self.app)
+    }
+    pub fn job_max<J: Job>(mut self, max: usize) -> AppBuilder<P, WithInputs<R, J::Inputs>, I>
+    where
+        J::Inputs: InputNeeds,
+    {
+        self.app.record_job::<J>();
+        self.app.work_plan = self.app.work_plan.job_max::<J>(max);
+        AppBuilder::wrap(self.app)
+    }
+    pub fn routine<T: cadre_jobs::Routine>(mut self) -> AppBuilder<P, WithInputs<R, T::Inputs>, I>
+    where
+        T::Inputs: InputNeeds,
+    {
+        self.app.routines = self.app.routines.register::<T>();
+        AppBuilder::wrap(self.app)
+    }
+}
+impl<P, R: List, I> AppBuilder<P, R, I>
+where
+    P: Satisfies<R, I>,
+{
+    pub fn routes<T: RouteTree + Default + 'static>(self) -> App {
+        self.routes_with(|_| Ok(T::default()))
+    }
+    pub fn routes_with<T: RouteTree + 'static>(
+        mut self,
+        make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,
+    ) -> App {
+        if self.app.routine_housekeeping != Some(Housekeeping::Disabled) {
+            self.app.routines = self
+                .app
+                .routines
+                .register_default::<PurgeExpiredFlash>()
+                .register_default::<PurgeExpiredIdempotency>();
+        }
+        self.app.routes_with(make)
+    }
+    pub fn debug_fallback_dir(&self) -> Option<&Path> {
+        self.app.debug_fallback_dir()
+    }
+}
+
+type GroupStep = Box<dyn FnOnce(&mut App, &mut cadre_jobs::ShareGroup<'_>)>;
+/// Return the completed group from the closure so its inputs are checked.
+#[must_use]
+pub struct JobGroup<R> {
+    steps: Vec<GroupStep>,
+    state: PhantomData<R>,
+}
+impl<R: List> JobGroup<R> {
+    pub fn job<J: Job>(self, priority: Priority) -> JobGroup<WithInputs<R, J::Inputs>>
+    where
+        J::Inputs: InputNeeds,
+    {
+        self.add::<J>(priority, None)
+    }
+    pub fn job_max<J: Job>(
+        self,
+        priority: Priority,
+        max: usize,
+    ) -> JobGroup<WithInputs<R, J::Inputs>>
+    where
+        J::Inputs: InputNeeds,
+    {
+        self.add::<J>(priority, Some(max))
+    }
+    fn add<J: Job>(
+        mut self,
+        priority: Priority,
+        max: Option<usize>,
+    ) -> JobGroup<WithInputs<R, J::Inputs>>
+    where
+        J::Inputs: InputNeeds,
+    {
+        self.steps.push(Box::new(move |app, group| {
+            app.record_job::<J>();
+            match max {
+                Some(max) => group.job_max::<J>(priority, max),
+                None => group.job::<J>(priority),
+            };
+        }));
+        JobGroup {
+            steps: self.steps,
+            state: PhantomData,
+        }
+    }
+}
+impl<P, R: List, N: List, I> AppBuilder<P, R, (N, I)> {
+    pub fn share<L: Limit>(
+        mut self,
+        max: usize,
+        configure: impl FnOnce(JobGroup<Nil>) -> JobGroup<N>,
+    ) -> AppBuilder<P, R::Join<N>, I> {
+        let group = configure(JobGroup {
+            steps: vec![],
+            state: PhantomData,
+        });
+        let plan = std::mem::take(&mut self.app.work_plan);
+        self.app.work_plan = plan.share::<L>(max, |g| {
+            for step in group.steps {
+                step(&mut self.app, g);
+            }
+        });
+        AppBuilder::wrap(self.app)
+    }
+}
 
 trait AuthSetup {
     fn full(self: Box<Self>, builder: ConfigRuntimeBuilder, db: Db) -> ConfigRuntimeBuilder;
@@ -70,7 +258,9 @@ pub struct App {
     debug_fallback_dir: Option<&'static str>,
     pub(crate) databases: Vec<DatabaseDeclaration>,
     pub(crate) services: ServiceGraph,
-    catalog_jobs: JobRegistryBuilder,
+    work_plan: WorkPlan,
+    routines: RoutineRegistry,
+    routine_housekeeping: Option<Housekeeping>,
     queues: Vec<QueueDeclaration>,
     housekeeping: bool,
     schedules: Vec<crate::CronSchedule>,
@@ -121,10 +311,24 @@ impl App {
         self
     }
 
+    fn record_job<J: Job>(&mut self) {
+        if !self
+            .queues
+            .iter()
+            .any(|q| q.marker == TypeId::of::<DefaultQueue>())
+        {
+            let mut queue = QueueDeclaration::new::<DefaultQueue>();
+            queue.implicit = true;
+            self.queues.push(queue);
+        }
+        WorkVisitor(self).job::<DefaultQueue, J>();
+    }
+
     /// Registers the queues, handlers, producers and schedules of a work catalog.
     pub fn work<C: Catalog>(mut self, housekeeping: Housekeeping) -> Self {
-        let registry = std::mem::take(&mut self.catalog_jobs);
-        self.catalog_jobs = registry.register_catalog::<C>(&mut WorkVisitor(&mut self));
+        let registry = std::mem::take(self.work_plan.registry_mut());
+        let jobs = registry.register_catalog::<C>(&mut WorkVisitor(&mut self));
+        *self.work_plan.registry_mut() = jobs;
         if housekeeping == Housekeeping::Enabled {
             self.housekeeping = true;
         }
@@ -191,7 +395,7 @@ impl App {
     }
 
     /// Builds a route tree using typed startup dependencies.
-    pub fn routes<R: RouteTree + 'static>(
+    pub fn routes_with<R: RouteTree + 'static>(
         mut self,
         routes: impl FnOnce(&Boot<'_>) -> Result<R> + 'static,
     ) -> Self {
@@ -315,7 +519,7 @@ impl App {
 
         let flash = housekeeping && flash_enabled;
         let jobs = register_jobs(
-            std::mem::take(&mut self.catalog_jobs),
+            std::mem::take(self.work_plan.registry_mut()),
             &self.queues,
             housekeeping,
             flash,
@@ -494,6 +698,9 @@ impl App {
         };
         let plan = self.document_jobs(document, selected)?;
         let mut needs = plan.needs;
+        if queues.is_none() {
+            self.routines.describe_inputs(&mut needs);
+        }
         needs.database::<PrimaryDb>();
         if let Some(filter) = queues {
             for name in filter {
@@ -559,6 +766,19 @@ impl App {
             .drain(Duration::from_secs(drain));
         if queues.is_some() {
             for (_, worker) in plan.workers {
+                if worker.queue == DefaultQueue::NAME && !self.work_plan.is_empty() {
+                    supervisor = supervisor.admission(cadre_jobs::AdmissionArbiter::bind(
+                        db.clone(),
+                        clock.clone(),
+                        std::mem::take(&mut self.work_plan),
+                        registry.clone(),
+                        cadre_jobs::AdmissionConfig {
+                            worker,
+                            ..Default::default()
+                        },
+                    )?);
+                    continue;
+                }
                 supervisor = supervisor.workers(crate::WorkerPool::from_shared_clock(
                     db.clone(),
                     clock.clone(),
@@ -568,22 +788,30 @@ impl App {
             }
         } else {
             let config = document.setting("cron", crate::CronSectionConfig::default())?;
-            if !config.enabled || schedules.is_empty() {
+            if !config.enabled || (schedules.is_empty() && self.routines.is_empty()) {
                 return Err(Error::msg("no cron schedules configured"));
             }
             let lease = i64::try_from(config.lease_duration_secs)
                 .map_err(|_| Error::msg("cron lease duration out of range"))?;
-            supervisor = supervisor.cron(crate::CronScheduler::from_shared_clock(
-                db,
-                clock,
-                registry,
-                schedules,
-                crate::CronConfig {
-                    lease_duration: SignedDuration::from_secs(lease),
-                    poll_interval: Duration::from_millis(config.poll_interval_ms),
-                    ..Default::default()
-                },
-            )?);
+            let config = crate::CronConfig {
+                lease_duration: SignedDuration::from_secs(lease),
+                poll_interval: Duration::from_millis(config.poll_interval_ms),
+                ..Default::default()
+            };
+            if !self.routines.is_empty() {
+                supervisor = supervisor.routines(cadre_jobs::RoutineRunner::from_shared_clock(
+                    db.clone(),
+                    clock.clone(),
+                    registry.clone(),
+                    self.routines,
+                    config.clone(),
+                )?);
+            }
+            if !schedules.is_empty() {
+                supervisor = supervisor.cron(crate::CronScheduler::from_shared_clock(
+                    db, clock, registry, schedules, config,
+                )?);
+            }
         }
         supervisor.run_until(crate::shutdown_signal()).await;
         Ok(())
@@ -640,6 +868,8 @@ impl App {
         for (install, worker) in plan.workers {
             builder = install(builder, worker);
         }
+        builder.work_plan = self.work_plan;
+        builder.routines = self.routines;
         builder = builder.jobs(|_| plan.jobs).cron(|_| plan.cron);
         let mut runtime = builder
             .build_with_setup(read_only, move |mut builder, databases| {
@@ -711,7 +941,7 @@ macro_rules! app {
         let dir = ::core::option::Option::Some(::core::env!("CARGO_MANIFEST_DIR"));
         #[cfg(not(debug_assertions))]
         let dir = ::core::option::Option::None;
-        $crate::App::with_debug_fallback_dir(dir)
+        $crate::AppBuilder::with_debug_fallback_dir(dir)
     }};
 }
 
@@ -765,14 +995,25 @@ struct WorkVisitor<'a>(&'a mut App);
 
 impl CatalogVisitor for WorkVisitor<'_> {
     fn queue<Q: Queue<Db = PrimaryDb>>(&mut self) {
-        self.0.queues.push(QueueDeclaration::new::<Q>());
+        // An earlier standalone job may have already created this queue.
+        if let Some(queue) = self
+            .0
+            .queues
+            .iter_mut()
+            .find(|q| q.implicit && q.marker == TypeId::of::<Q>())
+        {
+            queue.implicit = false;
+        } else {
+            self.0.queues.push(QueueDeclaration::new::<Q>());
+        }
     }
 
     fn job<Q: Queue<Db = PrimaryDb>, J: Job>(&mut self) {
         let queue = self
             .0
             .queues
-            .last_mut()
+            .iter_mut()
+            .rfind(|q| q.marker == TypeId::of::<Q>())
             .expect("queue visited before its members");
         queue.jobs.push(JobDeclaration {
             marker: TypeId::of::<J>(),
@@ -794,6 +1035,7 @@ pub(crate) struct PreparedJobs {
 }
 
 struct QueueDeclaration {
+    implicit: bool,
     name: &'static str,
     marker: TypeId,
     install: InstallQueue,
@@ -808,6 +1050,7 @@ struct JobDeclaration {
 impl QueueDeclaration {
     fn new<Q: Queue<Db = PrimaryDb>>() -> Self {
         Self {
+            implicit: false,
             name: Q::NAME,
             marker: TypeId::of::<Q>(),
             install: ConfigRuntimeBuilder::queue_with::<Q>,

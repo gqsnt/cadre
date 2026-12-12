@@ -154,3 +154,11 @@ pub use background::{Background, BackgroundConfig, SpawnRejected, Spawned};
 pub use routine::{
     Cadence, Cursor, Lease, Routine, RoutineCx, RoutineInputs, RoutineRegistry, RoutineRunner, Tick,
 };
+
+// Job and Routine share these names. Keep glob imports unambiguous.
+impl PurgeExpiredFlash {
+    pub const NAME: &'static str = <Self as Job>::NAME;
+}
+impl PurgeExpiredIdempotency {
+    pub const NAME: &'static str = <Self as Job>::NAME;
+}

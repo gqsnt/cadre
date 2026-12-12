@@ -212,7 +212,7 @@ key = '${{secret:unavailable}}'
             .service::<Report>()
             .service::<Mailer>()
             .service::<Audit>()
-            .routes(move |boot| {
+            .routes_with(move |boot| {
                 assert_eq!(boot.profile(), Profile::Test);
                 let report = boot.service::<Report>()?;
                 let again = boot.service::<Report>()?;
@@ -246,7 +246,7 @@ key = '${{secret:unavailable}}'
     assert_eq!(lookups.load(Ordering::SeqCst), 2);
 
     // A script with no requested services skips all their inputs.
-    app!()
+    App::new()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
         .database::<ReportingDb>(EMPTY_SCHEMA)
         .service::<Report>()
@@ -284,7 +284,7 @@ impl Service for Right {
 
 #[tokio::test]
 async fn reports_duplicate_services_and_deterministic_cycles() {
-    let error = app!()
+    let error = App::new()
         .service::<Left>()
         .service::<Right>()
         .service::<Left>()
@@ -361,7 +361,7 @@ async fn work_catalog_places_scheduled_jobs_and_installs_only_its_producer() {
     fn has_mail<C: cadre::ContainsQueue<MailQueue, P>, P>() {}
     has_mail::<ScheduledWork, _>();
     let app = || {
-        app!()
+        App::new()
             .database::<PrimaryDb>(EMPTY_SCHEMA)
             .work::<ScheduledWork>(Housekeeping::Disabled)
     };
@@ -418,7 +418,7 @@ async fn lowers_typed_queues_and_applies_retry_backoff() {
     let source = format!("{CONFIG}\n[jobs.queues.mail]\nbackoff_base_secs=2\nbackoff_max_secs=2");
     let doc = ConfigDocument::from_toml_str_with_env(&source, None, |_| None).unwrap();
     let delay = SignedDuration::from_secs(2);
-    let app = app!()
+    let app = App::new()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
         .work::<(cadre::On<MailQueue, (RetryMail,)>,)>(cadre::Housekeeping::Disabled)
         .build_with_document(&doc, ServiceOverrides::new(), clock.clone())
@@ -452,7 +452,7 @@ async fn lowers_typed_queues_and_applies_retry_backoff() {
 #[tokio::test]
 async fn rejects_unknown_toml_queue() {
     let config = Config::from_toml_str(&format!("{CONFIG}\n[jobs.queues.unknown]"), None).unwrap();
-    let error = app!()
+    let error = App::new()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
         .build_with_config(config, ServiceOverrides::new())
         .await
@@ -468,7 +468,7 @@ async fn rejects_undeclared_databases_before_resolving_their_secrets() {
         None
     })
     .unwrap();
-    let error = app!()
+    let error = App::new()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
         .build_with_document(&document, ServiceOverrides::new(), test_clock())
         .await
@@ -479,7 +479,7 @@ async fn rejects_undeclared_databases_before_resolving_their_secrets() {
 #[tokio::test]
 async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
     let config = Config::from_toml_str(CONFIG, None).unwrap();
-    let app = app!()
+    let app = App::new()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
         .work::<(cadre::On<DefaultQueue, (PurgeExpiredIdempotency,)>,)>(
             cadre::Housekeeping::Disabled,
@@ -520,7 +520,7 @@ async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
 
     let config =
         Config::from_toml_str(&format!("{CONFIG}\n[flash]\nenabled = false"), None).unwrap();
-    let app = app!()
+    let app = App::new()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
         .work::<()>(cadre::Housekeeping::Enabled)
         .build_with_config(config, ServiceOverrides::new())
@@ -553,7 +553,7 @@ impl Job for InvalidSchedules {
 #[tokio::test]
 async fn invalid_schedules_report_all_errors_without_panicking() {
     let config = Config::from_toml_str(CONFIG, None).unwrap();
-    let error = app!()
+    let error = App::new()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
         .work::<(On<MailQueue, (InvalidSchedules,)>,)>(Housekeeping::Disabled)
         .build_with_config(config, ServiceOverrides::new())
@@ -733,7 +733,7 @@ async fn custom_auth_infers_backend_and_extension_receives_injected_inputs() {
             .service::<Audit>()
             .work::<(cadre::On<DefaultQueue, (Review,)>,)>(cadre::Housekeeping::Disabled)
             .extend::<Extension>()
-            .routes(|_| Ok(Routes(Scope::root())))
+            .routes_with(|_| Ok(Routes(Scope::root())))
             .build_with_document(&doc, ServiceOverrides::new(), clock.clone())
             .await
             .unwrap();
@@ -867,7 +867,7 @@ async fn bad_declarations_leave_the_database_directory_empty() {
     let base = || App::new().database::<PrimaryDb>(EMPTY_SCHEMA);
     let backoff = || base().work::<(On<MailQueue, (RetryMail,)>,)>(Housekeeping::Disabled);
     let webhook = |both| {
-        base().routes(move |_| {
+        base().routes_with(move |_| {
             Ok(WebhookRoutes {
                 root: Scope::root(),
                 static_verifier: both,
@@ -929,7 +929,7 @@ async fn bad_declarations_leave_the_database_directory_empty() {
             "jobs.queues.mail.backoff_base_secs",
         ),
         (
-            base().routes(|_| Ok(Routes(Scope::root()))),
+            base().routes_with(|_| Ok(Routes(Scope::root()))),
             "",
             "protected route `/check` requires authentication",
         ),

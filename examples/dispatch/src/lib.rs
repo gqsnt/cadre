@@ -69,7 +69,7 @@ fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::
         .auth_managed::<DispatchIdentity>()
         .error_type::<DispatchError>()
         .extend::<DispatchHttp>()
-        .routes(|_| Ok(AppRoutes::new()))
+        .routes::<AppRoutes>()
 }
 
 #[cfg(test)]

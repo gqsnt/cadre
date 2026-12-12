@@ -53,7 +53,7 @@ async fn fixture(url: &str, clock: TestClock) -> Result<(Runtime, PaymentGateway
     let payments = PaymentGateway::new(config.require()?)?;
     let audit = AuditSink::new(config.require()?);
     let app = app()
-        .routes(|_| Ok(CarrierProbe(Scope::root())))
+        .routes_with(|_| Ok(CarrierProbe(Scope::root())))
         .test()
         .postgres(url)
         .config_document(config)

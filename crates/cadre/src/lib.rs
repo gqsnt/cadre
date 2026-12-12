@@ -6,6 +6,8 @@ pub mod config;
 pub mod cx_ext;
 pub mod database;
 pub mod describe;
+pub mod env;
+pub use env::*;
 mod health;
 mod managed_auth;
 pub mod prelude;
@@ -13,7 +15,7 @@ pub mod runtime;
 pub mod service;
 
 pub use app::{ConfigRuntimeBuilder, Runtime, RuntimeBuilder};
-pub use blueprint::{App, AuthSpec, Boot, HttpExtension, HttpPolicies};
+pub use blueprint::{App, AppBuilder, AuthSpec, Boot, HttpExtension, HttpPolicies, JobGroup};
 pub use cadre_auth as auth;
 pub use cadre_core as core;
 pub use cadre_data as data;
@@ -84,14 +86,16 @@ pub use http::{
     WebhookError, WebhookResolver, WebhookVerifier, request_id, verify_webhook_body,
 };
 pub use jobs::{
-    ActorId, CancellationToken, Catalog, ContainsJob, ContainsQueue, CronConfig, CronSchedule,
-    CronScheduleBuilder, CronScheduler, DeadFilter, DefaultQueue, Delegated, DelegatedAction,
-    DelegatedAuthBackend, DelegatedFor, Delivery, DrainOutcome, Housekeeping, Job, JobCx,
-    JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds, JobRegistry, JobRegistryBuilder,
-    JobSchedules, Jobs, LeaseLost, MissedTickPolicy, On, PurgeExpiredFlash,
-    PurgeExpiredIdempotency, Queue, RequeueReport, ScheduleExpr, SchedulePolicy, ShutdownReport,
-    Supervisor, SupervisorHandle, WorkerConfig, WorkerPool, enqueue_in, livez, readyz,
-    requeue_dead, shutdown_signal, shutdown_token, tracked_upgrade,
+    ActorId, Background, BackgroundConfig, Cadence, CancellationToken, Catalog, ContainsJob,
+    ContainsQueue, CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler, Cursor,
+    DeadFilter, DefaultQueue, Delegated, DelegatedAction, DelegatedAuthBackend, DelegatedFor,
+    Delivery, DrainOutcome, Execution, Housekeeping, Job, JobCx, JobEnqueueOptions, JobError,
+    JobId, JobInputs, JobNeeds, JobProducer, JobRegistry, JobRegistryBuilder, JobSchedules, Jobs,
+    Lease, LeaseLost, Limit, MissedTickPolicy, On, Priority, PurgeExpiredFlash,
+    PurgeExpiredIdempotency, Queue, RequeueReport, Routine, RoutineCx, RoutineInputs, ScheduleExpr,
+    SchedulePolicy, Scope as AdmissionScope, ShutdownReport, SpawnRejected, Supervisor,
+    SupervisorHandle, Tick, WorkerConfig, WorkerPool, enqueue_in, livez, readyz, requeue_dead,
+    shutdown_signal, shutdown_token, tracked_upgrade,
 };
 pub use managed_auth::{IdentityRecentAuth, clear_stale_session_response};
 pub use route::{
