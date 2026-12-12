@@ -1,5 +1,8 @@
 //! Declarative application assembly on top of the Cadre runtime.
 
+#[doc(hidden)]
+pub mod modules;
+
 use std::{
     any::{TypeId, type_name},
     collections::{BTreeMap, BTreeSet},

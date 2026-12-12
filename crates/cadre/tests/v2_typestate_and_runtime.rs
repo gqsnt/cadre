@@ -1,5 +1,8 @@
 use cadre::{
     ConfigDocument, CxUntypedExt, DefaultQueue, On, Queue,
+    blueprint::modules::{
+        Capped, Concurrency, High, JobOf, Low, Module, Normal, RoutineOf, ServiceOf,
+    },
     jobs::{JobAuthKind, ProcessOutcome},
     topcoat::router::{Body, request::Request},
 };
@@ -93,6 +96,129 @@ async fn reverse_wiring_and_group_inputs() {
     assert!(runtime.admission().is_some());
     assert_eq!(runtime.jobs().registered_jobs().len(), 2);
     assert!(runtime.routine_runner().is_some());
+}
+
+struct Shipping;
+impl Module for Shipping {
+    type Registrations = (
+        Concurrency<
+            Budget,
+            4,
+            (
+                High<Message>,
+                (
+                    Capped<Low<Trace>, 2>,
+                    Capped<Normal<cadre::PurgeExpiredFlash>, 0>,
+                ),
+            ),
+        >,
+        RoutineOf<Refresh>,
+        JobOf<cadre::PurgeExpiredIdempotency>,
+    );
+}
+
+#[tokio::test]
+async fn named_modules_compose_in_both_orders() -> Result<()> {
+    struct Clients;
+    impl Module for Clients {
+        type Registrations = ServiceOf<Client>;
+    }
+
+    for app in [
+        cadre::app!()
+            .module::<Shipping>()
+            .provide(String::from("fake"))
+            .module::<Clients>()
+            .database::<PrimaryDb>(SCHEMA)
+            .routes::<Routes>(),
+        cadre::app!()
+            .module::<Clients>()
+            .database::<PrimaryDb>(SCHEMA)
+            .module::<Shipping>()
+            .provide(String::from("fake"))
+            .routes_typed_with(|boot| {
+                assert_eq!(boot.service::<Client>()?.0, "fake");
+                Ok(Routes::default())
+            }),
+    ] {
+        let runtime = app.test().open().await?;
+        assert!(runtime.routine_runner().is_some());
+        let description = runtime.describe();
+        assert_eq!(description.jobs.len(), 4);
+        for (name, priority, limit, cap) in [
+            (Message::NAME, "high", Some(Budget::NAME), 4),
+            (Trace::NAME, "low", Some(Budget::NAME), 2),
+            (
+                <cadre::PurgeExpiredFlash as Job>::NAME,
+                "normal",
+                Some(Budget::NAME),
+                0,
+            ),
+            (
+                <cadre::PurgeExpiredIdempotency as Job>::NAME,
+                "normal",
+                None,
+                1,
+            ),
+        ] {
+            let job = description
+                .jobs
+                .iter()
+                .find(|job| job.name == name)
+                .unwrap();
+            assert_eq!(
+                (job.priority, job.limit, job.cap),
+                (priority, limit, Some(cap))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn named_module_accepts_inline_service_before_or_after_and_provided_service() -> Result<()> {
+    struct GroupedMessage;
+    impl Module for GroupedMessage {
+        type Registrations = Concurrency<Budget, 4, (High<Message>,)>;
+    }
+    struct Cleanup;
+    impl Limit for Cleanup {
+        const NAME: &'static str = "cleanup";
+    }
+
+    for app in [
+        cadre::app!()
+            .service::<Client>()
+            .module::<GroupedMessage>()
+            .concurrency::<Cleanup>(3, |g| g.job::<Trace>(Priority::Low))
+            .provide(String::from("fake"))
+            .database::<PrimaryDb>(SCHEMA)
+            .routes::<Routes>(),
+        cadre::app!()
+            .concurrency::<Cleanup>(3, |g| g.job::<Trace>(Priority::Low))
+            .module::<GroupedMessage>()
+            .service::<Client>()
+            .provide(String::from("fake"))
+            .database::<PrimaryDb>(SCHEMA)
+            .routes::<Routes>(),
+        cadre::app!()
+            .module::<GroupedMessage>()
+            .provide(Client("fake".into()))
+            .job::<Trace>()
+            .database::<PrimaryDb>(SCHEMA)
+            .routes_typed_with(|_| Ok(Routes::default())),
+    ] {
+        let runtime = app.test().open().await?;
+        let description = runtime.describe();
+        assert_eq!(description.jobs.len(), 2);
+        let grouped = description
+            .jobs
+            .iter()
+            .find(|job| job.name == Message::NAME)
+            .unwrap();
+        assert_eq!((grouped.limit, grouped.cap), (Some(Budget::NAME), Some(4)));
+    }
+    Ok(())
 }
 
 #[tokio::test]

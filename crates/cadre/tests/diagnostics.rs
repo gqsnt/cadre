@@ -595,6 +595,49 @@ where
 }
 
 #[test]
+fn named_shipping_module_without_audit_names_the_grouped_job() {
+    missing_dependency(
+        "named_shipping_module_without_audit",
+        r#"
+use cadre::blueprint::modules::{Capped, Concurrency, Low, Module, ServiceOf};
+use cadre::serde::{Deserialize, Serialize};
+
+#[derive(Clone)]
+struct AuditSink;
+#[derive(Clone)]
+struct CarrierClient;
+impl Service for CarrierClient {
+    type Inputs = ();
+    fn boot(_: ()) -> Result<Self> { Ok(Self) }
+}
+struct Carrier;
+impl Limit for Carrier {
+    const NAME: &'static str = "carrier";
+}
+#[derive(Serialize, Deserialize)]
+#[serde(crate = "cadre::serde")]
+struct SyncShipment { shipment_id: u64 }
+impl Job for SyncShipment {
+    type Inputs = (Shared<CarrierClient>, Shared<AuditSink>);
+    const NAME: &'static str = "sync_shipment";
+    async fn run(self, _: &JobCx, _: Delivery, _: (CarrierClient, AuditSink)) -> Result<()> {
+        Ok(())
+    }
+}
+struct Shipping;
+impl Module for Shipping {
+    type Registrations = (ServiceOf<CarrierClient>, Concurrency<Carrier, 4, (Capped<Low<SyncShipment>, 2>,)>);
+}
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
+    cadre::app!().module::<Shipping>().routes::<R>();
+}
+"#,
+        "missing service `AuditSink` required by `SyncShipment`",
+        ".service::<AuditSink>() or .provide(...)",
+    );
+}
+
+#[test]
 fn shipping_without_sync_names_the_producing_routine() {
     missing_dependency(
         "shipping_without_sync",
