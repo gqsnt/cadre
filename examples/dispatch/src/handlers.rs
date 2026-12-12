@@ -46,7 +46,7 @@ pub struct LoginForm {
     next: Option<String>,
 }
 
-pub fn login_page(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
+pub fn login_page(cx: &Cx, routes: AppRoutes, (): ()) -> BoxView<'_> {
     view! {
         let query = Validated::<LoginQuery>::from_query(cx)?.into_inner();
         let csrf = guest_csrf_token(cx)?;
@@ -72,14 +72,14 @@ pub fn login_page(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
 pub async fn login_submit(
     cx: &Cx,
     routes: AppRoutes,
+    mut db: Conn,
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
 
-    let mut db = cx.db()?;
     let user = Account::filter(Account::fields().email().eq(input.email))
         .first()
-        .exec(&mut db)
+        .exec(&mut *db)
         .await?
         .filter(|user| user.disabled_at.is_none());
     let outcome = cx
@@ -135,8 +135,7 @@ pub async fn login_submit(
     Ok(redirect.into_see_other())
 }
 
-pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
-    let mut db = cx.db()?;
+pub async fn logout(cx: &Cx, routes: AppRoutes, mut db: Conn) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     let cookie = Auth::<ManagedAuth<DispatchIdentity>>::logout_in_tx(cx, &mut tx).await?;
     tx.commit_and(cookie).await?;
@@ -151,17 +150,21 @@ struct ShipmentFilter {
     per_page: PerPage<50, 25>,
 }
 
-pub fn shipments_index(cx: &Cx, tenant_id: TenantId, routes: TenantsRoutes) -> BoxView<'_> {
+pub fn shipments_index(
+    cx: &Cx,
+    tenant_id: TenantId,
+    routes: TenantsRoutes,
+    mut db: Conn,
+) -> BoxView<'_> {
     view! {
         let query = Validated::<Paged<ShipmentFilter>>::from_query(cx)?.into_inner();
         let binding = (tenant_id, "shipments-by-descending-id", &query.filter);
-        let mut db = cx.db()?;
         let shipments = Shipment::filter(Shipment::fields().tenant_id().eq(tenant_id))
             .order_by(Shipment::fields().id().desc())
             .paginate(query.filter.per_page.as_usize());
         let page = match query.cursor.as_deref() {
-            Some(token) => shipments.after(cx.open_cursor(&binding, token)?).exec(&mut db).await?,
-            None => shipments.exec(&mut db).await?,
+            Some(token) => shipments.after(cx.open_cursor(&binding, token)?).exec(&mut *db).await?,
+            None => shipments.exec(&mut *db).await?,
         };
         let next = cx.next_cursor(&page, &binding)?;
         let flash: FlashView<'_> = cx.flash();
@@ -254,6 +257,7 @@ async fn insert_shipment(
     tx: &mut Tx<'_>,
     tenant_id: TenantId,
     input: &ShipmentInput,
+    labels: Enqueue<CreateShippingLabel>,
 ) -> Result<ShipmentReceipt> {
     let now = tx.now_utc();
     let shipment = Shipment::create()
@@ -273,8 +277,8 @@ async fn insert_shipment(
         })?;
     Auth::<ManagedAuth<DispatchIdentity>>::authorize_in_tx(cx, tx, CreateShipmentAction, &shipment)
         .await?;
-    cx.jobs()?
-        .enqueue_in(
+    labels
+        .in_tx(
             tx,
             CreateShippingLabel {
                 tenant_id: Some(tenant_id),
@@ -292,11 +296,11 @@ pub async fn shipment_create_form(
     cx: &Cx,
     tenant_id: TenantId,
     routes: TenantsRoutes,
+    (mut db, fraud, labels): (Conn, Svc<FraudScorer>, Enqueue<CreateShippingLabel>),
     ValidatedForm(input): ValidatedForm<ShipmentInput>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
     let target = routes.shipments_index.url(tenant_id)?;
-    let mut db = cx.db()?;
     let mut tx = db.begin().await?;
     Auth::<ManagedAuth<DispatchIdentity>>::authorize_tenant_in_tx(
         cx,
@@ -304,7 +308,7 @@ pub async fn shipment_create_form(
         CreateShipmentAction,
     )
     .await?;
-    if !cx.service::<FraudScorer>()?.allows(input.risk_score) {
+    if !fraud.allows(input.risk_score) {
         tx.rollback().await?;
         return Flash::redirect_field_error(
             cx,
@@ -315,17 +319,20 @@ pub async fn shipment_create_form(
         )
         .await;
     }
-    insert_shipment(cx, &mut tx, tenant_id, &input).await?;
+    insert_shipment(cx, &mut tx, tenant_id, &input, labels).await?;
     tx.commit().await?;
     Flash::put_redirect(cx, target, FlashPayload::message("Shipment created.")).await
 }
 
-pub fn shipment_label(cx: &Cx, (tenant_id, shipment_id): (TenantId, ShipmentId)) -> BoxView<'_> {
+pub fn shipment_label(
+    cx: &Cx,
+    (tenant_id, shipment_id): (TenantId, ShipmentId),
+    mut db: Conn,
+) -> BoxView<'_> {
     view! {
-        let mut db = cx.db()?;
         let shipment = Shipment::in_tenant(tenant_id, shipment_id)
             .first()
-            .exec(&mut db)
+            .exec(&mut *db)
             .await?
             .ok_or_else(not_found)?;
         <html lang="en">
@@ -346,11 +353,11 @@ pub fn shipment_label(cx: &Cx, (tenant_id, shipment_id): (TenantId, ShipmentId))
 pub async fn api_create_shipment(
     cx: &Cx,
     tenant_id: TenantId,
+    (mut db, fraud, labels): (Conn, Svc<FraudScorer>, Enqueue<CreateShippingLabel>),
     ValidatedJson(input): ValidatedJson<ShipmentInput>,
 ) -> Result<(StatusCode, Json<ShipmentReceipt>)> {
     let input = input.into_inner();
     let key = cx.idempotency_key()?;
-    let mut db = cx.db()?;
     let mut tx = db.begin().await?;
     let proof = Auth::<ManagedAuth<DispatchIdentity>>::authorize_tenant_in_tx(
         cx,
@@ -362,10 +369,10 @@ pub async fn api_create_shipment(
     let request = &input;
     let receipt = tx
         .idempotent(cx, key, &binding, async move |tx| {
-            if !cx.service::<FraudScorer>()?.allows(request.risk_score) {
+            if !fraud.allows(request.risk_score) {
                 return Err(DispatchError::FraudBlocked.into());
             }
-            insert_shipment(cx, tx, tenant_id, request).await
+            insert_shipment(cx, tx, tenant_id, request, labels).await
         })
         .await?;
     tx.commit().await?;
@@ -390,11 +397,11 @@ pub struct RefundReceipt {
 pub async fn api_refund_invoice(
     cx: &Cx,
     (tenant_id, invoice_id): (TenantId, InvoiceId),
+    (mut db, refunds): (Conn, Enqueue<IssueRefund>),
     ValidatedJson(input): ValidatedJson<RefundInput>,
 ) -> Result<(StatusCode, Json<RefundReceipt>)> {
     let input = input.into_inner();
     let key = cx.idempotency_key()?;
-    let mut db = cx.db()?;
     let mut tx = db.begin().await?;
     let invoice = Invoice::in_tenant(tenant_id, invoice_id)
         .first()
@@ -424,9 +431,9 @@ pub async fn api_refund_invoice(
                 &invoice,
             )
             .await?;
-            cx.jobs()?
+            refunds
                 .delegated(ActorId::from_display(proof.user().id))
-                .enqueue_in(
+                .in_tx(
                     tx,
                     IssueRefund {
                         tenant_id: Some(tenant_id),
@@ -454,12 +461,12 @@ pub struct AnalyticsMetric {
 pub async fn api_tenant_analytics(
     cx: &Cx,
     tenant_id: TenantId,
+    mut db: Conn<AnalyticsDb>,
 ) -> Result<Json<Vec<AnalyticsMetric>>> {
     Auth::<ManagedAuth<DispatchIdentity>>::authorize_tenant_read(cx, ReadAnalyticsAction)?;
-    let mut db = cx.db_for::<AnalyticsDb>()?;
     let metrics = DailyMetric::filter(DailyMetric::fields().tenant_id().eq(tenant_id))
         .order_by(DailyMetric::fields().day().desc())
-        .exec(&mut db)
+        .exec(&mut *db)
         .await?;
     Ok(Json(
         metrics
@@ -473,18 +480,21 @@ pub async fn api_tenant_analytics(
     ))
 }
 
-pub async fn payment_webhook(cx: &Cx, body: Body) -> Result<(StatusCode, Json<serde_json::Value>)> {
+pub async fn payment_webhook(
+    cx: &Cx,
+    (mut db, webhooks): (Conn, Enqueue<ProcessPaymentWebhook>),
+    body: Body,
+) -> Result<(StatusCode, Json<serde_json::Value>)> {
     let verified = verify_webhook_body(cx, body, now_utc(cx)?).await?;
     let job: ProcessPaymentWebhook = serde_json::from_slice(&verified.body)
         .map_err(|_| bad_request("invalid payment webhook payload"))?;
-    let mut db = cx.db()?;
     let mut tx = db.begin().await?;
     tx.idempotent(
         cx,
         IdempotencyKey::new(verified.replay_key)?,
         &(),
         async move |tx| {
-            cx.jobs()?.enqueue_in(tx, job).await?;
+            webhooks.in_tx(tx, job).await?;
             Ok(())
         },
     )

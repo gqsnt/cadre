@@ -27,6 +27,17 @@ fn now() -> Timestamp {
 
 const CONFIG: &str = include_str!("../cadre.toml");
 
+#[test]
+fn checked_router_mounts_every_dispatch_endpoint() {
+    let routes = dispatch::AppRoutes::new();
+    let router = cadre::TypedMountable::mount_into_builder(
+        routes.clone(),
+        topcoat::router::Router::builder(),
+    )
+    .build();
+    cadre::TypedRouteTree::root_scope(&routes).assert_all_mounted(&router);
+}
+
 struct CarrierProbe(Scope);
 
 impl Mountable for CarrierProbe {

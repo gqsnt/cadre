@@ -3,14 +3,17 @@
 use std::{num::NonZeroU32, time::Duration};
 
 use cadre::{
-    CorsPolicy, Guard, GuestCsrfExt, PolicyGroup, RateLimit,
+    CorsPolicy, Guard, GuestCsrfExt, RateLimit,
     auth::{Access, TenantScope},
     http::LimitKey,
     prelude::*,
 };
 use topcoat::router::RouterBuilder;
 
-use crate::{InvoiceId, PaymentGateway, ShipmentId, TenantId, handlers};
+use crate::{
+    AnalyticsDb, CreateShippingLabel, FraudScorer, InvoiceId, IssueRefund, PaymentGateway,
+    ProcessPaymentWebhook, ShipmentId, TenantId, handlers,
+};
 
 const TENANT_ID: &str = "tenant_id";
 const SHIPMENT_ID: &str = "shipment_id";
@@ -40,33 +43,38 @@ impl TenantsRoutes {
     }
 }
 
-impl Mountable for TenantsRoutes {
-    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
-        (&self).mount_into(builder)
+impl TypedMountable for TenantsRoutes {
+    type Needs = RouteNeeds<(Conn, Svc<FraudScorer>, Enqueue<CreateShippingLabel>)>;
+
+    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
+        (&self).mount_into_builder(builder)
     }
 }
 
-impl Mountable for &TenantsRoutes {
-    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
-        builder
+impl TypedMountable for &TenantsRoutes {
+    type Needs = <TenantsRoutes as TypedMountable>::Needs;
+
+    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
+        CheckedRouter::<Self::Needs>::new(builder)
             .mount(
-                PolicyGroup::new(Guard::Session, Access::tenant(&self.tenant))
-                    .format(Format::Html)
-                    .mount(
-                        self.shipments_index
-                            .page_with(self.clone(), handlers::shipments_index),
-                    )
-                    .mount(
-                        self.shipment_create_form
-                            .route_with(self.clone(), handlers::shipment_create_form),
-                    ),
+                self.shipments_index
+                    .page_with_deps(self.clone(), handlers::shipments_index)
+                    .protected(Guard::Session, Access::tenant(&self.tenant))
+                    .format(Format::Html),
+            )
+            .mount(
+                self.shipment_create_form
+                    .route_with_deps(self.clone(), handlers::shipment_create_form)
+                    .protected(Guard::Session, Access::tenant(&self.tenant))
+                    .format(Format::Html),
             )
             .mount(
                 self.shipment_label
-                    .page(handlers::shipment_label)
+                    .page_deps(handlers::shipment_label)
                     .protected(Guard::None, Access::signed_url("shipments.label"))
                     .format(Format::Html),
             )
+            .into_inner()
     }
 }
 
@@ -126,34 +134,47 @@ impl AppRoutes {
     }
 }
 
-impl RouteTree for AppRoutes {
+// Managed auth requires an explicit public policy on health endpoints.
+struct PublicHealth(HealthRoutes);
+
+impl TypedMountable for PublicHealth {
+    type Needs = <HealthRoutes as TypedMountable>::Needs;
+
+    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
+        self.0.mount_public(builder)
+    }
+}
+
+impl TypedRouteTree for AppRoutes {
+    type Needs = RouteNeeds<(
+        Conn,
+        Conn<AnalyticsDb>,
+        Svc<FraudScorer>,
+        Svc<PaymentGateway>,
+        Enqueue<CreateShippingLabel>,
+        Enqueue<IssueRefund>,
+        Enqueue<ProcessPaymentWebhook>,
+    )>;
+
     fn root_scope(&self) -> &Scope {
         &self.root
     }
-}
 
-impl Mountable for AppRoutes {
-    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
-        (&self).mount_into(builder)
-    }
-}
-
-impl Mountable for &AppRoutes {
-    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
+    fn mount_typed(self, router: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
         let cors = CorsPolicy::origins(["https://portal.dispatch.example"])
             .allow_headers(["authorization", "content-type", "idempotency-key"])
             .max_age(Duration::from_secs(600));
-        self.health
-            .mount_public(builder)
+        router
+            .mount(PublicHealth(self.health.clone()))
             .mount(
                 self.login
-                    .page_with(self.clone(), handlers::login_page)
+                    .page_with_deps(self.clone(), handlers::login_page)
                     .protected(Guard::None, Access::Public)
                     .format(Format::Html),
             )
             .mount(
                 self.login_submit
-                    .route_with(self.clone(), handlers::login_submit)
+                    .route_with_deps(self.clone(), handlers::login_submit)
                     .guest_csrf()
                     .protected(Guard::None, Access::Public)
                     .format(Format::Html)
@@ -161,14 +182,14 @@ impl Mountable for &AppRoutes {
             )
             .mount(
                 self.logout
-                    .route_with(self.clone(), handlers::logout)
+                    .route_with_deps(self.clone(), handlers::logout)
                     .protected(Guard::Session, Access::Authenticated)
                     .format(Format::Html),
             )
             .mount(&self.tenants)
             .mount(
                 self.api_create_shipment
-                    .route(handlers::api_create_shipment)
+                    .route_deps(handlers::api_create_shipment)
                     .protected(Guard::Bearer, Access::tenant(&self.api_tenant))
                     .format(Format::Json)
                     .body_limit(32 * 1024)
@@ -183,20 +204,20 @@ impl Mountable for &AppRoutes {
             )
             .mount(
                 self.api_refund_invoice
-                    .route(handlers::api_refund_invoice)
+                    .route_deps(handlers::api_refund_invoice)
                     .protected(Guard::Bearer, Access::tenant(&self.api_tenant))
                     .format(Format::Json)
                     .cors(cors),
             )
             .mount(
                 self.api_tenant_analytics
-                    .route(handlers::api_tenant_analytics)
+                    .route_deps(handlers::api_tenant_analytics)
                     .protected(Guard::Bearer, Access::tenant(&self.api_tenant))
                     .format(Format::Json),
             )
             .mount(
                 self.payment_webhook
-                    .route(handlers::payment_webhook)
+                    .route_deps(handlers::payment_webhook)
                     .protected(Guard::None, Access::Public)
                     .format(Format::Json)
                     .webhook_from::<PaymentGateway>(PaymentGateway::webhook_verifier),
