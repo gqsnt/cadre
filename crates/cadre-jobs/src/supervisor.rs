@@ -37,7 +37,7 @@ use topcoat::{
 };
 use tracing::{debug, info, warn};
 
-use crate::{cron::CronScheduler, engine::WorkerPool};
+use crate::{Background, BackgroundConfig, RoutineRunner, cron::CronScheduler, engine::WorkerPool};
 
 /// Default bounded SQL probe timeout for [`readyz`].
 pub const DEFAULT_READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -476,6 +476,8 @@ pub struct Supervisor {
     router: Option<Arc<Router>>,
     handle: SupervisorHandle,
     worker_pools: Vec<WorkerPool>,
+    background: Background,
+    routines: Vec<RoutineRunner>,
     cron: Option<CronScheduler>,
     drain_timeout: Duration,
     readiness_grace: Duration,
@@ -509,6 +511,8 @@ impl Supervisor {
     pub fn with_handle(router: Router, handle: SupervisorHandle) -> Self {
         Self {
             router: Some(Arc::new(router)),
+            background: Background::new(handle.clone(), BackgroundConfig::default()),
+            routines: Vec::new(),
             handle,
             worker_pools: Vec::new(),
             cron: None,
@@ -525,6 +529,8 @@ impl Supervisor {
     pub fn background_only(handle: SupervisorHandle) -> Self {
         Self {
             router: None,
+            background: Background::new(handle.clone(), BackgroundConfig::default()),
+            routines: Vec::new(),
             handle,
             worker_pools: Vec::new(),
             cron: None,
@@ -540,6 +546,23 @@ impl Supervisor {
     #[must_use]
     pub fn handle(&self) -> SupervisorHandle {
         self.handle.clone()
+    }
+
+    pub fn background(&self) -> Background {
+        self.background.clone()
+    }
+
+    /// Set limits before distributing background handles.
+    #[must_use]
+    pub fn with_background_config(mut self, config: BackgroundConfig) -> Self {
+        self.background.configure(config);
+        self
+    }
+
+    #[must_use]
+    pub fn routines(mut self, runner: RoutineRunner) -> Self {
+        self.routines.push(runner);
+        self
     }
 
     /// Attaches a [`WorkerPool`] coordinated with this supervisor's drain & cutoff tokens.
@@ -635,7 +658,13 @@ impl Supervisor {
             remote_addr: None,
         };
 
-        let mut background = spawn_background(&self.handle, self.worker_pools, self.cron);
+        let mut background = spawn_background(
+            &self.handle,
+            self.worker_pools,
+            self.cron,
+            self.routines,
+            self.background,
+        );
 
         // HTTP connection lifecycle channels (mirroring pinned topcoat-router 0.12.1).
         let (http_drain_tx, http_drain_rx) = watch::channel(());
@@ -773,7 +802,13 @@ impl Supervisor {
     /// Runs background workers and/or cron without an HTTP listener until `signal` resolves,
     /// executing the same readiness/drain/cutoff coordination.
     pub async fn run_until(self, signal: impl Future<Output = ()>) -> ShutdownReport {
-        let mut background = spawn_background(&self.handle, self.worker_pools, self.cron);
+        let mut background = spawn_background(
+            &self.handle,
+            self.worker_pools,
+            self.cron,
+            self.routines,
+            self.background,
+        );
 
         signal.await;
         let started = std::time::Instant::now();
@@ -857,8 +892,27 @@ fn spawn_background(
     handle: &SupervisorHandle,
     pools: Vec<WorkerPool>,
     cron: Option<CronScheduler>,
+    routines: Vec<RoutineRunner>,
+    background: Background,
 ) -> JoinSet<usize> {
     let mut tasks = JoinSet::new();
+    let stop = handle.drain_token();
+    tasks.spawn(async move {
+        stop.cancelled().await;
+        background.drain().await;
+        0
+    });
+    for runner in routines {
+        let stop = handle.drain_token();
+        let cutoff = handle.cutoff_token();
+        tasks.spawn(async move {
+            if let Err(err) = runner.run(stop, cutoff).await {
+                warn!("routine runner exited with error: {err}");
+                return 1;
+            }
+            0
+        });
+    }
     for pool in pools {
         let stop = handle.drain_token();
         let cutoff = handle.cutoff_token();

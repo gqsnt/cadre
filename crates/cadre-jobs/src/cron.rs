@@ -515,6 +515,32 @@ impl ScheduleExpr {
         Ok(Some((total, tail)))
     }
 
+    pub(crate) fn due_summary(
+        &self,
+        last_scheduled: Timestamp,
+        now: Timestamp,
+        policy: MissedTickPolicy,
+    ) -> Result<(usize, Vec<Timestamp>)> {
+        // `total` is the exact number of due instants; `due` holds (at least) the trailing
+        // instants each policy may run. `Every` uses O(1) arithmetic so long outages are never
+        // truncated by the enumeration cap.
+        let keep = match policy {
+            MissedTickPolicy::CatchUp { max } => usize::try_from(max.get()).unwrap_or(usize::MAX),
+            MissedTickPolicy::Skip | MissedTickPolicy::RunLatest => 1,
+        };
+        let (total, due) = match self.every_due_summary(last_scheduled, now, keep)? {
+            Some(summary) => summary,
+            None if !matches!(policy, MissedTickPolicy::CatchUp { .. }) => {
+                self.calendar_due_summary(last_scheduled, now)?
+            }
+            None => {
+                let all = self.due_instants_between(last_scheduled, now)?;
+                (all.len(), all)
+            }
+        };
+        Ok((total, due))
+    }
+
     /// Returns `true` if `now` is itself an exact scheduled instant (used when seeding a brand-new
     /// schedule with no persisted cursor row yet).
     pub fn matches_exact(&self, now: Timestamp) -> Result<bool> {
@@ -1192,23 +1218,10 @@ impl CronScheduler {
             return Ok(());
         };
 
-        // `total` is the exact number of due instants; `due` holds (at least) the trailing
-        // instants each policy may run. `Every` uses O(1) arithmetic so long outages are never
-        // truncated by the enumeration cap.
-        let keep = match schedule.missed_policy {
-            MissedTickPolicy::CatchUp { max } => usize::try_from(max.get()).unwrap_or(usize::MAX),
-            MissedTickPolicy::Skip | MissedTickPolicy::RunLatest => 1,
-        };
-        let (total, due) = match schedule.expr.every_due_summary(last_scheduled, now, keep)? {
-            Some(summary) => summary,
-            None if !matches!(schedule.missed_policy, MissedTickPolicy::CatchUp { .. }) => {
-                schedule.expr.calendar_due_summary(last_scheduled, now)?
-            }
-            None => {
-                let all = schedule.expr.due_instants_between(last_scheduled, now)?;
-                (all.len(), all)
-            }
-        };
+        let (total, due) =
+            schedule
+                .expr
+                .due_summary(last_scheduled, now, schedule.missed_policy)?;
         if total == 0 || due.is_empty() {
             return Ok(());
         }
@@ -1424,10 +1437,10 @@ impl std::fmt::Display for LeaseLost {
 }
 impl std::error::Error for LeaseLost {}
 
-async fn upsert_cursor(
+pub(crate) async fn upsert_cursor(
     tx: &mut toasty::Transaction<'_>,
     schedule_id: &str,
-    last_scheduled_for_utc: Timestamp,
+    last_scheduled_for_utc: impl Into<Option<Timestamp>>,
     owner_id: &str,
     now: Timestamp,
     lease_duration: SignedDuration,
@@ -1452,12 +1465,15 @@ async fn upsert_cursor(
     } else {
         "excluded.last_scheduled_for_utc".to_owned()
     };
+    // Lease-only claims insert a NULL horizon and preserve any existing cursor.
+    let horizon = last_scheduled_for_utc.into();
+    let value = if horizon.is_some() { "{5}" } else { "NULL" };
     let sql = render_sql(
         &cap,
         &format!(
             "INSERT INTO {CRON_CURSORS_TABLE_NAME} \
-             (schedule_id, last_scheduled_for_utc, lease_owner, lease_until, updated_at) \
-             VALUES ({{1}}, {{2}}, {{3}}, {{4}}, {{5}}) \
+             (schedule_id, lease_owner, lease_until, updated_at, last_scheduled_for_utc) \
+             VALUES ({{1}}, {{2}}, {{3}}, {{4}}, {value}) \
              ON CONFLICT(schedule_id) DO UPDATE SET \
                last_scheduled_for_utc = {cursor_update}, \
                lease_owner = excluded.lease_owner, \
@@ -1469,17 +1485,15 @@ async fn upsert_cursor(
                 OR {CRON_CURSORS_TABLE_NAME}.lease_until <= excluded.updated_at"
         ),
     )?;
-    let affected = toasty::sql::statement(sql)
+    let mut statement = toasty::sql::statement(sql)
         .bind(schedule_id.to_owned())
-        .bind(timestamp_bind_value(
-            cap.native_timestamp,
-            last_scheduled_for_utc,
-        ))
         .bind(owner_id.to_owned())
         .bind(timestamp_bind_value(cap.native_timestamp, lease_until))
-        .bind(timestamp_bind_value(cap.native_timestamp, now))
-        .exec(tx)
-        .await?;
+        .bind(timestamp_bind_value(cap.native_timestamp, now));
+    if let Some(ts) = horizon {
+        statement = statement.bind(timestamp_bind_value(cap.native_timestamp, ts));
+    }
+    let affected = statement.exec(tx).await?;
     if affected == 0 {
         return Err(LeaseLost.into());
     }

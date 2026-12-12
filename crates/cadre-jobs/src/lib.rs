@@ -143,3 +143,10 @@ pub use supervisor::{
     livez, readyz, shutdown_signal, shutdown_token, tracked_upgrade, try_supervisor_handle,
 };
 pub use tokio_util::sync::CancellationToken;
+
+mod background;
+mod routine;
+pub use background::{Background, BackgroundConfig, SpawnRejected, Spawned};
+pub use routine::{
+    Cadence, Cursor, Lease, Routine, RoutineCx, RoutineInputs, RoutineRegistry, RoutineRunner, Tick,
+};

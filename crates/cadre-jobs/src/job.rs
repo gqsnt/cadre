@@ -1094,7 +1094,7 @@ impl JobRegistry {
             }
         };
 
-        NewOutboxEntry {
+        let id = NewOutboxEntry {
             queue: spec.queue,
             job_name: spec.name,
             job_version: spec.version,
@@ -1106,8 +1106,10 @@ impl JobRegistry {
             deadline_utc,
             created_at: now,
         }
-        .insert(tx)
-        .await
+        .insert(&mut *tx)
+        .await?;
+        crate::routine::record_enqueue(tx, id);
+        Ok(id)
     }
 }
 

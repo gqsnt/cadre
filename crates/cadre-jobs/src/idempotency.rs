@@ -18,3 +18,21 @@ impl Job for PurgeExpiredIdempotency {
         Ok(())
     }
 }
+
+impl crate::Routine for PurgeExpiredIdempotency {
+    type Inputs = ();
+    const NAME: &'static str = <Self as Job>::NAME;
+    const LEASE: crate::Lease = crate::Lease::Exclusive;
+
+    fn cadence() -> crate::Cadence {
+        crate::Cadence::every_hours(1)
+    }
+    fn boot(_: ()) -> Result<Self> {
+        Ok(Self)
+    }
+
+    async fn tick(&self, cx: &crate::RoutineCx, _tick: &mut crate::Tick<'_>) -> Result<()> {
+        purge_expired_idempotency(&cx.db().db(), cx.now_utc()).await?;
+        Ok(())
+    }
+}
