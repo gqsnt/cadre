@@ -135,6 +135,17 @@ fn check_sources(dir: &Path, example: &str) {
             ]);
         }
         if example == "backroom" {
+            forbid(&[
+                "BackroomWork",
+                "MailQueue",
+                ".work::",
+                ".housekeeping(",
+                "Jobs::",
+                "JobEnqueueOptions",
+            ]);
+            if path.ends_with("src/handlers.rs") {
+                assert_eq!(code.matches("cx.jobs()?.enqueue_in(").count(), 2);
+            }
             if path.ends_with("src/lib.rs") {
                 forbid(&["connect_memory", "build_app_with"]);
             }

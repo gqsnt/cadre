@@ -7,12 +7,13 @@ use std::{
 };
 
 use backroom::{
-    ArchiveOrder, MailConfig, MailProvider, MailQueue,
+    ArchiveOrder, MailConfig, MailProvider, Mailer,
     auth::{
         AppAuth, BackroomAuth, BackroomIdentity, BearerScopes, RefundOrder, SESSION_COOKIE_BASE,
         SessionMeta,
     },
     handlers::{RefundDto, hash_secret},
+    jobs::{NotifyRefund, SendWelcomeEmail},
     models::{AuditEvent, Membership, Order, OrderStatus, Org, Refund, Role, User},
     routes::AppRoutes,
 };
@@ -20,7 +21,7 @@ use cadre::toasty_core::driver::operation::TransactionMode;
 use cadre::{
     Access, ActorId, AuthBackend, BindingPolicyExt, CancellationToken, Clock, Config,
     ConfigDocument, Cx, Data, DatabaseConfig, DefaultQueue, Driver, Guard, IdempotencyEntry, Job,
-    JobEnqueueOptions, ManagedAuth, PasswordHasher, Profile, PurgeExpiredFlash,
+    JobEnqueueOptions, Limit, ManagedAuth, PasswordHasher, Profile, PurgeExpiredFlash,
     PurgeExpiredIdempotency, Queue, Result, Router, RouterBuilderExt, Scope, TestClock,
     auth::{
         NewSession, PasswordHasherConfig, RotateOutcome, TenantScope, VerifyOutcome, token_hash_hex,
@@ -46,9 +47,7 @@ fn test_backroom() -> cadre::TestLoader<'static> {
             config.set_app_name("backroom".into());
             config.set_public_origin(Some(ORIGIN.into()));
             config.auth_mut().cookie_base = Some(SESSION_COOKIE_BASE.into());
-            let mail = config.jobs_mut().queues.get_mut(MailQueue::NAME).unwrap();
-            mail.concurrency = 2;
-            mail.lease_duration_secs = 60;
+            config.jobs_mut().lease_duration_secs = Some(60);
         })
 }
 
@@ -206,8 +205,8 @@ public_origin = "https://backroom.test"
 [databases.main]
 path = "backroom.db"
 auto_schema = false
-[jobs.queues.default]
-[jobs.queues.mail]
+[jobs]
+lease_duration_secs = 60
 [secrets]
 master_key = "${secret:master}"
 "#,
@@ -1946,7 +1945,7 @@ async fn signup_unique_email_422_remember_me_login_custom_session_and_audit_trai
     .await
     .unwrap();
     assert_eq!(welcome_jobs.len(), 1);
-    assert_eq!(welcome_jobs[0].queue, MailQueue::NAME);
+    assert_eq!(welcome_jobs[0].queue, DefaultQueue::NAME);
     assert_eq!(welcome_jobs[0].created_at, clock.now_utc());
 
     // 2. Duplicate signup email hits real SQLite UNIQUE(email) -> field-level 422 on "email" with ZERO cookie or side effects!
@@ -2148,37 +2147,35 @@ async fn m5_html_refund_enqueues_notify_refund_and_worker_delivers_exactly_once(
     let queued = notify_refund_jobs(&mut db.db()).await;
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].state, OutboxState::Ready);
-    assert_eq!(queued[0].queue, MailQueue::NAME);
-    assert_eq!(app.queue_names(), [DefaultQueue::NAME, MailQueue::NAME]);
+    assert_eq!(queued[0].queue, DefaultQueue::NAME);
+    assert_eq!(app.admissions().len(), 1);
+    let arbiter = app.admission().unwrap();
 
     let mut tx = db.begin().await.unwrap();
-    let archive_id = app
-        .jobs()
-        .jobs_for::<backroom::BackroomWork>()
-        .unwrap()
-        .enqueue_in(
+    let archive_id = arbiter
+        .producer()
+        .enqueue_with(
             &mut tx,
             ArchiveOrder {
                 org_id: s.org.id,
                 order_id: s.order.id,
             },
-            JobEnqueueOptions::default().delegated(ActorId::new(s.admin.id.to_string())),
+            JobEnqueueOptions::default()
+                .run_at(clock.now_utc() + SignedDuration::from_mins(1))
+                .delegated(ActorId::new(s.admin.id.to_string())),
         )
         .await
         .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(mail.dispatch_attempts(), 0);
 
-    let pool = app
-        .worker_pool_for::<MailQueue>()
-        .expect("mail worker pool");
-    let outcome = pool.process_one(CancellationToken::new()).await.unwrap();
+    let outcome = arbiter.process_one(CancellationToken::new()).await.unwrap();
     assert!(
         matches!(outcome, ProcessOutcome::Acked { .. }),
         "expected Acked, got {outcome:?}"
     );
-    // The mail queue is empty even with an archive job waiting on the default queue.
-    let idle = pool.process_one(CancellationToken::new()).await.unwrap();
+    // The archive is scheduled for later, so no more work is due.
+    let idle = arbiter.process_one(CancellationToken::new()).await.unwrap();
     assert!(matches!(idle, ProcessOutcome::Idle), "got {idle:?}");
 
     let sent = mail.sent_messages();
@@ -2245,10 +2242,8 @@ async fn m5_notify_refund_past_max_age_dead_letters_with_zero_dispatches() {
     clock.advance(SignedDuration::from_hours(23) + SignedDuration::from_secs(1));
     assert!(clock.now_utc() > deadline);
 
-    let pool = app
-        .worker_pool_for::<MailQueue>()
-        .expect("mail worker pool");
-    let outcome = pool.process_one(CancellationToken::new()).await.unwrap();
+    let arbiter = app.admission().unwrap();
+    let outcome = arbiter.process_one(CancellationToken::new()).await.unwrap();
     assert!(
         matches!(
             outcome,
@@ -2264,7 +2259,7 @@ async fn m5_notify_refund_past_max_age_dead_letters_with_zero_dispatches() {
 }
 
 #[tokio::test]
-async fn m5_cron_purge_expired_flash_sweeps_only_expired_rows() {
+async fn m5_routine_purge_expired_flash_sweeps_only_expired_rows() {
     let t0 = "2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap();
     let clock = TestClock::new(t0);
     let app = test_backroom().clock(clock.clone()).open().await.unwrap();
@@ -2291,40 +2286,17 @@ async fn m5_cron_purge_expired_flash_sweeps_only_expired_rows() {
         .await
         .unwrap();
 
-    let scheduler = app
-        .cron_scheduler()
-        .expect("configured flash purge scheduler");
-    let schedules: Vec<_> = scheduler
-        .schedules()
-        .iter()
-        .filter(|schedule| schedule.id() == PurgeExpiredFlash::NAME)
-        .collect();
-    assert_eq!(schedules.len(), 1);
-    let schedule_id = schedules[0].id();
-    assert_eq!(schedule_id, PurgeExpiredFlash::NAME);
-    scheduler.seed_cursor(schedule_id, t0).await.unwrap();
-    scheduler
-        .seed_cursor(
-            PurgeExpiredIdempotency::NAME,
-            t0 + SignedDuration::from_mins(15),
-        )
-        .await
-        .unwrap();
-
-    // Advance one full 15-minute period: the first flash row has expired, the second has not.
-    clock.advance(SignedDuration::from_mins(15));
-    let report = scheduler.tick_once().await.unwrap();
-    assert_eq!(report.committed.len(), 1, "report={report:?}");
-    assert_eq!(report.committed[0].0, schedule_id);
-
-    let pool = app
-        .worker_pool_for::<DefaultQueue>()
-        .expect("default worker pool");
-    let outcome = pool.process_one(CancellationToken::new()).await.unwrap();
-    assert!(
-        matches!(outcome, ProcessOutcome::Acked { .. }),
-        "expected Acked, got {outcome:?}"
-    );
+    let runner = app.routine_runner().expect("automatic housekeeping");
+    let description = app.describe();
+    for name in [PurgeExpiredFlash::NAME, PurgeExpiredIdempotency::NAME] {
+        let mut routines = description.routines.iter().filter(|r| r.name == name);
+        assert!(routines.next().unwrap().enabled);
+        assert!(routines.next().is_none());
+    }
+    assert_eq!(runner.tick_once().await.unwrap(), 0);
+    clock.advance(SignedDuration::from_hours(1));
+    assert_eq!(runner.tick_once().await.unwrap(), 2);
+    assert_eq!(runner.tick_once().await.unwrap(), 0);
 
     let remaining = FlashEntry::all().exec(&mut db).await.unwrap();
     assert_eq!(remaining.len(), 1, "only the non-expired row survives");
@@ -2358,8 +2330,8 @@ async fn production_config_derives_keys_and_accepts_receipts_across_rotation() {
 name = "backroom"
 profile = "production"
 public_origin = "https://backroom.test"
-[jobs.queues.default]
-[jobs.queues.mail]
+[jobs]
+lease_duration_secs = 60
 [services.mail]
 from = "receipts@backroom.example"
 api_key = "${secret:mail}"
@@ -2514,12 +2486,25 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
     };
     let app = build().open().await.unwrap();
     let config = app.config().unwrap();
-    for (queue, concurrency, lease) in [("default", 4, 30), ("mail", 2, 60)] {
-        assert_eq!(config.jobs().queues[queue].concurrency, concurrency);
-        assert_eq!(config.jobs().queues[queue].lease_duration_secs, lease);
-    }
+    assert_eq!(config.jobs().lease_duration_secs, Some(60));
     assert_eq!(app.bind_addr(), "127.0.0.1:3000");
-    assert_eq!(app.queue_names(), ["default", "mail"]);
+    let description = app.describe();
+    assert_eq!(description.limits.len(), 1);
+    assert_eq!(description.limits[0].name, Mailer::NAME);
+    assert_eq!(description.limits[0].max, 2);
+    for (name, limit, priority) in [
+        (ArchiveOrder::NAME, None, "normal"),
+        (NotifyRefund::NAME, Some(Mailer::NAME), "high"),
+        (SendWelcomeEmail::NAME, Some(Mailer::NAME), "normal"),
+    ] {
+        let job = description
+            .jobs
+            .iter()
+            .find(|job| job.name == name)
+            .unwrap();
+        assert_eq!(job.limit, limit);
+        assert_eq!(job.priority, priority);
+    }
     let seeded = seed(&mut app.db_for::<PrimaryDb>().unwrap().db()).await;
     drop(app);
 
@@ -2594,11 +2579,10 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
             _ => JobEnqueueOptions::default().delegated(ActorId::new(s.admin.id.to_string())),
         };
         let mut tx = db.begin().await.unwrap();
-        let id = app
-            .jobs()
-            .jobs_for::<backroom::BackroomWork>()
-            .unwrap()
-            .enqueue_in(
+        let arbiter = app.admission().unwrap();
+        let id = arbiter
+            .producer()
+            .enqueue_with(
                 &mut tx,
                 ArchiveOrder {
                     org_id: order.org_id,
@@ -2622,12 +2606,7 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
             assert_eq!(changed, 1);
         }
 
-        let outcome = app
-            .worker_pool_for::<DefaultQueue>()
-            .expect("default worker pool")
-            .process_one(CancellationToken::new())
-            .await
-            .unwrap();
+        let outcome = arbiter.process_one(CancellationToken::new()).await.unwrap();
         let outbox = OutboxEntry::filter(OutboxEntry::fields().id().eq(id))
             .exec(&mut db)
             .await

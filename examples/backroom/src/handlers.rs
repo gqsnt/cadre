@@ -3,7 +3,7 @@
 use std::fmt;
 
 use cadre::{
-    FlashPayload, IdempotencyKey, JobEnqueueOptions, Paged, PerPage,
+    FlashPayload, IdempotencyKey, Paged, PerPage,
     auth::{BearerHash, LoginOptions, PasswordHashError, VerifyOutcome},
     clear_stale_session_response,
     data::ToastyErrorExt,
@@ -272,14 +272,13 @@ pub async fn signup(
         .exec(&mut tx)
         .await?;
 
-    Jobs::<crate::BackroomWork>::from_http(cx)?
+    cx.jobs()?
         .enqueue_in(
             &mut tx,
             SendWelcomeEmail {
                 user_id: user.id,
                 org_id: org.id,
             },
-            JobEnqueueOptions::default(),
         )
         .await?;
 
@@ -616,13 +615,12 @@ async fn apply_refund(
         .exec(tx)
         .await?;
 
-    Jobs::<crate::BackroomWork>::from_http(cx)?
+    cx.jobs()?
         .enqueue_in(
             tx,
             NotifyRefund {
                 refund_id: refund.id,
             },
-            JobEnqueueOptions::default(),
         )
         .await?;
 

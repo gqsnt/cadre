@@ -115,13 +115,11 @@ impl MailProvider {
     }
 }
 
-/// Outbound email jobs run on their own workers.
-pub struct MailQueue;
+/// Shared concurrency limit for outbound email.
+pub struct Mailer;
 
-impl Queue for MailQueue {
-    type Db = PrimaryDb;
-
-    const NAME: &'static str = "mail";
+impl Limit for Mailer {
+    const NAME: &'static str = "mailer";
 }
 
 /// Typed transactional outbox job enqueued atomically with every committed refund.
