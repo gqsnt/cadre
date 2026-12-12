@@ -19,7 +19,7 @@ pub mod describe;
 pub mod env;
 pub mod extractors;
 pub use env::*;
-pub use extractors::{AuthCx, Job, Service};
+pub use extractors::{Auth, Job, Service};
 mod health;
 mod managed_auth;
 mod model_inventory;
@@ -56,7 +56,7 @@ pub use toasty::codegen_support::core as toasty_core;
 pub use topcoat;
 
 pub use auth::{
-    Access, Action, Auth, AuthBackend, AuthRecheck, AuthSessionTx, BearerBinding, BearerLabel,
+    Access, Action, AuthBackend, AuthRecheck, AuthSessionTx, BearerBinding, BearerLabel,
     BindingPolicyExt, CredentialGrant, Decision, Guard, GuestCsrf, GuestCsrfExt, Identity,
     PasswordHasher, PolicyGroup, Proof, Read, ReadProof, Resource, SessionCookie, SignedHref,
     SignedUrlConfig, Write, guest_csrf_token, verify_guest_csrf, verify_guest_csrf_routes,
@@ -108,15 +108,14 @@ pub use jobs::{
     ActorId, AdmissionArbiter, AdmissionConfig, Background, BackgroundConfig, Cadence,
     CancellationToken, Catalog, ContainsJob, ContainsQueue, CronConfig, CronSchedule,
     CronScheduleBuilder, CronScheduler, Cursor, DeadFilter, DefaultQueue, Delegated,
-    DelegatedAction, DelegatedAuthBackend, DelegatedFor, Delivery, DrainOutcome, Execution,
-    Housekeeping, JobCx, JobCxUntypedExt, JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds,
-    JobProducer, JobRegistry, JobRegistryBuilder, JobSchedules, Jobs, Lease, LeaseLost, Limit,
-    MissedTickPolicy, On, Priority, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
-    RequeueReport, RoutineCx, RoutineCxUntypedExt, RoutineInputs, RoutineInputsContext,
-    RoutineRegistry, RoutineRunner, ScheduleExpr, SchedulePolicy, Scope as AdmissionScope,
-    ShutdownReport, SpawnRejected, Supervisor, SupervisorHandle, Tick, WorkPlan, WorkerConfig,
-    WorkerPool, enqueue_in, livez, readyz, requeue_dead, shutdown_signal, shutdown_token,
-    tracked_upgrade,
+    DelegatedAction, DelegatedAuthBackend, Delivery, DrainOutcome, Execution, Housekeeping, JobCx,
+    JobCxUntypedExt, JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds, JobProducer,
+    JobRegistry, JobRegistryBuilder, JobSchedules, Jobs, Lease, LeaseLost, Limit, MissedTickPolicy,
+    On, Priority, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, RequeueReport, RoutineCx,
+    RoutineCxUntypedExt, RoutineInputs, RoutineInputsContext, RoutineRegistry, RoutineRunner,
+    ScheduleExpr, SchedulePolicy, Scope as AdmissionScope, ShutdownReport, SpawnRejected,
+    Supervisor, SupervisorHandle, Tick, WorkPlan, WorkerConfig, WorkerPool, enqueue_in, livez,
+    readyz, requeue_dead, shutdown_signal, shutdown_token, tracked_upgrade,
 };
 pub use managed_auth::{IdentityRecentAuth, clear_stale_session_response};
 pub use route::{

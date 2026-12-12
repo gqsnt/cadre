@@ -8,7 +8,7 @@
 use std::num::NonZeroU32;
 
 use cadre::{
-    AuthCx, Guard, GuestCsrfExt, RateLimit,
+    Guard, GuestCsrfExt, RateLimit,
     auth::{Access, TenantScope},
     http::LimitKey,
     prelude::*,
@@ -65,7 +65,7 @@ impl OrdersRoutes {
 }
 
 impl TypedMountable for OrdersRoutes {
-    type Needs = RouteNeeds<(AuthCx<BackroomAuth>, Db, Job<NotifyRefund>)>;
+    type Needs = RouteNeeds<(Auth<BackroomAuth>, Db, Job<NotifyRefund>)>;
 
     fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
         (&self).mount_into_builder(builder)
@@ -185,7 +185,7 @@ impl TypedMountable for PublicHealth {
 
 impl TypedRouteTree for AppRoutes {
     type Needs = RouteNeeds<(
-        AuthCx<BackroomAuth>,
+        Auth<BackroomAuth>,
         Db,
         Service<BrandService>,
         Job<SendWelcomeEmail>,

@@ -1,15 +1,15 @@
 use std::time::Duration;
 
 use cadre::{
-    Access, Action, ActorId, Auth, CancellationToken, CredentialGrant, Decision, DefaultQueue,
+    Access, Action, ActorId, CancellationToken, CredentialGrant, Decision, DefaultQueue,
     DelegatedAction, Guard, GuestCsrfExt, IdentityRecentAuth, JobEnqueueOptions, Profile,
     PublicOrigin, Read, ResolvedConfig, Resource, Runtime, RuntimeBuilder, TestClock,
     auth::{PasswordHasher, PasswordHasherConfig, VerifyOutcome, generate_token},
-    clear_stale_session_response, db, enqueue_in, guest_csrf_token,
+    db, enqueue_in, guest_csrf_token,
     jiff::SignedDuration,
     jobs::ProcessOutcome,
     prelude::{
-        AuthCx, BindingFormatExt, BindingPolicyExt, Cx, Delivery, Format, FromCx, IdentityLoader,
+        Auth, BindingFormatExt, BindingPolicyExt, Cx, Delivery, Format, FromCx, IdentityLoader,
         JobCx, ManagedAuth, Result, RouterBuilderExt, Scope,
     },
     toasty::Db as RawDb,
@@ -24,8 +24,7 @@ use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 
 const ORIGIN: &str = "https://app.test";
-type TestAuthCx = AuthCx<ManagedAuth<TestIdentity>>;
-type TestAuth = Auth<ManagedAuth<TestIdentity>>;
+type TestBackend = ManagedAuth<TestIdentity>;
 
 #[derive(Clone, Debug, toasty::Model)]
 struct Account {
@@ -47,9 +46,9 @@ impl cadre::AuthUser for Account {
 }
 
 #[derive(Default)]
-struct TestIdentity;
+struct TestIdentity<const N: usize = 0>;
 
-impl IdentityLoader for TestIdentity {
+impl<const N: usize> IdentityLoader for TestIdentity<N> {
     type User = Account;
     type TenantId = u64;
     type Membership = u64;
@@ -93,7 +92,7 @@ impl Resource for Record {
 #[derive(Clone, Copy)]
 struct Inspect;
 
-impl Action<ManagedAuth<TestIdentity>, Record> for Inspect {
+impl Action<TestBackend, Record> for Inspect {
     type Kind = Read;
 
     fn decide(
@@ -111,21 +110,16 @@ impl Action<ManagedAuth<TestIdentity>, Record> for Inspect {
     }
 }
 
-impl DelegatedAction<ManagedAuth<TestIdentity>, Record> for Inspect {}
+impl DelegatedAction<TestBackend, Record> for Inspect {}
 
 #[derive(Serialize, Deserialize)]
 struct RecordJob(u64);
 
 impl cadre::define::Job for RecordJob {
-    type Inputs = cadre::Delegated<ManagedAuth<TestIdentity>>;
+    type Inputs = cadre::Delegated<TestBackend>;
     const NAME: &'static str = "managed_auth.record";
 
-    async fn run(
-        self,
-        _: &JobCx,
-        _: Delivery,
-        auth: cadre::DelegatedFor<ManagedAuth<TestIdentity>>,
-    ) -> Result<()> {
+    async fn run(self, _: &JobCx, _: Delivery, auth: Self::Inputs) -> Result<()> {
         let record = Record(self.0);
         let proof = auth.authorize_action(Inspect, &record).await?;
         assert_eq!(proof.user().id, self.0);
@@ -133,12 +127,18 @@ impl cadre::define::Job for RecordJob {
     }
 }
 
-async fn login_form(cx: &Cx) -> Result<String> {
-    assert!(TestAuth::try_identity(cx)?.is_none());
+async fn login_form(cx: &Cx, auth: Auth<TestBackend>) -> Result<String> {
+    assert!(auth.try_identity(cx)?.is_none());
+    assert!(auth.identity(cx).is_err());
+    assert!(Auth::<ManagedAuth<TestIdentity<1>>>::from_cx(cx).is_err());
+    assert!(std::ptr::eq(
+        auth.backend(cx)?,
+        cadre::auth::Auth::<TestBackend>::backend(cx)?,
+    ));
     guest_csrf_token(cx)
 }
 
-async fn login(cx: &Cx, auth: TestAuthCx) -> Result<String> {
+async fn login(cx: &Cx, auth: Auth<TestBackend>) -> Result<String> {
     assert!(auth.try_identity(cx)?.is_none());
     let mut db = db(cx)?;
     let user = Account::get_by_id(&mut db, 1).await?;
@@ -152,11 +152,11 @@ async fn login(cx: &Cx, auth: TestAuthCx) -> Result<String> {
     )
     .await?;
     tx.commit_and(cookie).await?;
-    Ok(TestAuth::identity(cx)?.csrf_token()?.to_owned())
+    Ok(auth.identity(cx)?.csrf_token()?.to_owned())
 }
 
-async fn account(cx: &Cx) -> Result<String> {
-    let identity = TestAuth::identity(cx)?;
+async fn account(cx: &Cx, auth: Auth<TestBackend>) -> Result<String> {
+    let identity = auth.identity(cx)?;
     assert!(identity.session_token_hash().is_some());
     Ok(format!(
         "{}:{}",
@@ -168,7 +168,7 @@ async fn account(cx: &Cx) -> Result<String> {
 #[derive(Clone, Copy)]
 struct Edit;
 
-impl Action<ManagedAuth<TestIdentity>, Record> for Edit {
+impl Action<TestBackend, Record> for Edit {
     type Kind = cadre::Write;
 
     fn decide(
@@ -186,7 +186,7 @@ impl Action<ManagedAuth<TestIdentity>, Record> for Edit {
     }
 }
 
-async fn edit_account(cx: &Cx, auth: TestAuthCx) -> Result<String> {
+async fn edit_account(cx: &Cx, auth: Auth<TestBackend>) -> Result<String> {
     let identity = auth.identity(cx)?;
     let record = Record(identity.user().id);
     let mut db = db(cx)?;
@@ -197,8 +197,8 @@ async fn edit_account(cx: &Cx, auth: TestAuthCx) -> Result<String> {
     Ok(id.to_string())
 }
 
-async fn session_change(cx: &Cx, rotate: bool) -> Result<String> {
-    let identity = TestAuth::identity(cx)?;
+async fn session_change(cx: &Cx, auth: Auth<TestBackend>, rotate: bool) -> Result<String> {
+    let identity = auth.identity(cx)?;
     let mut db = db(cx)?;
     let mut tx = db.begin().await?;
     let cookie = if rotate {
@@ -208,22 +208,22 @@ async fn session_change(cx: &Cx, rotate: bool) -> Result<String> {
     };
     tx.commit_and(cookie).await?;
     assert!(identity.session_token_hash().is_none());
-    Ok(match TestAuth::try_identity(cx)? {
+    Ok(match auth.try_identity(cx)? {
         Some(identity) => identity.csrf_token()?.to_owned(),
         None => String::new(),
     })
 }
 
-async fn rotate(cx: &Cx) -> Result<String> {
-    session_change(cx, true).await
+async fn rotate(cx: &Cx, auth: Auth<TestBackend>) -> Result<String> {
+    session_change(cx, auth, true).await
 }
 
-async fn logout(cx: &Cx) -> Result<String> {
-    session_change(cx, false).await
+async fn logout(cx: &Cx, auth: Auth<TestBackend>) -> Result<String> {
+    session_change(cx, auth, false).await
 }
 
-async fn reset(cx: &Cx) -> Result<Response> {
-    clear_stale_session_response::<TestIdentity>(cx, Scope::root().lit("login").get().url_static())
+async fn reset(cx: &Cx, auth: Auth<TestBackend>) -> Result<Response> {
+    auth.clear_stale_session_response(cx, Scope::root().lit("login").get().url_static())
         .await
 }
 
@@ -238,7 +238,7 @@ fn routes<const CONFIGURED: bool>(
         .mount(
             root.lit("login")
                 .get()
-                .route(login_form)
+                .route_deps(login_form)
                 .protected(Guard::None, Access::Public)
                 .format(Format::Html),
         )
@@ -253,7 +253,7 @@ fn routes<const CONFIGURED: bool>(
         .mount(
             root.lit("account")
                 .get()
-                .route(account)
+                .route_deps(account)
                 .protected(Guard::Session, Access::Authenticated)
                 .format(Format::Html),
         )
@@ -267,21 +267,21 @@ fn routes<const CONFIGURED: bool>(
         .mount(
             root.lit("rotate")
                 .post()
-                .route(rotate)
+                .route_deps(rotate)
                 .protected(Guard::Session, Access::Authenticated)
                 .format(Format::Html),
         )
         .mount(
             root.lit("logout")
                 .post()
-                .route(logout)
+                .route_deps(logout)
                 .protected(Guard::Session, Access::Authenticated)
                 .format(Format::Html),
         )
         .mount(
             root.lit("reset")
                 .post()
-                .route(reset)
+                .route_deps(reset)
                 .csrf_exempt()
                 .protected(Guard::None, Access::Public)
                 .format(Format::Html),
@@ -445,7 +445,7 @@ auto_schema = true
     let hash = cadre::topcoat::session::Token::decode(session.value())
         .unwrap()
         .hash();
-    let backend = ManagedAuth::new(app.db().db(), TestIdentity);
+    let backend = ManagedAuth::new(app.db().db(), TestIdentity::<0>);
     let mut handle = app.db();
     let mut tx = handle.begin().await.unwrap();
     assert!(
@@ -633,8 +633,24 @@ async fn verifies_and_upgrades_only_a_matching_outdated_password() {
     );
 }
 
+#[test]
+fn managed_plan_uses_the_checked_auth_type() {
+    use cadre::blueprint::modules::AppPlan;
+    let _: AppPlan<(Auth<TestBackend>,)> = cadre::app!().plan().auth_managed::<TestIdentity>();
+}
+
+#[test]
+fn auth_is_a_zero_sized_copy_handle_and_delegated_resolves_to_itself() {
+    fn copy_handle<T: Copy>() {}
+    fn job_input<T: cadre::JobInputs<Values = T>>() {}
+    copy_handle::<cadre::Auth<TestBackend>>();
+    assert_eq!(std::mem::size_of::<Auth<TestBackend>>(), 0);
+    job_input::<cadre::Delegated<TestBackend>>();
+    job_input::<(cadre::Service<String>, cadre::Delegated<TestBackend>)>();
+}
+
 #[tokio::test]
-async fn auth_cx_accepts_guests_and_authenticated_requests_but_requires_the_layer() {
+async fn auth_accepts_guests_and_authenticated_requests_but_requires_the_layer() {
     let app = ready_app().await;
     let login = sign_in(&app).await;
     let cookie = cookie_pair(&login);
@@ -644,7 +660,7 @@ async fn auth_cx_accepts_guests_and_authenticated_requests_but_requires_the_laye
     assert_eq!(body(response).await, "1");
 
     async fn without_layer(cx: &Cx) -> Result<String> {
-        assert!(TestAuthCx::from_cx(cx).is_err());
+        assert!(Auth::<TestBackend>::from_cx(cx).is_err());
         Ok(String::new())
     }
 

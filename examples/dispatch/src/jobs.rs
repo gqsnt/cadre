@@ -1,9 +1,8 @@
 //! Dispatch's typed outbox jobs, shared limits, and routines.
 
-use crate::DispatchIdentity;
 use cadre::{
-    Cadence, Cursor, Db, Delegated, DelegatedFor, Delivery, Job, JobCx, JobError, Lease,
-    ManagedAuth, MissedTickPolicy, Result, RoutineCx, Service, TenantOwned, Tick, define,
+    Cadence, Cursor, Db, Delegated, Delivery, Job, JobCx, JobError, Lease, MissedTickPolicy,
+    Result, RoutineCx, Service, TenantOwned, Tick, define,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -13,8 +12,8 @@ use toasty::Executor;
 
 use crate::{
     AnalyticsDb, ApproveRefund, AuditEvent, AuditSink, CancelShipmentAction, CarrierClient,
-    Invoice, InvoiceId, InvoiceStatus, MailerService, PaymentGateway, Shipment, ShipmentId,
-    ShipmentStatus, Tenant, TenantId,
+    DispatchAuth, Invoice, InvoiceId, InvoiceStatus, MailerService, PaymentGateway, Shipment,
+    ShipmentId, ShipmentStatus, Tenant, TenantId,
     metrics::{utc_midnight, write_daily_metric},
 };
 
@@ -102,10 +101,7 @@ pub struct IssueRefund {
 }
 
 impl define::Job for IssueRefund {
-    type Inputs = (
-        Service<PaymentGateway>,
-        Delegated<ManagedAuth<DispatchIdentity>>,
-    );
+    type Inputs = (Service<PaymentGateway>, Delegated<DispatchAuth>);
     const NAME: &'static str = "dispatch.issue_refund";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
 
@@ -113,10 +109,7 @@ impl define::Job for IssueRefund {
         self,
         cx: &JobCx,
         delivery: Delivery,
-        (payments, auth): (
-            Service<PaymentGateway>,
-            DelegatedFor<ManagedAuth<DispatchIdentity>>,
-        ),
+        (payments, auth): Self::Inputs,
     ) -> Result<()> {
         let mut db = cx.db();
         let mut tx = db.begin().await?;
@@ -263,16 +256,11 @@ pub struct CancelShipment {
 }
 
 impl define::Job for CancelShipment {
-    type Inputs = Delegated<ManagedAuth<DispatchIdentity>>;
+    type Inputs = Delegated<DispatchAuth>;
     const NAME: &'static str = "dispatch.cancel_shipment";
     const MAX_ATTEMPTS: u32 = 3;
 
-    async fn run(
-        self,
-        cx: &JobCx,
-        _: Delivery,
-        auth: DelegatedFor<ManagedAuth<DispatchIdentity>>,
-    ) -> Result<()> {
+    async fn run(self, cx: &JobCx, _: Delivery, auth: Self::Inputs) -> Result<()> {
         let mut db = cx.db();
         let mut tx = db.begin().await?;
         let shipment = load_shipment(&mut tx, self.tenant_id, self.shipment_id).await?;

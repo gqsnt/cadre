@@ -7,8 +7,8 @@ use super::{
     WithProvided, WithRoutes, WithService,
 };
 use crate::{
-    Database, Db, HttpExtension, IdentityLoader, IntoProblem, Limit, Priority, Result, Schema,
-    Service, TypedRouteTree, define,
+    Database, Db, HttpExtension, IdentityLoader, IntoProblem, Limit, ManagedAuth, Priority, Result,
+    Schema, Service, TypedRouteTree, define,
     env::{Env, InputNeeds, JobKey, Nil, Satisfies, Store},
 };
 
@@ -18,7 +18,7 @@ pub trait Module {
     type Registrations;
 }
 
-pub use crate::Job;
+pub use crate::{Auth, Job};
 
 /// Register a recurring routine in a module or plan.
 pub struct Routine<T>(PhantomData<T>);
@@ -247,7 +247,10 @@ impl<D: Database> Step for Db<D> {
     type Value = Schema;
 }
 
-pub struct Auth<L>(PhantomData<L>);
+impl<L: IdentityLoader> Step for Auth<ManagedAuth<L>> {
+    type Value = PhantomData<fn() -> L>;
+}
+
 pub struct Extend<E>(PhantomData<E>);
 pub struct ErrorType<E>(PhantomData<E>);
 pub struct Provide<S>(S);
@@ -282,7 +285,7 @@ macro_rules! stored_steps {
     };
 }
 
-stored_steps!(Provide, Auth, Extend, ErrorType);
+stored_steps!(Provide, Extend, ErrorType);
 
 #[doc(hidden)]
 impl AppBuilder<Env, Nil, Nil> {
@@ -359,9 +362,9 @@ impl<S: Step, const CAN_CAP: bool> AppPlan<S, CAN_CAP> {
 
     pub fn auth_managed<L: IdentityLoader>(self) -> AppPlan<S::Out>
     where
-        S: Push<Auth<L>>,
+        S: Push<Auth<ManagedAuth<L>>>,
     {
-        self.append::<Auth<L>>(Auth::<L>(PhantomData))
+        self.append::<Auth<ManagedAuth<L>>>(PhantomData)
     }
 
     pub fn extend<E: HttpExtension>(self) -> AppPlan<S::Out>
@@ -519,10 +522,10 @@ impl<D: Store, S: Store, J: Store, A: Store, R: Store, T: Clone + Send + Sync + 
 }
 
 impl<D: Store, S: Store, J: Store, A: Store, R: Store, L: IdentityLoader>
-    Replay<AppBuilder<Env<D, S, J, A>, R>> for Auth<L>
+    Replay<AppBuilder<Env<D, S, J, A>, R>> for Auth<ManagedAuth<L>>
 {
     type Out = WithAuth<D, S, J, A, R, Nil, L>;
-    fn replay(_: Self, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
+    fn replay(_: Self::Value, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
         builder.auth_managed::<L>()
     }
 }

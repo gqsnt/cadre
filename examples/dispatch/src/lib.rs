@@ -13,8 +13,8 @@ pub mod services;
 mod shipping;
 
 pub use auth::{
-    ApproveRefund, CancelShipmentAction, CreateShipmentAction, DeviceSessionMeta, DispatchIdentity,
-    DispatchScopes, ReadAnalyticsAction,
+    ApproveRefund, CancelShipmentAction, CreateShipmentAction, DeviceSessionMeta, DispatchAuth,
+    DispatchIdentity, DispatchScopes, ReadAnalyticsAction,
 };
 pub use extensions::{
     AuditErrorObserver, AuditFlashObserver, BillingRefundScope, BrandedHtmlErrorRenderer,

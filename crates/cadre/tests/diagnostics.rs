@@ -466,7 +466,7 @@ fn route_missing_auth() {
         r#"
 fn build<L: IdentityLoader, R>()
 where
-    R: TypedRouteTree<Needs = RouteNeeds<AuthCx<ManagedAuth<L>>>> + Default + 'static,
+    R: TypedRouteTree<Needs = RouteNeeds<Auth<ManagedAuth<L>>>> + Default + 'static,
 {
     cadre::app!().routes::<R>();
 }
@@ -481,7 +481,7 @@ fn handler_uses_undeclared_auth() {
     compile_fail(
         "handler_uses_undeclared_auth",
         r#"
-async fn index<L: IdentityLoader>(_: &Cx, _: AuthCx<ManagedAuth<L>>) -> Result<String> {
+async fn index<L: IdentityLoader>(_: &Cx, _: Auth<ManagedAuth<L>>) -> Result<String> {
     Ok(String::new())
 }
 fn mount<L: IdentityLoader>(router: CheckedRouter<RouteNeeds<Db>>, scope: Scope) {
@@ -490,7 +490,7 @@ fn mount<L: IdentityLoader>(router: CheckedRouter<RouteNeeds<Db>>, scope: Scope)
 "#,
         &[
             "error[E0277]: auth backend `cadre::ManagedAuth<L>` is used by this route but not declared in `type Needs`",
-            "note: add `AuthCx<cadre::ManagedAuth<L>>` to `type Needs = RouteNeeds<(...)>`",
+            "note: add `Auth<cadre::ManagedAuth<L>>` to `type Needs = RouteNeeds<(...)>`",
         ],
     );
 }
@@ -1147,4 +1147,50 @@ async fn submit<J: define::Job, K: define::Job>(jobs: Job<J>, tx: &mut Tx<'_>, p
             "found type parameter `K`",
         ],
     );
+}
+
+#[test]
+fn auth_capabilities_are_scope_specific() {
+    compile_fail(
+        "static_auth",
+        "fn invalid<B: cadre::AuthBackend>(cx: &Cx) { let _ = Auth::<B>::identity(cx); }",
+        &["error[E0061]", "&Auth<B>"],
+    );
+    compile_fail(
+        "forge_auth",
+        "fn invalid<B: cadre::AuthBackend>() { let _ = Auth::<B>(std::marker::PhantomData); }",
+        &["error[E0423]", "private fields"],
+    );
+    for (case, input, method, args, scope) in [
+        ("forge_delegated", "Delegated", "new", "", "JobInputs"),
+        ("delegated_http", "Delegated", "from_cx", "cx", "FromCx"),
+        (
+            "delegated_routine",
+            "Delegated",
+            "describe",
+            "needs",
+            "RoutineInputs",
+        ),
+        ("http_job", "Auth", "describe", "needs", "JobInputs"),
+    ] {
+        // Only bring the trait for the scope under test into method lookup.
+        compile_fail(
+            case,
+            &format!(
+                r#"
+mod scope {{
+    use super::{{Cx, JobNeeds, {input}, {scope}}};
+    fn invalid<B: cadre::AuthBackend>(cx: &Cx, needs: &mut JobNeeds) {{
+        let _ = {input}::<B>::{method}({args});
+    }}
+}}
+"#
+            ),
+            &[
+                "error[E0599]",
+                &format!("named `{method}`"),
+                &format!("{input}<B>`"),
+            ],
+        );
+    }
 }

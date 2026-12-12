@@ -310,7 +310,7 @@ impl<Declared: List, J, I> DeclaresKey<JobKey<J>, I> for Declared where J: Decla
 
 #[diagnostic::on_unimplemented(
     message = "auth backend `{Self}` is used by this route but not declared in `type Needs`",
-    note = "add `AuthCx<{Self}>` to `type Needs = RouteNeeds<(...)>`"
+    note = "add `Auth<{Self}>` to `type Needs = RouteNeeds<(...)>`"
 )]
 pub trait DeclaredAuth<Declared, I> {}
 #[diagnostic::do_not_recommend]

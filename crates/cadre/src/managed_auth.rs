@@ -15,8 +15,8 @@ use topcoat::{
 };
 
 use crate::{
-    Auth, ClearStaleDecision, Cx, Get, Identity, IdentityLoader, ManagedAuth, PublicOrigin, Result,
-    RouteUrl, db, now_utc, public_origin,
+    ClearStaleDecision, Cx, Get, Identity, IdentityLoader, ManagedAuth, PublicOrigin, Result,
+    RouteUrl, auth::Auth as StaticAuth, db, now_utc, public_origin,
 };
 
 /// Clears a stale managed session cookie on an explicit same-origin recovery route.
@@ -37,8 +37,8 @@ pub async fn clear_stale_session_response<L: IdentityLoader>(
         return Err(forbidden().into());
     }
 
-    let backend = Auth::<ManagedAuth<L>>::backend(cx)?;
-    let mut cookies = Auth::<ManagedAuth<L>>::raw_session_cookies(cx)?.peekable();
+    let backend = StaticAuth::<ManagedAuth<L>>::backend(cx)?;
+    let mut cookies = StaticAuth::<ManagedAuth<L>>::raw_session_cookies(cx)?.peekable();
     if cookies.peek().is_none() {
         return redirect_to.see_other().into_response(cx);
     }
@@ -62,7 +62,7 @@ pub async fn clear_stale_session_response<L: IdentityLoader>(
 
     let response = redirect_to.see_other().into_response(cx)?;
     let jar = try_cookies(cx).ok_or_else(|| Error::msg("session recovery requires CookieLayer"))?;
-    jar.add(Auth::<ManagedAuth<L>>::expired_session_cookie(cx)?);
+    jar.add(StaticAuth::<ManagedAuth<L>>::expired_session_cookie(cx)?);
     Ok(response)
 }
 
@@ -79,7 +79,7 @@ impl<L: IdentityLoader> IdentityRecentAuth for Identity<'_, ManagedAuth<L>> {
         };
         let cx = self.context();
         db(cx)?;
-        let backend = Auth::<ManagedAuth<L>>::backend(cx)?;
+        let backend = StaticAuth::<ManagedAuth<L>>::backend(cx)?;
         let reauth_at = backend.load_reauth_at(hash).await?;
         let now = now_utc(cx)?;
         let max_age = SignedDuration::try_from(max_age)?;

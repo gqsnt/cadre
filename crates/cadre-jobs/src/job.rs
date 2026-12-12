@@ -115,7 +115,7 @@ pub enum EnqueueAuthority {
     #[default]
     Service,
     /// Work performed later on behalf of a specific actor whose live grants must be reloaded
-    /// before acting via [`DelegatedFor::authorize_action`].
+    /// before acting via [`Delegated::authorize_action`].
     Delegated(ActorId),
 }
 
@@ -491,8 +491,6 @@ impl<S: Clone + Send + Sync + 'static> cadre_route::FromCx for Service<S> {
 
 /// Low-level worker input resolving directly to the underlying value.
 pub struct Shared<S>(PhantomData<S>);
-/// Actor authority for the declared authentication backend.
-pub struct Delegated<B>(PhantomData<B>);
 
 mod sealed {
     use super::*;
@@ -584,9 +582,9 @@ impl<D: Database> JobInputs for Db<D> {
     }
 }
 impl<B: AuthBackend> Resolve for Delegated<B> {
-    type Output = DelegatedFor<B>;
+    type Output = Self;
     fn resolve(cx: &InputsContext<'_>) -> Result<Self::Output> {
-        Ok(DelegatedFor {
+        Ok(Self {
             auth: cx.0.auth.clone(),
             slot: cx
                 .0
@@ -602,7 +600,7 @@ impl<B: AuthBackend> Resolve for Delegated<B> {
     }
 }
 impl<B: AuthBackend> JobInputs for Delegated<B> {
-    type Values = DelegatedFor<B>;
+    type Values = Self;
     fn describe(needs: &mut JobNeeds) {
         needs
             .delegated_auth
@@ -868,21 +866,21 @@ impl JobCxUntypedExt for JobCx {
     }
 }
 
-/// Delivery authority scoped to the declared backend.
-pub struct DelegatedFor<B: AuthBackend> {
+/// Declare this job input to receive delivery authority scoped to the backend.
+pub struct Delegated<B: AuthBackend> {
     auth: JobAuth,
     slot: DelegatedAuthSlot<B>,
 }
 
-impl<B: AuthBackend> DelegatedFor<B> {
+impl<B: AuthBackend> Delegated<B> {
     /// Reloads the actor and membership using the delivery's declared backend.
     /// Opting in for another backend with the same tenant ID type is insufficient.
     ///
     /// ```compile_fail,E0277
     /// use cadre_auth::{Action, AuthBackend, DelegatedAction, Resource};
-    /// use cadre_jobs::DelegatedFor;
+    /// use cadre_jobs::Delegated;
     ///
-    /// async fn wrong_backend<B, Other, R, A>(auth: DelegatedFor<B>, action: A, record: &R)
+    /// async fn wrong_backend<B, Other, R, A>(auth: Delegated<B>, action: A, record: &R)
     /// where
     ///     B: AuthBackend,
     ///     Other: AuthBackend<TenantId = B::TenantId>,
@@ -934,10 +932,10 @@ impl<B: AuthBackend> DelegatedFor<B> {
     /// ```compile_fail,E0277
     /// use cadre_auth::{Action, AuthBackend, DelegatedAction, Resource};
     /// use cadre_data::{DelegatedAuthRecheck, Tx};
-    /// use cadre_jobs::DelegatedFor;
+    /// use cadre_jobs::Delegated;
     ///
     /// async fn wrong_resource<B, R, Other, A>(
-    ///     auth: DelegatedFor<B>, tx: &mut Tx<'_>, action: A, record: &R,
+    ///     auth: Delegated<B>, tx: &mut Tx<'_>, action: A, record: &R,
     /// ) where
     ///     B: AuthBackend + DelegatedAuthRecheck,
     ///     R: Resource<TenantId = B::TenantId>,
@@ -1394,7 +1392,7 @@ impl JobRegistryBuilder {
     }
 
     /// Registers a [`DelegatedAuthBackend<B>`] so [`JobAuthKind::Delegated`] jobs can call
-    /// [`DelegatedFor::authorize_action`] with fresh grant reloads.
+    /// [`Delegated::authorize_action`] with fresh grant reloads.
     #[must_use]
     pub fn with_delegated_auth<B, D>(self, backend: D) -> Self
     where

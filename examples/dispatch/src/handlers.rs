@@ -1,7 +1,7 @@
 //! Dispatch's browser, bearer API, and payment webhook handlers.
 
 use cadre::{
-    ActorId, AuthCx, FlashPayload, IdempotencyKey, Paged, PerPage,
+    ActorId, FlashPayload, IdempotencyKey, Paged, PerPage,
     auth::{BearerHash, LoginOptions, PasswordHashError, VerifyOutcome},
     data::ToastyErrorExt,
     guest_csrf_token,
@@ -24,8 +24,8 @@ use topcoat::{
 
 use crate::{
     Account, AnalyticsDb, AppRoutes, ApproveRefund, BillingRefundScope, CreateShipmentAction,
-    CreateShippingLabel, DailyMetric, DeviceSessionMeta, DispatchError, DispatchIdentity,
-    FraudScorer, Invoice, InvoiceId, InvoiceStatus, IssueRefund, Membership, ProcessPaymentWebhook,
+    CreateShippingLabel, DailyMetric, DeviceSessionMeta, DispatchAuth, DispatchError, FraudScorer,
+    Invoice, InvoiceId, InvoiceStatus, IssueRefund, Membership, ProcessPaymentWebhook,
     ReadAnalyticsAction, Shipment, ShipmentId, ShipmentStatus, TenantId, TenantsRoutes,
     auth::RefundAccess,
 };
@@ -72,7 +72,7 @@ pub fn login_page(cx: &Cx, routes: AppRoutes, (): ()) -> BoxView<'_> {
 pub async fn login_submit(
     cx: &Cx,
     routes: AppRoutes,
-    (mut db, auth): (Db, AuthCx<ManagedAuth<DispatchIdentity>>),
+    (mut db, auth): (Db, Auth<DispatchAuth>),
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
@@ -134,7 +134,7 @@ pub async fn login_submit(
 pub async fn logout(
     cx: &Cx,
     routes: AppRoutes,
-    (mut db, auth): (Db, AuthCx<ManagedAuth<DispatchIdentity>>),
+    (mut db, auth): (Db, Auth<DispatchAuth>),
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     let cookie = auth.logout_in_tx(cx, &mut tx).await?;
@@ -154,7 +154,7 @@ pub fn shipments_index(
     cx: &Cx,
     tenant_id: TenantId,
     routes: TenantsRoutes,
-    (mut db, auth): (Db, AuthCx<ManagedAuth<DispatchIdentity>>),
+    (mut db, auth): (Db, Auth<DispatchAuth>),
 ) -> BoxView<'_> {
     view! {
         let query = Validated::<Paged<ShipmentFilter>>::from_query(cx)?.into_inner();
@@ -254,7 +254,7 @@ pub struct ShipmentReceipt {
 
 async fn insert_shipment(
     cx: &Cx,
-    auth: AuthCx<ManagedAuth<DispatchIdentity>>,
+    auth: Auth<DispatchAuth>,
     tx: &mut Tx<'_>,
     tenant_id: TenantId,
     input: &ShipmentInput,
@@ -301,7 +301,7 @@ pub async fn shipment_create_form(
         Db,
         Service<FraudScorer>,
         Job<CreateShippingLabel>,
-        AuthCx<ManagedAuth<DispatchIdentity>>,
+        Auth<DispatchAuth>,
     ),
     ValidatedForm(input): ValidatedForm<ShipmentInput>,
 ) -> Result<SeeOther> {
@@ -359,7 +359,7 @@ pub async fn api_create_shipment(
         Db,
         Service<FraudScorer>,
         Job<CreateShippingLabel>,
-        AuthCx<ManagedAuth<DispatchIdentity>>,
+        Auth<DispatchAuth>,
     ),
     ValidatedJson(input): ValidatedJson<ShipmentInput>,
 ) -> Result<(StatusCode, Json<ShipmentReceipt>)> {
@@ -401,7 +401,7 @@ pub struct RefundReceipt {
 pub async fn api_refund_invoice(
     cx: &Cx,
     (tenant_id, invoice_id): (TenantId, InvoiceId),
-    (mut db, refunds, auth): (Db, Job<IssueRefund>, AuthCx<ManagedAuth<DispatchIdentity>>),
+    (mut db, refunds, auth): (Db, Job<IssueRefund>, Auth<DispatchAuth>),
     ValidatedJson(input): ValidatedJson<RefundInput>,
 ) -> Result<(StatusCode, Json<RefundReceipt>)> {
     let input = input.into_inner();
@@ -461,7 +461,7 @@ pub struct AnalyticsMetric {
 pub async fn api_tenant_analytics(
     cx: &Cx,
     tenant_id: TenantId,
-    (mut db, auth): (Db<AnalyticsDb>, AuthCx<ManagedAuth<DispatchIdentity>>),
+    (mut db, auth): (Db<AnalyticsDb>, Auth<DispatchAuth>),
 ) -> Result<Json<Vec<AnalyticsMetric>>> {
     auth.authorize_tenant_read(cx, ReadAnalyticsAction)?;
     let metrics = DailyMetric::filter(DailyMetric::fields().tenant_id().eq(tenant_id))

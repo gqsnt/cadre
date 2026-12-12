@@ -2,15 +2,15 @@ mod support;
 #[path = "support/config.rs"]
 mod test_config;
 
-use cadre::{BearerLabel, ManagedAuth, PrimaryDb};
+use cadre::{BearerLabel, PrimaryDb};
 use cadre::{
     BindingFormatExt, BindingPolicyExt, Clock, ConfigDocument, Cx, Format, Guard, Mountable,
     Result, RouteTree, RouterBuilderExt, Runtime, Scope, TestClock, auth::Access,
     data::OutboxEntry, define::Service as _,
 };
 use dispatch::{
-    Account, AnalyticsDb, AuditSink, CarrierGatewayError, DailyMetric, DispatchIdentity,
-    DispatchScopes, Invoice, PaymentGateway, Shipment, Tenant, app, seed_demo,
+    Account, AnalyticsDb, AuditSink, CarrierGatewayError, DailyMetric, DispatchAuth,
+    DispatchIdentity, DispatchScopes, Invoice, PaymentGateway, Shipment, Tenant, app, seed_demo,
 };
 use http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
@@ -314,7 +314,7 @@ async fn bearer_routes_enforce_policies_and_enqueue_once_per_idempotency_scope()
     let tenant = Tenant::all().first().exec(&mut db).await?.unwrap();
     let owner = Account::all().first().exec(&mut db).await?.unwrap();
     let invoice = Invoice::all().first().exec(&mut db).await?.unwrap();
-    let token = ManagedAuth::new(db.db(), DispatchIdentity)
+    let token = DispatchAuth::new(db.db(), DispatchIdentity)
         .issue_api_key(
             &owner,
             &DispatchScopes {

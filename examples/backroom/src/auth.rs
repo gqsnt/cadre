@@ -9,7 +9,6 @@ use toasty::Executor;
 
 pub const SESSION_COOKIE_BASE: &str = "backroom_session";
 pub type BackroomAuth = cadre::ManagedAuth<BackroomIdentity>;
-pub type AppAuth = cadre::Auth<BackroomAuth>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BearerScopes {

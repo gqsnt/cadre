@@ -6,9 +6,9 @@ use toasty::stmt::{Page, Value};
 use topcoat::router::{request::try_method, try_route};
 
 use crate::{
-    Auth, Cx, Database, Db, Error, FlashView, Get, Head, IdempotencyKey, Identity, IdentityLoader,
+    Cx, Database, Db, Error, FlashView, Get, Head, IdempotencyKey, Identity, IdentityLoader,
     ManagedAuth, PasswordHasher, PrimaryDb, RequestId, Result, RouteUrl, SafeRedirect, SignedHref,
-    auth, data, http,
+    auth, auth::Auth as StaticAuth, data, http,
 };
 
 pub(crate) type BackgroundSlot = std::sync::Arc<std::sync::OnceLock<crate::Background>>;
@@ -16,7 +16,7 @@ pub(crate) type BackgroundSlot = std::sync::Arc<std::sync::OnceLock<crate::Backg
 pub use cadre_jobs::RequestJobProducer as JobProducer;
 
 /// Low-level lookups that bypass route dependency checks.
-/// Prefer [`crate::Db`], [`crate::Service`], [`crate::Job`] and [`crate::AuthCx`] in handlers.
+/// Prefer [`crate::Db`], [`crate::Service`], [`crate::Job`] and [`crate::Auth`] in handlers.
 pub trait CxUntypedExt {
     fn jobs(&self) -> Result<JobProducer>;
 
@@ -108,11 +108,11 @@ impl CxUntypedExt for Cx {
     }
 
     fn identity<L: IdentityLoader>(&self) -> Result<Identity<'_, ManagedAuth<L>>> {
-        Auth::<ManagedAuth<L>>::identity(self)
+        StaticAuth::<ManagedAuth<L>>::identity(self)
     }
 
     fn try_identity<L: IdentityLoader>(&self) -> Result<Option<Identity<'_, ManagedAuth<L>>>> {
-        Auth::<ManagedAuth<L>>::try_identity(self)
+        StaticAuth::<ManagedAuth<L>>::try_identity(self)
     }
 }
 

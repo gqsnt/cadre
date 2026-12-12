@@ -3,16 +3,16 @@
 use std::io::Write;
 
 use cadre::{
-    BearerLabel, Error, JobProducer, ManagedAuth, PasswordHasher, Result, RuntimeScope,
+    BearerLabel, Error, JobProducer, PasswordHasher, Result, RuntimeScope,
     auth::PasswordHasherConfig,
     data::{CadreBearerToken, OutboxEntry},
 };
 use jiff::{SignedDuration, tz::TimeZone};
 
 use crate::{
-    Account, AnalyticsDb, DailyMetric, DispatchIdentity, DispatchScopes, Invoice, InvoiceStatus,
-    Membership, Role, Shipment, ShipmentId, ShipmentStatus, SyncShipment, TelemetryEvent, Tenant,
-    TenantId,
+    Account, AnalyticsDb, DailyMetric, DispatchAuth, DispatchIdentity, DispatchScopes, Invoice,
+    InvoiceStatus, Membership, Role, Shipment, ShipmentId, ShipmentStatus, SyncShipment,
+    TelemetryEvent, Tenant, TenantId,
     metrics::{utc_midnight, write_daily_metric},
 };
 
@@ -189,7 +189,7 @@ pub async fn rotate_api_key(
     label: BearerLabel,
 ) -> Result<String> {
     let mut main = runtime.db()?;
-    let auth = ManagedAuth::new(main.db(), DispatchIdentity);
+    let auth = DispatchAuth::new(main.db(), DispatchIdentity);
     let mut tx = main.begin().await?;
     // Serialize concurrent rotations, including the first rotation for a new label.
     if toasty::sql::query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")

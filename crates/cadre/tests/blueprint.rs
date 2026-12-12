@@ -4,14 +4,16 @@ use std::sync::{
 };
 
 use cadre::{
-    Access, Action, ActorId, App, AppClock, Auth, AuthSpec, AuthUser, BindingFormatExt,
-    BindingPolicyExt, CancellationToken, Clock, Config, ConfigDocument, ConfigSection,
-    CredentialGrant, Cx, CxUntypedExt, Database, Db, Decision, DefaultQueue, DelegatedAction,
-    Delivery, Error, Format, Guard, Housekeeping, HttpExtension, HttpPolicies, IdentityLoader,
-    JobCx, JobEnqueueOptions, JobError, JobSchedules, ManagedAuth, MissedTickPolicy, Mountable, On,
-    PrimaryDb, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, QueueConfig, Read,
-    ResolvedConfig, Resource, Result, RouteTree, RouterBuilderExt, ScheduleExpr, Scope, Secret,
-    Service, ServiceOverrides, TestClock, app, define,
+    Access, Action, ActorId, App, AppClock, AuthSpec, AuthUser, BindingFormatExt, BindingPolicyExt,
+    CancellationToken, Clock, Config, ConfigDocument, ConfigSection, CredentialGrant, Cx,
+    CxUntypedExt, Database, Db, Decision, DefaultQueue, DelegatedAction, Delivery, Error, Format,
+    Guard, Housekeeping, HttpExtension, HttpPolicies, IdentityLoader, JobCx, JobEnqueueOptions,
+    JobError, JobSchedules, ManagedAuth, MissedTickPolicy, Mountable, On, PrimaryDb, Profile,
+    PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, QueueConfig, Read, ResolvedConfig, Resource,
+    Result, RouteTree, RouterBuilderExt, ScheduleExpr, Scope, Secret, Service, ServiceOverrides,
+    TestClock, app,
+    auth::Auth as StaticAuth,
+    define,
     define::Job as _,
     jiff::{SignedDuration, Timestamp},
     jobs::ProcessOutcome,
@@ -620,7 +622,7 @@ fn make_backend(db: RawDb) -> Backend {
 }
 
 async fn check_auth(cx: &Cx) -> Result<&'static str> {
-    Auth::<Backend>::backend(cx)?;
+    StaticAuth::<Backend>::backend(cx)?;
     assert_eq!(&*cx.service::<Audit>()?.label, "http");
     Ok("ready")
 }
@@ -665,12 +667,7 @@ impl define::Job for Review {
     type Inputs = (cadre::Service<Audit>, cadre::Delegated<Backend>);
     const NAME: &'static str = "blueprint.review";
 
-    async fn run(
-        self,
-        _: &JobCx,
-        _: Delivery,
-        (audit, auth): (Service<Audit>, cadre::DelegatedFor<Backend>),
-    ) -> Result<()> {
+    async fn run(self, _: &JobCx, _: Delivery, (audit, auth): Self::Inputs) -> Result<()> {
         let proof = auth.authorize_action(Inspect, &Record).await?;
         assert_eq!(proof.user().id(), 7);
         assert_eq!(&*audit.label, "http");

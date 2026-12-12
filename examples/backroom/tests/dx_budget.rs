@@ -112,6 +112,8 @@ fn check_sources(dir: &Path, example: &str) {
             }
         };
         forbid(&[
+            "AuthCx",
+            "DelegatedFor",
             "impl Queue",
             "On<",
             "BackroomWork",
@@ -149,21 +151,52 @@ fn check_sources(dir: &Path, example: &str) {
                 "cx.database",
                 "cx.service::<",
                 "cx.jobs(",
+                "Auth::",
                 "Auth::<",
+                "auth::Auth",
+                "cadre_auth::",
                 "AppAuth::",
                 "cx.identity::<",
                 "cx.try_identity::<",
                 "clear_stale_session_response::<",
             ]);
         }
-        if matches!(example, "backroom" | "dispatch") && path.ends_with("src/routes.rs") {
-            let needs = code
-                .split_once("implTypedRouteTreeforAppRoutes{typeNeeds=RouteNeeds<")
-                .and_then(|(_, rest)| rest.split_once(';'));
-            assert!(
-                needs.is_some_and(|(inputs, _)| inputs.contains("AuthCx<")),
-                "{example} must declare AuthCx in AppRoutes::Needs"
-            );
+        if matches!(example, "backroom" | "dispatch") {
+            let app = if example == "backroom" {
+                "Backroom"
+            } else {
+                "Dispatch"
+            };
+            let extractor = format!("Auth<{app}Auth>");
+            if path.ends_with("src/auth.rs") {
+                let alias = format!("type{app}Auth=ManagedAuth<{app}Identity>;");
+                assert!(
+                    code.replace("cadre::", "").contains(&alias),
+                    "{example} needs {alias}"
+                );
+                forbid(&["type AppAuth="]);
+            }
+            if path.ends_with("src/handlers.rs") {
+                assert!(code.contains(&extractor));
+            }
+            if path.ends_with("src/jobs.rs") {
+                assert!(code.contains("impldefine::Jobfor"));
+                assert!(code.contains(&format!("Delegated<{app}Auth>")));
+                assert!(code.contains("auth:Self::Inputs"));
+                if example == "dispatch" {
+                    assert!(code.contains("(payments,auth):Self::Inputs"));
+                }
+                forbid(&["impl Job for", "auth:Delegated<"]);
+            }
+            if path.ends_with("src/routes.rs") {
+                let needs = code
+                    .split_once("implTypedRouteTreeforAppRoutes{typeNeeds=RouteNeeds<")
+                    .and_then(|(_, rest)| rest.split_once(';'));
+                assert!(
+                    needs.is_some_and(|(inputs, _)| inputs.contains(&extractor)),
+                    "{example} must declare {extractor} in AppRoutes::Needs"
+                );
+            }
         }
         if path.ends_with("main.rs") {
             forbid(&["#[rustfmt::skip]", "env::var"]);

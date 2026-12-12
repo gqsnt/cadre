@@ -3,7 +3,7 @@
 use std::{num::NonZeroU32, time::Duration};
 
 use cadre::{
-    AuthCx, CorsPolicy, Guard, GuestCsrfExt, RateLimit,
+    CorsPolicy, Guard, GuestCsrfExt, RateLimit,
     auth::{Access, TenantScope},
     http::LimitKey,
     prelude::*,
@@ -11,7 +11,7 @@ use cadre::{
 use topcoat::router::RouterBuilder;
 
 use crate::{
-    AnalyticsDb, CreateShippingLabel, DispatchIdentity, FraudScorer, InvoiceId, IssueRefund,
+    AnalyticsDb, CreateShippingLabel, DispatchAuth, FraudScorer, InvoiceId, IssueRefund,
     PaymentGateway, ProcessPaymentWebhook, ShipmentId, TenantId, handlers,
 };
 
@@ -45,7 +45,7 @@ impl TenantsRoutes {
 
 impl TypedMountable for TenantsRoutes {
     type Needs = RouteNeeds<(
-        AuthCx<ManagedAuth<DispatchIdentity>>,
+        Auth<DispatchAuth>,
         Db,
         Service<FraudScorer>,
         Job<CreateShippingLabel>,
@@ -152,7 +152,7 @@ impl TypedMountable for PublicHealth {
 
 impl TypedRouteTree for AppRoutes {
     type Needs = RouteNeeds<(
-        AuthCx<ManagedAuth<DispatchIdentity>>,
+        Auth<DispatchAuth>,
         Db,
         Db<AnalyticsDb>,
         Service<FraudScorer>,

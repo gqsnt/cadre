@@ -1,10 +1,11 @@
 use std::{cell::RefCell, fs, path::PathBuf, time::Duration};
 
 use cadre::{
-    Access, Auth, AuthBackend, BindingFormatExt, BindingPolicyExt, ConfigDocument, ConfigSection,
-    Cx, DatabaseConfig, DefaultQueue, Format, Get, Guard, GuestCsrfExt, HstsPolicy, Profile, Queue,
+    Access, AuthBackend, BindingFormatExt, BindingPolicyExt, ConfigDocument, ConfigSection, Cx,
+    DatabaseConfig, DefaultQueue, Format, Get, Guard, GuestCsrfExt, HstsPolicy, Profile, Queue,
     QueueConfig, ResolvedConfig, Result, RouteUrl, Runtime, Scope, Secret, SignedUrlConfig,
     SystemClock, TestClock, WorkerConfig,
+    auth::Auth as StaticAuth,
     auth::{
         BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, sign_url,
         verify_signed_request,
@@ -758,9 +759,13 @@ impl AuthBackend for TestBackend {
 }
 
 async fn mint(cx: &Cx, download: RouteUrl<Get>) -> Result<Response> {
-    Auth::<TestBackend>::login(cx, &()).await?;
-    let href =
-        Auth::<TestBackend>::sign_url(cx, &download, "download", SignedDuration::from_secs(30))?;
+    StaticAuth::<TestBackend>::login(cx, &()).await?;
+    let href = StaticAuth::<TestBackend>::sign_url(
+        cx,
+        &download,
+        "download",
+        SignedDuration::from_secs(30),
+    )?;
     Ok(Response::builder()
         .header(header::LOCATION, href.as_ref())
         .body(Body::empty())?)

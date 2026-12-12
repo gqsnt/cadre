@@ -1163,12 +1163,7 @@ impl Job for DelegatedSqlJob {
     type Inputs = cadre_jobs::Delegated<MemAuthBackend>;
     const NAME: &'static str = "test.delegated_sql";
 
-    async fn run(
-        self,
-        cx: &JobCx,
-        _delivery: Delivery,
-        auth: cadre_jobs::DelegatedFor<MemAuthBackend>,
-    ) -> Result<()> {
+    async fn run(self, cx: &JobCx, _delivery: Delivery, auth: Self::Inputs) -> Result<()> {
         let record = TestRecord { tenant: 1 };
         let proof = auth.authorize_action(ArchiveRecord, &record).await?;
         let mut db = cx.db();
@@ -1252,7 +1247,7 @@ impl Job for DelegatedArchiveJob {
         self,
         _: &JobCx,
         _delivery: Delivery,
-        (executed, auth): (Arc<AtomicUsize>, cadre_jobs::DelegatedFor<MemAuthBackend>),
+        (executed, auth): (Arc<AtomicUsize>, cadre_jobs::Delegated<MemAuthBackend>),
     ) -> Result<()> {
         let record = TestRecord {
             tenant: self.record_tenant,

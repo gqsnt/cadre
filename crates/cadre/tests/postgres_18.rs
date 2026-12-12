@@ -9,11 +9,12 @@ use std::{
 };
 
 use cadre::{
-    Access, Auth, AuthBackend, AuthRecheck, CancellationToken, Clock, CredentialGrant, CronConfig,
+    Access, AuthBackend, AuthRecheck, CancellationToken, Clock, CredentialGrant, CronConfig,
     CronSchedule, CronScheduler, Database, DatabaseConfig, Decision, Driver, Guard,
     JobEnqueueOptions, JobRegistry, MigrationFile, MigrationSet, Profile, PurgeExpiredFlash,
     ResolvedConfig, Router, Runtime, ScheduleExpr, SharedClock, TestClock, WorkerConfig,
     WorkerPool, Write,
+    auth::Auth as StaticAuth,
     auth::{
         BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, TenantAction,
         TenantScope,
@@ -421,7 +422,8 @@ async fn cas(config: &DatabaseConfig) -> Result<()> {
     async fn update(cx: &Cx, _: i64) -> Result<String> {
         let mut db = db(cx)?;
         let mut tx = db.begin().await?;
-        let proof = Auth::<CasAuth>::authorize_tenant_in_tx(cx, &mut tx, UpdateVersion).await?;
+        let proof =
+            StaticAuth::<CasAuth>::authorize_tenant_in_tx(cx, &mut tx, UpdateVersion).await?;
         let update = "UPDATE versions SET version = version + 1 WHERE tenant_id = {tenant} AND version = {1}";
         let cas = || cadre::sql(&proof, update).bind(1_i64);
         let live = cas().exec(&mut tx).await?;
@@ -445,7 +447,7 @@ async fn cas(config: &DatabaseConfig) -> Result<()> {
         .protected(Guard::Bearer, Access::tenant(&policy));
     let router = Router::builder()
         .mount(Data::new(db.clone()))
-        .mount(&Auth::new(CasAuth, Profile::Test, "pg18"))
+        .mount(&StaticAuth::new(CasAuth, Profile::Test, "pg18"))
         .mount(route.format(Format::Json))
         .build();
     let request = endpoint

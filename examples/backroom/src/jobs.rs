@@ -212,12 +212,7 @@ impl define::Job for ArchiveOrder {
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 3;
 
-    async fn run(
-        self,
-        cx: &JobCx,
-        _delivery: Delivery,
-        auth: DelegatedFor<BackroomAuth>,
-    ) -> Result<()> {
+    async fn run(self, cx: &JobCx, _delivery: Delivery, auth: Self::Inputs) -> Result<()> {
         let mut db = cx.db();
         let mut tx = db.begin().await?;
         let order = Order::in_tenant(self.org_id, self.order_id)

@@ -89,7 +89,7 @@ impl<D: crate::Database> InputNeeds for Db<D> {
 impl<J: crate::define::Job> InputNeeds for crate::Job<J> {
     type Needs = crate::RouteNeeds<Self>;
 }
-impl<B> InputNeeds for Delegated<B> {
+impl<B: crate::AuthBackend> InputNeeds for Delegated<B> {
     type Needs = Cons<AuthKey<B>, Nil>;
 }
 

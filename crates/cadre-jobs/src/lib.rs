@@ -139,10 +139,12 @@ pub use engine::{
 };
 pub use flash::PurgeExpiredFlash;
 pub use idempotency::PurgeExpiredIdempotency;
+/// Compatibility name for the resolved delegated job input.
+pub type DelegatedFor<B> = Delegated<B>;
 pub use job::{
-    DefaultQueue, Delegated, DelegatedFor, Delivery, EnqueueAuthority, Execution, Job, JobAuth,
-    JobAuthKind, JobCx, JobCxUntypedExt, JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds,
-    JobRegistry, JobRegistryBuilder, Queue, Service, Shared, enqueue_in, request_service,
+    DefaultQueue, Delegated, Delivery, EnqueueAuthority, Execution, Job, JobAuth, JobAuthKind,
+    JobCx, JobCxUntypedExt, JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds, JobRegistry,
+    JobRegistryBuilder, Queue, Service, Shared, enqueue_in, request_service,
 };
 pub use supervisor::{
     DEFAULT_DRAIN_TIMEOUT, DEFAULT_READINESS_PROBE_TIMEOUT, DrainOutcome, ResponseFinalizer,

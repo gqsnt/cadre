@@ -9,8 +9,7 @@ use std::{
 use backroom::{
     ArchiveOrder, MailConfig, MailProvider, Mailer,
     auth::{
-        AppAuth, BackroomAuth, BackroomIdentity, BearerScopes, RefundOrder, SESSION_COOKIE_BASE,
-        SessionMeta,
+        BackroomAuth, BackroomIdentity, BearerScopes, RefundOrder, SESSION_COOKIE_BASE, SessionMeta,
     },
     handlers::{RefundDto, hash_secret},
     jobs::{NotifyRefund, SendWelcomeEmail},
@@ -21,10 +20,11 @@ use cadre::toasty_core::driver::operation::TransactionMode;
 use cadre::{
     Access, ActorId, AuthBackend, BindingPolicyExt, CancellationToken, Clock, ConfigDocument, Cx,
     Data, DatabaseConfig, DefaultQueue, Driver, Guard, IdempotencyEntry, JobEnqueueOptions, Limit,
-    ManagedAuth, PasswordHasher, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
-    ResolvedConfig, Result, Router, RouterBuilderExt, Scope, TestClock,
+    PasswordHasher, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, ResolvedConfig,
+    Result, Router, RouterBuilderExt, Scope, TestClock,
     auth::{
-        NewSession, PasswordHasherConfig, RotateOutcome, TenantScope, VerifyOutcome, token_hash_hex,
+        Auth as StaticAuth, NewSession, PasswordHasherConfig, RotateOutcome, TenantScope,
+        VerifyOutcome, token_hash_hex,
     },
     data::{CadreBearerToken, CadreSession, FlashEntry, OutboxEntry, OutboxState},
     define::Job as _,
@@ -461,7 +461,7 @@ async fn seed(db: &mut toasty::Db) -> Seeded {
         .await
         .unwrap();
 
-    let bearer_raw = ManagedAuth::new(db.clone(), BackroomIdentity)
+    let bearer_raw = BackroomAuth::new(db.clone(), BackroomIdentity)
         .create_bearer_token(db, &admin, &BearerScopes { can_refund: true }, None, now)
         .await
         .unwrap();
@@ -1411,7 +1411,9 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
         let mut tx = db_a.begin().await?;
 
         // Single-step authorize_in_tx must fail closed before any refund row is written!
-        let proof = AppAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &st.order).await?;
+        let proof =
+            StaticAuth::<BackroomAuth>::authorize_in_tx(cx, &mut tx, RefundOrder, &st.order)
+                .await?;
 
         Refund::create()
             .org_id(org_id)
@@ -1437,18 +1439,18 @@ async fn two_connection_sqlite_revocation_and_demotion_races_abort_recheck_with_
         .get();
 
     async fn test_login(cx: &Cx, user: User, _body: Body) -> Result<&'static str> {
-        AppAuth::login(cx, &user).await?;
+        StaticAuth::<BackroomAuth>::login(cx, &user).await?;
         Ok("ok")
     }
     async fn csrf_endpoint(
         cx: &Cx,
         (_org, _order): (backroom::models::OrgId, backroom::models::OrderId),
     ) -> Result<String> {
-        Ok(AppAuth::csrf_token(cx)?.to_owned())
+        Ok(StaticAuth::<BackroomAuth>::csrf_token(cx)?.to_owned())
     }
 
     let data = Data::new(db_a.db());
-    let auth = AppAuth::new(
+    let auth = StaticAuth::new(
         BackroomAuth::new(db_a.db(), BackroomIdentity),
         Profile::Test,
         SESSION_COOKIE_BASE,
@@ -1585,7 +1587,7 @@ async fn subsecond_sqlite_session_rotation_works_inside_final_second() {
         .parse::<Timestamp>()
         .unwrap();
     let clock = TestClock::new(t0);
-    let auth = AppAuth::new(
+    let auth = StaticAuth::new(
         BackroomAuth::new(db.db(), BackroomIdentity),
         Profile::Test,
         SESSION_COOKIE_BASE,
@@ -1599,15 +1601,15 @@ async fn subsecond_sqlite_session_rotation_works_inside_final_second() {
     let ep_whoami = root.lit("whoami").get();
 
     async fn do_login(cx: &Cx, user: User, _body: Body) -> Result<String> {
-        AppAuth::login(cx, &user).await?;
-        Ok(AppAuth::csrf_token(cx)?.to_owned())
+        StaticAuth::<BackroomAuth>::login(cx, &user).await?;
+        Ok(StaticAuth::<BackroomAuth>::csrf_token(cx)?.to_owned())
     }
     async fn do_rotate(cx: &Cx, _body: Body) -> Result<String> {
-        AppAuth::rotate(cx).await?;
-        Ok(AppAuth::csrf_token(cx)?.to_owned())
+        StaticAuth::<BackroomAuth>::rotate(cx).await?;
+        Ok(StaticAuth::<BackroomAuth>::csrf_token(cx)?.to_owned())
     }
     async fn do_whoami(cx: &Cx) -> Result<String> {
-        Ok(AppAuth::user(cx)?.name.clone())
+        Ok(StaticAuth::<BackroomAuth>::user(cx)?.name.clone())
     }
 
     let router = Router::builder()

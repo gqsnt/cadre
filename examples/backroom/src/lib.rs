@@ -9,8 +9,7 @@ pub mod ops;
 pub mod routes;
 
 pub use auth::{
-    AppAuth, ArchiveOrderAction, BackroomAuth, BackroomIdentity, BearerScopes, RefundOrder,
-    SessionMeta,
+    ArchiveOrderAction, BackroomAuth, BackroomIdentity, BearerScopes, RefundOrder, SessionMeta,
 };
 pub use branding::{BrandConfig, BrandService};
 pub use handlers::{BackroomError, login_page, order_receipt, session_reset};

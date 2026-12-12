@@ -3,7 +3,7 @@
 use std::fmt;
 
 use cadre::{
-    AuthCx, FlashPayload, IdempotencyKey, Paged, PerPage,
+    FlashPayload, IdempotencyKey, Paged, PerPage,
     auth::{BearerHash, LoginOptions, PasswordHashError, VerifyOutcome},
     data::ToastyErrorExt,
     guest_csrf_token,
@@ -148,7 +148,7 @@ pub fn hash_secret(raw: &str) -> String {
 pub fn home(
     cx: &Cx,
     routes: AppRoutes,
-    (branding, auth): (Service<BrandService>, AuthCx<BackroomAuth>),
+    (branding, auth): (Service<BrandService>, Auth<BackroomAuth>),
 ) -> BoxView<'_> {
     view! {
         let identity = auth.try_identity(cx)?;
@@ -202,7 +202,7 @@ pub fn login_page(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
 pub async fn session_reset(
     cx: &Cx,
     routes: AppRoutes,
-    auth: AuthCx<BackroomAuth>,
+    auth: Auth<BackroomAuth>,
 ) -> Result<Response> {
     auth.clear_stale_session_response(cx, routes.login.url_static())
         .await
@@ -225,7 +225,7 @@ fn request_user_agent(cx: &Cx) -> String {
 pub async fn signup(
     cx: &Cx,
     routes: AppRoutes,
-    (mut db, welcome, auth): (Db, Job<SendWelcomeEmail>, AuthCx<BackroomAuth>),
+    (mut db, welcome, auth): (Db, Job<SendWelcomeEmail>, Auth<BackroomAuth>),
     ValidatedForm(input): ValidatedForm<SignupForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
@@ -306,7 +306,7 @@ pub async fn signup(
 pub async fn login(
     cx: &Cx,
     routes: AppRoutes,
-    (mut db, auth): (Db, AuthCx<BackroomAuth>),
+    (mut db, auth): (Db, Auth<BackroomAuth>),
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
@@ -378,7 +378,7 @@ pub async fn login(
 pub async fn logout(
     cx: &Cx,
     routes: AppRoutes,
-    (mut db, auth): (Db, AuthCx<BackroomAuth>),
+    (mut db, auth): (Db, Auth<BackroomAuth>),
 ) -> Result<SeeOther> {
     let identity = auth.identity(cx)?;
     let user_id = identity.user().id;
@@ -453,7 +453,7 @@ pub fn order_show(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
-    (mut db, auth): (Db, AuthCx<BackroomAuth>),
+    (mut db, auth): (Db, Auth<BackroomAuth>),
 ) -> BoxView<'_> {
     view! {
         let order = Order::in_tenant(org_id, order_id)
@@ -522,7 +522,7 @@ async fn refund_order(
     cx: &Cx,
     org_id: OrgId,
     order_id: OrderId,
-    (mut db, notify, auth): (Db, Job<NotifyRefund>, AuthCx<BackroomAuth>),
+    (mut db, notify, auth): (Db, Job<NotifyRefund>, Auth<BackroomAuth>),
     input: ApiRefundInput,
     key: Option<IdempotencyKey>,
 ) -> Result<RefundDto> {
@@ -558,7 +558,7 @@ async fn refund_order(
 
 async fn apply_refund(
     cx: &Cx,
-    auth: AuthCx<BackroomAuth>,
+    auth: Auth<BackroomAuth>,
     notify: Job<NotifyRefund>,
     tx: &mut Tx<'_>,
     live_order: &Order,
@@ -647,7 +647,7 @@ pub async fn order_refund_form(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
-    deps: (Db, Job<NotifyRefund>, AuthCx<BackroomAuth>),
+    deps: (Db, Job<NotifyRefund>, Auth<BackroomAuth>),
     ValidatedForm(input): ValidatedForm<RefundFormInput>,
 ) -> Result<SeeOther> {
     let RefundFormInput {
@@ -670,7 +670,7 @@ pub async fn order_refund_form(
 pub async fn api_refund_json(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
-    deps: (Db, Job<NotifyRefund>, AuthCx<BackroomAuth>),
+    deps: (Db, Job<NotifyRefund>, Auth<BackroomAuth>),
     ValidatedJson(input): ValidatedJson<ApiRefundInput>,
 ) -> Result<Json<RefundDto>> {
     let key = cx.idempotency_key()?;

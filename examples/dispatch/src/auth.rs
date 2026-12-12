@@ -28,6 +28,8 @@ pub struct DispatchScopes {
 #[derive(Clone, Default)]
 pub struct DispatchIdentity;
 
+pub type DispatchAuth = ManagedAuth<DispatchIdentity>;
+
 impl AuthUser for Account {
     type Id = AccountId;
 
@@ -127,7 +129,7 @@ fn scope_allows(
 #[derive(Debug, Clone, Copy)]
 pub struct CreateShipmentAction;
 
-impl TenantAction<ManagedAuth<DispatchIdentity>> for CreateShipmentAction {
+impl TenantAction<DispatchAuth> for CreateShipmentAction {
     type Kind = Write;
 
     fn decide(
@@ -144,7 +146,7 @@ impl TenantAction<ManagedAuth<DispatchIdentity>> for CreateShipmentAction {
     }
 }
 
-impl Action<ManagedAuth<DispatchIdentity>, Shipment> for CreateShipmentAction {
+impl Action<DispatchAuth, Shipment> for CreateShipmentAction {
     type Kind = Write;
 
     fn decide(
@@ -164,7 +166,7 @@ impl Action<ManagedAuth<DispatchIdentity>, Shipment> for CreateShipmentAction {
 #[derive(Debug, Clone, Copy)]
 pub struct CancelShipmentAction;
 
-impl Action<ManagedAuth<DispatchIdentity>, Shipment> for CancelShipmentAction {
+impl Action<DispatchAuth, Shipment> for CancelShipmentAction {
     type Kind = Write;
 
     fn decide(
@@ -181,12 +183,12 @@ impl Action<ManagedAuth<DispatchIdentity>, Shipment> for CancelShipmentAction {
     }
 }
 
-impl DelegatedAction<ManagedAuth<DispatchIdentity>, Shipment> for CancelShipmentAction {}
+impl DelegatedAction<DispatchAuth, Shipment> for CancelShipmentAction {}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ApproveRefund;
 
-impl Action<ManagedAuth<DispatchIdentity>, Invoice> for ApproveRefund {
+impl Action<DispatchAuth, Invoice> for ApproveRefund {
     type Kind = Write;
 
     fn decide(
@@ -207,7 +209,7 @@ impl Action<ManagedAuth<DispatchIdentity>, Invoice> for ApproveRefund {
 #[derive(Clone, Copy)]
 pub(crate) struct RefundAccess;
 
-impl Action<ManagedAuth<DispatchIdentity>, Invoice> for RefundAccess {
+impl Action<DispatchAuth, Invoice> for RefundAccess {
     type Kind = Write;
 
     fn decide(
@@ -226,14 +228,14 @@ impl Action<ManagedAuth<DispatchIdentity>, Invoice> for RefundAccess {
     }
 }
 
-impl DelegatedAction<ManagedAuth<DispatchIdentity>, Invoice> for RefundAccess {}
+impl DelegatedAction<DispatchAuth, Invoice> for RefundAccess {}
 
-impl DelegatedAction<ManagedAuth<DispatchIdentity>, Invoice> for ApproveRefund {}
+impl DelegatedAction<DispatchAuth, Invoice> for ApproveRefund {}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ReadAnalyticsAction;
 
-impl TenantAction<ManagedAuth<DispatchIdentity>> for ReadAnalyticsAction {
+impl TenantAction<DispatchAuth> for ReadAnalyticsAction {
     type Kind = Read;
 
     fn decide(
@@ -248,7 +250,7 @@ impl TenantAction<ManagedAuth<DispatchIdentity>> for ReadAnalyticsAction {
     }
 }
 
-impl Action<ManagedAuth<DispatchIdentity>, DailyMetric> for ReadAnalyticsAction {
+impl Action<DispatchAuth, DailyMetric> for ReadAnalyticsAction {
     type Kind = Read;
 
     fn decide(

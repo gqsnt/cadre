@@ -59,10 +59,11 @@
 //! fn lookup<L: IdentityLoader>(cx: &Cx) { let _ = cx.try_identity::<L>(); }
 //! ```
 //!
-//! Use the checked extractor for authentication.
+//! Handlers receive a checked `Auth<B>`. The static API lives at `cadre::auth::Auth`.
 //!
-//! ```compile_fail,E0432
-//! use cadre::prelude::Auth;
+//! ```compile_fail,E0061
+//! use cadre::prelude::*;
+//! fn lookup<B: cadre::AuthBackend>(cx: &Cx) { let _ = Auth::<B>::identity(cx); }
 //! ```
 //!
 //! Import migration helpers explicitly from `cadre::database`.
@@ -90,10 +91,10 @@
 //! ```
 
 pub use crate::{
-    AdmissionScope, App, AppBuilder, AuthCx, AuthSpec, Background, BackgroundConfig,
+    AdmissionScope, App, AppBuilder, Auth, AuthSpec, Background, BackgroundConfig,
     BindingFormatExt, BindingPolicyExt, Cadence, CheckedRouter, Config, Cursor, Cx, CxExt,
-    Database, Db, Delegated, DelegatedFor, Delivery, Driver, Endpoint, Error, Execution, Flash,
-    FlashView, Flashable, Format, FromCx, Get, HealthRoutes, Housekeeping, HttpExtension, Identity,
+    Database, Db, Delegated, Delivery, Driver, Endpoint, Error, Execution, Flash, FlashView,
+    Flashable, Format, FromCx, Get, HealthRoutes, Housekeeping, HttpExtension, Identity,
     IdentityLoader, IntoProblem, Job, JobCx, JobEnqueueOptions, JobInputs, JobNeeds, Lease, Limit,
     ManagedAuth, Mountable, Post, PrimaryDb, Priority, Problem, Result, RouteBodyLimitExt,
     RouteCorsExt, RouteLimitExt, RouteNeeds, RouteTree, RouteUrl, RouteWebhookExt,

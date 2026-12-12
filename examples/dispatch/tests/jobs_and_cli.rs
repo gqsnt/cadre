@@ -13,7 +13,7 @@ use std::{
 
 use cadre::{
     ActorId, BearerLabel, Cadence, CancellationToken, Clock, ConfigDocument, Cursor,
-    JobEnqueueOptions, JobId, ManagedAuth, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash,
+    JobEnqueueOptions, JobId, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash,
     PurgeExpiredIdempotency, ResolvedConfig, Result, Runtime, RuntimeScope, TestClock, TestLoader,
     auth::BearerHash,
     data::{CadreBearerToken, OutboxEntry, OutboxState},
@@ -597,8 +597,8 @@ async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
     };
     use cadre::{Action, AuthBackend, CredentialGrant, Decision, auth::TenantAction};
     use dispatch::{
-        ApproveRefund, CancelShipmentAction, CreateShipmentAction, DailyMetricId, DispatchIdentity,
-        DispatchScopes, ReadAnalyticsAction,
+        ApproveRefund, CancelShipmentAction, CreateShipmentAction, DailyMetricId, DispatchAuth,
+        DispatchIdentity, DispatchScopes, ReadAnalyticsAction,
     };
 
     let app = fixture(&pg.url, TestClock::new(now()))?.open().await?;
@@ -612,7 +612,7 @@ async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
         .role(Role::Owner)
         .exec(&mut db)
         .await?;
-    let auth = ManagedAuth::new(db.db(), DispatchIdentity);
+    let auth = DispatchAuth::new(db.db(), DispatchIdentity);
     let issued = auth
         .issue_api_key(
             &owner,
@@ -1169,11 +1169,7 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
     for (kind, target, domain) in [
         ("database", type_name::<PrimaryDb>(), "root"),
         ("database", type_name::<AnalyticsDb>(), "root"),
-        (
-            "auth",
-            type_name::<ManagedAuth<dispatch::DispatchIdentity>>(),
-            "root",
-        ),
+        ("auth", type_name::<dispatch::DispatchAuth>(), "root"),
         ("service", type_name::<PaymentGateway>(), "Billing"),
         ("enqueue", type_name::<IssueRefund>(), "Billing"),
         ("enqueue", type_name::<ProcessPaymentWebhook>(), "Billing"),

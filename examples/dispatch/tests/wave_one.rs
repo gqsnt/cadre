@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 
 use cadre::{
     Action, ActorId, AuthBackend, AuthSessionTx, BearerLabel, ConfigDocument, CredentialGrant,
-    Decision, ManagedAuth, PrimaryDb, Result,
+    Decision, PrimaryDb, Result,
     auth::{BearerHash, NewSession, RotateOutcome, authorize_delegated, token_hash_hex},
     data::CadreSession,
     define::Service as _,
     verify_framework_migrations_applied, verify_migrations_applied,
 };
 use dispatch::{
-    Account, AnalyticsDb, ApproveRefund, AuditSink, CarrierClient, DeviceSessionMeta,
+    Account, AnalyticsDb, ApproveRefund, AuditSink, CarrierClient, DeviceSessionMeta, DispatchAuth,
     DispatchIdentity, DispatchScopes, FraudScorer, Invoice, InvoiceStatus, MailerConfig,
     MailerService, Membership, PaymentGateway, PaymentsConfig, Role, ShipmentId, Tenant,
     TrackingStatus, app,
@@ -29,7 +29,7 @@ async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()>
     };
     let (app, account) = database(&pg.url).await?;
     let mut db = app.db();
-    let auth = ManagedAuth::new(db.db(), DispatchIdentity);
+    let auth = DispatchAuth::new(db.db(), DispatchIdentity);
     let now = Timestamp::UNIX_EPOCH;
     let expires_at = now + SignedDuration::from_hours(1);
     let meta = DeviceSessionMeta {
@@ -133,7 +133,7 @@ async fn bearer_and_delegated_refunds_use_current_tenant_membership() -> Result<
     };
     let (app, account) = database(&pg.url).await?;
     let mut db = app.db();
-    let auth = ManagedAuth::new(db.db(), DispatchIdentity);
+    let auth = DispatchAuth::new(db.db(), DispatchIdentity);
     let now = Timestamp::UNIX_EPOCH;
     let tenant = Tenant::create().name("Test tenant").exec(&mut db).await?;
     let member = Membership::create()
