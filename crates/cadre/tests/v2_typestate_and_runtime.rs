@@ -276,6 +276,27 @@ lease_duration_secs=8
 "#;
 
 #[tokio::test]
+async fn routine_lease_precedence() -> Result<()> {
+    for (overrides, expected) in [
+        ("", 41),
+        ("[routines]\nlease_duration_secs=23", 23),
+        (
+            "[routines]\nlease_duration_secs=23\n[routines.refresh]\nlease_duration_secs=7",
+            7,
+        ),
+    ] {
+        let config = format!("[cron]\nlease_duration_secs=41\npoll_interval_ms=375\n{overrides}");
+        let runtime = configured()
+            .test()
+            .config_document(document(&config))
+            .open()
+            .await?;
+        assert_eq!(runtime.describe().routines[0].lease_duration_secs, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn work_config_and_description() -> Result<()> {
     let runtime = configured()
         .test()

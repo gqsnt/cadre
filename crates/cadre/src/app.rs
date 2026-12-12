@@ -621,12 +621,12 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
                 .push(format!("password hasher configuration: {error}")),
         }
 
+        // Routines share the poll interval even when cron schedules are disabled.
+        builder.cron_config.poll_interval = Duration::from_millis(config.cron.poll_interval_ms);
         if config.cron.enabled {
             match positive_seconds(config.cron.lease_duration_secs) {
                 Some(lease_duration) => {
                     builder.cron_config.lease_duration = lease_duration;
-                    builder.cron_config.poll_interval =
-                        Duration::from_millis(config.cron.poll_interval_ms);
                 }
                 None => builder.errors.push(
                     "cron.lease_duration_secs must be a positive signed duration in seconds".into(),

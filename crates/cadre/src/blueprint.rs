@@ -585,6 +585,7 @@ impl App {
     fn configure_routines(
         &mut self,
         routines: &crate::RoutinesConfig,
+        cron_lease_secs: u64,
         only: &[String],
     ) -> Result<()> {
         let mut known = BTreeSet::new();
@@ -600,7 +601,7 @@ impl App {
             let lease = cfg
                 .and_then(|c| c.lease_duration_secs)
                 .or(routines.lease_duration_secs)
-                .unwrap_or_else(|| crate::CronSectionConfig::default().lease_duration_secs);
+                .unwrap_or(cron_lease_secs);
             if enabled && matches_only(only, "routine", r.name) {
                 let registry = self.routines.entry(lease).or_default();
                 *registry = (r.install)(std::mem::take(registry));
@@ -631,12 +632,13 @@ impl App {
         settings: &crate::JobsConfig,
         limits: &BTreeMap<String, crate::LimitConfig>,
         routines: &crate::RoutinesConfig,
+        cron_lease_secs: u64,
         only: &[String],
         select_default: bool,
     ) -> Result<()> {
         settings.validate_work(limits, routines)?;
         self.configure_limits(limits)?;
-        self.configure_routines(routines, only)?;
+        self.configure_routines(routines, cron_lease_secs, only)?;
         let mut known = BTreeSet::new();
         let jobs = self
             .queues
@@ -856,6 +858,10 @@ impl App {
             &settings,
             &document.setting("limits", BTreeMap::new())?,
             &document.setting("routines", crate::RoutinesConfig::default())?,
+            document.setting(
+                "cron.lease_duration_secs",
+                crate::CronSectionConfig::default().lease_duration_secs,
+            )?,
             only,
             selected(DefaultQueue::NAME),
         )?;
@@ -1078,8 +1084,15 @@ impl App {
     ) -> std::result::Result<PreparedJobs, StartupErrors> {
         self.validate_inputs(overrides)?;
         self.legacy_housekeeping(config.flash.enabled);
-        self.configure_work(&config.jobs, &config.limits, &config.routines, &[], true)
-            .map_err(startup_error)?;
+        self.configure_work(
+            &config.jobs,
+            &config.limits,
+            &config.routines,
+            config.cron.lease_duration_secs,
+            &[],
+            true,
+        )
+        .map_err(startup_error)?;
         self.prepare_jobs(&mut config.jobs, config.flash.enabled, |_| true, &[])
     }
 
