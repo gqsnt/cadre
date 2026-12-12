@@ -69,3 +69,38 @@ Both contexts expose `db()` without an explicit primary input. In [Dispatch jobs
 - **Raw mounting.** [Dispatch's TenantsRoutes](../examples/dispatch/src/routes.rs) checks its own children with a fresh `CheckedRouter`. A handwritten `TypedMountable` is responsible for that internal check. `mount_public`, `into_inner()` and raw `RouterBuilderExt::mount` bypass coverage. `AppBuilder::routes_with` checks accumulated inputs alone, even for a typed tree. Direct `App` and runtime builders lack that typestate proof.
 - **Direct lookups.** `Boot::service`, [RuntimeScope](../crates/cadre/src/runtime.rs) and explicit [CxUntypedExt](../crates/cadre/src/cx_ext.rs) lookups such as `cx.service::<S>()`, `cx.db_for::<D>()`, `cx.identity::<L>()` and `cx.jobs()` can fail when called. The resulting raw `JobProducer` adds no `Enqueue<J>` requirement. Custom extractors and inputs are checked only as declared.
 - **Low-level producers.** To migrate `cx.enqueue_in(tx, job, options)` in a job, add `Enqueue<J>` to its inputs and call `jobs.in_tx_with(tx, job, options)` on the supplied handle. In a routine, replace `cx.jobs().enqueue_in(...)` with the handle stored at boot. For unchecked access, explicitly import `cadre::JobCxUntypedExt` or `cadre::RoutineCxUntypedExt` outside the prelude. These calls and direct registry access add no builder keys. The registry checks name, version and Rust type at enqueue. [Jobs<C>](../crates/cadre-jobs/src/catalog.rs) checks catalog membership at compile time and validates the registry when obtaining the handle.
+
+## Measure builder checks
+
+Run these optional developer tools from the repository root with Python 3.10+ on Unix, the local Rust 1.100.1 toolchain and a populated offline Cargo cache. Neither runs during normal builds or tests.
+
+```sh
+python3 -B examples/measure_modules.py --sizes 20 --repeats 2 --json
+python3 -B examples/measure_modules.py --sizes 20 100 300 --repeats 3 --timeout 300 --json
+```
+
+The second command uses the default sizes, repeats and seconds per Cargo command. The tool creates a temporary downstream workspace under ignored `target/measure-modules`, copies the repository lockfile for offline resolution and computes the Cadre path from the checkout. It removes the workspace on exit and keeps a dedicated build directory for reuse. Run one benchmark at a time on an otherwise idle machine.
+
+The domain library defines distinct services and exports declarative install fragments. Each service in the second half takes a different first-half provider via `Shared`. The client either registers the same services directly in order or invokes the fragments in groups of ten. Each fragment wraps ordinary registrations in `.domain("Group…", |app| …)`. Both clients finalize with typed routes. The compiler uses its normal recursion limit and diagnostics.
+
+For each size the tool checks the domain library and its dependencies first. Each sample cleans only the client package, times `cargo check` for that client, adds one provided value before finalization and times the incremental recheck. Cargo must report rebuilding the client both times. JSON includes individual wall seconds and medians measured with Python’s `perf_counter`, including Cargo startup. Warmup, cleaning, source generation and diagnostic probes are outside those samples. This measures client type checking with warm dependencies. It excludes cold builds, linking and runtime work.
+
+Each mode also omits only `S0` from the original registrations. At size 20 look for E0277 naming provider `S0` and owner `S10`. Compare the expected names with the first error message, primary location, codes and total rendered error lines and UTF-8 bytes. If rustc emits no error record the size covers Cargo stderr. A timeout, overflow, other compile failure or unexpected diagnostic marks the size failed. Inspect each mode even when the other fails. The tool continues through the sizes and exits nonzero for failures.
+
+### Probe IDE navigation
+
+Open the repository root in an editor using rust-analyzer 1.100.1 and wait for indexing. In [Dispatch activation](../examples/dispatch/src/lib.rs) find `app_with_schemas` and use Go to Definition on `install` in `audit::install!(app)`. Check that it opens the [Audit fragment](../examples/dispatch/src/audit.rs). Inside its domain closure follow `$crate::AuditSink` through the root reexport to the [provider](../examples/dispatch/src/services.rs) and find its `impl Service`. Repeat from `shipping::install!` through [Shipping](../examples/dispatch/src/shipping.rs) to `CarrierClient`. Record each destination and whether you needed macro expansion or a manual lookup. A successful compiler check alone says nothing about these navigation steps.
+
+## Review possible omissions
+
+```sh
+cargo run --offline -p dispatch -- describe --tree --json | python3 -B examples/discover.py --app examples/dispatch
+python3 -B examples/discover.py --app examples/dispatch --tree dispatch-tree.json --json
+python3 -B -m unittest discover -s examples
+```
+
+For the file form, save the same tree JSON as `dispatch-tree.json` first. Repeat `--app` to include additional workspace packages relevant to that one inventory. Only implementation locations under their `src` directories are considered. Paths are workspace-relative and lines start at one. The unit tests use in-memory data without starting rust-analyzer.
+
+The tool starts the local analyzer offline at the workspace root with build scripts, procedural macros, test cfg and checks on save disabled. It waits for indexing, locates framework traits using document symbols, requests implementations and reads type names from plaintext hovers. It compares full Rust paths and registration kinds for Service (including `provided`), Job, Routine, Limit, Database, HttpExtension and the loader in managed auth. Route trees are excluded because a nested tree may be mounted under another root.
+
+Treat all matches and absences as hints. Review `possibly_absent` against the intended activation before editing anything. An inactive implementation can be deliberate. Duplicate implementation paths, generic declarations and unclear hovers stay `unresolved`. Features, cfg, tests, generated code, reexports and differences between the analyzer workspace and the described build can hide or misidentify candidates. A zero count cannot prove completeness. No code is activated or rewritten. Hints exit successfully. Invalid input, analyzer failures and timeouts (default 90 seconds, adjustable with `--timeout`) exit nonzero.

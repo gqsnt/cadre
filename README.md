@@ -125,6 +125,14 @@ The default mode is `serve`. Put global options such as `--config PATH` and `--s
 
 Run `cargo run --offline -p dispatch -- describe --tree` to see which domains provide services, which jobs routines enqueue, and the effective job caps, priorities and shared limits. Add `--json` for the [dependency graph](docs/dependency-checks.md#reading-the-dependency-tree). Both forms use the same secret-free plan validation as `describe`.
 
+For an optional local review, pipe the checked tree to [discovery](docs/dependency-checks.md#review-possible-omissions). It uses the workspace’s Rust 1.100.1 rust-analyzer to suggest implementations worth checking. It never registers them.
+
+```sh
+cargo run --offline -p dispatch -- describe --tree --json | python3 -B examples/discover.py --app examples/dispatch
+```
+
+See [measuring builder checks](docs/dependency-checks.md#measure-builder-checks) for the separate downstream compile benchmark.
+
 ## Production deployment
 
 Set `CADRE_PROFILE=production` and supply a `cadre.toml` with a sibling `cadre.production.toml` overlay for deployment-specific settings. Set the public HTTPS origin, configure persistent databases, and set `auto_schema = false` for each database. Supply a stable `secrets.master_key` of at least 32 bytes and the credentials your services require. A reference such as `${secret:backroom_master}` reads from the secrets file or the corresponding `CADRE_SECRET_BACKROOM_MASTER` environment variable. Keep secret values outside version control.
