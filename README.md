@@ -30,19 +30,22 @@ The typestate builder `AppBuilder<Provided, Required>` tracks the databases, ser
 
 Choose a driver and migrations in Rust with `Schema::sqlite(models, migrations)` or `Schema::postgres(models, migrations)`. Use `.database::<D>(schema)` for both the primary database and named databases such as Dispatch’s `AnalyticsDb`. The corresponding configuration section supplies the path or connection URL.
 
-### Pass B — compile-checked HTTP handlers
+### Compile-checked HTTP handlers
 
-In Starter, Backroom and Dispatch, 100% of HTTP handler database, service and job dependencies are checked end to end at compile time. Declare them as handler parameters with extractors from `cadre::prelude::*`.
+In Starter, Backroom and Dispatch, all HTTP handler database, service, job and auth backend dependencies are checked end to end at compile time. Declare them as handler parameters with extractors from `cadre::prelude::*`.
 
 | Extractor | Required registration |
 | --- | --- |
 | `Conn` or `Conn<D>` | The primary database or the named database `D` via `.database::<D>(schema)` |
 | `Svc<S>` | A service via `.service::<S>()` or a supplied value via `.provide(value)` |
 | `Enqueue<J>` | Job `J` via `.job::<J>()` or a shared limit group |
+| `AuthCx<B>` | Auth backend `B`, such as `ManagedAuth<L>` registered via `.auth_managed::<L>()` |
 
-For example, [Backroom’s orders subtree](examples/backroom/src/routes.rs) declares `type Needs = RouteNeeds<(Conn, Enqueue<NotifyRefund>)>;` in its `TypedMountable` implementation. The parent `AppRoutes` implements `TypedRouteTree` and mounts the subtree through a `CheckedRouter<Self::Needs>` in `mount_typed`. Mounting a handler or subtree that needs an undeclared dependency fails to compile. At the application boundary, `.routes::<AppRoutes>()` checks the root tree’s needs together with the builder’s other inputs. Removing the refund job registration breaks the build even if no request ever reaches that handler.
+For example, [Backroom’s orders subtree](examples/backroom/src/routes.rs) declares `type Needs = RouteNeeds<(AuthCx<BackroomAuth>, Conn, Enqueue<NotifyRefund>)>;` in its `TypedMountable` implementation. The parent `AppRoutes` implements `TypedRouteTree` and mounts the subtree through a `CheckedRouter<Self::Needs>` in `mount_typed`. Mounting a handler or subtree that needs an undeclared dependency fails to compile. At the application boundary, `.routes::<AppRoutes>()` checks the root tree’s needs together with the builder’s other inputs. Removing the refund job registration breaks the build even if no request ever reaches that handler.
 
-The prelude keeps HTTP request helpers and `cx.background()` available through `CxExt`. Low-level code can explicitly import `cadre::CxUntypedExt` for direct database, service and job lookups that bypass these compile-time checks.
+For a missing database, service, job or auth backend, the compiler names both the missing type and the owner that requires it. Cadre uses the dependency key as `Self` in the registration trait so the diagnostic identifies the exact type.
+
+The prelude keeps HTTP request helpers and `cx.background()` available through `CxExt`. Low-level code can explicitly import `cadre::CxUntypedExt` for direct database, service, job and identity lookups (`cx.identity::<L>()` and `cx.try_identity::<L>()`) that bypass these compile-time checks.
 
 ### Choosing background work
 

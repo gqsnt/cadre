@@ -144,7 +144,21 @@ fn check_sources(dir: &Path, example: &str) {
                 "cx.database",
                 "cx.service::<",
                 "cx.jobs(",
+                "Auth::<",
+                "AppAuth::",
+                "cx.identity::<",
+                "cx.try_identity::<",
+                "clear_stale_session_response::<",
             ]);
+        }
+        if matches!(example, "backroom" | "dispatch") && path.ends_with("src/routes.rs") {
+            let needs = code
+                .split_once("implTypedRouteTreeforAppRoutes{typeNeeds=RouteNeeds<")
+                .and_then(|(_, rest)| rest.split_once(';'));
+            assert!(
+                needs.is_some_and(|(inputs, _)| inputs.contains("AuthCx<")),
+                "{example} must declare AuthCx in AppRoutes::Needs"
+            );
         }
         if path.ends_with("main.rs") {
             forbid(&["#[rustfmt::skip]", "env::var"]);

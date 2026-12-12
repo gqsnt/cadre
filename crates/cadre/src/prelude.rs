@@ -18,6 +18,16 @@
 //! fn lookup(cx: &Cx) { let _ = cx.jobs(); }
 //! ```
 //!
+//! ```compile_fail,E0599
+//! use cadre::prelude::*;
+//! fn lookup<L: IdentityLoader>(cx: &Cx) { let _ = cx.identity::<L>(); }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use cadre::prelude::*;
+//! fn lookup<L: IdentityLoader>(cx: &Cx) { let _ = cx.try_identity::<L>(); }
+//! ```
+//!
 //! Use the checked extractor for authentication.
 //!
 //! ```compile_fail,E0432

@@ -180,6 +180,7 @@ const TTL: SignedDuration = SignedDuration::from_secs(60);
 
 async fn sign(cx: &Cx, url: RouteUrl<Get>) -> Result<String> {
     assert!(cx.try_identity::<Users>()?.is_none());
+    assert!(cx.identity::<Users>().is_err());
     let signed: SignedHref = cx.sign_url(&url, TTL)?;
     Ok(signed.to_string())
 }

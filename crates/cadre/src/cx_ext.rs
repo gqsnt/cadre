@@ -99,7 +99,7 @@ impl std::ops::Deref for JobProducer {
 }
 
 /// Low-level lookups that bypass route dependency checks.
-/// Prefer [`crate::Conn`], [`crate::Svc`] and [`crate::Enqueue`] in handlers.
+/// Prefer [`crate::Conn`], [`crate::Svc`], [`crate::Enqueue`] and [`crate::AuthCx`] in handlers.
 pub trait CxUntypedExt {
     fn jobs(&self) -> Result<JobProducer>;
 
@@ -117,6 +117,12 @@ pub trait CxUntypedExt {
 
     /// Borrows a typed service registered with the application.
     fn service<T: Send + Sync + 'static>(&self) -> Result<&T>;
+
+    /// Gets the managed identity, rejecting guests with an unauthorized error.
+    fn identity<L: IdentityLoader>(&self) -> Result<Identity<'_, ManagedAuth<L>>>;
+
+    /// Gets the optional managed identity, returning `None` for guests.
+    fn try_identity<L: IdentityLoader>(&self) -> Result<Option<Identity<'_, ManagedAuth<L>>>>;
 }
 
 /// HTTP request operations and supervised background work.
@@ -159,12 +165,6 @@ pub trait CxExt {
         page: &Page<T>,
         extra_scope: &B,
     ) -> Result<Option<String>>;
-
-    /// Gets the managed identity, rejecting guests with an unauthorized error.
-    fn identity<L: IdentityLoader>(&self) -> Result<Identity<'_, ManagedAuth<L>>>;
-
-    /// Gets the optional managed identity, returning `None` for guests.
-    fn try_identity<L: IdentityLoader>(&self) -> Result<Option<Identity<'_, ManagedAuth<L>>>>;
 }
 
 impl CxUntypedExt for Cx {
@@ -195,6 +195,14 @@ impl CxUntypedExt for Cx {
                 type_name::<T>()
             ))
         })
+    }
+
+    fn identity<L: IdentityLoader>(&self) -> Result<Identity<'_, ManagedAuth<L>>> {
+        Auth::<ManagedAuth<L>>::identity(self)
+    }
+
+    fn try_identity<L: IdentityLoader>(&self) -> Result<Option<Identity<'_, ManagedAuth<L>>>> {
+        Auth::<ManagedAuth<L>>::try_identity(self)
     }
 }
 
@@ -254,14 +262,6 @@ impl CxExt for Cx {
             return Ok(None);
         }
         data::next_cursor(self, &(cursor_route(self)?, extra_scope), page)
-    }
-
-    fn identity<L: IdentityLoader>(&self) -> Result<Identity<'_, ManagedAuth<L>>> {
-        Auth::<ManagedAuth<L>>::identity(self)
-    }
-
-    fn try_identity<L: IdentityLoader>(&self) -> Result<Option<Identity<'_, ManagedAuth<L>>>> {
-        Auth::<ManagedAuth<L>>::try_identity(self)
     }
 }
 
