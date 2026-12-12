@@ -37,10 +37,12 @@
 //! }
 //! ```
 //!
-//! ```compile_fail
+//! A standalone job still needs its inputs, even when the routes need nothing.
+//!
+//! ```compile_fail,E0277
 //! use cadre::prelude::*;
-//! fn standalone<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
-//!     let _ = cadre::app!().job::<cadre::PurgeExpiredFlash>(Priority::High).routes::<R>();
+//! fn standalone<J: Job<Inputs = Shared<String>>, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
+//!     let _ = cadre::app!().job::<J>().routes::<R>();
 //! }
 //! ```
 //!

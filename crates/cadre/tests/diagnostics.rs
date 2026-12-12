@@ -1,0 +1,238 @@
+//! Compile downstream examples against the public API without fetching dependencies.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{self, Command},
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+static CHECK: Mutex<()> = Mutex::new(());
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(workspace: &Path, target: &Path) -> Self {
+        fs::create_dir_all(target).unwrap();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = target.join(format!("fixture-{}-{nonce}", process::id()));
+        fs::create_dir(&dir).unwrap();
+        let fixture = Self(dir);
+        fs::copy(workspace.join("Cargo.lock"), fixture.0.join("Cargo.lock")).unwrap();
+        let cadre = env!("CARGO_MANIFEST_DIR");
+        fs::write(
+            fixture.0.join("Cargo.toml"),
+            format!(
+                r#"
+[workspace]
+
+[package]
+name = "diagnostic-fixture"
+version = "0.0.0"
+edition = "2024"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+cadre = {{ path = {cadre:?} }}
+"#
+            ),
+        )
+        .unwrap();
+        fixture
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            eprintln!("failed to remove {}: {error}", self.0.display());
+        }
+    }
+}
+
+fn report_metrics(case: &str, stderr: &str) {
+    eprintln!(
+        "{case}: {} lines, {} bytes",
+        stderr.lines().count(),
+        stderr.len()
+    );
+}
+
+fn compile_fail(case: &str, source: &str, markers: &[&str]) {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    // Keep nested Cargo off the outer test build lock and reuse dependencies across runs.
+    let target = workspace.join("target/diagnostics-check");
+    let output = {
+        let _guard = CHECK.lock().unwrap();
+        let fixture = Fixture::new(workspace, &target);
+        fs::write(
+            fixture.0.join("lib.rs"),
+            format!("use cadre::prelude::*;\n{source}"),
+        )
+        .unwrap();
+        Command::new(env!("CARGO"))
+            .current_dir(&fixture.0)
+            .args([
+                "check",
+                "--offline",
+                "--color=never",
+                "--quiet",
+                "--target-dir",
+            ])
+            .arg(&target)
+            .output()
+            .expect("run offline cargo check")
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .replace("\r\n", "\n")
+        .replace(&*workspace.to_string_lossy(), "$WORKSPACE");
+    report_metrics(case, &stderr);
+    assert!(!output.status.success(), "{case} unexpectedly compiled");
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("error["))
+            .count(),
+        1,
+        "{case}: expected one compiler error\n{stderr}"
+    );
+    for marker in markers {
+        assert!(
+            stderr.contains(marker),
+            "{case}: missing {marker:?}\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn route_missing_database() {
+    compile_fail(
+        "route_missing_database",
+        r#"
+fn build<R: TypedRouteTree<Needs = RouteNeeds<Conn>> + Default + 'static>() {
+    cadre::app!().routes::<R>();
+}
+"#,
+        &[
+            "error[E0277]",
+            "DbKey<PrimaryDb>",
+            "not implemented for `Nil`",
+        ],
+    );
+}
+
+#[test]
+fn route_missing_service() {
+    compile_fail(
+        "route_missing_service",
+        r#"
+fn build<R: TypedRouteTree<Needs = RouteNeeds<Svc<String>>> + Default + 'static>() {
+    cadre::app!().routes::<R>();
+}
+"#,
+        &["error[E0277]", "SvcKey", "not implemented for `Nil`"],
+    );
+}
+
+#[test]
+fn route_missing_job() {
+    compile_fail(
+        "route_missing_job",
+        r#"
+fn build<R: TypedRouteTree<Needs = RouteNeeds<Enqueue<cadre::PurgeExpiredFlash>>> + Default + 'static>() {
+    cadre::app!().routes::<R>();
+}
+"#,
+        &[
+            "error[E0277]",
+            "JobKey<PurgeExpiredFlash>",
+            "not implemented for `Nil`",
+        ],
+    );
+}
+
+#[test]
+fn delegated_job_missing_auth() {
+    compile_fail(
+        "delegated_job_missing_auth",
+        r#"
+fn build<B, J, R>()
+where
+    B: cadre::AuthBackend,
+    J: Job<Inputs = Delegated<B>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    cadre::app!().job::<J>().routes::<R>();
+}
+"#,
+        &["error[E0277]", "AuthKey<B>", "not implemented for `Nil`"],
+    );
+}
+
+#[test]
+fn service_missing_input() {
+    compile_fail(
+        "service_missing_input",
+        r#"
+#[derive(Clone)]
+struct Client;
+impl Service for Client {
+    type Inputs = Shared<String>;
+    fn boot(_: String) -> Result<Self> { Ok(Self) }
+}
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
+    cadre::app!().service::<Client>().routes::<R>();
+}
+"#,
+        &["error[E0277]", "SvcKey", "not implemented for `Nil`"],
+    );
+}
+
+#[test]
+fn shared_job_missing_service() {
+    compile_fail(
+        "shared_job_missing_service",
+        r#"
+fn build<J, L, R>()
+where
+    J: Job<Inputs = Shared<String>>,
+    L: Limit,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    cadre::app!().share::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
+}
+"#,
+        &["error[E0277]", "SvcKey", "not implemented for `Nil`"],
+    );
+}
+
+#[test]
+fn handler_uses_undeclared_service() {
+    compile_fail(
+        "handler_uses_undeclared_service",
+        r#"
+struct AppRoutes(Scope);
+async fn index(_: &Cx, service: Svc<String>) -> Result<String> {
+    Ok(service.into_inner())
+}
+impl TypedRouteTree for AppRoutes {
+    type Needs = cadre::Nil;
+    fn root_scope(&self) -> &Scope { &self.0 }
+    fn mount_typed(self, router: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
+        router.mount(self.0.get().route_deps(index))
+    }
+}
+"#,
+        &["error[E0271]", "SvcKey<String>", "expected `Nil`"],
+    );
+}
