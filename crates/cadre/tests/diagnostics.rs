@@ -829,3 +829,57 @@ fn build<J: Job<Inputs = ()>>() {{
         );
     }
 }
+
+#[test]
+fn plan_missing_database_names_root_job() {
+    missing_dependency(
+        "plan_missing_database",
+        r#"
+use cadre::blueprint::modules::{JobOf, Module, PlanRoutes};
+struct AnalyticsDb;
+impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
+struct Metrics<J>(std::marker::PhantomData<J>);
+impl<J> Module for Metrics<J> {
+    type Registrations = (JobOf<J>,);
+}
+fn build<Rollup, R>()
+where
+    Rollup: Job<Inputs = DatabaseInput<AnalyticsDb>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    let app = cadre::app!().plan().root::<Metrics<Rollup>>();
+    app.routes::<R>();
+}
+"#,
+        "missing database `AnalyticsDb` required by `Rollup`",
+        ".database::<AnalyticsDb>(...)",
+    );
+}
+
+#[test]
+fn plan_factory_missing_service_names_module_owner() {
+    missing_dependency(
+        "plan_factory_missing_service",
+        r#"
+use cadre::blueprint::modules::{Module, PlanRoutes, ServiceOf};
+#[derive(Clone)]
+struct Audit;
+#[derive(Clone)]
+struct Ledger;
+impl Service for Ledger {
+    type Inputs = Shared<Audit>;
+    fn boot(_: Audit) -> Result<Self> { Ok(Self) }
+}
+struct Billing;
+impl Module for Billing {
+    type Registrations = (ServiceOf<Ledger>,);
+}
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + 'static>(routes: R) {
+    let app = cadre::app!().plan().module::<Billing>().provide(42_u32);
+    app.routes_typed_with(move |_| Ok(routes));
+}
+"#,
+        "missing service `Audit` required by `Ledger`",
+        ".service::<Audit>() or .provide(...)",
+    );
+}

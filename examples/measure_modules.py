@@ -169,12 +169,18 @@ impl Module for {module} {{
 
 def client_source(size, mode, omit=False, edit=False):
     lines = ["pub fn build() -> cadre::App {", "    let app = cadre::app!();"]
+    if mode == "plan":
+        lines = [
+            "use cadre::blueprint::modules::PlanRoutes;",
+            "pub fn build() -> cadre::App {",
+            "    let app = cadre::app!().plan();",
+        ]
     if mode == "flat":
         lines.append("    let app = app")
         for i in range(int(omit), size):
             lines.append(f"        .service::<domains::S{i}>()")
         lines[-1] += ";"
-    elif mode == "named":
+    elif mode in ("named", "plan"):
         for i in range(0, size, 10):
             name = "Missing" if omit and i == 0 else f"Group{i}"
             lines.append(f"    let app = app.module::<domains::{name}>();")
@@ -262,7 +268,7 @@ def benchmark(args):
             if success:
                 entry["modes"] = [
                     measure(path, size, mode, args.repeats, args.timeout)
-                    for mode in ("flat", "grouped", "named")
+                    for mode in ("flat", "grouped", "named", "plan")
                 ]
                 success = all(mode["status"] == "ok" for mode in entry["modes"])
             report["successful_sizes" if success else "failed_sizes"].append(size)

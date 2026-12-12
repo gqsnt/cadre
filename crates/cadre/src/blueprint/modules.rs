@@ -2,10 +2,14 @@
 
 use std::{any::type_name, marker::PhantomData};
 
-use super::{AppBuilder, JobGroup, WithGroupJob, WithInputs, WithJob, WithService};
+use super::{
+    App, AppBuilder, Boot, JobGroup, WithAuth, WithDatabase, WithGroupJob, WithInputs, WithJob,
+    WithProvided, WithRoutes, WithService,
+};
 use crate::{
-    Job, Limit, Priority, Routine, Service,
-    env::{Env, InputNeeds, JobKey, Nil, Store},
+    Database, HttpExtension, IdentityLoader, IntoProblem, Job, Limit, Priority, Result, Routine,
+    Schema, Service, TypedRouteTree,
+    env::{Env, InputNeeds, JobKey, Nil, Satisfies, Store},
 };
 
 /// A named fragment whose registrations are applied in tuple order.
@@ -28,30 +32,46 @@ pub struct Capped<Member, const MAX: usize>(PhantomData<Member>);
 // Keep the application machinery unnameable downstream. Only Cadre's
 // registrations can advance a builder or contribute a dependency proof.
 mod sealed {
-    use std::marker::PhantomData;
+    use super::{AppBuilder, Nil, Store};
 
     pub trait Apply<B> {
         type Out;
         fn apply(builder: B) -> Self::Out;
     }
 
-    pub struct Domain<M>(PhantomData<M>);
+    pub struct Domain<M>(super::PhantomData<M>);
+
+    pub trait Push<T> {
+        type Out;
+        fn push(self, step: T) -> Self::Out;
+    }
+
+    pub trait Replay<B> {
+        type Out;
+        fn replay(self, builder: B) -> Self::Out;
+    }
+
+    pub trait Lower {
+        type P;
+        type Req: Store;
+        fn lower(self) -> AppBuilder<Self::P, Self::Req, Nil>;
+    }
 }
 
-use sealed::{Apply, Domain};
+use sealed::{Apply, Lower, Push, Replay};
 
 impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     /// Install a named module, closing any pending standalone job slot.
     #[doc(hidden)]
-    pub fn module<M: Module>(self) -> <Domain<M> as Apply<Self>>::Out
+    pub fn module<M: Module>(self) -> <sealed::Domain<M> as Apply<Self>>::Out
     where
-        Domain<M>: Apply<Self>,
+        sealed::Domain<M>: Apply<Self>,
     {
-        Domain::<M>::apply(self)
+        sealed::Domain::<M>::apply(self)
     }
 }
 
-impl<M, P, R, I, Slot, Q, N, J, End> Apply<AppBuilder<P, R, I, Slot>> for Domain<M>
+impl<M, P, R, I, Slot, Q, N, J, End> Apply<AppBuilder<P, R, I, Slot>> for sealed::Domain<M>
 where
     M: Module,
     R: Store,
@@ -206,3 +226,233 @@ macro_rules! group_member {
 group_member!(High);
 group_member!(Normal);
 group_member!(Low);
+
+/// An ordered description of registrations. Only finalization builds the dependency stores.
+#[must_use]
+pub struct AppPlan<Steps = ()> {
+    app: App,
+    steps: Steps,
+}
+
+pub struct Db<D>(Schema, PhantomData<D>);
+pub struct Domain<M>(PhantomData<M>);
+pub struct Root<M>(PhantomData<M>);
+pub struct Auth<L>(PhantomData<L>);
+pub struct Extend<E>(PhantomData<E>);
+pub struct ErrorType<E>(PhantomData<E>);
+pub struct Provide<S>(S);
+
+impl AppBuilder<Env, Nil, Nil> {
+    #[doc(hidden)]
+    pub fn plan(self) -> AppPlan {
+        AppPlan {
+            app: self.app,
+            steps: (),
+        }
+    }
+}
+
+impl<S> AppPlan<S> {
+    fn append<T>(self, step: T) -> AppPlan<S::Out>
+    where
+        S: Push<T>,
+    {
+        AppPlan {
+            app: self.app,
+            steps: self.steps.push(step),
+        }
+    }
+
+    pub fn database<D: Database>(self, schema: Schema) -> AppPlan<S::Out>
+    where
+        S: Push<Db<D>>,
+    {
+        self.append(Db::<D>(schema, PhantomData))
+    }
+
+    pub fn module<M: Module>(self) -> AppPlan<S::Out>
+    where
+        S: Push<Domain<M>>,
+    {
+        self.append(Domain::<M>(PhantomData))
+    }
+
+    /// Install registrations without adding a domain label.
+    pub fn root<M: Module>(self) -> AppPlan<S::Out>
+    where
+        S: Push<Root<M>>,
+    {
+        self.append(Root::<M>(PhantomData))
+    }
+
+    pub fn provide<T: Clone + Send + Sync + 'static>(self, value: T) -> AppPlan<S::Out>
+    where
+        S: Push<Provide<T>>,
+    {
+        self.append(Provide(value))
+    }
+
+    pub fn auth_managed<L: IdentityLoader>(self) -> AppPlan<S::Out>
+    where
+        S: Push<Auth<L>>,
+    {
+        self.append(Auth::<L>(PhantomData))
+    }
+
+    pub fn extend<E: HttpExtension>(self) -> AppPlan<S::Out>
+    where
+        S: Push<Extend<E>>,
+        E::Inputs: InputNeeds,
+    {
+        self.append(Extend::<E>(PhantomData))
+    }
+
+    pub fn error_type<E: IntoProblem>(self) -> AppPlan<S::Out>
+    where
+        S: Push<ErrorType<E>>,
+    {
+        self.append(ErrorType::<E>(PhantomData))
+    }
+}
+
+impl<B> Replay<B> for () {
+    type Out = B;
+    fn replay(self, builder: B) -> B {
+        builder
+    }
+}
+
+// Append into the outer tuple until full, then keep it as the first element
+// of the next chunk. Replay walks the nested prefix before newer steps.
+macro_rules! plan_tuple {
+    () => {};
+    ($head:ident $(, $tail:ident)*) => {
+        impl<T, $($tail,)*> Push<T> for ($($tail,)*) {
+            type Out = ($($tail,)* T,);
+            #[allow(non_snake_case)]
+            fn push(self, step: T) -> Self::Out {
+                let ($($tail,)*) = self;
+                ($($tail,)* step,)
+            }
+        }
+
+        impl<Builder, $head, $($tail,)*> Replay<Builder> for ($head, $($tail,)*)
+        where
+            $head: Replay<Builder>,
+            ($($tail,)*): Replay<$head::Out>,
+        {
+            type Out = <($($tail,)*) as Replay<$head::Out>>::Out;
+            #[allow(non_snake_case)]
+            fn replay(self, builder: Builder) -> Self::Out {
+                let ($head, $($tail,)*) = self;
+                ($($tail,)*).replay($head.replay(builder))
+            }
+        }
+
+        plan_tuple!($($tail),*);
+    };
+}
+plan_tuple!(A, B, C, D, E, F, G, H, I, J);
+
+impl<T, A, B, C, D, E, F, G, H, I, J> Push<T> for (A, B, C, D, E, F, G, H, I, J) {
+    type Out = (Self, T);
+    fn push(self, step: T) -> Self::Out {
+        (self, step)
+    }
+}
+
+impl<B, M: Module> Replay<B> for Domain<M>
+where
+    sealed::Domain<M>: Apply<B>,
+{
+    type Out = <sealed::Domain<M> as Apply<B>>::Out;
+    fn replay(self, builder: B) -> Self::Out {
+        sealed::Domain::<M>::apply(builder)
+    }
+}
+
+impl<P, R: Store, M: Module, Q, N: Store, End> Replay<AppBuilder<P, R>> for Root<M>
+where
+    M::Registrations: Apply<AppBuilder<P, R>, Out = AppBuilder<Q, N, Nil, End>>,
+{
+    type Out = AppBuilder<Q, N>;
+    fn replay(self, builder: AppBuilder<P, R>) -> Self::Out {
+        AppBuilder::wrap(M::Registrations::apply(builder).app)
+    }
+}
+
+impl<D: Store, S: Store, J: Store, A: Store, R: Store, T: Database>
+    Replay<AppBuilder<Env<D, S, J, A>, R>> for Db<T>
+{
+    type Out = WithDatabase<D, S, J, A, R, Nil, T>;
+    fn replay(self, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
+        builder.database::<T>(self.0)
+    }
+}
+
+impl<D: Store, S: Store, J: Store, A: Store, R: Store, T: Clone + Send + Sync + 'static>
+    Replay<AppBuilder<Env<D, S, J, A>, R>> for Provide<T>
+{
+    type Out = WithProvided<D, S, J, A, R, Nil, T>;
+    fn replay(self, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
+        builder.provide(self.0)
+    }
+}
+
+impl<D: Store, S: Store, J: Store, A: Store, R: Store, L: IdentityLoader>
+    Replay<AppBuilder<Env<D, S, J, A>, R>> for Auth<L>
+{
+    type Out = WithAuth<D, S, J, A, R, Nil, L>;
+    fn replay(self, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
+        builder.auth_managed::<L>()
+    }
+}
+
+impl<P, R: Store, E: HttpExtension> Replay<AppBuilder<P, R>> for Extend<E>
+where
+    E::Inputs: InputNeeds,
+{
+    type Out = AppBuilder<P, WithInputs<R, E::Inputs, E>>;
+    fn replay(self, builder: AppBuilder<P, R>) -> Self::Out {
+        builder.extend::<E>()
+    }
+}
+
+impl<P, R: Store, E: IntoProblem> Replay<AppBuilder<P, R>> for ErrorType<E> {
+    type Out = AppBuilder<P, R>;
+    fn replay(self, builder: AppBuilder<P, R>) -> Self::Out {
+        builder.error_type::<E>()
+    }
+}
+
+impl<S, P, R: Store> Lower for AppPlan<S>
+where
+    S: Replay<AppBuilder, Out = AppBuilder<P, R>>,
+{
+    type P = P;
+    type Req = R;
+    fn lower(self) -> AppBuilder<P, R> {
+        self.steps.replay(AppBuilder::wrap(self.app))
+    }
+}
+
+/// Infer the dependency proof at the route call, keeping it off the plan.
+pub trait PlanRoutes<I>: Lower + Sized {
+    fn routes<R>(self) -> App
+    where
+        R: TypedRouteTree + Default + 'static,
+        Self::P: Satisfies<WithRoutes<Self::Req, R>, I>,
+    {
+        self.routes_typed_with(|_| Ok(R::default()))
+    }
+
+    fn routes_typed_with<R>(self, make: impl FnOnce(&Boot<'_>) -> Result<R> + 'static) -> App
+    where
+        R: TypedRouteTree + 'static,
+        Self::P: Satisfies<WithRoutes<Self::Req, R>, I>,
+    {
+        self.lower().routes_typed_with::<R, I>(make)
+    }
+}
+
+impl<S, I> PlanRoutes<I> for AppPlan<S> where Self: Lower {}

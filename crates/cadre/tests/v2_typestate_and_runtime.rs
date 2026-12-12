@@ -1,7 +1,7 @@
 use cadre::{
     ConfigDocument, CxUntypedExt, DefaultQueue, On, Queue,
     blueprint::modules::{
-        Capped, Concurrency, High, JobOf, Low, Module, Normal, RoutineOf, ServiceOf,
+        Capped, Concurrency, High, JobOf, Low, Module, Normal, PlanRoutes, RoutineOf, ServiceOf,
     },
     jobs::{JobAuthKind, ProcessOutcome},
     topcoat::router::{Body, request::Request},
@@ -117,14 +117,165 @@ impl Module for Shipping {
     );
 }
 
+struct Clients;
+impl Module for Clients {
+    type Registrations = ServiceOf<Client>;
+}
+
+struct AnalyticsDb;
+impl Database for AnalyticsDb {
+    const NAME: &'static str = "analytics";
+}
+
+#[tokio::test]
+async fn plan_bindings_show_only_installed_steps() -> Result<()> {
+    use cadre::blueprint::modules::{AppPlan, Db, Domain, Provide, Root};
+    use std::any::{type_name, type_name_of_val};
+
+    let app = cadre::app!().plan();
+    assert_eq!(type_name_of_val(&app), type_name::<AppPlan>());
+    let app = app.database::<PrimaryDb>(SCHEMA);
+    assert_eq!(
+        type_name_of_val(&app),
+        type_name::<AppPlan<(Db<PrimaryDb>,)>>()
+    );
+    let app = app.database::<AnalyticsDb>(SCHEMA);
+    assert_eq!(
+        type_name_of_val(&app),
+        type_name::<AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>)>>()
+    );
+    let app = app.root::<Clients>();
+    assert_eq!(
+        type_name_of_val(&app),
+        type_name::<AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>, Root<Clients>)>>()
+    );
+    let app = app.module::<Shipping>();
+    assert_eq!(
+        type_name_of_val(&app),
+        type_name::<
+            AppPlan<(
+                Db<PrimaryDb>,
+                Db<AnalyticsDb>,
+                Root<Clients>,
+                Domain<Shipping>
+            )>,
+        >()
+    );
+    let app = app.provide(String::from("fake"));
+    assert_eq!(
+        type_name_of_val(&app),
+        type_name::<
+            AppPlan<(
+                Db<PrimaryDb>,
+                Db<AnalyticsDb>,
+                Root<Clients>,
+                Domain<Shipping>,
+                Provide<String>
+            )>,
+        >()
+    );
+    let app = app.routes_typed_with(|boot| {
+        assert_eq!(boot.service::<Client>()?.0, "fake");
+        Ok(Routes::default())
+    });
+    assert_eq!(
+        app.debug_fallback_dir(),
+        cfg!(debug_assertions).then_some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+    );
+    let runtime = app
+        .test()
+        .config_document(document(
+            "[databases.analytics]\nmemory=true\nauto_schema=true",
+        ))
+        .open()
+        .await?;
+    runtime.db_for::<PrimaryDb>()?;
+    runtime.db_for::<AnalyticsDb>()?;
+    Ok(())
+}
+
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
+#[tokio::test]
+async fn plan_preserves_registration_order_and_root_labels() -> Result<()> {
+    let dir = test_dir::TestDir::new();
+    let config = dir.write(
+        "cadre.toml",
+        "[app]\nprofile='test'\n[databases.main]\nmemory=true\nauto_schema=true",
+    );
+    let mut output = Vec::new();
+    cadre::app!()
+        .plan()
+        .database::<PrimaryDb>(SCHEMA)
+        .module::<Shipping>()
+        .root::<Clients>()
+        .provide(String::from("fake"))
+        .routes::<Routes>()
+        .run_with(
+            [
+                "app",
+                "--config",
+                config.to_str().unwrap(),
+                "describe",
+                "--tree",
+                "--json",
+            ],
+            &mut output,
+        )
+        .await?;
+    let tree: serde_json::Value = serde_json::from_slice(&output)?;
+    let nodes = tree["nodes"].as_array().unwrap();
+    let registrations: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            (
+                node["kind"].as_str().unwrap(),
+                node["domain"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        registrations,
+        [
+            ("database", "root"),
+            ("limit", "Shipping"),
+            ("job", "Shipping"),
+            ("job", "Shipping"),
+            ("job", "Shipping"),
+            ("routine", "Shipping"),
+            ("job", "Shipping"),
+            ("service", "root"),
+            ("provided", "root"),
+            ("routes", "root"),
+            // Finalization adds the two default housekeeping routines.
+            ("routine", "root"),
+            ("routine", "root"),
+        ]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn named_modules_compose_in_both_orders() -> Result<()> {
-    struct Clients;
-    impl Module for Clients {
-        type Registrations = ServiceOf<Client>;
-    }
-
     for app in [
+        cadre::app!()
+            .plan()
+            .module::<Shipping>()
+            .provide(String::from("fake"))
+            .root::<Clients>()
+            .database::<PrimaryDb>(SCHEMA)
+            .routes::<Routes>(),
+        cadre::app!()
+            .plan()
+            .root::<Clients>()
+            .database::<PrimaryDb>(SCHEMA)
+            .module::<Shipping>()
+            .provide(String::from("fake"))
+            .routes_typed_with(|boot| {
+                assert_eq!(boot.service::<Client>()?.0, "fake");
+                Ok(Routes::default())
+            }),
         cadre::app!()
             .module::<Shipping>()
             .provide(String::from("fake"))
