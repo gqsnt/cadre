@@ -1,7 +1,7 @@
 //! Compile downstream examples against the public API without fetching dependencies.
 
 use std::{
-    fs,
+    env, fs,
     path::{Path, PathBuf},
     process::{self, Command},
     sync::Mutex,
@@ -13,7 +13,7 @@ static CHECK: Mutex<()> = Mutex::new(());
 struct Fixture(PathBuf);
 
 impl Fixture {
-    fn new(workspace: &Path, target: &Path) -> Self {
+    fn new(cadre_dir: &Path, workspace: &Path, target: &Path) -> Self {
         fs::create_dir_all(target).unwrap();
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -23,7 +23,6 @@ impl Fixture {
         fs::create_dir(&dir).unwrap();
         let fixture = Self(dir);
         fs::copy(workspace.join("Cargo.lock"), fixture.0.join("Cargo.lock")).unwrap();
-        let cadre = env!("CARGO_MANIFEST_DIR");
         fs::write(
             fixture.0.join("Cargo.toml"),
             format!(
@@ -39,7 +38,7 @@ edition = "2024"
 path = "lib.rs"
 
 [dependencies]
-cadre = {{ path = {cadre:?} }}
+cadre = {{ path = {cadre_dir:?} }}
 "#
             ),
         )
@@ -56,14 +55,6 @@ impl Drop for Fixture {
     }
 }
 
-fn report_metrics(case: &str, stderr: &str) {
-    eprintln!(
-        "{case}: {} lines, {} bytes",
-        stderr.lines().count(),
-        stderr.len()
-    );
-}
-
 fn missing_dependency(case: &str, source: &str, headline: &str, fix: &str) {
     compile_fail(
         case,
@@ -76,22 +67,22 @@ fn missing_dependency(case: &str, source: &str, headline: &str, fix: &str) {
 }
 
 fn compile_fail(case: &str, source: &str, markers: &[&str]) {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
+    let cadre_dir = PathBuf::from(
+        env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+    );
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+    let workspace = cadre_dir.parent().unwrap().parent().unwrap();
     // Keep nested Cargo off the outer test build lock and reuse dependencies across runs.
     let target = workspace.join("target/diagnostics-check");
     let output = {
         let _guard = CHECK.lock().unwrap();
-        let fixture = Fixture::new(workspace, &target);
+        let fixture = Fixture::new(&cadre_dir, workspace, &target);
         fs::write(
             fixture.0.join("lib.rs"),
             format!("use cadre::prelude::*;\n{source}"),
         )
         .unwrap();
-        Command::new(env!("CARGO"))
+        Command::new(cargo)
             .current_dir(&fixture.0)
             .args([
                 "check",
@@ -107,7 +98,9 @@ fn compile_fail(case: &str, source: &str, markers: &[&str]) {
     let stderr = String::from_utf8_lossy(&output.stderr)
         .replace("\r\n", "\n")
         .replace(&*workspace.to_string_lossy(), "$WORKSPACE");
-    report_metrics(case, &stderr);
+    let lines = stderr.lines().count();
+    let bytes = stderr.len();
+    eprintln!("{case}: {lines} lines, {bytes} bytes");
     assert!(!output.status.success(), "{case} unexpectedly compiled");
     assert_eq!(
         stderr
@@ -132,6 +125,10 @@ fn compile_fail(case: &str, source: &str, markers: &[&str]) {
             "{case}: unexpected {unwanted:?}\n{stderr}"
         );
     }
+    assert!(
+        lines <= 32 && bytes <= 1900,
+        "{case}: diagnostic exceeds 32 lines or 1900 bytes ({lines} lines, {bytes} bytes)\n{stderr}"
+    );
 }
 
 #[test]
