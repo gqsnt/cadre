@@ -35,6 +35,16 @@ Run `cargo run --offline -p dispatch -- describe --tree`. Under Shipping, `SyncS
 
 Edges come from the same tagged needs checked at finalization. Typed routes describe the root tree as a whole, including when a factory requires a runtime service. The graph cannot see arbitrary lookups inside factories or handlers. Raw routes, legacy catalogs and other registrations without checked inputs are marked opaque. With `AppBuilder::routes_with`, checked non-route inputs still appear. Both tree formats validate the plan without loading secrets, opening databases or booting services.
 
+### Review model ownership
+
+Run `cargo run --offline -p dispatch -- describe --models --json` or omit `--json` for text. This uses the same validated, secret-free plan as plain `describe`. Only this view calls the declared `Schema::models()` factories for inspection. Keep those factories free of side effects. Cadre opens no databases, runs no migrations, boots no services and makes no registration changes. The legacy direct `Runtime` runner supports flat text and JSON only. Use the application runner for either `--models` or `--tree`.
+
+Each row in `models` gives the Toasty `name`, `table` and sorted database `owners`. Explicit schemas include roots from dependencies. Embedded types and framework models automatically added at startup are outside this report. Cadre matches Toasty identities across sets, so two models using the same table stay separate. Toasty 0.11.0 provides a model name without a Rust module path. Rows with identical labels and ownership can look alike even when they represent distinct types.
+
+The `package` is the Cargo package containing the `app!()` invocation. A true `candidate` means the root appears in Toasty's linked inventory for that package, including transitively reached roots. Toasty normalizes hyphens to underscores, so package names can collide. Features and linking also affect which models appear. This is no completeness guarantee. Without a caller package (for example, `App::new()`), `discovery` is `unavailable` and `candidate` is null. Explicit memberships remain visible.
+
+An `unassigned` advisory means a candidate has no declared owner. A `multiple_owners` advisory means the same root appears in more than one schema, which may be intentional. Both return success. Review the schema factories to decide where each model belongs. Cadre never infers a database.
+
 ### Webhook routes
 
 [Dispatch’s payment handler](../examples/dispatch/src/handlers.rs) takes `Conn` and `Enqueue<ProcessPaymentWebhook>`. The [route](../examples/dispatch/src/routes.rs) adds `.webhook_from(PaymentGateway::webhook_verifier)`, which requires `Svc<PaymentGateway>` alongside both handler inputs. The explicit form `.webhook_from::<PaymentGateway>(...)` works too. A checked mount requires the tree to declare the service even when the handler never extracts it. Finalization checks the registration via `.service::<PaymentGateway>()` or `.provide(gateway)`. Passing a verifier directly with `.webhook(verifier)` adds no key.
@@ -90,6 +100,19 @@ Each mode also omits only `S0` from the original registrations. At size 20 look 
 ### Probe IDE navigation
 
 Open the repository root in an editor using rust-analyzer 1.100.1 and wait for indexing. In [Dispatch activation](../examples/dispatch/src/lib.rs) find `app_with_schemas` and use Go to Definition on `install` in `audit::install!(app)`. Check that it opens the [Audit fragment](../examples/dispatch/src/audit.rs). Inside its domain closure follow `$crate::AuditSink` through the root reexport to the [provider](../examples/dispatch/src/services.rs) and find its `impl Service`. Repeat from `shipping::install!` through [Shipping](../examples/dispatch/src/shipping.rs) to `CarrierClient`. Record each destination and whether you needed macro expansion or a manual lookup. A successful compiler check alone says nothing about these navigation steps.
+
+### D8 decision on `ae9ea2b`
+
+Keep module fragments private and defer a public module API until the proof scales and IDE navigation improves. On the host with Rust 1.100.1, the synthetic half-provider workload above gave these medians over three repeats at 20 services with warm dependencies.
+
+| Registration | Fresh client | Edit | Missing provider |
+| --- | ---: | ---: | --- |
+| Flat | 178 ms | 180 ms | E0277, S10 missing S0 |
+| Grouped | 173 ms | 180 ms | E0277, S10 missing S0 |
+
+At 100 and 300 services both valid clients overflowed with E0275 in both modes, so there are no timings. In extra single-sample probes both modes passed at 83. At 84 the fresh client passed but the edit adding a `u32` provider overflowed. At 85 the fresh client overflowed. The rendered missing-key diagnostic from rustc JSON measured 1,896 bytes at 27 keys and 1,915 bytes at 28, exceeding the usual 1,900-byte benchmark target at 28. These observations apply to this workload and toolchain only.
+
+With rust-analyzer 1.100.1, Go to Definition reached the fragment from the Shipping install call. It failed to reach `SyncShipment` from the macro body but succeeded from the typed input of `TrackingSweep`.
 
 ## Review possible omissions
 

@@ -123,6 +123,8 @@ The default mode is `serve`. Put global options such as `--config PATH` and `--s
 | `check` | Validates runtime startup and probes database connectivity. | Opens all declared databases and verifies migrations without applying them. | Full runtime. |
 | `describe` | Prints the application plan. Use `--json` for machine-readable output. | Opens no databases. | Reads the base configuration and profile overlay without loading secrets. |
 
+Run `cargo run --offline -p dispatch -- describe --models` to see each Toasty root, table and owning database. Add `--json` for machine-readable output. Dispatch declares five roots in `main` and two in `analytics`. [Model discovery](docs/dependency-checks.md#review-model-ownership) flags unassigned candidates and shared roots for review without changing registration, reading secrets or opening databases. Choose either `--models` or `--tree`.
+
 Run `cargo run --offline -p dispatch -- describe --tree` to see which domains provide services, which jobs routines enqueue, and the effective job caps, priorities and shared limits. Add `--json` for the [dependency graph](docs/dependency-checks.md#reading-the-dependency-tree). Both forms use the same secret-free plan validation as `describe`.
 
 For an optional local review, pipe the checked tree to [discovery](docs/dependency-checks.md#review-possible-omissions). It uses the workspace’s Rust 1.100.1 rust-analyzer to suggest implementations worth checking. It never registers them.

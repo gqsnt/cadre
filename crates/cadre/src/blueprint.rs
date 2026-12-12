@@ -51,6 +51,12 @@ impl<I> AppBuilder<Env, Nil, I> {
     pub fn with_debug_fallback_dir(dir: Option<&'static str>) -> Self {
         Self::wrap(App::with_debug_fallback_dir(dir))
     }
+
+    #[doc(hidden)]
+    pub fn with_caller_package(mut self, package: &'static str) -> Self {
+        self.app.caller_package = Some(package);
+        self
+    }
 }
 type WithInputs<R, T, Owner> = <R as List>::Join<TagNeeds<<T as InputNeeds>::Needs, Owner>>;
 type WithDatabase<Dbs, Svcs, Jobs, Auths, R, I, D> =
@@ -356,6 +362,7 @@ type BootStep = Box<dyn FnOnce(&Boot<'_>) -> Result<BuilderStep>>;
 #[must_use]
 pub struct App {
     graph: Graph,
+    caller_package: Option<&'static str>,
     debug_fallback_dir: Option<&'static str>,
     pub(crate) databases: Vec<DatabaseDeclaration>,
     pub(crate) services: ServiceGraph,
@@ -997,10 +1004,14 @@ impl App {
         Ok(self.prepare_jobs(&mut settings, flash, selected, only)?)
     }
 
-    pub(crate) fn describe_plan(
+    pub(crate) fn write_plan(
         mut self,
         document: &ConfigDocument<'_>,
-    ) -> Result<(crate::AppDescription, Graph)> {
+        tree: bool,
+        models: bool,
+        json: bool,
+        out: impl std::io::Write,
+    ) -> Result<()> {
         self.validate_inputs(&ServiceOverrides::new())?;
         self.validate_database_declarations()?;
         let plan = self.document_jobs(document, |_| true, &[])?;
@@ -1044,7 +1055,13 @@ impl App {
         );
         runtime_route_trees.sort_unstable();
         description.runtime_route_trees = runtime_route_trees;
-        Ok((description, self.graph))
+        if models {
+            crate::model_inventory::write_to(&self.databases, self.caller_package, json, out)
+        } else if tree {
+            self.graph.write_to(&description, json, out)
+        } else {
+            description.write_to(json, out)
+        }
     }
 
     pub(crate) async fn background(
@@ -1324,6 +1341,7 @@ macro_rules! app {
         #[cfg(not(debug_assertions))]
         let dir = ::core::option::Option::None;
         $crate::AppBuilder::with_debug_fallback_dir(dir)
+            .with_caller_package(::core::env!("CARGO_PKG_NAME"))
     }};
 }
 

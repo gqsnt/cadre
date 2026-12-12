@@ -612,3 +612,186 @@ async fn tree_uses_checked_inputs_even_when_a_route_factory_needs_runtime_state(
     assert!(ambiguous["edges"][0]["owner_domain"].is_null());
     Ok(())
 }
+
+mod inventory {
+    use super::*;
+    use serde_json::json;
+
+    #[derive(Debug, Clone, toasty::Embed)]
+    pub enum State {
+        Ready,
+        Pending,
+    }
+
+    #[derive(Debug, Clone, toasty::Model)]
+    #[table = "ledger"]
+    pub struct SharedEntry {
+        #[key]
+        pub id: u64,
+        pub state: State,
+    }
+
+    // Same physical table as a registered model, different Toasty identity.
+    #[derive(Debug, Clone, toasty::Model)]
+    #[table = "ledger"]
+    pub struct OmittedEntry {
+        #[key]
+        pub id: u64,
+    }
+
+    struct Reports;
+    impl Database for Reports {
+        const NAME: &'static str = "reports";
+    }
+
+    #[derive(Clone)]
+    struct NeverBoot;
+    impl Service for NeverBoot {
+        type Inputs = ();
+        fn boot(_: ()) -> Result<Self> {
+            panic!("model discovery must not start services")
+        }
+    }
+
+    const SHARED: cadre::Schema =
+        cadre::Schema::sqlite(|| toasty::models!(SharedEntry), MIGRATIONS);
+
+    #[tokio::test]
+    async fn describe_models_compares_root_identity_without_activation() -> Result<()> {
+        let dir = TestDir::new();
+        let db = dir.path().join("missing.sqlite");
+        let config = dir.write("cadre.toml", &format!(
+            "[app]\nprofile='production'\n[databases.main]\npath='{}'\n[databases.reports]\nmemory=true\n[secrets]\nmaster_key='${{secret:private_key}}'",
+            db.display()
+        ));
+        dir.write("cadre.secrets.toml", "invalid TOML [[[");
+        let args = [
+            "app",
+            "--config",
+            config.to_str().unwrap(),
+            "describe",
+            "--models",
+        ];
+        let declare = || {
+            cadre::app!()
+                .database::<Reports>(SHARED)
+                .database::<PrimaryDb>(SHARED)
+                .service::<NeverBoot>()
+                .routes_with(|_| Ok(Routes(Scope::root())))
+        };
+        let mut output = Vec::new();
+        declare()
+            .run_with(args.into_iter().chain(["--json"]), &mut output)
+            .await?;
+        let report: serde_json::Value = serde_json::from_slice(&output)?;
+        assert_eq!(
+            report,
+            json!({
+                "package":"cadre", "discovery":"available",
+                "models":[
+                    {"name":"OmittedEntry","table":"ledger","owners":[],"candidate":true,"advisory":"unassigned"},
+                    {"name":"SharedEntry","table":"ledger","owners":["main","reports"],"candidate":true,"advisory":"multiple_owners"}
+                ]
+            })
+        );
+        let mut again = Vec::new();
+        declare()
+            .run_with(args.into_iter().chain(["--json"]), &mut again)
+            .await?;
+        assert_eq!(output, again);
+        output.clear();
+        declare().run_with(args, &mut output).await?;
+        let text = String::from_utf8(output)?;
+        assert!(text.contains("unassigned") && text.contains("multiple owners"));
+        assert!(!text.contains("private_key") && !text.contains("missing.sqlite"));
+        assert!(!db.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn describe_models_without_package_keeps_explicit_dependency_roots() -> Result<()> {
+        let dir = TestDir::new();
+        let config = dir.write("cadre.toml", TEST_CONFIG);
+        let args = [
+            "app",
+            "--config",
+            config.to_str().unwrap(),
+            "describe",
+            "--models",
+        ];
+        let declare = || {
+            App::new().database::<PrimaryDb>(cadre::Schema::sqlite(
+                || toasty::models!(cadre::IdempotencyEntry),
+                MIGRATIONS,
+            ))
+        };
+        let mut output = Vec::new();
+        declare()
+            .run_with(args.into_iter().chain(["--json"]), &mut output)
+            .await?;
+        let report: serde_json::Value = serde_json::from_slice(&output)?;
+        assert_eq!(report["discovery"], "unavailable");
+        assert_eq!(
+            report["models"],
+            json!([{
+                "name":"IdempotencyEntry","table":"cadre_idempotency","owners":["main"],"candidate":null,"advisory":null
+            }])
+        );
+        output.clear();
+        declare().run_with(args, &mut output).await?;
+        assert!(String::from_utf8(output)?.contains("discovery unavailable"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn describe_models_conflicts_with_tree_before_config_loading() {
+        let error = App::new()
+            .run_with(
+                [
+                    "app",
+                    "--config",
+                    "missing.toml",
+                    "describe",
+                    "--tree",
+                    "--models",
+                ],
+                Vec::new(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("--tree") && error.contains("--models"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn describe_only_reads_schemas_for_models_after_validation() -> Result<()> {
+        let dir = TestDir::new();
+        let config = dir.write("cadre.toml", TEST_CONFIG);
+        let args = ["app", "--config", config.to_str().unwrap(), "describe"];
+        let declare = || {
+            App::new().database::<PrimaryDb>(cadre::Schema::sqlite(
+                || panic!("unexpected schema read"),
+                MIGRATIONS,
+            ))
+        };
+        for flags in [
+            vec![],
+            vec!["--json"],
+            vec!["--tree"],
+            vec!["--tree", "--json"],
+        ] {
+            declare()
+                .run_with(args.into_iter().chain(flags), Vec::new())
+                .await?;
+        }
+        declare()
+            .database::<PrimaryDb>(EMPTY_SCHEMA)
+            .run_with(args.into_iter().chain(["--models"]), Vec::new())
+            .await
+            .unwrap_err();
+        Ok(())
+    }
+}

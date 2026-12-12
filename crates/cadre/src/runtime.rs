@@ -549,6 +549,9 @@ enum Mode {
         /// Show declared application dependencies grouped by domain.
         #[arg(long)]
         tree: bool,
+        /// Show declared Toasty roots and advisory ownership findings.
+        #[arg(long, conflicts_with = "tree")]
+        models: bool,
         /// Emit JSON.
         #[arg(long)]
         json: bool,
@@ -638,13 +641,8 @@ impl App {
             _ => ConfigDocument::load_files(&path, args.secrets.as_deref())?,
         };
         match &mode {
-            Mode::Describe { json, tree } => {
-                let (plan, graph) = app.describe_plan(&document)?;
-                return if *tree {
-                    graph.write_to(&plan, *json, out)
-                } else {
-                    plan.write_to(*json, out)
-                };
+            Mode::Describe { json, tree, models } => {
+                return app.write_plan(&document, *tree, *models, *json, out);
             }
             Mode::Worker { queues, only } => {
                 return app
@@ -815,6 +813,16 @@ impl Runtime {
                 self.check_databases().await?;
                 writeln!(out, "OK")?;
             }
+            Mode::Describe { tree: true, .. } => {
+                return Err(Error::msg(
+                    "describe --tree requires the builder dependency graph. Run describe on App before building Runtime.",
+                ));
+            }
+            Mode::Describe { models: true, .. } => {
+                return Err(Error::msg(
+                    "describe --models requires declared schemas. Run describe on App before building Runtime.",
+                ));
+            }
             Mode::Describe { json, .. } => self.write_description(json, out)?,
             Mode::Migrate { .. } => unreachable!("migrate is dispatched before full startup"),
         }
@@ -885,11 +893,43 @@ mod tests {
                 Mode::Describe {
                     json: false,
                     tree: false,
+                    models: false,
                 },
                 Vec::new(),
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_runtime_describe_supports_only_flat_output() -> crate::Result<()> {
+        let runtime = App::new()
+            .database::<crate::PrimaryDb>(Schema::sqlite(toasty::ModelSet::new, Default::default()))
+            .test()
+            .open()
+            .await?;
+        for flag in ["--tree", "--models"] {
+            let mode = parse_mode(["app", "describe", flag, "--json"]).unwrap().1;
+            let mut out = Vec::new();
+            let error = runtime
+                .run_mode(mode, &mut out)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(flag) && error.contains("App"), "{error}");
+            assert!(out.is_empty());
+        }
+        for args in [vec!["app", "describe"], vec!["app", "describe", "--json"]] {
+            let mut out = Vec::new();
+            let json = args.contains(&"--json");
+            runtime
+                .run_mode(parse_mode(args).unwrap().1, &mut out)
+                .await?;
+            let mut expected = Vec::new();
+            runtime.describe().write_to(json, &mut expected)?;
+            assert_eq!(out, expected);
+        }
+        Ok(())
     }
 
     #[test]

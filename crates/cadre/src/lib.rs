@@ -13,6 +13,7 @@ pub use env::*;
 pub use extractors::{AuthCx, Conn, Enqueue, Svc};
 mod health;
 mod managed_auth;
+mod model_inventory;
 pub mod prelude;
 pub mod runtime;
 pub mod service;

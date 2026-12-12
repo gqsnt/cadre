@@ -1141,3 +1141,53 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn describe_models_reports_dispatch_schema_ownership_offline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("cadre.toml");
+    std::fs::write(
+        &config,
+        test_config::with_targets(
+            "postgresql://offline/main",
+            "postgresql://offline/analytics",
+        ),
+    )?;
+    let mut output = Vec::new();
+    app()
+        .run_with(
+            [
+                "dispatch",
+                "--config",
+                config.to_str().unwrap(),
+                "--secrets",
+                "missing.toml",
+                "describe",
+                "--models",
+                "--json",
+            ],
+            &mut output,
+        )
+        .await?;
+    let report: serde_json::Value = serde_json::from_slice(&output)?;
+    assert_eq!(report["package"], "dispatch");
+    let models = report["models"].as_array().unwrap();
+    assert_eq!(models.len(), 7);
+    for (model, (name, table, owner)) in models.iter().zip([
+        ("Account", "accounts", "main"),
+        ("DailyMetric", "daily_metrics", "analytics"),
+        ("Invoice", "invoices", "main"),
+        ("Membership", "memberships", "main"),
+        ("Shipment", "shipments", "main"),
+        ("TelemetryEvent", "telemetry_events", "analytics"),
+        ("Tenant", "tenants", "main"),
+    ]) {
+        assert_eq!(model["name"], name);
+        assert_eq!(model["table"], table);
+        assert_eq!(model["owners"], serde_json::json!([owner]));
+        assert_eq!(model["candidate"], true);
+        assert!(model["advisory"].is_null());
+    }
+    assert!(!String::from_utf8(output)?.contains("postgresql://"));
+    Ok(())
+}
