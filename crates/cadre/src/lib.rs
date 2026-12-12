@@ -6,6 +6,15 @@ mod composition;
 pub mod config;
 pub mod cx_ext;
 pub mod database;
+/// Traits implemented to define application components.
+pub mod define {
+    /// Experimental trait for grouping typed registrations in an application plan.
+    pub use crate::blueprint::modules::Module;
+    pub use crate::config::ConfigSection as Config;
+    pub use crate::service::Service;
+    pub use cadre_data::Database;
+    pub use cadre_jobs::{Job, Limit, Routine};
+}
 pub mod describe;
 pub mod env;
 pub mod extractors;

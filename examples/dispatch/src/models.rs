@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use cadre::{Database, MigrationFile, MigrationSet};
+use cadre::{MigrationFile, MigrationSet, define};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use toasty::{Embed, Model};
@@ -155,7 +155,7 @@ pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema::postgres(primary_models
 pub const ANALYTICS_SCHEMA: cadre::Schema = cadre::Schema::postgres(analytics_models, ANALYTICS);
 
 pub struct AnalyticsDb;
-impl Database for AnalyticsDb {
+impl define::Database for AnalyticsDb {
     const NAME: &'static str = "analytics";
 }
 

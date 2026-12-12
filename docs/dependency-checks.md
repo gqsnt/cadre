@@ -23,13 +23,19 @@ Paging reduces compiler recursion depth but lookup still scans pages and the com
 | `AuthCx<ManagedAuth<L>>` | `Delegated<ManagedAuth<L>>` in jobs | `.auth_managed::<L>()` for that loader |
 | `Enqueue<J>` | `Enqueue<J>` in jobs and routines | `.job::<J>()` or add that job inside `.concurrency::<L>(...)` |
 
+### Find definition traits
+
+With `use cadre::prelude::*;`, type `impl define::` in an application source file and request completion after rust-analyzer finishes indexing. Expect `Service`, `Job`, `Routine`, `Config`, `Database`, `Module` and `Limit`. Use Go to Definition to inspect the existing trait, then Find Implementations to locate examples. For a narrower import, use `use cadre::define;`. When a trait method needs to be brought into scope, import the trait itself, for example `use cadre::define::Service as _;` for `Service::boot` calls through a concrete service type.
+
+Dispatch and Backroom use `define::` at implementation sites. Legacy imports, bounds and prelude names remain available during this phase. `define::Config` reexports `cadre::config::ConfigSection`. The loaded configuration is still `cadre::Config` or `cadre::config::Config`. The raw database and auth handles are still `cadre::Db` or `cadre::toasty::Db`, and `cadre::Auth` or `cadre::auth::Auth`. A future naming-collision migration is separate from this phase.
+
 ### D13 experiment in Dispatch composition
 
 [Dispatch's root](../examples/dispatch/src/lib.rs) opts into the experimental [AppPlan](../crates/cadre/src/blueprint/modules.rs) with `cadre::app!().plan()` before any registrations. Import `use cadre::blueprint::modules::PlanRoutes;` explicitly for `.routes::<AppRoutes>()` or `.routes_typed_with(...)`. The trait is outside the prelude. Starter and Backroom keep their fluent builders.
 
 Each binding's type records the steps installed so far. The first two steps are `.database::<cadre::PrimaryDb>(primary)` and `.database::<AnalyticsDb>(analytics)`. Their markers are distinct keys. The plan carries the caller's actual `Schema` values at runtime, so tests can substitute schemas without changing the type. The proof checks marker registration only. It cannot verify model ownership or database configuration.
 
-Private Rust types implement `Module` with a concrete `Registrations` type. Dispatch installs the following fragments in order.
+Private Rust types implement the experimental `define::Module` trait with a concrete `Registrations` type. Its original path is `cadre::blueprint::modules::Module`. Dispatch installs the following fragments in order.
 
 - `.module::<Billing>()` owns `ServiceOf<PaymentGateway>` and the Payments group.
 - `.module::<Shipping>()` owns the fraud scorer used by both shipment creation handlers, the carrier client and shipment work.
@@ -49,7 +55,7 @@ At route finalization the plan replays the steps in order through the ordinary b
 
 Read the compiler headline for the owner and missing type. For a missing service, add `ServiceOf<AuditSink>` to a module's `Registrations` or use `.service::<AuditSink>()` or `.provide(sink)` on the builder. For a missing enqueue target, `JobOf<SyncShipment>` or `.job::<SyncShipment>()` registers a standalone job. To preserve Dispatch's scheduling, restore `Capped<Low<SyncShipment>, 2>` in Carrier or the equivalent fluent group member inside `.concurrency::<Carrier>(...)`. Choose one registration per provider.
 
-The concrete `Registrations` type lets rustc compute which providers and needs a module adds to the builder. An opaque return such as `impl Module` hides that associated type unless the signature exposes it. Downstream code then lacks the information to apply the tuple and prove the final route requirements.
+The concrete `Registrations` type lets rustc compute which providers and needs a module adds to the builder. An opaque return such as `impl define::Module` hides that associated type unless the signature exposes it. Downstream code then lacks the information to apply the tuple and prove the final route requirements.
 
 Group membership and priority come from the typed declaration. TOML can change the shared maximum (`[limits.budget]` with `max`) and override even an explicit member cap (`[jobs.policy.trace]` with `concurrency`). These settings leave membership and dependency proofs unchanged. Duplicate unused jobs still fail runtime validation as they do inline.
 
@@ -134,7 +140,7 @@ Each mode also omits only `S0` from the original registrations. At size 20 expec
 Open the repository root with rust-analyzer 1.100.1, enable test code and wait for indexing. Record each destination, any manual steps and the hover text. Compiler checks alone cannot establish navigation quality.
 
 1. In [app_with_schemas](../examples/dispatch/src/lib.rs), use Go to Definition on `Shipping` in `.module::<Shipping>()`. In [Shipping::Registrations](../examples/dispatch/src/shipping.rs), follow `SyncShipment` in `Capped<Low<SyncShipment>, 2>` and `TrackingSweep` in `RoutineOf<TrackingSweep>` to [jobs.rs](../examples/dispatch/src/jobs.rs). Compare with navigation from `Enqueue<SyncShipment>` in the routine's inputs.
-2. Follow `FraudScorer` and `CarrierClient` to [services.rs](../examples/dispatch/src/services.rs). Repeat from `.module::<Audit>()` through [Audit::Registrations](../examples/dispatch/src/audit.rs) to `AuditSink`. Locate all three `impl Service` blocks.
+2. Follow `FraudScorer` and `CarrierClient` to [services.rs](../examples/dispatch/src/services.rs). Repeat from `.module::<Audit>()` through [Audit::Registrations](../examples/dispatch/src/audit.rs) to `AuditSink`. Locate all three `impl define::Service` blocks.
 3. In [inline_shipping](../examples/dispatch/tests/support/composition.rs), repeat the Shipping lookups from the inline `.domain("Shipping", …)` closure. For `CarrierClient`, `CreateShippingLabel`, `SyncShipment`, `CancelShipment` and `TrackingSweep`, compare definition, references, rename preview, completion and implementation in both declarations.
 4. Request completion after the dot before `plan()` on `cadre::app!()`. Follow `Billing` and `Notifications` from their `.module` calls to the private declarations, services and group members. Check completion for `routes` with `PlanRoutes` in scope.
 5. Hover each of the three `let app` bindings in `app_with_schemas`. Expect `AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>, Billing)>` first. The next binding should append only `Shipping`. The third should append `Notifications`, `Reporting` and `Audit` as bare types in order. Record truncation, missing information or leaked job names and proof types such as `Env` or `Page`.

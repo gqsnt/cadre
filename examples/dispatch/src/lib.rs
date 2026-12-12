@@ -44,8 +44,11 @@ pub use services::{
 };
 
 use audit::Audit;
-use cadre::blueprint::modules::{
-    Capped, Concurrency, High, JobOf, Module, Normal, PlanRoutes, RoutineOf, ServiceOf,
+use cadre::{
+    blueprint::modules::{
+        Capped, Concurrency, High, JobOf, Normal, PlanRoutes, RoutineOf, ServiceOf,
+    },
+    define,
 };
 use shipping::Shipping;
 
@@ -73,7 +76,7 @@ fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::
 
 struct Billing;
 
-impl Module for Billing {
+impl define::Module for Billing {
     type Registrations = (
         ServiceOf<PaymentGateway>,
         Concurrency<
@@ -90,7 +93,7 @@ impl Module for Billing {
 
 struct Notifications;
 
-impl Module for Notifications {
+impl define::Module for Notifications {
     type Registrations = (
         ServiceOf<MailerService>,
         Concurrency<Mailer, 2, (High<SendShipmentAlert>, Normal<SendInvoiceEmail>)>,
@@ -99,7 +102,7 @@ impl Module for Notifications {
 
 struct Reporting;
 
-impl Module for Reporting {
+impl define::Module for Reporting {
     type Registrations = (
         Capped<JobOf<RollupDayMetrics>, 1>,
         RoutineOf<DailyRollupTrigger>,

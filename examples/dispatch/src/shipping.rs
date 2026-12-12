@@ -4,13 +4,14 @@ use crate::{
     CancelShipment, Carrier, CarrierClient, CreateShippingLabel, FraudScorer, SyncShipment,
     TrackingSweep,
 };
-use cadre::blueprint::modules::{
-    Capped, Concurrency, High, JobOf, Low, Module, RoutineOf, ServiceOf,
+use cadre::{
+    blueprint::modules::{Capped, Concurrency, High, JobOf, Low, RoutineOf, ServiceOf},
+    define,
 };
 
 pub(crate) struct Shipping;
 
-impl Module for Shipping {
+impl define::Module for Shipping {
     type Registrations = (
         ServiceOf<FraudScorer>,
         ServiceOf<CarrierClient>,

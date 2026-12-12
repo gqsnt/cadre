@@ -5,9 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use cadre::{
-    ConfigSection, Delivery, Error, JobCx, Result, Secret, Section, Service, WebhookVerifier,
-};
+use cadre::{Delivery, Error, JobCx, Result, Secret, Section, WebhookVerifier, define};
 use jiff::Timestamp;
 use serde::Deserialize;
 
@@ -20,7 +18,7 @@ pub struct MailerConfig {
     pub api_key: Secret<String>,
 }
 
-impl ConfigSection for MailerConfig {
+impl define::Config for MailerConfig {
     const PATH: &'static str = "services.mailer";
 }
 
@@ -38,7 +36,7 @@ pub struct MailerService {
     sent: Arc<Mutex<HashMap<String, SentMail>>>,
 }
 
-impl Service for MailerService {
+impl define::Service for MailerService {
     type Inputs = Section<MailerConfig>;
 
     fn boot(config: MailerConfig) -> Result<Self> {
@@ -93,7 +91,7 @@ pub struct PaymentsConfig {
     pub webhook_secret: Secret<String>,
 }
 
-impl ConfigSection for PaymentsConfig {
+impl define::Config for PaymentsConfig {
     const PATH: &'static str = "services.payments";
 }
 
@@ -119,7 +117,7 @@ pub struct PaymentGateway {
     receipts: Arc<Mutex<HashMap<(PaymentOperation, String), PaymentReceipt>>>,
 }
 
-impl Service for PaymentGateway {
+impl define::Service for PaymentGateway {
     type Inputs = Section<PaymentsConfig>;
 
     fn boot(config: PaymentsConfig) -> Result<Self> {
@@ -200,7 +198,7 @@ pub struct CarrierConfig {
     pub token: Secret<String>,
 }
 
-impl ConfigSection for CarrierConfig {
+impl define::Config for CarrierConfig {
     const PATH: &'static str = "services.carrier";
 }
 
@@ -228,7 +226,7 @@ pub struct CarrierClient {
     state: Arc<Mutex<CarrierState>>,
 }
 
-impl Service for CarrierClient {
+impl define::Service for CarrierClient {
     type Inputs = Section<CarrierConfig>;
 
     fn boot(_: CarrierConfig) -> Result<Self> {
@@ -303,7 +301,7 @@ pub struct FraudConfig {
     pub strict_mode: bool,
 }
 
-impl ConfigSection for FraudConfig {
+impl define::Config for FraudConfig {
     const PATH: &'static str = "services.fraud";
 }
 
@@ -313,7 +311,7 @@ pub struct FraudScorer {
     strict_mode: bool,
 }
 
-impl Service for FraudScorer {
+impl define::Service for FraudScorer {
     type Inputs = Section<FraudConfig>;
 
     fn boot(config: FraudConfig) -> Result<Self> {
@@ -338,7 +336,7 @@ pub struct AuditConfig {
     pub environment: String,
 }
 
-impl ConfigSection for AuditConfig {
+impl define::Config for AuditConfig {
     const PATH: &'static str = "services.audit";
 }
 
@@ -358,7 +356,7 @@ pub struct AuditSink {
     events: Arc<Mutex<Vec<AuditEvent>>>,
 }
 
-impl Service for AuditSink {
+impl define::Service for AuditSink {
     type Inputs = Section<AuditConfig>;
 
     fn boot(config: AuditConfig) -> Result<Self> {
@@ -401,7 +399,9 @@ impl AuditSink {
 mod tests {
     use super::*;
     use crate::{Account, Invoice, InvoiceStatus, IssueRefund, Membership, Role, Tenant};
-    use cadre::{ActorId, CancellationToken, ConfigDocument, jobs::ProcessOutcome};
+    use cadre::{
+        ActorId, CancellationToken, ConfigDocument, define::Service as _, jobs::ProcessOutcome,
+    };
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn refund_provider_runs_without_a_write_transaction() -> Result<()> {

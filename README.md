@@ -30,6 +30,26 @@ The typestate builder `AppBuilder<Provided, Required>` tracks the databases, ser
 
 Choose a driver and migrations in Rust with `Schema::sqlite(models, migrations)` or `Schema::postgres(models, migrations)`. Use `.database::<D>(schema)` for both the primary database and named databases such as Dispatch’s `AnalyticsDb`. The corresponding configuration section supplies the path or connection URL.
 
+### Definition traits
+
+Use `define::` for new application implementations. The prelude brings the namespace into scope.
+
+```rust
+use cadre::prelude::*;
+
+struct Mailer;
+
+impl define::Limit for Mailer {
+    const NAME: &'static str = "mailer";
+}
+```
+
+In an indexed rust-analyzer workspace, request completion after `define::` to find `Service`, `Job`, `Routine`, `Config`, `Database`, `Module` and `Limit`. Use Go to Definition on a trait to inspect its requirements. `define::Module` is experimental.
+
+Existing imports and bounds still work, including `ConfigSection` for the trait exposed as `define::Config`. Dispatch and Backroom use the namespace in their implementations. Other consumers can migrate in later changes. Importing the namespace alone leaves trait methods out of scope. For a call such as `MailerService::boot(...)`, use `use cadre::define::Service as _;` if the trait is outside scope.
+
+The raw types are available at `cadre::Db` (Toasty), `cadre::Config` (loaded configuration) and `cadre::Auth` (the auth handle). Any migration of those names to resolve collisions belongs to a later phase.
+
 ### Compile-checked HTTP handlers
 
 In Starter, Backroom and Dispatch, all HTTP handler database, service, job and auth backend dependencies are checked end to end at compile time. Declare them as handler parameters with extractors from `cadre::prelude::*`.
@@ -71,7 +91,7 @@ impl DelegatedAction<BackroomAuth, Order> for ArchiveOrderAction {}
 
 Opt in separately for each backend and resource pair that may run on behalf of an actor. Generic callers now need `A: DelegatedAction<B, R>`, including callers of `cadre_auth::authorize_delegated` that previously needed only `Action<B, R>`. Calls such as `auth.authorize_action(ArchiveOrderAction, &order).await?` still infer the types. Workers still reload current grants and evaluate the same policy.
 
-In Dispatch tests, import `cadre::Service` and replace `MailerService::new(config.require()?)` with `MailerService::boot(config.require()?)?`. Use `mailer.sender()` for the sender and `config.require::<MailerConfig>()?` to test settings. Backroom uses `MailProvider::boot` for configured mail, `MailProvider::default()` for the fake and `BrandService::boot(None)?` for default branding.
+In Dispatch tests, import `cadre::define::Service as _` for `MailerService::boot(config.require()?)?`. Use `mailer.sender()` for the sender and `config.require::<MailerConfig>()?` to test settings. Backroom uses `MailProvider::boot` for configured mail, `MailProvider::default()` for the fake and `BrandService::boot(None)?` for default branding.
 
 ### Job concurrency
 
@@ -86,10 +106,11 @@ cadre::app!()
 Use a named `Limit` when jobs compete for the same resource. In [Dispatch](examples/dispatch/src/lib.rs), shipping labels and shipment syncs share four slots per process.
 
 ```rust
-use cadre::{Limit, Priority::{High, Low}};
+use cadre::prelude::*;
+use Priority::{High, Low};
 
 pub struct Carrier;
-impl Limit for Carrier { const NAME: &'static str = "carrier"; }
+impl define::Limit for Carrier { const NAME: &'static str = "carrier"; }
 
 cadre::app!()
     .concurrency::<Carrier>(4, |c| {

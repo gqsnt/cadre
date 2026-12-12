@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use cadre::{ConfigSection, JobError, Secret, prelude::*};
+use cadre::{JobError, Secret, prelude::*};
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +23,7 @@ pub struct MailConfig {
     pub api_key: Secret<String>,
 }
 
-impl ConfigSection for MailConfig {
+impl define::Config for MailConfig {
     const PATH: &'static str = "services.mail";
 }
 
@@ -44,7 +44,7 @@ pub struct MailProvider {
     dispatch_attempts: Arc<Mutex<usize>>,
 }
 
-impl Service for MailProvider {
+impl define::Service for MailProvider {
     type Inputs = Section<MailConfig>;
 
     fn boot(config: MailConfig) -> Result<Self> {
@@ -108,7 +108,7 @@ impl MailProvider {
 /// Shared concurrency limit for outbound email.
 pub struct Mailer;
 
-impl Limit for Mailer {
+impl define::Limit for Mailer {
     const NAME: &'static str = "mailer";
 }
 
@@ -120,7 +120,7 @@ pub struct NotifyRefund {
     pub refund_id: RefundId,
 }
 
-impl Job for NotifyRefund {
+impl define::Job for NotifyRefund {
     type Inputs = Shared<MailProvider>;
     const NAME: &'static str = "backroom.notify_refund";
     const VERSION: u32 = 1;
@@ -164,7 +164,7 @@ pub struct SendWelcomeEmail {
     pub org_id: OrgId,
 }
 
-impl Job for SendWelcomeEmail {
+impl define::Job for SendWelcomeEmail {
     type Inputs = (Shared<BrandService>, Shared<MailProvider>);
     const NAME: &'static str = "backroom.send_welcome_email";
     const VERSION: u32 = 1;
@@ -206,7 +206,7 @@ pub struct ArchiveOrder {
     pub order_id: OrderId,
 }
 
-impl Job for ArchiveOrder {
+impl define::Job for ArchiveOrder {
     type Inputs = Delegated<BackroomAuth>;
     const NAME: &'static str = "backroom.archive_order";
     const VERSION: u32 = 1;

@@ -2,11 +2,9 @@
 
 use crate::DispatchIdentity;
 use cadre::{
-    Cadence, Cursor, Delivery, Enqueue, Job, JobCx, JobError, Lease, Limit, MissedTickPolicy,
-    Result, Routine, RoutineCx, Tick,
-};
-use cadre::{
-    DatabaseHandle, DatabaseInput, Delegated, DelegatedFor, ManagedAuth, Shared, TenantOwned,
+    Cadence, Cursor, DatabaseHandle, DatabaseInput, Delegated, DelegatedFor, Delivery, Enqueue,
+    JobCx, JobError, Lease, ManagedAuth, MissedTickPolicy, Result, RoutineCx, Shared, TenantOwned,
+    Tick, define,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -22,17 +20,17 @@ use crate::{
 };
 
 pub struct Payments;
-impl Limit for Payments {
+impl define::Limit for Payments {
     const NAME: &'static str = "payments";
 }
 
 pub struct Carrier;
-impl Limit for Carrier {
+impl define::Limit for Carrier {
     const NAME: &'static str = "carrier";
 }
 
 pub struct Mailer;
-impl Limit for Mailer {
+impl define::Limit for Mailer {
     const NAME: &'static str = "mailer";
 }
 
@@ -43,7 +41,7 @@ pub struct ChargeInvoice {
     pub invoice_id: InvoiceId,
 }
 
-impl Job for ChargeInvoice {
+impl define::Job for ChargeInvoice {
     type Inputs = Shared<PaymentGateway>;
     const NAME: &'static str = "dispatch.charge_invoice";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
@@ -65,7 +63,7 @@ pub struct ProcessPaymentWebhook {
     pub invoice_id: InvoiceId,
 }
 
-impl Job for ProcessPaymentWebhook {
+impl define::Job for ProcessPaymentWebhook {
     type Inputs = Shared<AuditSink>;
     const NAME: &'static str = "dispatch.process_payment_webhook";
     const VERSION: u32 = 2;
@@ -104,7 +102,7 @@ pub struct IssueRefund {
     pub invoice_id: InvoiceId,
 }
 
-impl Job for IssueRefund {
+impl define::Job for IssueRefund {
     type Inputs = (
         Shared<PaymentGateway>,
         Delegated<ManagedAuth<DispatchIdentity>>,
@@ -164,7 +162,7 @@ pub struct CreateShippingLabel {
     pub shipment_id: ShipmentId,
 }
 
-impl Job for CreateShippingLabel {
+impl define::Job for CreateShippingLabel {
     type Inputs = Shared<CarrierClient>;
     const NAME: &'static str = "dispatch.create_shipping_label";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(12));
@@ -195,7 +193,7 @@ pub struct SyncShipment {
 
 pub struct TrackingSweep(Enqueue<SyncShipment>);
 
-impl Routine for TrackingSweep {
+impl define::Routine for TrackingSweep {
     type Inputs = Enqueue<SyncShipment>;
     const NAME: &'static str = "dispatch.tracking_sweep";
     const LEASE: Lease = Lease::Exclusive;
@@ -232,7 +230,7 @@ impl Routine for TrackingSweep {
     }
 }
 
-impl Job for SyncShipment {
+impl define::Job for SyncShipment {
     type Inputs = (Shared<CarrierClient>, Shared<AuditSink>);
     const NAME: &'static str = "dispatch.sync_shipment";
 
@@ -267,7 +265,7 @@ pub struct CancelShipment {
     pub shipment_id: ShipmentId,
 }
 
-impl Job for CancelShipment {
+impl define::Job for CancelShipment {
     type Inputs = Delegated<ManagedAuth<DispatchIdentity>>;
     const NAME: &'static str = "dispatch.cancel_shipment";
     const MAX_ATTEMPTS: u32 = 3;
@@ -311,7 +309,7 @@ pub struct SendInvoiceEmail {
     pub to: String,
 }
 
-impl Job for SendInvoiceEmail {
+impl define::Job for SendInvoiceEmail {
     type Inputs = Shared<MailerService>;
     const NAME: &'static str = "dispatch.send_invoice_email";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
@@ -338,7 +336,7 @@ pub struct SendShipmentAlert {
     pub to: String,
 }
 
-impl Job for SendShipmentAlert {
+impl define::Job for SendShipmentAlert {
     type Inputs = Shared<MailerService>;
     const NAME: &'static str = "dispatch.send_shipment_alert";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(6));
@@ -380,7 +378,7 @@ mod timestamp {
 
 pub struct DailyRollupTrigger(Enqueue<RollupDayMetrics>);
 
-impl Routine for DailyRollupTrigger {
+impl define::Routine for DailyRollupTrigger {
     type Inputs = Enqueue<RollupDayMetrics>;
     const NAME: &'static str = "dispatch.daily_rollup_trigger";
     const LEASE: Lease = Lease::Exclusive;
@@ -405,7 +403,7 @@ impl Routine for DailyRollupTrigger {
     }
 }
 
-impl Job for RollupDayMetrics {
+impl define::Job for RollupDayMetrics {
     type Inputs = (Shared<AuditSink>, DatabaseInput<AnalyticsDb>);
     const NAME: &'static str = "dispatch.rollup_day_metrics";
 
@@ -441,7 +439,7 @@ impl Job for RollupDayMetrics {
 
 pub struct PruneAuditTrail(AuditSink);
 
-impl Routine for PruneAuditTrail {
+impl define::Routine for PruneAuditTrail {
     type Inputs = Shared<AuditSink>;
     const NAME: &'static str = "dispatch.prune_audit_trail";
     const LEASE: Lease = Lease::Exclusive;

@@ -862,6 +862,88 @@ impl Job for SubmitCharge {
     }
 }
 
+mod definition_namespace {
+    use cadre::prelude::*;
+
+    fn from_legacy<S, J, R, C, D, M, L>()
+    where
+        S: cadre::Service,
+        J: cadre::Job,
+        R: cadre::Routine,
+        C: cadre::ConfigSection,
+        D: cadre::Database,
+        M: cadre::blueprint::modules::Module,
+        L: cadre::Limit,
+    {
+        through_define::<S, J, R, C, D, M, L>();
+    }
+
+    fn through_define<S, J, R, C, D, M, L>()
+    where
+        S: define::Service,
+        J: define::Job,
+        R: define::Routine,
+        C: define::Config,
+        D: define::Database,
+        M: define::Module,
+        L: define::Limit,
+    {
+        to_legacy::<S, J, R, C, D, M, L>();
+    }
+
+    fn to_legacy<S, J, R, C, D, M, L>()
+    where
+        S: cadre::service::Service,
+        J: cadre::jobs::Job,
+        R: cadre::jobs::Routine,
+        C: cadre::config::ConfigSection,
+        D: cadre::data::Database,
+        M: cadre::blueprint::modules::Module,
+        L: cadre::jobs::Limit,
+    {
+    }
+
+    #[tokio::test]
+    async fn prelude_definitions_share_legacy_bounds_and_build_a_runtime() -> Result<()> {
+        use super::{
+            Budget, Client, Message, Payment, PaymentConfig, Refresh, Routes, SCHEMA, document,
+        };
+        use cadre::blueprint::modules::{
+            Concurrency, Normal, PlanRoutes as _, RoutineOf, ServiceOf,
+        };
+
+        struct Definitions;
+        impl define::Module for Definitions {
+            type Registrations = (
+                ServiceOf<Client>,
+                ServiceOf<Payment>,
+                Concurrency<Budget, 1, Normal<Message>>,
+                RoutineOf<Refresh>,
+            );
+        }
+
+        from_legacy::<Payment, Message, Refresh, PaymentConfig, PrimaryDb, Definitions, Budget>();
+
+        let runtime = cadre::app!()
+            .plan()
+            .database::<PrimaryDb>(SCHEMA)
+            .module::<Definitions>()
+            .provide(String::from("fake"))
+            .routes_typed_with(|boot| {
+                boot.service::<Payment>()?;
+                Ok(Routes::default())
+            })
+            .test()
+            .config_document(document("[services.payment]\nkey='test-key'"))
+            .open()
+            .await?;
+        assert_eq!(runtime.jobs().registered_jobs().len(), 1);
+        assert!(runtime.admission().is_some());
+        assert!(runtime.routine_runner().is_some());
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn narrow_workers_skip_unused_secrets() -> Result<()> {
     let app = || {

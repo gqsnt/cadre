@@ -81,6 +81,6 @@ pub use crate::{
     RouteBodyLimitExt, RouteCorsExt, RouteLimitExt, RouteNeeds, RouteTree, RouteUrl,
     RouteWebhookExt, RouterBuilderExt, Routine, RoutineCx, RoutineInputs, SafeRedirect, Schema,
     Scope, Section, Service, Shared, SpawnRejected, Svc, TenantOwned, Tick, Tx, TypedMountable,
-    TypedRouteTree, Validated, ValidatedForm, ValidatedJson, ValidatedQuery, flash_fields,
+    TypedRouteTree, Validated, ValidatedForm, ValidatedJson, ValidatedQuery, define, flash_fields,
     id_types, load_in_tenant, now_utc, request_id,
 };

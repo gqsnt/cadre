@@ -1,4 +1,4 @@
-use cadre::{ConfigSection, OptionalSection, Result, Service};
+use cadre::{OptionalSection, Result, define};
 use serde::Deserialize;
 
 /// Settings for the branding shown in pages and emails.
@@ -9,7 +9,7 @@ pub struct BrandConfig {
     pub support_email: String,
 }
 
-impl ConfigSection for BrandConfig {
+impl define::Config for BrandConfig {
     const PATH: &'static str = "services.branding";
 }
 
@@ -17,7 +17,7 @@ impl ConfigSection for BrandConfig {
 #[derive(Clone, Debug)]
 pub struct BrandService(BrandConfig);
 
-impl Service for BrandService {
+impl define::Service for BrandService {
     type Inputs = OptionalSection<BrandConfig>;
 
     fn boot(config: Option<BrandConfig>) -> Result<Self> {
