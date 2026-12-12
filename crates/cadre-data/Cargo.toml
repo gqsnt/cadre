@@ -33,7 +33,7 @@ topcoat = { workspace = true, features = ["cookie", "router"] }
 uuid = "1"
 
 [dev-dependencies]
-garde = { workspace = true, features = ["derive"] }
+garde = { workspace = true, features = ["derive", "email"] }
 http = { workspace = true }
 http-body-util = { workspace = true }
 serde_urlencoded = { workspace = true }
