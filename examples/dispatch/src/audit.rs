@@ -1,12 +1,10 @@
 //! Audit supplies the shared sink and maintains its retention policy.
 
-macro_rules! install {
-    ($app:expr) => {
-        ($app).domain("Audit", |app| {
-            app.service::<$crate::AuditSink>()
-                .routine::<$crate::PruneAuditTrail>()
-        })
-    };
-}
+use crate::{AuditSink, PruneAuditTrail};
+use cadre::blueprint::modules::{Module, RoutineOf, ServiceOf};
 
-pub(crate) use install;
+pub(crate) struct Audit;
+
+impl Module for Audit {
+    type Registrations = (ServiceOf<AuditSink>, RoutineOf<PruneAuditTrail>);
+}

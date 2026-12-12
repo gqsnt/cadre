@@ -389,6 +389,38 @@ fn document(body: &str) -> ConfigDocument<'static> {
 }
 
 #[tokio::test]
+async fn named_standalone_caps_apply_only_to_their_jobs() -> Result<()> {
+    struct Standalone;
+    impl Module for Standalone {
+        type Registrations = (
+            Capped<JobOf<Message>, 0>,
+            Capped<JobOf<Trace>, 3>,
+            JobOf<cadre::PurgeExpiredFlash>,
+        );
+    }
+
+    let runtime = cadre::app!()
+        .database::<PrimaryDb>(SCHEMA)
+        .provide(Client("fake".into()))
+        .module::<Standalone>()
+        .routes::<Routes>()
+        .test()
+        .open()
+        .await?;
+    let desc = runtime.describe();
+    assert_eq!(desc.jobs.len(), 3);
+    for (name, cap) in [
+        (Message::NAME, 0),
+        (Trace::NAME, 3),
+        (<cadre::PurgeExpiredFlash as Job>::NAME, 1),
+    ] {
+        let job = desc.jobs.iter().find(|job| job.name == name).unwrap();
+        assert_eq!((job.limit, job.cap), (None, Some(cap)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn standalone_caps_are_independent_and_policy_can_pause_a_job() -> Result<()> {
     for (policy, expected) in [
         ("", [1, 3]),

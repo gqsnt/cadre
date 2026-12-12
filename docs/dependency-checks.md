@@ -25,13 +25,13 @@ Paging reduces compiler recursion depth but lookup still scans pages and the com
 
 ### Composing Dispatch domains
 
-[Dispatch's root](../examples/dispatch/src/lib.rs) opts into two crate-private expression macros. Each takes a builder expression once and expands to ordinary `AppBuilder` calls. Rust infers the resulting builder type and checks all accumulated inputs at `routes` or `routes_typed_with`. Neither fragment finalizes the app or maintains a separate list of requirements.
+[Dispatch's root](../examples/dispatch/src/lib.rs) uses two crate-private implementations of the experimental [Module trait](../crates/cadre/src/blueprint/modules.rs). In `app_with_schemas`, `.module::<Shipping>()` and `.module::<Audit>()` apply their `Registrations` tuples in order. Rust infers the resulting builder type and checks all accumulated inputs at `routes` or `routes_typed_with`. Neither module finalizes the app or maintains a separate list of requirements.
 
-[Shipping](../examples/dispatch/src/shipping.rs) keeps the carrier client, the whole Carrier group, standalone cancellation and tracking together. Keep each explicit `max_concurrent` immediately after its job, inside the group for `SyncShipment`. The root owns the shared Mailer group, both schemas, managed auth for cancellation, routes, HTTP extensions and the remaining work and providers.
+[Shipping](../examples/dispatch/src/shipping.rs) registers `ServiceOf<CarrierClient>`, the whole Carrier group, `JobOf<CancelShipment>` and `RoutineOf<TrackingSweep>`. The group shares four slots between `High<CreateShippingLabel>` and `Capped<Low<SyncShipment>, 2>`. Standalone jobs default to one slot. Use `Capped<JobOf<J>, N>` to override one standalone job, with zero pausing it. The root owns the shared Mailer group, both schemas, managed auth for cancellation, routes, HTTP extensions and the remaining work and providers.
 
 [Audit](../examples/dispatch/src/audit.rs) registers only `AuditSink` and `PruneAuditTrail`. Either installation order works. A smaller app can use `.provide(sink)` in place of Audit if it does not need pruning. Without a sink, `SyncShipment` lacks a shared service. Without that job, `TrackingSweep` lacks its enqueue target. These checks apply to the complete builder even when a worker will run only the sweep.
 
-This is a local organization choice. Starter and Backroom keep their flat registration chains. The private fragments label their registrations for inspection. The label ends with the fragment, and a pending job cap cannot cross either boundary. These labels carry no scheduling or visibility rules.
+This is a local organization choice. Starter and Backroom keep their flat registration chains. The private modules label their registrations for inspection. The label ends with the module, and a pending job cap cannot cross either boundary. These labels carry no scheduling or visibility rules.
 
 ### Reading the dependency tree
 
@@ -97,15 +97,25 @@ python3 -B examples/measure_modules.py --sizes 20 100 300 --repeats 3 --timeout 
 
 The second command uses the default sizes, repeats and seconds per Cargo command. The tool creates a temporary downstream workspace under ignored `target/measure-modules`, copies the repository lockfile for offline resolution and computes the Cadre path from the checkout. It removes the workspace on exit and keeps a dedicated build directory for reuse. Run one benchmark at a time on an otherwise idle machine.
 
-The domain library defines distinct services and exports declarative install fragments. Each service in the second half takes a different first-half provider via `Shared`. The client either registers the same services directly in order or invokes the fragments in groups of ten. Each fragment wraps ordinary registrations in `.domain("Group…", |app| …)`. Both clients finalize with typed routes. The compiler uses its normal recursion limit and diagnostics.
+The domain library defines distinct services. Each service in the second half takes a different first-half provider via `Shared`. Three clients register the same services in order and finalize with typed routes. The flat control uses direct calls. The grouped control invokes declarative macros that wrap those calls in `.domain("Group…", |app| …)`. Named mode calls `.module::<domains::Group0>()`, then `.module::<domains::Group10>()` and so on. Both grouped forms use ten services per group with a shorter final group when needed. The compiler uses its normal recursion limit and diagnostics.
 
-For each size the tool checks the domain library and its dependencies first. Each sample cleans only the client package, times `cargo check` for that client, adds one provided value before finalization and times the incremental recheck. Cargo must report rebuilding the client both times. JSON includes individual wall seconds and medians measured with Python’s `perf_counter`, including Cargo startup. Warmup, cleaning, source generation and diagnostic probes are outside those samples. This measures client type checking with warm dependencies. It excludes cold builds, linking and runtime work.
+For each size the tool warms the domain library and its dependencies. Each repeat cleans only the client package. JSON includes individual wall seconds and medians for three offline `cargo check` samples, including Cargo startup.
 
-Each mode also omits only `S0` from the original registrations. At size 20 look for E0277 naming provider `S0` and owner `S10`. Compare the expected names with the first error message, primary location, codes and total rendered error lines and UTF-8 bytes. If rustc emits no error record the size covers Cargo stderr. A timeout, overflow, other compile failure or unexpected diagnostic marks the size failed. Inspect each mode even when the other fails. The tool continues through the sizes and exits nonzero for failures.
+- `fresh` builds the client against the warm library.
+- `incremental` adds a provided `u32` to the client before finalization.
+- `domain_edit` starts after restoring and checking the original client. It adds a `Debug` derive to `S0` in the domain library and measures the library and downstream client together. The client source stays untouched.
+
+Cargo must report a rebuilt client for every sample and a rebuilt domain library only for the domain edit. The tool restores and rechecks the original library before the next repeat or diagnostic probe. Warmup, cleaning, source generation, reset checks and diagnostic probes are outside the samples. These timings exclude cold dependency builds, linking and runtime work.
+
+Each mode also omits only `S0` from the original registrations. At size 20 expect a single E0277 naming provider `S0` and owner `S10`. JSON records the first error message, primary location, codes and total rendered error lines and UTF-8 bytes. If rustc emits no error record the size covers Cargo stderr. A timeout, overflow, other compile failure, unexpected diagnostic or diagnostic exceeding 32 lines or 1,900 bytes marks the size failed. Inspect each mode even when another fails. The tool continues through the sizes and exits nonzero for failures.
 
 ### Probe IDE navigation
 
-Open the repository root in an editor using rust-analyzer 1.100.1 and wait for indexing. In [Dispatch activation](../examples/dispatch/src/lib.rs) find `app_with_schemas` and use Go to Definition on `install` in `audit::install!(app)`. Check that it opens the [Audit fragment](../examples/dispatch/src/audit.rs). Inside its domain closure follow `$crate::AuditSink` through the root reexport to the [provider](../examples/dispatch/src/services.rs) and find its `impl Service`. Repeat from `shipping::install!` through [Shipping](../examples/dispatch/src/shipping.rs) to `CarrierClient`. Record each destination and whether you needed macro expansion or a manual lookup. A successful compiler check alone says nothing about these navigation steps.
+Open the repository root with rust-analyzer 1.100.1, enable test code and wait for indexing. Record each destination, any manual steps and the hover text. Compiler checks alone cannot establish navigation quality.
+
+1. In [app_with_schemas](../examples/dispatch/src/lib.rs), use Go to Definition on `Shipping` in `.module::<Shipping>()`. In [Shipping::Registrations](../examples/dispatch/src/shipping.rs), follow `SyncShipment` in `Capped<Low<SyncShipment>, 2>` and `TrackingSweep` in `RoutineOf<TrackingSweep>` to [jobs.rs](../examples/dispatch/src/jobs.rs). Compare with navigation from `Enqueue<SyncShipment>` in the routine's inputs.
+2. Follow `CarrierClient` to [services.rs](../examples/dispatch/src/services.rs). Repeat from `.module::<Audit>()` through [Audit::Registrations](../examples/dispatch/src/audit.rs) to `AuditSink`. Locate both `impl Service` blocks.
+3. In [inline_shipping](../examples/dispatch/tests/support/composition.rs), repeat the Shipping lookups from the inline `.domain("Shipping", …)` closure. Compare hovers on the `let app` bindings immediately before and after Shipping in both builders. Record truncation or missing type information. The test `named_and_inline_shipping_describe_the_same_app` compares the flat and tree JSON offline.
 
 ### D8 decision on `ae9ea2b`
 

@@ -43,7 +43,9 @@ pub use services::{
     PaymentsConfig, SentMail, TrackingStatus,
 };
 
+use audit::Audit;
 use cadre::Priority::{High, Normal};
+use shipping::Shipping;
 
 /// Declares Dispatch's databases, services, jobs, routines, and HTTP application.
 pub fn app() -> cadre::App {
@@ -62,7 +64,7 @@ fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::
                 .job::<IssueRefund>(High)
                 .job::<ChargeInvoice>(Normal)
         });
-    let app = shipping::install!(app);
+    let app = app.module::<Shipping>();
     let app = app
         .concurrency::<Mailer>(2, |m| {
             m.job::<SendShipmentAlert>(High)
@@ -71,7 +73,7 @@ fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::
         .job::<RollupDayMetrics>()
         .max_concurrent(1)
         .routine::<DailyRollupTrigger>();
-    audit::install!(app)
+    app.module::<Audit>()
         .auth_managed::<DispatchIdentity>()
         .error_type::<DispatchError>()
         .extend::<DispatchHttp>()

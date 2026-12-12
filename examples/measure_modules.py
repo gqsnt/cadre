@@ -39,7 +39,7 @@ cadre = {{ path = {json.dumps(cadre)} }}
         (package / "src/lib.rs").touch()
 
 
-def cargo(path, timeout, *args):
+def cargo(path, timeout, *args, domain_edit=False):
     start = perf_counter()
     with subprocess.Popen(
         ["cargo", *args, "--offline"], cwd=path, start_new_session=True,
@@ -60,11 +60,14 @@ def cargo(path, timeout, *args):
         elapsed = perf_counter() - start
     if process.returncode == 0:
         if args[:3] == ("check", "-p", "client"):
-            artifacts = (json.loads(line) for line in stdout.splitlines())
-            if not any(event["reason"] == "compiler-artifact"
-                       and event["target"]["name"] == "client" and not event["fresh"]
-                       for event in artifacts):
+            rebuilt = {
+                event["target"]["name"] for event in map(json.loads, stdout.splitlines())
+                if event["reason"] == "compiler-artifact" and not event["fresh"]
+            }
+            if "client" not in rebuilt:
                 return {"status": "client_not_recompiled"}
+            if ("domains" in rebuilt) != domain_edit:
+                return {"status": "unexpected_domain_rebuild_state"}
         return {"status": "ok", "seconds": elapsed}
     return diagnostic(stdout, stderr, process.returncode)
 
@@ -119,14 +122,15 @@ impl TypedRouteTree for Routes {
 """
 
 
-def domain_source(size):
-    parts = [ROUTES]
+def domain_source(size, edit=False):
+    parts = [ROUTES, "use cadre::blueprint::modules::{Module, ServiceOf};\n"]
     half = (size + 1) // 2
     for i in range(size):
         provider = f"S{i - half}"
         inputs, value = ("()", "()") if i < half else (f"Shared<{provider}>", provider)
+        derives = "Clone, Debug" if edit and i == 0 else "Clone"
         parts.append(f"""
-#[derive(Clone)]
+#[derive({derives})]
 pub struct S{i};
 impl Service for S{i} {{
     type Inputs = {inputs};
@@ -150,6 +154,16 @@ macro_rules! {name} {{
     }};
 }}
 """)
+            module = "Missing" if omit else f"Group{start}"
+            members = "".join(
+                f"ServiceOf<S{i}>, " for i in range(start + int(omit), min(start + 10, size))
+            )
+            parts.append(f"""
+pub struct {module};
+impl Module for {module} {{
+    type Registrations = ({members});
+}}
+""")
     return "".join(parts)
 
 
@@ -160,6 +174,10 @@ def client_source(size, mode, omit=False, edit=False):
         for i in range(int(omit), size):
             lines.append(f"        .service::<domains::S{i}>()")
         lines[-1] += ";"
+    elif mode == "named":
+        for i in range(0, size, 10):
+            name = "Missing" if omit and i == 0 else f"Group{i}"
+            lines.append(f"    let app = app.module::<domains::{name}>();")
     else:
         for i in range(0, size, 10):
             name = "missing" if omit and i == 0 else f"install_{i}"
@@ -172,35 +190,48 @@ def client_source(size, mode, omit=False, edit=False):
 
 def measure(path, size, mode, repeats, timeout):
     client = path / "client/src/lib.rs"
-    samples = {"fresh": [], "incremental": []}
+    domains = path / "domains/src/lib.rs"
+    original = domains.read_text()
+    edited = domain_source(size, edit=True)
+    samples = {"fresh": [], "incremental": [], "domain_edit": []}
     result = {"mode": mode, "samples_seconds": samples, "status": "ok"}
 
-    def check(**options):
-        client.write_text(client_source(size, mode, **options))
-        return cargo(path, timeout, "check", "-p", "client", "--message-format=json")
+    def check(domain_edit=False, **options):
+        if not domain_edit:
+            client.write_text(client_source(size, mode, **options))
+        return cargo(path, timeout, "check", "-p", "client", "--message-format=json",
+                     domain_edit=domain_edit)
 
     for _ in range(repeats):
         clean = cargo(path, timeout, "clean", "-p", "client")
         if clean["status"] != "ok":
             result.update(status="clean_failed", failure=clean)
             break
-        for phase in samples:
-            run = check(edit=phase == "incremental")
+        for phase in ("fresh", "incremental", "reset_client", "domain_edit", "reset_domain"):
+            if phase in ("domain_edit", "reset_domain"):
+                domains.write_text(edited if phase == "domain_edit" else original)
+                run = check(domain_edit=True)
+            else:
+                run = check(edit=phase == "incremental")
             if run["status"] != "ok":
                 result.update(status=run["status"], phase=phase, failure=run)
                 break
-            samples[phase].append(run["seconds"])
+            if phase in samples:
+                samples[phase].append(run["seconds"])
         if result["status"] != "ok":
             break
     result["median_seconds"] = {
         phase: median(values) for phase, values in samples.items() if len(values) == repeats
     }
+    if domains.read_text() != original:
+        domains.write_text(original)
+        cargo(path, timeout, "check", "-p", "domains", "--message-format=json")
     missing = check(omit=True)
     owner = f"S{(size + 1) // 2}"
     missing.update(expected_owner=owner, expected_key="S0")
-    message = missing.get("message", "")
-    if (missing.get("codes") == ["E0277"] and "missing service" in message
-            and re.search(r"\bS0\b", message) and re.search(rf"\b{owner}\b", message)):
+    if (missing["status"] == "error" and missing.get("codes") == ["E0277"]
+            and missing.get("message") == f"missing service `S0` required by `{owner}`"
+            and missing["lines"] <= 32 and missing["bytes"] <= 1900):
         missing["status"] = "expected_error"
     elif result["status"] == "ok":
         result["status"] = "unexpected_diagnostic"
@@ -216,7 +247,7 @@ def benchmark(args):
         raise ValueError("requires rustc 1.100.1")
     report = {
         "toolchain": toolchain, "repeats": args.repeats, "timeout_seconds": args.timeout,
-        "scope": "cargo check client only, warm dependencies and domain library",
+        "scope": "cargo check with warm dependencies, domain library warm except domain_edit",
         "successful_sizes": [], "failed_sizes": [], "results": [],
     }
     TARGET.mkdir(parents=True, exist_ok=True)
@@ -231,7 +262,7 @@ def benchmark(args):
             if success:
                 entry["modes"] = [
                     measure(path, size, mode, args.repeats, args.timeout)
-                    for mode in ("flat", "grouped")
+                    for mode in ("flat", "grouped", "named")
                 ]
                 success = all(mode["status"] == "ok" for mode in entry["modes"])
             report["successful_sizes" if success else "failed_sizes"].append(size)

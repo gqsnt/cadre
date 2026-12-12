@@ -700,3 +700,132 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
         ".service::<S0>() or .provide(...)",
     );
 }
+
+#[test]
+fn named_shipping_missing_sync_names_tracking_sweep() {
+    missing_dependency(
+        "named_shipping_missing_sync",
+        r#"
+use cadre::blueprint::modules::{Module, RoutineOf};
+struct Shipping<T>(std::marker::PhantomData<T>);
+impl<T> Module for Shipping<T> {
+    type Registrations = RoutineOf<T>;
+}
+fn build<SyncShipment, TrackingSweep, R>(routes: R)
+where
+    SyncShipment: Job<Inputs = ()>,
+    TrackingSweep: Routine<Inputs = Enqueue<SyncShipment>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + 'static,
+{
+    let app = cadre::app!().module::<Shipping<TrackingSweep>>();
+    app.routes_typed_with(move |_| Ok(routes));
+}
+"#,
+        "unregistered job `SyncShipment` required by `TrackingSweep`",
+        ".job::<SyncShipment>() or inside .concurrency::<_>(...)",
+    );
+}
+
+#[test]
+fn named_shipping_missing_carrier_client() {
+    missing_dependency(
+        "named_shipping_missing_carrier_client",
+        r#"
+use cadre::blueprint::modules::{Capped, Concurrency, Low, Module};
+#[derive(Clone)]
+struct CarrierClient;
+struct Shipping<L, J>(std::marker::PhantomData<(L, J)>);
+impl<L, J> Module for Shipping<L, J> {
+    type Registrations = Concurrency<L, 4, Capped<Low<J>, 2>>;
+}
+fn build<Carrier, SyncShipment, R>()
+where
+    Carrier: Limit,
+    SyncShipment: Job<Inputs = Shared<CarrierClient>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    let app = cadre::app!().module::<Shipping<Carrier, SyncShipment>>();
+    app.routes::<R>();
+}
+"#,
+        "missing service `CarrierClient` required by `SyncShipment`",
+        ".service::<CarrierClient>() or .provide(...)",
+    );
+}
+
+#[test]
+fn named_module_missing_database() {
+    missing_dependency(
+        "named_module_missing_database",
+        r#"
+use cadre::blueprint::modules::{Capped, JobOf, Module};
+struct AnalyticsDb;
+impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
+struct Metrics<J>(std::marker::PhantomData<J>);
+impl<J> Module for Metrics<J> {
+    type Registrations = Capped<JobOf<J>, 3>;
+}
+fn build<RollupDayMetrics, R>()
+where
+    RollupDayMetrics: Job<Inputs = DatabaseInput<AnalyticsDb>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    let app = cadre::app!().module::<Metrics<RollupDayMetrics>>();
+    app.routes::<R>();
+}
+"#,
+        "missing database `AnalyticsDb` required by `RollupDayMetrics`",
+        ".database::<AnalyticsDb>(...)",
+    );
+}
+
+#[test]
+fn named_shipping_missing_auth() {
+    missing_dependency(
+        "named_shipping_missing_auth",
+        r#"
+use cadre::blueprint::modules::{JobOf, Module};
+struct Shipping<J>(std::marker::PhantomData<J>);
+impl<J> Module for Shipping<J> {
+    type Registrations = JobOf<J>;
+}
+fn build<B, CancelShipment, R>()
+where
+    B: cadre::AuthBackend,
+    CancelShipment: Job<Inputs = Delegated<B>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    let app = cadre::app!().module::<Shipping<CancelShipment>>();
+    app.routes::<R>();
+}
+"#,
+        "missing auth backend `B` required by `CancelShipment`",
+        ".auth_managed::<...>()",
+    );
+}
+
+#[test]
+fn named_module_closes_pending_job_slots() {
+    for (case, chain) in [
+        ("enter_module", "job::<J>().module::<Empty>()"),
+        ("leave_module", "module::<Shipping<J>>()"),
+    ] {
+        compile_fail(
+            case,
+            &format!(
+                r#"
+use cadre::blueprint::modules::{{JobOf, Module}};
+struct Empty;
+impl Module for Empty {{ type Registrations = (); }}
+struct Shipping<J>(std::marker::PhantomData<J>);
+impl<J> Module for Shipping<J> {{ type Registrations = JobOf<J>; }}
+fn build<J: Job<Inputs = ()>>() {{
+    let app = cadre::app!().{chain};
+    let _ = app.max_concurrent(2);
+}}
+"#
+            ),
+            &["error[E0599]", "no method named `max_concurrent`"],
+        );
+    }
+}

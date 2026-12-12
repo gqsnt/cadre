@@ -1,19 +1,19 @@
 //! Shipping owns the carrier limit and its members as a unit.
 
-macro_rules! install {
-    ($app:expr) => {
-        ($app).domain("Shipping", |app| {
-            app.service::<$crate::CarrierClient>()
-                .concurrency::<$crate::Carrier>(4, |group| {
-                    group
-                        .job::<$crate::CreateShippingLabel>(::cadre::Priority::High)
-                        .job::<$crate::SyncShipment>(::cadre::Priority::Low)
-                        .max_concurrent(2)
-                })
-                .job::<$crate::CancelShipment>()
-                .routine::<$crate::TrackingSweep>()
-        })
-    };
-}
+use crate::{
+    CancelShipment, Carrier, CarrierClient, CreateShippingLabel, SyncShipment, TrackingSweep,
+};
+use cadre::blueprint::modules::{
+    Capped, Concurrency, High, JobOf, Low, Module, RoutineOf, ServiceOf,
+};
 
-pub(crate) use install;
+pub(crate) struct Shipping;
+
+impl Module for Shipping {
+    type Registrations = (
+        ServiceOf<CarrierClient>,
+        Concurrency<Carrier, 4, (High<CreateShippingLabel>, Capped<Low<SyncShipment>, 2>)>,
+        JobOf<CancelShipment>,
+        RoutineOf<TrackingSweep>,
+    );
+}

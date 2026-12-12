@@ -22,7 +22,7 @@ pub struct High<J>(PhantomData<J>);
 pub struct Normal<J>(PhantomData<J>);
 pub struct Low<J>(PhantomData<J>);
 
-/// Set an explicit cap on one grouped job. A cap of zero pauses that job.
+/// Set an explicit cap on one standalone or grouped job. A cap of zero pauses that job.
 pub struct Capped<Member, const MAX: usize>(PhantomData<Member>);
 
 // Keep the application machinery unnameable downstream. Only Cadre's
@@ -123,6 +123,20 @@ where
 
     fn apply(builder: AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>) -> Self::Out {
         builder.job::<J>()
+    }
+}
+
+impl<Dbs: Store, Svcs: Store, Jobs: Store, Auths: Store, R: Store, I, Slot, J, const MAX: usize>
+    Apply<AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>> for Capped<JobOf<J>, MAX>
+where
+    J: Job,
+    J::Inputs: InputNeeds,
+{
+    type Out =
+        AppBuilder<Env<Dbs, Svcs, Jobs::Push<JobKey<J>>, Auths>, WithInputs<R, J::Inputs, J>, I>;
+
+    fn apply(builder: AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>) -> Self::Out {
+        builder.job::<J>().max_concurrent(MAX)
     }
 }
 
