@@ -72,14 +72,14 @@ pub fn login_page(cx: &Cx, routes: AppRoutes, (): ()) -> BoxView<'_> {
 pub async fn login_submit(
     cx: &Cx,
     routes: AppRoutes,
-    (mut db, auth): (Conn, AuthCx<ManagedAuth<DispatchIdentity>>),
+    (mut db, auth): (Db, AuthCx<ManagedAuth<DispatchIdentity>>),
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
 
     let user = Account::filter(Account::fields().email().eq(input.email))
         .first()
-        .exec(&mut *db)
+        .exec(&mut db)
         .await?
         .filter(|user| user.disabled_at.is_none());
     let outcome = cx
@@ -134,7 +134,7 @@ pub async fn login_submit(
 pub async fn logout(
     cx: &Cx,
     routes: AppRoutes,
-    (mut db, auth): (Conn, AuthCx<ManagedAuth<DispatchIdentity>>),
+    (mut db, auth): (Db, AuthCx<ManagedAuth<DispatchIdentity>>),
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     let cookie = auth.logout_in_tx(cx, &mut tx).await?;
@@ -154,7 +154,7 @@ pub fn shipments_index(
     cx: &Cx,
     tenant_id: TenantId,
     routes: TenantsRoutes,
-    (mut db, auth): (Conn, AuthCx<ManagedAuth<DispatchIdentity>>),
+    (mut db, auth): (Db, AuthCx<ManagedAuth<DispatchIdentity>>),
 ) -> BoxView<'_> {
     view! {
         let query = Validated::<Paged<ShipmentFilter>>::from_query(cx)?.into_inner();
@@ -163,8 +163,8 @@ pub fn shipments_index(
             .order_by(Shipment::fields().id().desc())
             .paginate(query.filter.per_page.as_usize());
         let page = match query.cursor.as_deref() {
-            Some(token) => shipments.after(cx.open_cursor(&binding, token)?).exec(&mut *db).await?,
-            None => shipments.exec(&mut *db).await?,
+            Some(token) => shipments.after(cx.open_cursor(&binding, token)?).exec(&mut db).await?,
+            None => shipments.exec(&mut db).await?,
         };
         let next = cx.next_cursor(&page, &binding)?;
         let flash: FlashView<'_> = cx.flash();
@@ -298,7 +298,7 @@ pub async fn shipment_create_form(
     tenant_id: TenantId,
     routes: TenantsRoutes,
     (mut db, fraud, labels, auth): (
-        Conn,
+        Db,
         Service<FraudScorer>,
         Enqueue<CreateShippingLabel>,
         AuthCx<ManagedAuth<DispatchIdentity>>,
@@ -329,12 +329,12 @@ pub async fn shipment_create_form(
 pub fn shipment_label(
     cx: &Cx,
     (tenant_id, shipment_id): (TenantId, ShipmentId),
-    mut db: Conn,
+    mut db: Db,
 ) -> BoxView<'_> {
     view! {
         let shipment = Shipment::in_tenant(tenant_id, shipment_id)
             .first()
-            .exec(&mut *db)
+            .exec(&mut db)
             .await?
             .ok_or_else(not_found)?;
         <html lang="en">
@@ -356,7 +356,7 @@ pub async fn api_create_shipment(
     cx: &Cx,
     tenant_id: TenantId,
     (mut db, fraud, labels, auth): (
-        Conn,
+        Db,
         Service<FraudScorer>,
         Enqueue<CreateShippingLabel>,
         AuthCx<ManagedAuth<DispatchIdentity>>,
@@ -402,7 +402,7 @@ pub async fn api_refund_invoice(
     cx: &Cx,
     (tenant_id, invoice_id): (TenantId, InvoiceId),
     (mut db, refunds, auth): (
-        Conn,
+        Db,
         Enqueue<IssueRefund>,
         AuthCx<ManagedAuth<DispatchIdentity>>,
     ),
@@ -465,12 +465,12 @@ pub struct AnalyticsMetric {
 pub async fn api_tenant_analytics(
     cx: &Cx,
     tenant_id: TenantId,
-    (mut db, auth): (Conn<AnalyticsDb>, AuthCx<ManagedAuth<DispatchIdentity>>),
+    (mut db, auth): (Db<AnalyticsDb>, AuthCx<ManagedAuth<DispatchIdentity>>),
 ) -> Result<Json<Vec<AnalyticsMetric>>> {
     auth.authorize_tenant_read(cx, ReadAnalyticsAction)?;
     let metrics = DailyMetric::filter(DailyMetric::fields().tenant_id().eq(tenant_id))
         .order_by(DailyMetric::fields().day().desc())
-        .exec(&mut *db)
+        .exec(&mut db)
         .await?;
     Ok(Json(
         metrics
@@ -486,7 +486,7 @@ pub async fn api_tenant_analytics(
 
 pub async fn payment_webhook(
     cx: &Cx,
-    (mut db, webhooks): (Conn, Enqueue<ProcessPaymentWebhook>),
+    (mut db, webhooks): (Db, Enqueue<ProcessPaymentWebhook>),
     body: Body,
 ) -> Result<(StatusCode, Json<serde_json::Value>)> {
     let verified = verify_webhook_body(cx, body, now_utc(cx)?).await?;

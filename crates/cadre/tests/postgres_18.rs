@@ -10,7 +10,7 @@ use std::{
 
 use cadre::{
     Access, Auth, AuthBackend, AuthRecheck, CancellationToken, Clock, Config, CredentialGrant,
-    CronConfig, CronSchedule, CronScheduler, Database, DatabaseConfig, Db, Decision, Driver, Guard,
+    CronConfig, CronSchedule, CronScheduler, Database, DatabaseConfig, Decision, Driver, Guard,
     JobEnqueueOptions, JobRegistry, MigrationFile, MigrationSet, Profile, PurgeExpiredFlash,
     Router, Runtime, ScheduleExpr, SharedClock, TestClock, WorkerConfig, WorkerPool, Write,
     auth::{
@@ -26,6 +26,7 @@ use cadre::{
     migrate_database_locked, migrate_primary_database_locked,
     prelude::*,
     prepare_database_schema, prepare_primary_database_schema,
+    toasty::Db as RawDb,
     toasty::{self, ModelSet, sql, stmt::Value},
     topcoat::{
         router::{Body, StatusCode, response::Response},
@@ -108,7 +109,7 @@ impl Cluster {
         }
     }
 
-    async fn database(&self, admin: &mut Db, name: &str) -> Result<DatabaseConfig> {
+    async fn database(&self, admin: &mut RawDb, name: &str) -> Result<DatabaseConfig> {
         let create = sql::statement(format!("CREATE DATABASE {name}"));
         create.exec(admin).await?;
         Ok(self.config(name))
@@ -229,7 +230,7 @@ async fn postgres_18() -> Result<()> {
     migrations(&cluster.database(&mut admin, "migrations").await?).await
 }
 
-async fn framework_db(config: &DatabaseConfig) -> Result<Db> {
+async fn framework_db(config: &DatabaseConfig) -> Result<RawDb> {
     let mut db = connect_database(
         Driver::Postgres,
         config,
@@ -462,7 +463,7 @@ fn epoch() -> Timestamp {
     "2026-06-01T12:00:00Z".parse().unwrap()
 }
 
-async fn flash(db: Db) -> Result<()> {
+async fn flash(db: RawDb) -> Result<()> {
     let store = ToastyFlashStore::new(db);
     let now = epoch();
     let expiry = now.checked_add(SignedDuration::from_secs(30))?;
@@ -495,7 +496,7 @@ fn registry() -> Result<JobRegistry> {
         .build()
 }
 
-async fn outbox(mut db: Db) -> Result<()> {
+async fn outbox(mut db: RawDb) -> Result<()> {
     let clock = TestClock::new(epoch());
     let registry = registry()?;
     let config = WorkerConfig::default();
@@ -503,10 +504,8 @@ async fn outbox(mut db: Db) -> Result<()> {
     let engine = pool.engine();
     let lease = SignedDuration::from_secs(30);
     let delay = SignedDuration::from_secs(5);
-    let mut handle = DatabaseHandle::<PrimaryDb>::new(
-        db.clone(),
-        SharedClock(std::sync::Arc::new(clock.clone())),
-    );
+    let mut handle =
+        Db::<PrimaryDb>::new(db.clone(), SharedClock(std::sync::Arc::new(clock.clone())));
     let mut tx = handle.begin().await?;
     let job = PurgeExpiredFlash;
     let normal = JobEnqueueOptions::default();
@@ -552,7 +551,7 @@ async fn outbox(mut db: Db) -> Result<()> {
     Ok(())
 }
 
-async fn cron(mut db: Db) -> Result<()> {
+async fn cron(mut db: RawDb) -> Result<()> {
     let clock = TestClock::new(epoch());
     let interval = SignedDuration::from_mins(1);
     let expr = ScheduleExpr::every(interval)?;

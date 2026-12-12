@@ -31,7 +31,7 @@ impl Default for AppRoutes {
 }
 
 impl TypedRouteTree for AppRoutes {
-    type Needs = RouteNeeds<Conn>;
+    type Needs = RouteNeeds<Db>;
 
     fn root_scope(&self) -> &Scope {
         &self.root

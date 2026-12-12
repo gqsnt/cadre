@@ -126,6 +126,7 @@ pub use cadre_auth::{
     ActorId, DelegatedAction, DelegatedAuthBackend, DelegatedGrant, DelegatedProof,
 };
 pub use cadre_core::{Clock, Secret, SystemClock, TestClock, jiff, redact_diagnostic};
+pub use cadre_data::Db as DatabaseInput;
 pub use cadre_http::HstsPolicy;
 pub use cron::{
     CommitPhase, CronConfig, CronPattern, CronSchedule, CronScheduleBuilder, CronScheduler,
@@ -139,9 +140,9 @@ pub use engine::{
 pub use flash::PurgeExpiredFlash;
 pub use idempotency::PurgeExpiredIdempotency;
 pub use job::{
-    DatabaseInput, DefaultQueue, Delegated, DelegatedFor, Delivery, EnqueueAuthority, Execution,
-    Job, JobAuth, JobAuthKind, JobCx, JobCxUntypedExt, JobEnqueueOptions, JobError, JobId,
-    JobInputs, JobNeeds, JobRegistry, JobRegistryBuilder, Queue, Service, Shared, enqueue_in,
+    DefaultQueue, Delegated, DelegatedFor, Delivery, EnqueueAuthority, Execution, Job, JobAuth,
+    JobAuthKind, JobCx, JobCxUntypedExt, JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds,
+    JobRegistry, JobRegistryBuilder, Queue, Service, Shared, enqueue_in, request_service,
 };
 pub use supervisor::{
     DEFAULT_DRAIN_TIMEOUT, DEFAULT_READINESS_PROBE_TIMEOUT, DrainOutcome, ResponseFinalizer,

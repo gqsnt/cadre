@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use cadre::{
-    Access, Action, ActorId, Auth, CancellationToken, Config, CredentialGrant, Db, Decision,
+    Access, Action, ActorId, Auth, CancellationToken, Config, CredentialGrant, Decision,
     DefaultQueue, DelegatedAction, Guard, GuestCsrfExt, IdentityRecentAuth, JobEnqueueOptions,
     Profile, PublicOrigin, Read, Resource, Runtime, RuntimeBuilder, TestClock,
     auth::{PasswordHasher, PasswordHasherConfig, VerifyOutcome, generate_token},
@@ -12,6 +12,7 @@ use cadre::{
         AuthCx, BindingFormatExt, BindingPolicyExt, Cx, Delivery, Format, FromCx, IdentityLoader,
         Job, JobCx, ManagedAuth, Result, RouterBuilderExt, Scope,
     },
+    toasty::Db as RawDb,
     toasty::{self, Executor},
     topcoat::{
         cookie::Cookie,
@@ -287,7 +288,7 @@ fn routes<const CONFIGURED: bool>(
         )
 }
 
-async fn seed(mut db: Db) -> Account {
+async fn seed(mut db: RawDb) -> Account {
     Account::create()
         .id(1)
         .password_hash("original")
@@ -297,7 +298,7 @@ async fn seed(mut db: Db) -> Account {
 }
 
 async fn ready_app() -> Runtime {
-    let db = Db::builder()
+    let db = RawDb::builder()
         .models(with_framework_models(PRIMARY_SCHEMA.models()).unwrap())
         .connect("sqlite::memory:")
         .await

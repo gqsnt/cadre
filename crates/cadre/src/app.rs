@@ -14,7 +14,7 @@ use cadre_auth::{AuthBackend, PasswordHasher, PasswordHasherConfig, SignedUrlCon
 use cadre_core::{Clock, Profile, PublicOrigin, SharedClock, SystemClock};
 pub use cadre_data::StartupErrors;
 use cadre_data::{
-    CadreApp, Database, DatabaseHandle, DatabaseMap, IdentityLoader, ManagedAuth, PrimaryDb,
+    CadreApp, Database, DatabaseMap, Db, IdentityLoader, ManagedAuth, PrimaryDb,
     with_framework_models,
 };
 use cadre_forms::{ErrorMapper, ErrorObserver, FlashErrorObserver, HtmlErrorRenderer, IntoProblem};
@@ -27,7 +27,7 @@ use cadre_jobs::{
 };
 use cadre_route::{Get, Mountable, Params, RouteTree, RouteUrl, Scope};
 use jiff::SignedDuration;
-use toasty::Db;
+use toasty::Db as RawDb;
 use topcoat::router::{Listener, Router, RouterBuilder, TrustedProxies};
 
 use crate::{
@@ -47,7 +47,7 @@ fn positive_seconds(seconds: u64) -> Option<SignedDuration> {
 
 type HttpApp = CadreApp<SharedClock>;
 type HttpStep = Box<dyn FnOnce(HttpApp) -> HttpApp>;
-type DbJobStep = Box<dyn FnOnce(JobRegistryBuilder, Db) -> JobRegistryBuilder>;
+type DbJobStep = Box<dyn FnOnce(JobRegistryBuilder, RawDb) -> JobRegistryBuilder>;
 
 enum HttpAssembly {
     Ready(Box<HttpApp>),
@@ -59,9 +59,9 @@ pub(crate) struct DatabaseDeclaration {
     pub(crate) marker: TypeId,
     pub(crate) schema: Schema,
     pub(crate) is_primary: bool,
-    register_jobs: fn(JobRegistryBuilder, Db) -> JobRegistryBuilder,
-    register: fn(HttpApp, Db) -> HttpApp,
-    pub(crate) register_map: fn(DatabaseMap, Db) -> DatabaseMap,
+    register_jobs: fn(JobRegistryBuilder, RawDb) -> JobRegistryBuilder,
+    register: fn(HttpApp, RawDb) -> HttpApp,
+    pub(crate) register_map: fn(DatabaseMap, RawDb) -> DatabaseMap,
 }
 
 impl DatabaseDeclaration {
@@ -108,7 +108,7 @@ impl DatabaseDeclaration {
 pub(crate) struct OpenDatabase {
     driver: crate::Driver,
     is_primary: bool,
-    pub(crate) db: Db,
+    pub(crate) db: RawDb,
     config: DatabaseConfig,
     migrations: MigrationSet,
 }
@@ -434,7 +434,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
     pub fn auth<B, F>(self, make_backend: F, cookie_base_name: &str) -> Self
     where
         B: AuthBackend,
-        F: FnOnce(Db) -> B + 'static,
+        F: FnOnce(RawDb) -> B + 'static,
     {
         self.auth_ttl(make_backend, cookie_base_name, None)
     }
@@ -444,7 +444,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
     pub fn auth_custom<B, F>(self, make_backend: F, cookie_base_name: &str) -> Self
     where
         B: AuthBackend,
-        F: FnOnce(Db) -> B + 'static,
+        F: FnOnce(RawDb) -> B + 'static,
     {
         self.auth(make_backend, cookie_base_name)
     }
@@ -475,7 +475,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
     ) -> Self
     where
         B: AuthBackend,
-        F: FnOnce(Db) -> B + 'static,
+        F: FnOnce(RawDb) -> B + 'static,
     {
         self.metadata.auth.mode = "custom";
         let signed_urls = self.configured_signed_urls.take();
@@ -492,7 +492,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
     pub fn auth_from_config<B, F>(mut self, make_backend: F) -> Self
     where
         B: AuthBackend,
-        F: FnOnce(Db) -> B + 'static,
+        F: FnOnce(RawDb) -> B + 'static,
     {
         let Some(config) = &self.config else {
             self.errors.push(
@@ -856,7 +856,7 @@ impl ConfigRuntimeBuilder {
     where
         B: AuthBackend,
         D: DelegatedAuthBackend<B>,
-        F: FnOnce(Db) -> D + 'static,
+        F: FnOnce(RawDb) -> D + 'static,
     {
         self.metadata.auth.delegated = true;
         self.db_job_steps.push(Box::new(move |jobs, db| {
@@ -1016,7 +1016,7 @@ pub(crate) struct Admissions {
 impl Admissions {
     pub(crate) fn bind(
         plans: Vec<crate::blueprint::AdmissionPlan>,
-        db: &Db,
+        db: &RawDb,
         clock: &Arc<dyn Clock>,
         registry: &JobRegistry,
     ) -> crate::Result<(Self, crate::JobProducer)> {
@@ -1182,7 +1182,7 @@ impl fmt::Debug for Runtime {
 
 impl Runtime {
     /// Starts app configuration with an explicit profile and the system clock.
-    pub fn builder(db: Db, profile: Profile) -> RuntimeBuilder {
+    pub fn builder(db: RawDb, profile: Profile) -> RuntimeBuilder {
         RuntimeBuilder::new(HttpAssembly::Ready(Box::new(
             CadreApp::new(db, profile).with_clock(SharedClock(Arc::new(SystemClock))),
         )))
@@ -1195,7 +1195,7 @@ impl Runtime {
     }
 
     /// Starts an application from typed settings and an already connected database.
-    pub fn from_config_with_db(config: Config, db: Db) -> RuntimeBuilder {
+    pub fn from_config_with_db(config: Config, db: RawDb) -> RuntimeBuilder {
         Self::builder(db, config.profile()).configure(config)
     }
 
@@ -1219,12 +1219,12 @@ impl Runtime {
         self.router
     }
 
-    pub fn db(&self) -> DatabaseHandle<PrimaryDb> {
-        DatabaseHandle::new(self.handles.primary(), SharedClock(self.clock.clone()))
+    pub fn db(&self) -> Db<PrimaryDb> {
+        Db::new(self.handles.primary(), SharedClock(self.clock.clone()))
     }
 
     /// Returns a handle to the database registered for the given marker.
-    pub fn db_for<D: Database>(&self) -> crate::Result<DatabaseHandle<D>> {
+    pub fn db_for<D: Database>(&self) -> crate::Result<Db<D>> {
         self.handles
             .handle::<D>(SharedClock(self.clock.clone()))
             .ok_or_else(|| {
@@ -1257,7 +1257,7 @@ impl Runtime {
     }
 
     pub(crate) async fn check_databases(&self) -> crate::Result<()> {
-        async fn probe(name: &str, mut db: Db) -> crate::Result<()> {
+        async fn probe(name: &str, mut db: RawDb) -> crate::Result<()> {
             toasty::sql::query("SELECT 1")
                 .exec(&mut db)
                 .await

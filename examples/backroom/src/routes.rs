@@ -65,7 +65,7 @@ impl OrdersRoutes {
 }
 
 impl TypedMountable for OrdersRoutes {
-    type Needs = RouteNeeds<(AuthCx<BackroomAuth>, Conn, Enqueue<NotifyRefund>)>;
+    type Needs = RouteNeeds<(AuthCx<BackroomAuth>, Db, Enqueue<NotifyRefund>)>;
 
     fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
         (&self).mount_into_builder(builder)
@@ -186,7 +186,7 @@ impl TypedMountable for PublicHealth {
 impl TypedRouteTree for AppRoutes {
     type Needs = RouteNeeds<(
         AuthCx<BackroomAuth>,
-        Conn,
+        Db,
         Service<BrandService>,
         Enqueue<SendWelcomeEmail>,
         Enqueue<NotifyRefund>,

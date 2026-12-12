@@ -1,13 +1,13 @@
 use std::str;
 
 use cadre::{
-    CancellationToken, CxUntypedExt, Db, DefaultQueue, Profile, RequestId, Runtime, TraceLayer,
-    WorkerPool,
+    CancellationToken, DefaultQueue, Profile, RequestId, Runtime, TraceLayer, WorkerPool,
     data::OutboxEntry,
     enqueue_in,
     forms::ProblemBody,
     jobs::{JobAuthKind, ProcessOutcome},
     prelude::*,
+    toasty::Db as RawDb,
     topcoat::router::{
         Body, Router, StatusCode,
         error::{rewrite, service_unavailable},
@@ -105,8 +105,8 @@ async fn generates_and_echoes_request_ids_and_only_trusts_opted_in_headers() {
     assert_eq!(missing.headers()[REQUEST_ID], "edge.missing");
 }
 
-async fn fixture_db() -> Db {
-    let db = Db::builder()
+async fn fixture_db() -> RawDb {
+    let db = RawDb::builder()
         .models(with_framework_models(cadre::toasty::models!()).unwrap())
         .connect("sqlite::memory:")
         .await
@@ -211,8 +211,7 @@ impl Job for RecordRequest {
     }
 }
 
-async fn queue_job(cx: &Cx) -> Result<&'static str> {
-    let mut db = cx.db()?;
+async fn queue_job(cx: &Cx, mut db: Db) -> Result<&'static str> {
     let mut tx = db.begin().await?;
     enqueue_in(
         cx,
@@ -242,7 +241,7 @@ async fn persists_the_request_id_and_delivers_it_to_jobs_and_follow_ups() {
             Scope::root()
                 .lit("enqueue")
                 .get()
-                .route(queue_job)
+                .route_deps(queue_job)
                 .format(Format::Html),
         )
         .build_or_panic();

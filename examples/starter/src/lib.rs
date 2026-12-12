@@ -8,7 +8,7 @@ pub use handlers::{CreateNoteForm, api_notes, create_note, home};
 pub use models::{Note, NoteId};
 pub use routes::AppRoutes;
 
-use cadre::{Db, MigrationFile, MigrationSet, Result, begin_write_raw};
+use cadre::{MigrationFile, MigrationSet, Result, begin_write_raw, toasty::Db as RawDb};
 use jiff::Timestamp;
 
 pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema::sqlite(|| toasty::models!(Note), {
@@ -24,7 +24,7 @@ pub fn app() -> cadre::App {
 }
 
 /// Installs the welcome note once.
-pub async fn seed_demo(mut db: Db, now: Timestamp) -> Result<()> {
+pub async fn seed_demo(mut db: RawDb, now: Timestamp) -> Result<()> {
     const TITLE: &str = "Welcome to Starter";
     const BODY: &str = "Create a note to get started.";
 

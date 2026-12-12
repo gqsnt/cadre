@@ -32,7 +32,7 @@ use topcoat::{
 };
 
 use crate::{
-    database::{Database, DatabaseHandle, DatabaseMap, PrimaryDb},
+    database::{Database, DatabaseMap, Db, PrimaryDb},
     models::{MissingFrameworkModelsError, verify_db_models},
 };
 
@@ -237,25 +237,33 @@ fn enter_tracker(
     )))
 }
 
-/// Returns an owned [`DatabaseHandle`] handle for the primary database.
+/// Returns an owned [`Db`] handle for the primary database.
 ///
 /// Fails fast with `500` naming both call sites if a [`Tx`] is currently active on `cx`,
 /// preventing helpers from silently escaping an open transaction onto a second connection
 /// (or deadlocking against an active SQLite write lock).
 #[track_caller]
-pub fn db(cx: &Cx) -> Result<DatabaseHandle<PrimaryDb>> {
+pub fn db(cx: &Cx) -> Result<Db<PrimaryDb>> {
     db_for::<PrimaryDb>(cx)
 }
 
 /// Returns the handle registered for `D`, with the same active-transaction guard as [`db`].
 #[track_caller]
-pub fn db_for<D: Database>(cx: &Cx) -> Result<DatabaseHandle<D>> {
+pub fn db_for<D: Database>(cx: &Cx) -> Result<Db<D>> {
     database::<D>(cx)
+}
+
+impl<D: Database> cadre_route::FromCx for Db<D> {
+    type Needs = cadre_core::env::Cons<cadre_core::env::DbKey<D>, cadre_core::env::Nil>;
+
+    fn from_cx(cx: &Cx) -> Result<Self> {
+        database(cx)
+    }
 }
 
 /// Gets a typed handle with the current request's clock and transaction guard.
 #[track_caller]
-pub fn database<D: Database>(cx: &Cx) -> Result<DatabaseHandle<D>> {
+pub fn database<D: Database>(cx: &Cx) -> Result<Db<D>> {
     let caller = Location::caller();
     let frame = data_frame(cx)?;
     if let Some(started_at) = frame.tx_tracker.active_location() {
@@ -290,7 +298,7 @@ pub fn now_utc(cx: &Cx) -> Result<Timestamp> {
 ///   to the underlying Toasty transaction.
 /// - Dropping an uncommitted `Tx` automatically rolls back the inner transaction and releases
 ///   the request frame's active-transaction guard.
-/// - Has private fields — application code cannot forge a `Tx` outside a [`DatabaseHandle`].
+/// - Has private fields — application code cannot forge a `Tx` outside a [`Db`].
 pub struct Tx<'a, D: Database = PrimaryDb> {
     database: PhantomData<fn() -> D>,
     inner: Transaction<'a>,
@@ -437,7 +445,7 @@ impl<D: Database> Executor for Tx<'_, D> {
 }
 
 #[async_trait]
-impl<D: Database> Executor for DatabaseHandle<D> {
+impl<D: Database> Executor for Db<D> {
     async fn transaction(&mut self) -> toasty::Result<Transaction<'_>> {
         self.db.transaction().await
     }
@@ -459,7 +467,7 @@ impl<D: Database> Executor for DatabaseHandle<D> {
     }
 }
 
-impl<D: Database> DatabaseHandle<D> {
+impl<D: Database> Db<D> {
     /// Begins a write transaction, acquiring the SQLite write lock immediately.
     #[track_caller]
     pub fn begin(&mut self) -> impl Future<Output = Result<Tx<'_, D>>> + Send {

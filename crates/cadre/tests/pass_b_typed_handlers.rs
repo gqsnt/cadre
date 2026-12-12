@@ -59,7 +59,7 @@ impl Job for Notify {
     }
 }
 
-type Dependencies = (Conn, Service<Brand>, Enqueue<Notify>);
+type Dependencies = (Db, Service<Brand>, Enqueue<Notify>);
 
 async fn refund(
     cx: &Cx,
@@ -193,7 +193,7 @@ fn twelve_extractors_preserve_their_needs() {
         (),
         (),
         (),
-        Conn,
+        Db,
         (),
         (),
         (),

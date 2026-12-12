@@ -1,13 +1,10 @@
 //! Supervised, non-overlapping routines with optional K25 scheduling.
 use crate::{
-    CancellationToken, CronConfig, CronScheduler, DatabaseInput, JobId, JobRegistry, LeaseLost,
-    MissedTickPolicy, ScheduleExpr, Shared, cron::upsert_cursor, cron_tick_key,
-    job::redacted_error_string,
+    CancellationToken, CronConfig, CronScheduler, JobId, JobRegistry, LeaseLost, MissedTickPolicy,
+    ScheduleExpr, Shared, cron::upsert_cursor, cron_tick_key, job::redacted_error_string,
 };
 use cadre_core::{Clock, SharedClock};
-use cadre_data::{
-    CronCursor, CronTick, Database, DatabaseHandle, IdempotencyOperation, PrimaryDb, Tx,
-};
+use cadre_data::{CronCursor, CronTick, Database, Db, IdempotencyOperation, PrimaryDb, Tx};
 use futures_util::{FutureExt, future::BoxFuture};
 use jiff::{SignedDuration, Timestamp};
 use std::{
@@ -151,11 +148,11 @@ impl<S: Clone + Send + Sync + 'static> RoutineInputs for Shared<S> {
             .ok_or_else(|| Error::msg(format!("missing routine service {}", type_name::<S>())))
     }
 }
-impl<D: Database> RoutineInputs for DatabaseInput<D> {
+impl<D: Database> RoutineInputs for Db<D> {
     fn describe(needs: &mut crate::JobNeeds) {
         needs.database::<D>();
     }
-    type Values = DatabaseHandle<D>;
+    type Values = Self;
     fn resolve(cx: &RoutineInputsContext<'_>) -> Result<Self::Values> {
         cx.0.jobs
             .databases(cx.0.primary.clone())
@@ -206,8 +203,8 @@ impl RoutineCx {
     pub fn now_utc(&self) -> Timestamp {
         self.clock.now_utc()
     }
-    pub fn db(&self) -> DatabaseHandle<PrimaryDb> {
-        DatabaseHandle::new(self.primary.clone(), SharedClock(self.clock.clone()))
+    pub fn db(&self) -> Db<PrimaryDb> {
+        Db::new(self.primary.clone(), SharedClock(self.clock.clone()))
     }
     pub async fn cancelled(&self) {
         self.stop.cancelled().await

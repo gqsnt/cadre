@@ -48,7 +48,9 @@ In an indexed rust-analyzer workspace, request completion after `define::` to fi
 
 Use `define::Service` or `cadre::service::Service` for implementations and trait bounds. The root and prelude now export `Service<S>` for dependencies. Other definition traits keep their previous paths, including `ConfigSection` for `define::Config`. Importing the namespace alone leaves trait methods out of scope. For a call such as `MailerService::boot(...)`, use `use cadre::define::Service as _;` if the trait is outside scope.
 
-The raw types are available at `cadre::Db` (Toasty), `cadre::Config` (loaded configuration) and `cadre::Auth` (the auth handle). Any migration of those names to resolve collisions belongs to a later phase.
+Implement `define::Database` for each named database marker. Register its schema once with `.database::<D>(schema)`. Use `Db` for primary and `Db<D>` for a named database in HTTP handlers, jobs, routines and service boot inputs. Each resolves to the same typed handle, so a job with `type Inputs = (Service<AuditSink>, Db<AnalyticsDb>)` can accept `(audit, mut analytics): Self::Inputs`.
+
+The raw Toasty handle is available at `cadre::toasty::Db`. Loaded configuration and the auth handle remain available at `cadre::Config` and `cadre::Auth`.
 
 ### Compile-checked HTTP handlers
 
@@ -56,12 +58,12 @@ In Starter, Backroom and Dispatch, all HTTP handler database, service, job and a
 
 | Extractor | Required registration |
 | --- | --- |
-| `Conn` or `Conn<D>` | The primary database or the named database `D` via `.database::<D>(schema)` |
+| `Db` or `Db<D>` | The primary database or the named database `D` via `.database::<D>(schema)` |
 | `Service<S>` | A service via `.service::<S>()` or a supplied value via `.provide(value)` |
 | `Enqueue<J>` | Job `J` via `.job::<J>()` or a shared limit group |
 | `AuthCx<B>` | Auth backend `B`, such as `ManagedAuth<L>` registered via `.auth_managed::<L>()` |
 
-For example, [Backroom’s orders subtree](examples/backroom/src/routes.rs) declares `type Needs = RouteNeeds<(AuthCx<BackroomAuth>, Conn, Enqueue<NotifyRefund>)>;` in its `TypedMountable` implementation. The parent `AppRoutes` implements `TypedRouteTree` and mounts the subtree through a `CheckedRouter<Self::Needs>` in `mount_typed`. Mounting a handler or subtree that needs an undeclared dependency fails to compile. At the application boundary, `.routes::<AppRoutes>()` checks the root tree’s needs together with the builder’s other inputs. Removing the refund job registration breaks the build even if no request ever reaches that handler.
+For example, [Backroom’s orders subtree](examples/backroom/src/routes.rs) declares `type Needs = RouteNeeds<(AuthCx<BackroomAuth>, Db, Enqueue<NotifyRefund>)>;` in its `TypedMountable` implementation. The parent `AppRoutes` implements `TypedRouteTree` and mounts the subtree through a `CheckedRouter<Self::Needs>` in `mount_typed`. Mounting a handler or subtree that needs an undeclared dependency fails to compile. At the application boundary, `.routes::<AppRoutes>()` checks the root tree’s needs together with the builder’s other inputs. Removing the refund job registration breaks the build even if no request ever reaches that handler.
 
 [Dispatch’s payment route](examples/dispatch/src/routes.rs) uses `.webhook_from(PaymentGateway::webhook_verifier)`. The modifier adds `Service<PaymentGateway>` to the handler’s existing requirements. Declare it in the tree’s `Needs` and register the service on the builder. A supplied verifier via `.webhook(verifier)` adds no service requirement. Both handlers must call `verify_webhook_body` before processing the payload.
 

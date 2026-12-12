@@ -2,9 +2,8 @@
 
 use crate::DispatchIdentity;
 use cadre::{
-    Cadence, Cursor, DatabaseHandle, DatabaseInput, Delegated, DelegatedFor, Delivery, Enqueue,
-    JobCx, JobError, Lease, ManagedAuth, MissedTickPolicy, Result, RoutineCx, Service, TenantOwned,
-    Tick, define,
+    Cadence, Cursor, Db, Delegated, DelegatedFor, Delivery, Enqueue, JobCx, JobError, Lease,
+    ManagedAuth, MissedTickPolicy, Result, RoutineCx, Service, TenantOwned, Tick, define,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -402,14 +401,14 @@ impl define::Routine for DailyRollupTrigger {
 }
 
 impl define::Job for RollupDayMetrics {
-    type Inputs = (Service<AuditSink>, DatabaseInput<AnalyticsDb>);
+    type Inputs = (Service<AuditSink>, Db<AnalyticsDb>);
     const NAME: &'static str = "dispatch.rollup_day_metrics";
 
     async fn run(
         self,
         cx: &JobCx,
         _: Delivery,
-        (audit, mut analytics): (Service<AuditSink>, DatabaseHandle<AnalyticsDb>),
+        (audit, mut analytics): Self::Inputs,
     ) -> Result<()> {
         let mut db = cx.db();
         let shipment_count = Shipment::all().count().exec(&mut db).await?;

@@ -225,7 +225,7 @@ fn request_user_agent(cx: &Cx) -> String {
 pub async fn signup(
     cx: &Cx,
     routes: AppRoutes,
-    (mut db, welcome, auth): (Conn, Enqueue<SendWelcomeEmail>, AuthCx<BackroomAuth>),
+    (mut db, welcome, auth): (Db, Enqueue<SendWelcomeEmail>, AuthCx<BackroomAuth>),
     ValidatedForm(input): ValidatedForm<SignupForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
@@ -306,7 +306,7 @@ pub async fn signup(
 pub async fn login(
     cx: &Cx,
     routes: AppRoutes,
-    (mut db, auth): (Conn, AuthCx<BackroomAuth>),
+    (mut db, auth): (Db, AuthCx<BackroomAuth>),
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
@@ -314,7 +314,7 @@ pub async fn login(
 
     let user = User::filter(User::fields().email().eq(input.email))
         .first()
-        .exec(&mut *db)
+        .exec(&mut db)
         .await?;
     let hasher = cx.password_hasher()?;
     let (outcome, upgraded_hash) = hasher
@@ -378,7 +378,7 @@ pub async fn login(
 pub async fn logout(
     cx: &Cx,
     routes: AppRoutes,
-    (mut db, auth): (Conn, AuthCx<BackroomAuth>),
+    (mut db, auth): (Db, AuthCx<BackroomAuth>),
 ) -> Result<SeeOther> {
     let identity = auth.identity(cx)?;
     let user_id = identity.user().id;
@@ -401,7 +401,7 @@ pub async fn logout(
     Ok(routes.home.url_static().see_other())
 }
 
-pub fn orders_index(cx: &Cx, org_id: OrgId, routes: OrdersRoutes, mut db: Conn) -> BoxView<'_> {
+pub fn orders_index(cx: &Cx, org_id: OrgId, routes: OrdersRoutes, mut db: Db) -> BoxView<'_> {
     view! {
         let q: Validated<Paged<OrderFilter>> = Validated::from_query(cx)?;
         let q = q.into_inner();
@@ -412,8 +412,8 @@ pub fn orders_index(cx: &Cx, org_id: OrgId, routes: OrdersRoutes, mut db: Conn) 
             .order_by(Order::fields().id().desc())
             .paginate(q.filter.per_page.as_usize());
         let page = match q.cursor.as_deref() {
-            Some(token) => query.after(cx.open_cursor(&binding, token)?).exec(&mut *db).await?,
-            None => query.exec(&mut *db).await?,
+            Some(token) => query.after(cx.open_cursor(&binding, token)?).exec(&mut db).await?,
+            None => query.exec(&mut db).await?,
         };
         let next = cx.next_cursor(&page, &binding)?;
         let flash = cx.flash();
@@ -453,12 +453,12 @@ pub fn order_show(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
-    (mut db, auth): (Conn, AuthCx<BackroomAuth>),
+    (mut db, auth): (Db, AuthCx<BackroomAuth>),
 ) -> BoxView<'_> {
     view! {
         let order = Order::in_tenant(org_id, order_id)
             .first()
-            .exec(&mut *db)
+            .exec(&mut db)
             .await?
             .ok_or_else(not_found)?;
 
@@ -499,11 +499,11 @@ pub fn order_show(
 }
 
 /// Renders the order details granted by this signed receipt URL.
-pub fn order_receipt(cx: &Cx, (org_id, order_id): (OrgId, OrderId), mut db: Conn) -> BoxView<'_> {
+pub fn order_receipt(cx: &Cx, (org_id, order_id): (OrgId, OrderId), mut db: Db) -> BoxView<'_> {
     view! {
         let order = Order::in_tenant(org_id, order_id)
             .first()
-            .exec(&mut *db)
+            .exec(&mut db)
             .await?
             .ok_or_else(not_found)?;
 
@@ -522,7 +522,7 @@ async fn refund_order(
     cx: &Cx,
     org_id: OrgId,
     order_id: OrderId,
-    (mut db, notify, auth): (Conn, Enqueue<NotifyRefund>, AuthCx<BackroomAuth>),
+    (mut db, notify, auth): (Db, Enqueue<NotifyRefund>, AuthCx<BackroomAuth>),
     input: ApiRefundInput,
     key: Option<IdempotencyKey>,
 ) -> Result<RefundDto> {
@@ -647,7 +647,7 @@ pub async fn order_refund_form(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
-    deps: (Conn, Enqueue<NotifyRefund>, AuthCx<BackroomAuth>),
+    deps: (Db, Enqueue<NotifyRefund>, AuthCx<BackroomAuth>),
     ValidatedForm(input): ValidatedForm<RefundFormInput>,
 ) -> Result<SeeOther> {
     let RefundFormInput {
@@ -670,7 +670,7 @@ pub async fn order_refund_form(
 pub async fn api_refund_json(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
-    deps: (Conn, Enqueue<NotifyRefund>, AuthCx<BackroomAuth>),
+    deps: (Db, Enqueue<NotifyRefund>, AuthCx<BackroomAuth>),
     ValidatedJson(input): ValidatedJson<ApiRefundInput>,
 ) -> Result<Json<RefundDto>> {
     let key = cx.idempotency_key()?;

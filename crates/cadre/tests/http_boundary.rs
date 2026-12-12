@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use cadre::{
-    Access, BodyLimit, Clock, CorsPolicy, Db, Guard, Profile, PublicOrigin, Runtime, Secret,
+    Access, BodyLimit, Clock, CorsPolicy, Guard, Profile, PublicOrigin, Runtime, Secret,
     SignedUrlConfig, SystemClock, WebhookVerifier,
     auth::{SignedUrlKeyRing, sign_url},
     data::garde::{Path, Report, Validate},
@@ -10,6 +10,7 @@ use cadre::{
         BindingFormatExt, BindingPolicyExt, Cx, Format, IdentityLoader, ManagedAuth, Result,
         RouteBodyLimitExt, RouteCorsExt, RouteWebhookExt, Scope, Validated,
     },
+    toasty::Db as RawDb,
     toasty::{self, Executor},
     topcoat::router::{
         Body, Method, StatusCode, content::Json, header, request::Request, response::Response,
@@ -63,8 +64,8 @@ impl IdentityLoader for Users {
     }
 }
 
-async fn database() -> Db {
-    let db = Db::builder()
+async fn database() -> RawDb {
+    let db = RawDb::builder()
         .models(with_framework_models(toasty::models!(User)).unwrap())
         .connect("sqlite::memory:")
         .await

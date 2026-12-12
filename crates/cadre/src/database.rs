@@ -10,7 +10,7 @@ pub use toasty::migration::{MigrationFile, MigrationReport, MigrationSet};
 
 use crate::toasty_core::driver::Dialect;
 pub use cadre_data::{DatabaseMap, begin_write_raw, with_framework_models};
-use toasty::{Db, ModelSet, sql, stmt::Value};
+use toasty::{Db as RawDb, ModelSet, sql, stmt::Value};
 use toasty_driver_sqlite::Sqlite;
 use topcoat::{Error, Result};
 
@@ -53,7 +53,7 @@ pub async fn connect_database(
     driver: Driver,
     cfg: &DatabaseConfig,
     models: ModelSet,
-) -> Result<Db> {
+) -> Result<RawDb> {
     let (db, activation) = prepare_database_handle(driver, cfg, models, false).await?;
     activation.activate().await?;
     Ok(db)
@@ -64,8 +64,8 @@ pub(crate) async fn prepare_database_handle(
     cfg: &DatabaseConfig,
     models: ModelSet,
     read_only: bool,
-) -> Result<(Db, cadre_data::DatabaseActivation)> {
-    let mut builder = Db::builder();
+) -> Result<(RawDb, cadre_data::DatabaseActivation)> {
+    let mut builder = RawDb::builder();
     builder.models(models);
     if let Some(size) = cfg.max_pool_size {
         if size == 0 {
@@ -207,7 +207,7 @@ fn postgres_url(cfg: &DatabaseConfig) -> Result<&str> {
     }
 }
 
-async fn connect_postgres(builder: &mut toasty::db::Builder, url: &str) -> Result<Db> {
+async fn connect_postgres(builder: &mut toasty::db::Builder, url: &str) -> Result<RawDb> {
     builder.connect(url).await.map_err(|error| {
         if error.is_invalid_connection_url() {
             Error::msg("invalid PostgreSQL database url")
@@ -218,7 +218,7 @@ async fn connect_postgres(builder: &mut toasty::db::Builder, url: &str) -> Resul
 }
 
 /// Applies migrations using Toasty's public migration API.
-pub async fn migrate_database(db: &Db, migrations: &MigrationSet) -> Result<MigrationReport> {
+pub async fn migrate_database(db: &RawDb, migrations: &MigrationSet) -> Result<MigrationReport> {
     let rows = app_history(db).await?;
     validate_applied(migrations, &migration_history(&rows)?)?;
     if migrations.migrations().is_empty() {
@@ -234,7 +234,7 @@ pub async fn migrate_database(db: &Db, migrations: &MigrationSet) -> Result<Migr
 pub async fn migrate_database_locked(
     driver: Driver,
     cfg: &DatabaseConfig,
-    db: &Db,
+    db: &RawDb,
     migrations: &MigrationSet,
 ) -> Result<MigrationReport> {
     let db = db.clone();
@@ -246,7 +246,7 @@ pub async fn migrate_database_locked(
 }
 
 /// Applies the embedded migrations and records them atomically in `__cadre_migrations`.
-pub async fn migrate_framework_migrations(db: &Db, driver: Driver) -> toasty::Result<()> {
+pub async fn migrate_framework_migrations(db: &RawDb, driver: Driver) -> toasty::Result<()> {
     let migrations = match driver {
         Driver::Sqlite => FRAMEWORK_SQLITE,
         Driver::Postgres => FRAMEWORK_POSTGRES,
@@ -328,7 +328,7 @@ async fn add_missing_bearer_columns(
 }
 
 /// Verifies that every embedded framework migration is recorded in `__cadre_migrations`.
-pub async fn verify_framework_migrations_applied(db: &Db) -> Result<()> {
+pub async fn verify_framework_migrations_applied(db: &RawDb) -> Result<()> {
     // Both dialects share the same migration IDs and names.
     verify_migration_history(db, &FRAMEWORK_SQLITE, FRAMEWORK_HISTORY)
         .await
@@ -345,7 +345,7 @@ pub async fn verify_framework_migrations_applied(db: &Db) -> Result<()> {
 pub async fn migrate_primary_database_locked(
     driver: Driver,
     cfg: &DatabaseConfig,
-    db: &Db,
+    db: &RawDb,
     app_migrations: &MigrationSet,
 ) -> Result<MigrationReport> {
     let db = db.clone();
@@ -368,7 +368,7 @@ async fn with_migration_lock<T: Send + 'static>(
             let url = postgres_url(cfg)?.to_owned();
             // Keep the lock and migration together even if the caller drops its future.
             tokio::spawn(async move {
-                let lock_db = connect_postgres(Db::builder().max_pool_size(1), &url).await?;
+                let lock_db = connect_postgres(RawDb::builder().max_pool_size(1), &url).await?;
                 let mut lock = lock_db.connection().await?;
                 sql::statement("SELECT pg_advisory_lock(hashtext(current_database()), 1)")
                     .exec(&mut lock)
@@ -396,12 +396,12 @@ async fn with_migration_lock<T: Send + 'static>(
 
 /// Verifies every declared migration ID and name against Toasty's migration history.
 /// Missing or unreadable history fails verification for all declared migrations.
-pub async fn verify_migrations_applied(db: &Db, migrations: &MigrationSet) -> Result<()> {
+pub async fn verify_migrations_applied(db: &RawDb, migrations: &MigrationSet) -> Result<()> {
     verify_migration_history(db, migrations, APP_HISTORY).await
 }
 
 // Verification must work on a read-only connection and a fresh database.
-async fn app_history(db: &Db) -> Result<Vec<Value>> {
+async fn app_history(db: &RawDb) -> Result<Vec<Value>> {
     let query = match db.capability().sql {
         Some(Dialect::Postgresql) => {
             "SELECT 1::bigint WHERE to_regclass('__toasty_migrations') IS NOT NULL"
@@ -457,7 +457,11 @@ fn migration_name_mismatch(migration: &MigrationFile, name: &str) -> String {
     )
 }
 
-async fn verify_migration_history(db: &Db, migrations: &MigrationSet, query: &str) -> Result<()> {
+async fn verify_migration_history(
+    db: &RawDb,
+    migrations: &MigrationSet,
+    query: &str,
+) -> Result<()> {
     let rows = if query == APP_HISTORY {
         app_history(db).await
     } else {
@@ -489,7 +493,7 @@ async fn verify_migration_history(db: &Db, migrations: &MigrationSet, query: &st
 /// Applies or verifies both framework and app migrations according to the primary startup policy.
 pub async fn prepare_primary_database_schema(
     driver: Driver,
-    db: &Db,
+    db: &RawDb,
     cfg: &DatabaseConfig,
     profile: Profile,
     app_migrations: &MigrationSet,
@@ -518,7 +522,7 @@ pub async fn prepare_primary_database_schema(
     }
 }
 
-async fn push_missing_model_tables(db: &Db, driver: Driver) -> Result<()> {
+async fn push_missing_model_tables(db: &RawDb, driver: Driver) -> Result<()> {
     // Toasty's push_schema unconditionally creates every registered table and
     // enum. Use its DDL generator to create only model tables still missing.
     verify_migrations_applied(db, &MigrationSet::default()).await?;
@@ -680,7 +684,7 @@ fn require_auto_schema_profile(profile: Profile) -> Result<()> {
 /// Applies or verifies the database schema according to its startup policy.
 pub async fn prepare_database_schema(
     driver: Driver,
-    db: &Db,
+    db: &RawDb,
     cfg: &DatabaseConfig,
     profile: Profile,
     migrations: &MigrationSet,
@@ -773,7 +777,7 @@ pub async fn verify_schema_matches_migrations(
 
 type Catalog = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
-async fn read_catalog(db: &mut Db, query: &str) -> Result<Catalog> {
+async fn read_catalog(db: &mut RawDb, query: &str) -> Result<Catalog> {
     let mut catalog = Catalog::new();
     for row in sql::query(query).exec(db).await? {
         if let Value::Record(fields) = row
@@ -795,8 +799,8 @@ async fn read_catalog(db: &mut Db, query: &str) -> Result<Catalog> {
 }
 
 async fn compare_catalog(
-    expected: &mut Db,
-    migrated: &mut Db,
+    expected: &mut RawDb,
+    migrated: &mut RawDb,
     query: &str,
     object: &str,
     member: &str,

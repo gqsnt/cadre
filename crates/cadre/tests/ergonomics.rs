@@ -1,8 +1,8 @@
 use std::fmt;
 
 use cadre::{
-    Access, CxUntypedExt, Db, FlashPayload, Guard, Profile, PublicOrigin, Runtime, Secret,
-    SignedHref, SignedUrlConfig,
+    Access, CxUntypedExt, FlashPayload, Guard, Profile, PublicOrigin, Runtime, Secret, SignedHref,
+    SignedUrlConfig,
     auth::SignedUrlKeyRing,
     data::TenantKey,
     jiff::SignedDuration,
@@ -10,6 +10,7 @@ use cadre::{
         BindingFormatExt, BindingPolicyExt, Cx, CxExt, Flash, FlashView, Format, Get,
         IdentityLoader, IntoProblem, PrimaryDb, Problem, Result, RouteUrl, Scope,
     },
+    toasty::Db as RawDb,
     toasty::{self, Executor, Model},
     topcoat::router::{
         Body, Method, RouteFn, StatusCode,
@@ -30,8 +31,8 @@ struct Order {
     id: TestOrderId,
 }
 
-async fn database() -> Db {
-    let db = Db::builder()
+async fn database() -> RawDb {
+    let db = RawDb::builder()
         .models(with_framework_models(toasty::models!(Order)).unwrap())
         .connect("sqlite::memory:")
         .await

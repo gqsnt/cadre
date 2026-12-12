@@ -15,11 +15,11 @@ use clap::{Parser, Subcommand, error::ErrorKind};
 use tokio::net::TcpListener;
 
 use crate::{
-    App, Clock, Config, ConfigDocument, Database, DatabaseConfig, DatabaseHandle, Db, Driver,
-    Error, JobRegistry, PrimaryDb, Profile, Result, Runtime, ServiceOverrides, SharedClock,
-    SystemClock, define,
+    App, Clock, Config, ConfigDocument, Database, DatabaseConfig, Db, Driver, Error, JobRegistry,
+    PrimaryDb, Profile, Result, Runtime, ServiceOverrides, SharedClock, SystemClock, define,
     jobs::shutdown_signal,
     service::{ScopedDatabases, ServiceConfig, ServiceResolver, ServiceValues},
+    toasty::Db as RawDb,
 };
 
 /// Opened databases, services, and optional enqueue support for one script.
@@ -56,22 +56,22 @@ impl RuntimeScope {
         self.clock.clone()
     }
 
-    pub fn db(&self) -> Result<DatabaseHandle<PrimaryDb>> {
+    pub fn db(&self) -> Result<Db<PrimaryDb>> {
         self.db_for::<PrimaryDb>()
     }
 
-    pub fn db_for<D: Database>(&self) -> Result<DatabaseHandle<D>> {
+    pub fn db_for<D: Database>(&self) -> Result<Db<D>> {
         self.database::<D>()
     }
 
-    pub fn primary_db(&self) -> Result<Db> {
+    pub fn primary_db(&self) -> Result<RawDb> {
         self.databases
             .handle::<PrimaryDb>(self.shared_clock())
             .map(|handle| handle.db())
             .ok_or_else(|| Error::msg("primary database was not requested"))
     }
 
-    pub fn database<D: Database>(&self) -> Result<DatabaseHandle<D>> {
+    pub fn database<D: Database>(&self) -> Result<Db<D>> {
         self.databases
             .handle::<D>(self.shared_clock())
             .ok_or_else(|| Error::msg(format!("database `{}` was not requested", D::NAME)))
@@ -458,7 +458,7 @@ impl TestSchema {
         Ok((schema, url))
     }
 
-    async fn admin(server: &str) -> Result<Db> {
+    async fn admin(server: &str) -> Result<RawDb> {
         let config = DatabaseConfig {
             url: Some(server.to_owned().into()),
             ..Default::default()

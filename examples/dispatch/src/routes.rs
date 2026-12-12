@@ -46,7 +46,7 @@ impl TenantsRoutes {
 impl TypedMountable for TenantsRoutes {
     type Needs = RouteNeeds<(
         AuthCx<ManagedAuth<DispatchIdentity>>,
-        Conn,
+        Db,
         Service<FraudScorer>,
         Enqueue<CreateShippingLabel>,
     )>;
@@ -153,8 +153,8 @@ impl TypedMountable for PublicHealth {
 impl TypedRouteTree for AppRoutes {
     type Needs = RouteNeeds<(
         AuthCx<ManagedAuth<DispatchIdentity>>,
-        Conn,
-        Conn<AnalyticsDb>,
+        Db,
+        Db<AnalyticsDb>,
         Service<FraudScorer>,
         Service<PaymentGateway>,
         Enqueue<CreateShippingLabel>,

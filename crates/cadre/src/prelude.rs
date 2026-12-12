@@ -1,5 +1,23 @@
 //! Common imports for authoring Cadre applications and request handlers.
 //!
+//! A handler’s `Db` carries the request’s transaction guard.
+//!
+//! A named database must be registered before finalizing the tree.
+//!
+//! ```compile_fail,E0277
+//! use cadre::prelude::*;
+//! struct AnalyticsDb;
+//! impl define::Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
+//! fn missing<R: TypedRouteTree<Needs = RouteNeeds<Db<AnalyticsDb>>> + Default + 'static>() {
+//!     cadre::app!().routes::<R>();
+//! }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use cadre::prelude::*;
+//! fn lookup(cx: &Cx) { let _ = Service::<String>::request_ref(cx); }
+//! ```
+//!
 //! Low-level lookups require an explicit import of [`crate::CxUntypedExt`],
 //! [`crate::JobCxUntypedExt`] or [`crate::RoutineCxUntypedExt`].
 //!
@@ -73,14 +91,14 @@
 
 pub use crate::{
     AdmissionScope, App, AppBuilder, AuthCx, AuthSpec, Background, BackgroundConfig,
-    BindingFormatExt, BindingPolicyExt, Cadence, CheckedRouter, Conn, Cursor, Cx, CxExt, Database,
-    DatabaseHandle, DatabaseInput, Delegated, DelegatedFor, Delivery, Driver, Endpoint, Enqueue,
-    Error, Execution, Flash, FlashView, Flashable, Format, FromCx, Get, HealthRoutes, Housekeeping,
-    HttpExtension, Identity, IdentityLoader, IntoProblem, Job, JobCx, JobEnqueueOptions, JobInputs,
-    JobNeeds, Lease, Limit, ManagedAuth, Mountable, Post, PrimaryDb, Priority, Problem, Result,
-    RouteBodyLimitExt, RouteCorsExt, RouteLimitExt, RouteNeeds, RouteTree, RouteUrl,
-    RouteWebhookExt, RouterBuilderExt, Routine, RoutineCx, RoutineInputs, SafeRedirect, Schema,
-    Scope, Section, Service, SpawnRejected, TenantOwned, Tick, Tx, TypedMountable, TypedRouteTree,
-    Validated, ValidatedForm, ValidatedJson, ValidatedQuery, define, flash_fields, id_types,
-    load_in_tenant, now_utc, request_id,
+    BindingFormatExt, BindingPolicyExt, Cadence, CheckedRouter, Cursor, Cx, CxExt, Database, Db,
+    Delegated, DelegatedFor, Delivery, Driver, Endpoint, Enqueue, Error, Execution, Flash,
+    FlashView, Flashable, Format, FromCx, Get, HealthRoutes, Housekeeping, HttpExtension, Identity,
+    IdentityLoader, IntoProblem, Job, JobCx, JobEnqueueOptions, JobInputs, JobNeeds, Lease, Limit,
+    ManagedAuth, Mountable, Post, PrimaryDb, Priority, Problem, Result, RouteBodyLimitExt,
+    RouteCorsExt, RouteLimitExt, RouteNeeds, RouteTree, RouteUrl, RouteWebhookExt,
+    RouterBuilderExt, Routine, RoutineCx, RoutineInputs, SafeRedirect, Schema, Scope, Section,
+    Service, SpawnRejected, TenantOwned, Tick, Tx, TypedMountable, TypedRouteTree, Validated,
+    ValidatedForm, ValidatedJson, ValidatedQuery, define, flash_fields, id_types, load_in_tenant,
+    now_utc, request_id,
 };

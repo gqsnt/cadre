@@ -6,9 +6,9 @@ use toasty::stmt::{Page, Value};
 use topcoat::router::{request::try_method, try_route};
 
 use crate::{
-    Auth, Cx, Database, DatabaseHandle, Error, FlashView, Get, Head, IdempotencyKey, Identity,
-    IdentityLoader, ManagedAuth, PasswordHasher, PrimaryDb, RequestId, Result, RouteUrl,
-    SafeRedirect, SignedHref, auth, data, http,
+    Auth, Cx, Database, Db, Error, FlashView, Get, Head, IdempotencyKey, Identity, IdentityLoader,
+    ManagedAuth, PasswordHasher, PrimaryDb, RequestId, Result, RouteUrl, SafeRedirect, SignedHref,
+    auth, data, http,
 };
 
 pub(crate) type BackgroundSlot = std::sync::Arc<std::sync::OnceLock<crate::Background>>;
@@ -16,21 +16,21 @@ pub(crate) type BackgroundSlot = std::sync::Arc<std::sync::OnceLock<crate::Backg
 pub use cadre_jobs::RequestJobProducer as JobProducer;
 
 /// Low-level lookups that bypass route dependency checks.
-/// Prefer [`crate::Conn`], [`crate::Service`], [`crate::Enqueue`] and [`crate::AuthCx`] in handlers.
+/// Prefer [`crate::Db`], [`crate::Service`], [`crate::Enqueue`] and [`crate::AuthCx`] in handlers.
 pub trait CxUntypedExt {
     fn jobs(&self) -> Result<JobProducer>;
 
     /// Gets the primary database handle, subject to the request's transaction guard.
     #[track_caller]
-    fn db(&self) -> Result<DatabaseHandle<PrimaryDb>>;
+    fn db(&self) -> Result<Db<PrimaryDb>>;
 
     /// Gets a database handle for the given marker, subject to its transaction guard.
     #[track_caller]
-    fn db_for<D: Database>(&self) -> Result<DatabaseHandle<D>>;
+    fn db_for<D: Database>(&self) -> Result<Db<D>>;
 
     /// Gets a typed database handle carrying the request transaction guard.
     #[track_caller]
-    fn database<D: Database>(&self) -> Result<DatabaseHandle<D>>;
+    fn database<D: Database>(&self) -> Result<Db<D>>;
 
     /// Borrows a typed service registered with the application.
     fn service<T: Send + Sync + 'static>(&self) -> Result<&T>;
@@ -90,21 +90,21 @@ impl CxUntypedExt for Cx {
     }
 
     #[track_caller]
-    fn db(&self) -> Result<DatabaseHandle<PrimaryDb>> {
+    fn db(&self) -> Result<Db<PrimaryDb>> {
         data::db(self)
     }
 
     #[track_caller]
-    fn db_for<D: Database>(&self) -> Result<DatabaseHandle<D>> {
+    fn db_for<D: Database>(&self) -> Result<Db<D>> {
         data::db_for::<D>(self)
     }
 
-    fn database<D: Database>(&self) -> Result<DatabaseHandle<D>> {
+    fn database<D: Database>(&self) -> Result<Db<D>> {
         data::database(self)
     }
 
     fn service<T: Send + Sync + 'static>(&self) -> Result<&T> {
-        crate::Service::<T>::request_ref(self)
+        cadre_jobs::request_service::<T>(self)
     }
 
     fn identity<L: IdentityLoader>(&self) -> Result<Identity<'_, ManagedAuth<L>>> {

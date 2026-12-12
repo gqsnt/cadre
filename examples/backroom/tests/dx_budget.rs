@@ -124,6 +124,8 @@ fn check_sources(dir: &Path, example: &str) {
             ".cron(",
             "fn needs(",
             "MainDb",
+            "DatabaseInput",
+            "DatabaseHandle",
             "begin_immediate",
             "as_i64",
             "validate_id_captures",
@@ -139,6 +141,9 @@ fn check_sources(dir: &Path, example: &str) {
         }
         if path.ends_with("src/handlers.rs") {
             forbid(&[
+                "Conn<",
+                ":Conn",
+                "(Conn,",
                 "cx.db(",
                 "cx.db_for",
                 "cx.database",
@@ -263,7 +268,7 @@ fn check_database_layout(dir: &Path) {
 
 #[test]
 fn examples_follow_facade_conventions() {
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
     let examples = Path::new(&manifest).parent().unwrap();
     let metadata = workspace_metadata();
     for example in ["starter", "backroom", "dispatch"] {

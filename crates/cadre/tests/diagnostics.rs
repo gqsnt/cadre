@@ -135,12 +135,64 @@ fn route_missing_database() {
     missing_dependency(
         "route_missing_database",
         r#"
-fn build<R: TypedRouteTree<Needs = RouteNeeds<Conn>> + Default + 'static>() {
+fn build<R: TypedRouteTree<Needs = RouteNeeds<Db>> + Default + 'static>() {
     cadre::app!().routes::<R>();
 }
 "#,
         "missing database `PrimaryDb` required by `R`",
         ".database::<PrimaryDb>(...) before finalizing routes",
+    );
+}
+
+#[test]
+fn route_missing_second_database() {
+    missing_dependency(
+        "route_missing_second_database",
+        r#"
+struct AnalyticsDb;
+impl define::Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
+fn build<R: TypedRouteTree<Needs = RouteNeeds<(Db, Db<AnalyticsDb>)>> + Default + 'static>(schema: cadre::Schema) {
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.routes::<R>();
+}
+"#,
+        "missing database `AnalyticsDb` required by `R`",
+        ".database::<AnalyticsDb>(...) before finalizing routes",
+    );
+}
+
+#[test]
+fn service_missing_second_database() {
+    missing_dependency(
+        "service_missing_second_database",
+        r#"
+struct AnalyticsDb;
+impl define::Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
+#[derive(Clone)]
+struct Report;
+impl define::Service for Report {
+    type Inputs = (Db, Db<AnalyticsDb>);
+    fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
+}
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) {
+    let app = cadre::app!().database::<PrimaryDb>(schema).service::<Report>();
+    app.routes::<R>();
+}
+"#,
+        "missing database `AnalyticsDb` required by `Report`",
+        ".database::<AnalyticsDb>(...) before finalizing routes",
+    );
+}
+
+#[test]
+fn prelude_service_has_no_raw_lookup() {
+    compile_fail(
+        "prelude_service_has_no_raw_lookup",
+        "fn lookup(cx: &Cx) { let _ = Service::<String>::request_ref(cx); }",
+        &[
+            "error[E0599]",
+            "no associated function or constant named `request_ref`",
+        ],
     );
 }
 
@@ -257,7 +309,7 @@ struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
 fn build<T, R>()
 where
-    T: Routine<Inputs = DatabaseInput<AnalyticsDb>>,
+    T: Routine<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     cadre::app!().routine::<T>().routes::<R>();
@@ -277,7 +329,7 @@ struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
 fn build<J, R>()
 where
-    J: Job<Inputs = DatabaseInput<AnalyticsDb>>,
+    J: Job<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     cadre::app!().job::<J>().routes::<R>();
@@ -351,16 +403,16 @@ fn handler_uses_undeclared_database() {
         r#"
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
-async fn report(_: &Cx, _: Conn<AnalyticsDb>) -> Result<String> {
+async fn report(_: &Cx, _: Db<AnalyticsDb>) -> Result<String> {
     Ok(String::new())
 }
-fn mount(router: CheckedRouter<RouteNeeds<Conn>>, scope: Scope) {
+fn mount(router: CheckedRouter<RouteNeeds<Db>>, scope: Scope) {
     router.mount(scope.get().route_deps(report));
 }
 "#,
         &[
             "error[E0277]: database `AnalyticsDb` is used by this route but not declared in `type Needs`",
-            "note: add `Conn<AnalyticsDb>` to `type Needs = RouteNeeds<(...)>`",
+            "note: add `Db<AnalyticsDb>` to `type Needs = RouteNeeds<(...)>`",
         ],
     );
 }
@@ -408,7 +460,7 @@ fn handler_uses_undeclared_auth() {
 async fn index<L: IdentityLoader>(_: &Cx, _: AuthCx<ManagedAuth<L>>) -> Result<String> {
     Ok(String::new())
 }
-fn mount<L: IdentityLoader>(router: CheckedRouter<RouteNeeds<Conn>>, scope: Scope) {
+fn mount<L: IdentityLoader>(router: CheckedRouter<RouteNeeds<Db>>, scope: Scope) {
     router.mount(scope.get().route_deps(index::<L>));
 }
 "#,
@@ -546,7 +598,7 @@ fn webhook_from_preserves_handler_needs() {
         r#"
 #[derive(Clone)]
 struct Gateway;
-async fn receive(_: &Cx, _: Conn) -> Result<&'static str> { Ok("ok") }
+async fn receive(_: &Cx, _: Db) -> Result<&'static str> { Ok("ok") }
 fn mount(router: CheckedRouter<RouteNeeds<Service<Gateway>>>, scope: Scope) {
     let hook = scope.post().route_deps(receive).webhook_from::<Gateway>(|_| unreachable!());
     router.mount(hook);
@@ -554,7 +606,7 @@ fn mount(router: CheckedRouter<RouteNeeds<Service<Gateway>>>, scope: Scope) {
 "#,
         &[
             "error[E0277]: database `PrimaryDb` is used by this route but not declared in `type Needs`",
-            "note: add `Conn<PrimaryDb>` to `type Needs = RouteNeeds<(...)>`",
+            "note: add `Db<PrimaryDb>` to `type Needs = RouteNeeds<(...)>`",
         ],
     );
 }
@@ -767,7 +819,7 @@ impl<J> Module for Metrics<J> {
 }
 fn build<RollupDayMetrics, R>()
 where
-    RollupDayMetrics: Job<Inputs = DatabaseInput<AnalyticsDb>>,
+    RollupDayMetrics: Job<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = cadre::app!().module::<Metrics<RollupDayMetrics>>();
@@ -844,7 +896,7 @@ impl<J> Module for Metrics<J> {
 }
 fn build<Rollup, R>()
 where
-    Rollup: Job<Inputs = DatabaseInput<AnalyticsDb>>,
+    Rollup: Job<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = cadre::app!().plan().module::<Metrics<Rollup>>();
@@ -922,7 +974,7 @@ impl<J> Module for Reporting<J> {
 }
 fn build<Rollup, R>(schema: cadre::Schema)
 where
-    Rollup: Job<Inputs = (DatabaseInput<PrimaryDb>, DatabaseInput<AnalyticsDb>)>,
+    Rollup: Job<Inputs = (Db<PrimaryDb>, Db<AnalyticsDb>)>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = cadre::app!().plan()

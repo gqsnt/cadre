@@ -17,7 +17,7 @@ use jiff::SignedDuration;
 use topcoat::router::TrustedProxies;
 
 use crate::{
-    AuthBackend, Clock, Config, ConfigDocument, ConfigRuntimeBuilder, Database, Db, DefaultQueue,
+    AuthBackend, Clock, Config, ConfigDocument, ConfigRuntimeBuilder, Database, DefaultQueue,
     DelegatedAuthBackend, Error, ErrorMapper, ErrorObserver, Get, HtmlErrorRenderer,
     IdentityLoader, IntoProblem, Job, JobRegistryBuilder, PrimaryDb, Profile, PurgeExpiredFlash,
     PurgeExpiredIdempotency, Queue, RateLimiter, Result, RouteTree, RouteUrl, Router, Runtime,
@@ -27,6 +27,7 @@ use crate::{
     forms::FlashErrorObserver,
     jobs::{Catalog, CatalogVisitor, Housekeeping},
     service::{ScopedDatabases, ServiceConfig},
+    toasty::Db as RawDb,
 };
 
 use crate::composition::{Graph, Kind};
@@ -329,8 +330,8 @@ impl<Dbs, Svcs, Jobs: Store, Auths, R: Store, N: Store, G: Store, I, Slot, End>
 }
 
 trait AuthSetup {
-    fn full(self: Box<Self>, builder: ConfigRuntimeBuilder, db: Db) -> ConfigRuntimeBuilder;
-    fn jobs(self: Box<Self>, jobs: JobRegistryBuilder, db: Db) -> JobRegistryBuilder;
+    fn full(self: Box<Self>, builder: ConfigRuntimeBuilder, db: RawDb) -> ConfigRuntimeBuilder;
+    fn jobs(self: Box<Self>, jobs: JobRegistryBuilder, db: RawDb) -> JobRegistryBuilder;
     fn delegated_backend(&self) -> Option<TypeId>;
 }
 
@@ -1584,7 +1585,7 @@ impl QueueDeclaration {
     }
 }
 
-type FromDatabase = Box<dyn FnOnce(JobRegistryBuilder, Db) -> JobRegistryBuilder>;
+type FromDatabase = Box<dyn FnOnce(JobRegistryBuilder, RawDb) -> JobRegistryBuilder>;
 enum Delegation<B> {
     None,
     Shared(fn(JobRegistryBuilder, &B) -> JobRegistryBuilder),
@@ -1594,12 +1595,12 @@ enum Delegation<B> {
 /// Application-owned authentication factories for HTTP and optional delegated jobs.
 #[must_use]
 pub struct AuthSpec<B: AuthBackend> {
-    make: Box<dyn FnOnce(Db) -> B>,
+    make: Box<dyn FnOnce(RawDb) -> B>,
     delegation: Delegation<B>,
 }
 
 impl<B: AuthBackend> AuthSpec<B> {
-    pub fn custom(make: impl FnOnce(Db) -> B + 'static) -> Self {
+    pub fn custom(make: impl FnOnce(RawDb) -> B + 'static) -> Self {
         Self {
             make: Box::new(make),
             delegation: Delegation::None,
@@ -1617,7 +1618,7 @@ impl<B: AuthBackend> AuthSpec<B> {
 
     pub fn delegated_with<D: DelegatedAuthBackend<B>>(
         mut self,
-        make: impl FnOnce(Db) -> D + 'static,
+        make: impl FnOnce(RawDb) -> D + 'static,
     ) -> Self {
         self.delegation = Delegation::Separate(Box::new(move |jobs, db| {
             jobs.with_delegated_auth::<B, D>(make(db))
@@ -1627,7 +1628,7 @@ impl<B: AuthBackend> AuthSpec<B> {
 }
 
 impl<B: AuthBackend> AuthSetup for AuthSpec<B> {
-    fn full(self: Box<Self>, builder: ConfigRuntimeBuilder, db: Db) -> ConfigRuntimeBuilder {
+    fn full(self: Box<Self>, builder: ConfigRuntimeBuilder, db: RawDb) -> ConfigRuntimeBuilder {
         let Self { make, delegation } = *self;
         let backend = make(db.clone());
         builder
@@ -1638,7 +1639,7 @@ impl<B: AuthBackend> AuthSetup for AuthSpec<B> {
             })
             .auth_from_config(move |_| backend)
     }
-    fn jobs(self: Box<Self>, jobs: JobRegistryBuilder, db: Db) -> JobRegistryBuilder {
+    fn jobs(self: Box<Self>, jobs: JobRegistryBuilder, db: RawDb) -> JobRegistryBuilder {
         match self.delegation {
             Delegation::None => jobs,
             Delegation::Shared(install) => install(jobs, &(self.make)(db)),

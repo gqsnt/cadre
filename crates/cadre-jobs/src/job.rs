@@ -23,7 +23,7 @@ use cadre_auth::{
 use cadre_core::{Clock, RequestId, SharedClock, redact_diagnostic};
 use cadre_data::{
     __internal_outbox::NewOutboxEntry, AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, Database,
-    DatabaseHandle, DatabaseMap, DelegatedAuthRecheck, OutboxId, PrimaryDb, Tx,
+    DatabaseMap, Db, DelegatedAuthRecheck, OutboxId, PrimaryDb, Tx,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Serialize, de::DeserializeOwned};
@@ -471,30 +471,26 @@ impl<S> std::ops::Deref for Service<S> {
     }
 }
 
-impl<S: Send + Sync + 'static> Service<S> {
-    #[doc(hidden)]
-    pub fn request_ref(cx: &Cx) -> Result<&S> {
-        try_context(cx).ok_or_else(|| {
-            Error::msg(format!(
-                "application service `{}` is missing from request context (register with App::service)",
-                type_name::<S>()
-            ))
-        })
-    }
+/// Borrow a registered service directly from the request context.
+pub fn request_service<S: Send + Sync + 'static>(cx: &Cx) -> Result<&S> {
+    try_context(cx).ok_or_else(|| {
+        Error::msg(format!(
+            "application service `{}` is missing from request context (register with App::service)",
+            type_name::<S>()
+        ))
+    })
 }
 
 impl<S: Clone + Send + Sync + 'static> cadre_route::FromCx for Service<S> {
     type Needs = cadre_core::env::Cons<cadre_core::env::SvcKey<S>, cadre_core::env::Nil>;
 
     fn from_cx(cx: &Cx) -> Result<Self> {
-        Self::request_ref(cx).cloned().map(Self)
+        request_service::<S>(cx).cloned().map(Self)
     }
 }
 
 /// Low-level worker input resolving directly to the underlying value.
 pub struct Shared<S>(PhantomData<S>);
-/// A handle to the database identified by D.
-pub struct DatabaseInput<D>(PhantomData<D>);
 /// Actor authority for the declared authentication backend.
 pub struct Delegated<B>(PhantomData<B>);
 
@@ -575,14 +571,14 @@ impl<S: Clone + Send + Sync + 'static> JobInputs for Shared<S> {
         needs.service::<S>();
     }
 }
-impl<D: Database> Resolve for DatabaseInput<D> {
-    type Output = DatabaseHandle<D>;
+impl<D: Database> Resolve for Db<D> {
+    type Output = Self;
     fn resolve(cx: &InputsContext<'_>) -> Result<Self::Output> {
         cx.0.database::<D>()
     }
 }
-impl<D: Database> JobInputs for DatabaseInput<D> {
-    type Values = DatabaseHandle<D>;
+impl<D: Database> JobInputs for Db<D> {
+    type Values = Self;
     fn describe(needs: &mut JobNeeds) {
         needs.database::<D>();
     }
@@ -783,12 +779,12 @@ impl JobCx {
 
     /// Returns a clone of the primary database handle.
     #[must_use]
-    pub fn db(&self) -> DatabaseHandle<PrimaryDb> {
-        DatabaseHandle::new(self.databases.primary(), SharedClock(self.clock.clone()))
+    pub fn db(&self) -> Db<PrimaryDb> {
+        Db::new(self.databases.primary(), SharedClock(self.clock.clone()))
     }
 
     /// Returns a typed handle for the database registered for marker `D`.
-    fn database<D: Database>(&self) -> Result<DatabaseHandle<D>> {
+    fn database<D: Database>(&self) -> Result<Db<D>> {
         self.databases
             .handle::<D>(SharedClock(self.clock.clone()))
             .ok_or_else(missing_database::<D>)

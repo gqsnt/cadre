@@ -3,7 +3,7 @@
 use std::{any::TypeId, collections::HashMap, fmt, marker::PhantomData, sync::Arc};
 
 use cadre_core::{SharedClock, TxTracker};
-use toasty::{Db, migration::MigrationSet};
+use toasty::{Db as RawDb, migration::MigrationSet};
 
 /// Database backend selected by the application.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,24 +69,24 @@ impl Schema {
 }
 
 /// An opened database associated with its registered marker.
-pub struct DatabaseHandle<D: Database = PrimaryDb> {
-    pub(crate) db: Db,
+pub struct Db<D: Database> {
+    pub(crate) db: RawDb,
     pub(crate) clock: SharedClock,
     pub(crate) tracker: Option<TxTracker>,
     marker: PhantomData<fn() -> D>,
 }
 
-impl<D: Database> fmt::Debug for DatabaseHandle<D> {
+impl<D: Database> fmt::Debug for Db<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DatabaseHandle")
+        f.debug_struct("Db")
             .field("name", &D::NAME)
             .finish_non_exhaustive()
     }
 }
 
-impl<D: Database> DatabaseHandle<D> {
+impl<D: Database> Db<D> {
     /// Wraps an opened database with its transaction clock.
-    pub fn new(db: Db, clock: SharedClock) -> Self {
+    pub fn new(db: RawDb, clock: SharedClock) -> Self {
         Self {
             db,
             clock,
@@ -97,7 +97,7 @@ impl<D: Database> DatabaseHandle<D> {
 
     /// Returns another handle to this database.
     #[must_use]
-    pub fn db(&self) -> Db {
+    pub fn db(&self) -> RawDb {
         self.db.clone()
     }
 }
@@ -105,13 +105,13 @@ impl<D: Database> DatabaseHandle<D> {
 /// Open databases indexed by marker, including the primary database as [`PrimaryDb`].
 #[derive(Clone)]
 pub struct DatabaseMap {
-    databases: Arc<HashMap<TypeId, Db>>,
+    databases: Arc<HashMap<TypeId, RawDb>>,
 }
 
 impl DatabaseMap {
     /// Creates a map containing the primary database.
     #[must_use]
-    pub fn new(primary: Db) -> Self {
+    pub fn new(primary: RawDb) -> Self {
         Self {
             databases: Arc::new(HashMap::from([(TypeId::of::<PrimaryDb>(), primary)])),
         }
@@ -119,29 +119,29 @@ impl DatabaseMap {
 
     /// Registers or replaces the database for marker `D`.
     #[must_use]
-    pub fn with_database<D: Database>(mut self, db: Db) -> Self {
+    pub fn with_database<D: Database>(mut self, db: RawDb) -> Self {
         self.register::<D>(db);
         self
     }
 
-    pub(crate) fn register<D: Database>(&mut self, db: Db) {
+    pub(crate) fn register<D: Database>(&mut self, db: RawDb) {
         Arc::make_mut(&mut self.databases).insert(TypeId::of::<D>(), db);
     }
 
     /// Returns a handle to the primary database.
     #[must_use]
-    pub fn primary(&self) -> Db {
+    pub fn primary(&self) -> RawDb {
         self.databases[&TypeId::of::<PrimaryDb>()].clone()
     }
 
     /// Returns the database registered for marker `D`, if present.
     #[must_use]
-    pub fn db_for<D: Database>(&self) -> Option<Db> {
+    pub fn db_for<D: Database>(&self) -> Option<RawDb> {
         self.databases.get(&TypeId::of::<D>()).cloned()
     }
 
     /// Returns a typed handle using the supplied transaction clock.
-    pub fn handle<D: Database>(&self, clock: SharedClock) -> Option<DatabaseHandle<D>> {
-        self.db_for::<D>().map(|db| DatabaseHandle::new(db, clock))
+    pub fn handle<D: Database>(&self, clock: SharedClock) -> Option<Db<D>> {
+        self.db_for::<D>().map(|db| Db::new(db, clock))
     }
 }

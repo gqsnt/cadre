@@ -6,15 +6,15 @@ use std::sync::{
 use cadre::{
     Access, Action, ActorId, App, AppClock, Auth, AuthSpec, AuthUser, BindingFormatExt,
     BindingPolicyExt, CancellationToken, Clock, Config, ConfigDocument, ConfigSection,
-    CredentialGrant, Cx, CxUntypedExt, Database, DatabaseHandle, DatabaseInput, Db, Decision,
-    DefaultQueue, DelegatedAction, Delivery, Error, Format, Guard, Housekeeping, HttpExtension,
-    HttpPolicies, IdentityLoader, Job, JobCx, JobEnqueueOptions, JobError, JobSchedules,
-    ManagedAuth, MissedTickPolicy, Mountable, On, OptionalSection, PrimaryDb, Profile,
-    PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, QueueConfig, Read, Resource, Result,
-    RouteTree, RouterBuilderExt, ScheduleExpr, Scope, Secret, Section, Service, ServiceOverrides,
-    TestClock, app, define,
+    CredentialGrant, Cx, CxUntypedExt, Database, Db, Decision, DefaultQueue, DelegatedAction,
+    Delivery, Error, Format, Guard, Housekeeping, HttpExtension, HttpPolicies, IdentityLoader, Job,
+    JobCx, JobEnqueueOptions, JobError, JobSchedules, ManagedAuth, MissedTickPolicy, Mountable, On,
+    OptionalSection, PrimaryDb, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
+    QueueConfig, Read, Resource, Result, RouteTree, RouterBuilderExt, ScheduleExpr, Scope, Secret,
+    Section, Service, ServiceOverrides, TestClock, app, define,
     jiff::{SignedDuration, Timestamp},
     jobs::ProcessOutcome,
+    toasty::Db as RawDb,
     toasty::{Executor, ModelSet},
     topcoat::router::{Body, RouterBuilder, StatusCode, request::Request},
 };
@@ -46,7 +46,9 @@ fn blueprint_macro_captures_the_declaring_crate_in_debug_builds() {
     if cfg!(debug_assertions) {
         assert_eq!(
             bp.debug_fallback_dir(),
-            Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+            Some(std::path::Path::new(
+                &std::env::var_os("CARGO_MANIFEST_DIR").unwrap()
+            ))
         );
     } else {
         assert!(bp.debug_fallback_dir().is_none());
@@ -117,7 +119,7 @@ impl Database for ReportingDb {
 struct Report {
     audit: Audit,
     mailer: Mailer,
-    db: Db,
+    db: RawDb,
     enabled: Option<bool>,
 }
 
@@ -125,7 +127,7 @@ impl define::Service for Report {
     type Inputs = (
         Service<Audit>,
         OptionalSection<Options>,
-        DatabaseInput<ReportingDb>,
+        Db<ReportingDb>,
         Service<Mailer>,
     );
 
@@ -133,7 +135,7 @@ impl define::Service for Report {
         (audit, options, db, mailer): (
             Service<Audit>,
             Option<Options>,
-            DatabaseHandle<ReportingDb>,
+            Db<ReportingDb>,
             Service<Mailer>,
         ),
     ) -> Result<Self> {
@@ -605,7 +607,7 @@ impl<const ID: u8> IdentityLoader for Loader<ID> {
 
 type Backend = ManagedAuth<Loader>;
 
-fn make_backend(db: Db) -> Backend {
+fn make_backend(db: RawDb) -> Backend {
     ManagedAuth::new(db, Loader)
 }
 
@@ -714,7 +716,7 @@ async fn custom_auth_infers_backend_and_extension_receives_injected_inputs() {
         format!("{CONFIG}\n[services.audit]\nlabel = 'http'\n[services.options]\nenabled = true");
     let doc = ConfigDocument::from_toml_str_with_env(&source, None, |_| None).unwrap();
     let clock = test_clock();
-    let make_once: Box<dyn FnOnce(Db) -> Backend> = Box::new(make_backend);
+    let make_once: Box<dyn FnOnce(RawDb) -> Backend> = Box::new(make_backend);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = calls.clone();
     for blueprint in [

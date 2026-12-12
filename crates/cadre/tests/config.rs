@@ -2,14 +2,15 @@ use std::{cell::RefCell, fs, path::PathBuf, time::Duration};
 
 use cadre::{
     Access, Auth, AuthBackend, BindingFormatExt, BindingPolicyExt, Config, ConfigDocument,
-    ConfigSection, Cx, DatabaseConfig, Db, DefaultQueue, Format, Get, Guard, GuestCsrfExt,
-    HstsPolicy, Profile, Queue, QueueConfig, Result, RouteUrl, Runtime, Scope, Secret,
-    SignedUrlConfig, SystemClock, TestClock, WorkerConfig,
+    ConfigSection, Cx, DatabaseConfig, DefaultQueue, Format, Get, Guard, GuestCsrfExt, HstsPolicy,
+    Profile, Queue, QueueConfig, Result, RouteUrl, Runtime, Scope, Secret, SignedUrlConfig,
+    SystemClock, TestClock, WorkerConfig,
     auth::{
         BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, sign_url,
         verify_signed_request,
     },
     jiff::{SignedDuration, Timestamp},
+    toasty::Db as RawDb,
     topcoat::{
         router::{Body, Method, StatusCode, header, request::Request, response::Response},
         session::TokenHash,
@@ -39,7 +40,12 @@ fn three_layers_deep_merge_and_explicit_file_override() {
 
     let mut random = [0; 8];
     getrandom::fill(&mut random).unwrap();
-    let dir = Scratch(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(hex::encode(random)));
+    let dir = Scratch(
+        std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(hex::encode(random)),
+    );
     fs::create_dir_all(&dir.0).unwrap();
     let base = dir.0.join("cadre.toml");
     fs::write(
@@ -638,8 +644,8 @@ impl Queue for MailQueue {
     const NAME: &'static str = "mail";
 }
 
-async fn test_db() -> Db {
-    Db::builder()
+async fn test_db() -> RawDb {
+    RawDb::builder()
         .models(with_framework_models(cadre::toasty::models!()).unwrap())
         .connect("sqlite::memory:")
         .await

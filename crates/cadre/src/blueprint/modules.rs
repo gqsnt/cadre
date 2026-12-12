@@ -7,8 +7,8 @@ use super::{
     WithProvided, WithRoutes, WithService,
 };
 use crate::{
-    Database, HttpExtension, IdentityLoader, IntoProblem, Job, Limit, Priority, Result, Routine,
-    Schema, Service, TypedRouteTree,
+    Database, Db, HttpExtension, IdentityLoader, IntoProblem, Job, Limit, Priority, Result,
+    Routine, Schema, Service, TypedRouteTree,
     env::{Env, InputNeeds, JobKey, Nil, Satisfies, Store},
 };
 
@@ -237,7 +237,9 @@ pub struct AppPlan<Steps: Step = ()> {
     steps: Steps::Value,
 }
 
-pub struct Db<D>(Schema, PhantomData<D>);
+impl<D: Database> Step for Db<D> {
+    type Value = Schema;
+}
 
 pub struct Auth<L>(PhantomData<L>);
 pub struct Extend<E>(PhantomData<E>);
@@ -266,7 +268,7 @@ macro_rules! stored_steps {
     };
 }
 
-stored_steps!(Db, Provide, Auth, Extend, ErrorType);
+stored_steps!(Provide, Auth, Extend, ErrorType);
 
 #[doc(hidden)]
 impl AppBuilder<Env, Nil, Nil> {
@@ -294,7 +296,7 @@ impl<S: Step> AppPlan<S> {
     where
         S: Push<Db<D>>,
     {
-        self.append::<Db<D>>(Db::<D>(schema, PhantomData))
+        self.append::<Db<D>>(schema)
     }
 
     pub fn module<M: Module>(self) -> AppPlan<S::Out>
@@ -422,8 +424,8 @@ impl<D: Store, S: Store, J: Store, A: Store, R: Store, T: Database>
     Replay<AppBuilder<Env<D, S, J, A>, R>> for Db<T>
 {
     type Out = WithDatabase<D, S, J, A, R, Nil, T>;
-    fn replay(value: Self, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
-        builder.database::<T>(value.0)
+    fn replay(value: Schema, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
+        builder.database::<T>(value)
     }
 }
 

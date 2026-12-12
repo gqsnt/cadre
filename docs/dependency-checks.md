@@ -19,17 +19,19 @@ Paging reduces compiler recursion depth but lookup still scans pages and the com
 | Request argument | Other declared input | Registration on `cadre::app!()` |
 | --- | --- | --- |
 | `Service<S>` | `Service<S>` | `.service::<S>()` or `.provide(value_of_type_s)` |
-| `Conn<D>` (`Conn` defaults to `PrimaryDb`) | `DatabaseInput<D>` | `.database::<D>(schema)` for that marker |
+| `Db<D>` (`Db` defaults to `PrimaryDb`) | `Db<D>` | `.database::<D>(schema)` for that marker |
 | `AuthCx<ManagedAuth<L>>` | `Delegated<ManagedAuth<L>>` in jobs | `.auth_managed::<L>()` for that loader |
 | `Enqueue<J>` | `Enqueue<J>` in jobs and routines | `.job::<J>()` or add that job inside `.concurrency::<L>(...)` |
 
-A `Service<S>` input resolves to the wrapper itself. It holds one clone of the registered `S`, supports dereferencing and yields the owned value through `.into_inner()`. For example, `SyncShipment` declares `type Inputs = (Service<CarrierClient>, Service<AuditSink>)` and receives `(carrier, audit): Self::Inputs`. For mixed inputs such as `(Service<AuditSink>, DatabaseInput<AnalyticsDb>)`, the resolved pair is `(Service<AuditSink>, DatabaseHandle<AnalyticsDb>)`.
+A `Service<S>` input resolves to the wrapper itself. It holds one clone of the registered `S`, supports dereferencing and yields the owned value through `.into_inner()`. For example, `SyncShipment` declares `type Inputs = (Service<CarrierClient>, Service<AuditSink>)` and receives `(carrier, audit): Self::Inputs`. Dispatch’s `RollupDayMetrics` also receives `Self::Inputs` for `(Service<AuditSink>, Db<AnalyticsDb>)`.
+
+The same `Db<D>` works in handlers, jobs, routines and service boot inputs. A request shares its transaction guard across all databases. While a transaction is active, pass `&mut tx` to helpers. A fresh lookup or a second transaction on another extracted handle will fail. A transaction started on `Db<AnalyticsDb>` has type `Tx<'_, AnalyticsDb>`.
 
 ### Find definition traits
 
 With `use cadre::prelude::*;`, type `impl define::` in an application source file and request completion after rust-analyzer finishes indexing. Expect `Service`, `Job`, `Routine`, `Config`, `Database`, `Module` and `Limit`. Use Go to Definition to inspect the existing trait, then Find Implementations to locate examples. For a narrower import, use `use cadre::define;`. When a trait method needs to be brought into scope, import the trait itself, for example `use cadre::define::Service as _;` for `boot` calls through a concrete service type.
 
-Dispatch and Backroom use `define::` at implementation sites. Move service trait bounds and implementations to `define::Service` or its original path `cadre::service::Service`. The root and prelude export `Service<S>` as the dependency wrapper. `define::Config` reexports `cadre::config::ConfigSection`. The loaded configuration is still `cadre::Config` or `cadre::config::Config`. The raw database and auth handles are still `cadre::Db` or `cadre::toasty::Db`, and `cadre::Auth` or `cadre::auth::Auth`.
+Dispatch and Backroom use `define::` at implementation sites. Move service trait bounds and implementations to `define::Service` or its original path `cadre::service::Service`. The root and prelude export `Service<S>` as the dependency wrapper. `define::Config` reexports `cadre::config::ConfigSection`. The loaded configuration is still `cadre::Config` or `cadre::config::Config`. Use `define::Database` for markers, `cadre::Db` for the typed handle and `cadre::toasty::Db` for raw Toasty access. The auth handle remains at `cadre::Auth` or `cadre::auth::Auth`.
 
 ### D13 experiment in Dispatch composition
 
@@ -81,7 +83,7 @@ An `unassigned` advisory means a candidate has no declared owner. A `multiple_ow
 
 ### Webhook routes
 
-[Dispatch’s payment handler](../examples/dispatch/src/handlers.rs) takes `Conn` and `Enqueue<ProcessPaymentWebhook>`. The [route](../examples/dispatch/src/routes.rs) adds `.webhook_from(PaymentGateway::webhook_verifier)`, which requires `Service<PaymentGateway>` alongside both handler inputs. The explicit form `.webhook_from::<PaymentGateway>(...)` works too. A checked mount requires the tree to declare the service even when the handler never extracts it. Finalization checks the registration via Billing’s `Service<PaymentGateway>`, `.service::<PaymentGateway>()` or `.provide(gateway)`. Passing a verifier directly with `.webhook(verifier)` adds no key.
+[Dispatch’s payment handler](../examples/dispatch/src/handlers.rs) takes `Db` and `Enqueue<ProcessPaymentWebhook>`. The [route](../examples/dispatch/src/routes.rs) adds `.webhook_from(PaymentGateway::webhook_verifier)`, which requires `Service<PaymentGateway>` alongside both handler inputs. The explicit form `.webhook_from::<PaymentGateway>(...)` works too. A checked mount requires the tree to declare the service even when the handler never extracts it. Finalization checks the registration via Billing’s `Service<PaymentGateway>`, `.service::<PaymentGateway>()` or `.provide(gateway)`. Passing a verifier directly with `.webhook(verifier)` adds no key.
 
 [HTTP startup](../crates/cadre/src/app.rs) still checks the resolver’s service on raw routes and rejects routes configured with both verifier forms. At request time, the handler must call [`verify_webhook_body`](../crates/cadre-http/src/webhook.rs) with the current time to resolve the verifier and authenticate the raw payload.
 
@@ -89,7 +91,7 @@ An `unassigned` advisory means a candidate has no declared owner. A `multiple_ow
 
 - **Services and providers.** [ServiceGraph and ServiceResolver](../crates/cadre/src/service.rs) validate declarations for duplicates, missing dependencies and cycles, then resolve and cache values. A service adds its own `define::Service::Inputs` and runs `boot`. A provided value supplies the exact type with no boot inputs. Registering both for one type is a duplicate. [TestLoader::replace](../crates/cadre/src/runtime.rs) applies a runtime override after finalization. It can skip the replaced service's construction and sections used only by it, but cannot satisfy a missing builder key.
 - **Configuration and HTTP extensions.** `Section<C>`, `OptionalSection<C>`, `AppClock` and `()` add no keys. [Config](../crates/cadre/src/config.rs) checks required sections and decodes present values, including optional ones. The runtime supplies the clock. [App::extend and validate_inputs](../crates/cadre/src/blueprint.rs) record and check extension dependencies. HTTP startup resolves `ServiceInputs` and calls `HttpExtension::install`. For example, [DispatchHttp](../examples/dispatch/src/extensions.rs) needs a registered `AuditSink` and the runtime clock.
-- **Databases.** Explicit inputs require their marker even for primary. Full startup also requires `PrimaryDb` (`main`) without a `Conn` declaration. Managed auth and the outbox use it implicitly. [app.rs](../crates/cadre/src/app.rs) checks declarations and configuration, opens databases and adds framework models to primary. [database.rs](../crates/cadre/src/database.rs) handles targets and migration policy. A [typed handle](../crates/cadre-data/src/database.rs) identifies the database. Its marker does not prove a Toasty model belongs to the selected schema. Check the model set and exercise queries against the intended database.
+- **Databases.** Explicit inputs require their marker even for primary. Full startup also requires `PrimaryDb` (`main`) without a `Db` declaration. Managed auth and the outbox use it implicitly. [app.rs](../crates/cadre/src/app.rs) checks declarations and configuration, opens databases and adds framework models to primary. [database.rs](../crates/cadre/src/database.rs) handles targets and migration policy. A [typed handle](../crates/cadre-data/src/database.rs) identifies the database. Its marker does not prove a Toasty model belongs to the selected schema. Check the model set and exercise queries against the intended database.
 - **Managed auth.** [Auth setup](../crates/cadre/src/blueprint.rs) rejects duplicate auth declarations and wires HTTP and delegated backends. At request time `AuthCx` checks backend availability. Guests can extract it. Identity, access policies and authorization still require runtime checks.
 
 ### Background work
@@ -106,7 +108,7 @@ Declare [`Enqueue<J>`](../crates/cadre-jobs/src/enqueue.rs) alone or in a tuple 
 
 Typed producers in jobs and routines retain the existing worker polling behavior. Enqueuing a follow-up does not guarantee an immediate worker wakeup. HTTP producers retain their local admission wakeups where configured. Scripts can explicitly import `cadre::JobProducer` outside the prelude.
 
-Both contexts expose `db()` without an explicit primary input. In [Dispatch jobs](../examples/dispatch/src/jobs.rs), `RollupDayMetrics` reads primary through `JobCx::db()` and declares `DatabaseInput<AnalyticsDb>` for its writes.
+Both contexts expose `db()` without an explicit primary input. In [Dispatch jobs](../examples/dispatch/src/jobs.rs), `RollupDayMetrics` reads primary through `JobCx::db()` and declares `Db<AnalyticsDb>` for its writes.
 
 ## Where the typed checks stop
 

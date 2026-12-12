@@ -1,11 +1,12 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use cadre::{
-    Access, AuthUser, Config, ConfigDocument, CorsPolicy, Database, DatabaseConfig, Db,
-    DefaultQueue, Guard, MigrationFile, MigrationSet, On, PurgeExpiredFlash, Queue, RateLimit,
-    Runtime, ScheduleExpr, Secret, SystemClock, WebhookVerifier,
+    Access, AuthUser, Config, ConfigDocument, CorsPolicy, Database, DatabaseConfig, DefaultQueue,
+    Guard, MigrationFile, MigrationSet, On, PurgeExpiredFlash, Queue, RateLimit, Runtime,
+    ScheduleExpr, Secret, SystemClock, WebhookVerifier,
     jiff::SignedDuration,
     prelude::*,
+    toasty::Db as RawDb,
     toasty::{Executor, ModelSet},
     topcoat::router::RouterBuilder,
     verify_framework_migrations_applied, verify_migrations_applied, with_framework_models,
@@ -27,8 +28,8 @@ memory = true
 auto_schema = true
 "#;
 
-async fn db_fixture() -> Db {
-    Db::builder()
+async fn db_fixture() -> RawDb {
+    RawDb::builder()
         .models(with_framework_models(ModelSet::new()).unwrap())
         .connect("sqlite::memory:")
         .await

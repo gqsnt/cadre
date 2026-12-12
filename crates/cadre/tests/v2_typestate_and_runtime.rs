@@ -40,8 +40,8 @@ impl TypedRouteTree for Routes {
 #[derive(Clone)]
 struct Client(String);
 impl define::Service for Client {
-    type Inputs = (Service<String>, (DatabaseInput<PrimaryDb>,));
-    fn boot((value, _): (Service<String>, (DatabaseHandle<PrimaryDb>,))) -> Result<Self> {
+    type Inputs = (Service<String>, (Db<PrimaryDb>,));
+    fn boot((value, _): Self::Inputs) -> Result<Self> {
         Ok(Self(value.into_inner()))
     }
 }
@@ -129,7 +129,7 @@ impl Database for AnalyticsDb {
 
 #[tokio::test]
 async fn plan_bindings_show_only_installed_steps() -> Result<()> {
-    use cadre::blueprint::modules::{AppPlan, Db, Provide};
+    use cadre::blueprint::modules::{AppPlan, Provide};
     use std::any::{type_name, type_name_of_val};
 
     let app = cadre::app!().plan();
@@ -167,7 +167,18 @@ async fn plan_bindings_show_only_installed_steps() -> Result<()> {
             )>,
         >()
     );
-    let app = app.routes_typed_with(|boot| {
+    #[derive(Clone)]
+    struct Stores;
+    impl define::Service for Stores {
+        type Inputs = (Db, Db<AnalyticsDb>);
+        fn boot((primary, analytics): Self::Inputs) -> Result<Self> {
+            assert!(!primary.db().schema().app.models.is_empty());
+            assert!(analytics.db().schema().app.models.is_empty());
+            Ok(Self)
+        }
+    }
+    let app = app.service::<Stores>().routes_typed_with(|boot| {
+        boot.service::<Stores>()?;
         assert_eq!(boot.service::<Client>()?.0, "fake");
         Ok(Routes::default())
     });
@@ -517,8 +528,7 @@ impl Job for Trace {
     }
 }
 
-async fn submit(cx: &Cx) -> Result<&'static str> {
-    let mut db = cx.db()?;
+async fn submit(cx: &Cx, mut db: Db) -> Result<&'static str> {
     let mut tx = db.begin().await?;
     cx.jobs()?
         .delegated(cadre::ActorId::new("42"))
@@ -579,7 +589,7 @@ async fn correlated_delegation_and_supervised_background() -> Result<()> {
 #[derive(Default)]
 struct SubmitRoutes(Routes);
 impl TypedRouteTree for SubmitRoutes {
-    type Needs = cadre::Nil;
+    type Needs = RouteNeeds<Db>;
 
     fn root_scope(&self) -> &Scope {
         TypedRouteTree::root_scope(&self.0)
@@ -591,7 +601,7 @@ impl TypedRouteTree for SubmitRoutes {
                 .0
                 .lit("submit")
                 .get()
-                .route(submit)
+                .route_deps(submit)
                 .format(Format::Html),
         )
     }

@@ -247,7 +247,7 @@ pub async fn rotate_api_key(
 
 /// Enqueues a carrier tracking sync using the runtime clock.
 pub async fn enqueue_sync(
-    mut db: cadre::DatabaseHandle,
+    mut db: cadre::Db,
     jobs: JobProducer,
     shipment_id: ShipmentId,
 ) -> Result<()> {

@@ -19,7 +19,7 @@ pub mod describe;
 pub mod env;
 pub mod extractors;
 pub use env::*;
-pub use extractors::{AuthCx, Conn, Enqueue, Service};
+pub use extractors::{AuthCx, Enqueue, Service};
 mod health;
 mod managed_auth;
 mod model_inventory;
@@ -73,7 +73,7 @@ pub use core::{
 pub use cx_ext::{CxExt, CxUntypedExt};
 pub use data::{
     AuthUser, BearerTokenMetadata, CadreApp, ClearStaleDecision, Data, Database, DatabaseHandle,
-    DatabaseMap, DbAuth, DelegatedAuthRecheck, Driver, ExecAuthBackend, ExecDelegatedActor,
+    DatabaseMap, Db, DbAuth, DelegatedAuthRecheck, Driver, ExecAuthBackend, ExecDelegatedActor,
     IdempotencyConflictError, IdempotencyEntry, IdempotencyKey, IdempotencyScope, IdentityLoader,
     IssuedBearer, ManagedAuth, Paged, PerPage, PrimaryDb, Schema, StartupErrors, TenantAuthority,
     TenantKey, TenantOwned, Tx, begin_write_raw, database, db, db_for, exec_sql_with_placeholders,
@@ -125,10 +125,9 @@ pub use route::{
 };
 pub use runtime::{RuntimeLoader, RuntimeScope, TestLoader};
 pub use service::{
-    AppClock, DatabaseInput, OptionalSection, Section, ServiceGraph, ServiceInputs,
-    ServiceOverrides, ServiceResolver,
+    AppClock, OptionalSection, Section, ServiceGraph, ServiceInputs, ServiceOverrides,
+    ServiceResolver,
 };
-pub use toasty::Db;
 pub use topcoat::{Error, Result, context::Cx, router::Router};
 
 /// Imports used by the upstream derives in an `id_types!` expansion.

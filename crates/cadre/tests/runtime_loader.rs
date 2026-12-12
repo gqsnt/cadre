@@ -9,10 +9,10 @@ use std::{
 };
 
 use cadre::{
-    App, AppClock, Clock, ConfigDocument, ConfigSection, Database, DatabaseHandle, DatabaseInput,
-    DefaultQueue, Delivery, Job, JobCx, JobEnqueueOptions, MigrationFile, MigrationSet, Mountable,
-    PrimaryDb, Profile, Result, RouteTree, RuntimeLoader, RuntimeScope, Scope, Secret, Section,
-    Service, TestClock, TestLoader, define,
+    App, AppClock, Clock, ConfigDocument, ConfigSection, Database, Db, DefaultQueue, Delivery, Job,
+    JobCx, JobEnqueueOptions, MigrationFile, MigrationSet, Mountable, PrimaryDb, Profile, Result,
+    RouteTree, RuntimeLoader, RuntimeScope, Scope, Secret, Section, Service, TestClock, TestLoader,
+    define,
     toasty::{ModelSet, sql},
     topcoat::router::RouterBuilder,
     verify_framework_migrations_applied,
@@ -73,10 +73,10 @@ struct Reporting {
 }
 
 impl define::Service for Reporting {
-    type Inputs = (Service<Mailer>, DatabaseInput<AnalyticsDb>, AppClock);
+    type Inputs = (Service<Mailer>, Db<AnalyticsDb>, AppClock);
 
     fn boot(
-        (mailer, _, clock): (Service<Mailer>, DatabaseHandle<AnalyticsDb>, Arc<dyn Clock>),
+        (mailer, _, clock): (Service<Mailer>, Db<AnalyticsDb>, Arc<dyn Clock>),
     ) -> Result<Self> {
         Ok(Self {
             mailer: mailer.into_inner(),

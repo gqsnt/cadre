@@ -1,6 +1,6 @@
 use cadre::{
-    AuthBackend, AuthRecheck, AuthSessionTx, AuthSpec, DatabaseHandle, DbAuth,
-    DelegatedAuthBackend, ExecAuthBackend, PrimaryDb, Result, SharedClock, TestClock,
+    AuthBackend, AuthRecheck, AuthSessionTx, AuthSpec, Db, DbAuth, DelegatedAuthBackend,
+    ExecAuthBackend, PrimaryDb, Result, SharedClock, TestClock,
     auth::{
         ActorId, BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord,
         generate_token, token_hash_hex,
@@ -183,10 +183,8 @@ async fn executor_backend_supports_admission_transactions_and_delegation() -> Re
         RotateOutcome::Rotated,
     );
 
-    let mut handle = DatabaseHandle::<PrimaryDb>::new(
-        db.clone(),
-        SharedClock(std::sync::Arc::new(clock.clone())),
-    );
+    let mut handle =
+        Db::<PrimaryDb>::new(db.clone(), SharedClock(std::sync::Arc::new(clock.clone())));
     let mut tx = handle.begin().await?;
     assert_eq!(
         auth.rotate_session_in_tx(&mut tx, &old, session(&last), now)

@@ -1,12 +1,13 @@
 use cadre::{
-    BearerTokenMetadata, Db, Result,
+    BearerTokenMetadata, Result,
     auth::{AuthBackend, BearerHash, NewSession, generate_token},
     data::{AuthUser, CadreBearerToken, IdentityLoader, ManagedAuth},
     jiff::Timestamp,
+    toasty::Db as RawDb,
     toasty::{Executor, sql},
 };
 
-pub(super) async fn assert_framework_tables(db: &Db) -> Result<()> {
+pub(super) async fn assert_framework_tables(db: &RawDb) -> Result<()> {
     for table in [
         "cadre_bearer_tokens",
         "cadre_cron_cursors",
@@ -53,7 +54,7 @@ impl IdentityLoader for Loader {
     }
 }
 
-pub(super) async fn managed_auth(mut db: Db, now: Timestamp, expiry: Timestamp) -> Result<()> {
+pub(super) async fn managed_auth(mut db: RawDb, now: Timestamp, expiry: Timestamp) -> Result<()> {
     let auth = ManagedAuth::new(db.clone(), Loader);
     let user = User(7);
     let token_hash = generate_token()?.hash();

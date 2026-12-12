@@ -1,66 +1,16 @@
 //! Request dependencies for checked route trees.
 
-use std::{
-    marker::PhantomData,
-    ops::{Deref, DerefMut},
-};
+use std::marker::PhantomData;
 
 use jiff::SignedDuration;
 use topcoat::{cookie::Cookie, router::response::Response, view::BoxView};
 
 use crate::{
     Action, Auth, AuthBackend, AuthKey, AuthRecheck, AuthSessionTx, Cons, CredentialGrant, Cx,
-    CxUntypedExt, Database, DatabaseHandle, DbKey, FromCx, Get, Head, Identity, IdentityLoader,
-    ManagedAuth, Nil, PrimaryDb, Proof, Read, ReadProof, Resource, Result, RouteUrl, SessionCookie,
-    SignedHref, Tx, Write,
+    FromCx, Get, Head, Identity, IdentityLoader, ManagedAuth, Nil, Proof, Read, ReadProof,
+    Resource, Result, RouteUrl, SessionCookie, SignedHref, Write,
     auth::{LoginOptions, TenantAction, TenantProof, TenantReadProof},
 };
-
-/// A database handle carrying the request's transaction guard.
-///
-/// A named database must be registered before finalizing the tree.
-///
-/// ```compile_fail,E0277
-/// use cadre::prelude::*;
-/// struct AnalyticsDb;
-/// impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
-/// fn missing<R: TypedRouteTree<Needs = RouteNeeds<Conn<AnalyticsDb>>> + Default + 'static>() {
-///     cadre::app!().routes::<R>();
-/// }
-/// ```
-pub struct Conn<D: Database = PrimaryDb>(DatabaseHandle<D>);
-
-impl<D: Database> FromCx for Conn<D> {
-    type Needs = Cons<DbKey<D>, Nil>;
-
-    fn from_cx(cx: &Cx) -> Result<Self> {
-        cx.database::<D>().map(Self)
-    }
-}
-
-impl<D: Database> Deref for Conn<D> {
-    type Target = DatabaseHandle<D>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<D: Database> DerefMut for Conn<D> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-impl<D: Database> Conn<D> {
-    pub fn begin(&mut self) -> impl Future<Output = Result<Tx<'_, D>>> + Send {
-        self.0.begin()
-    }
-
-    pub fn into_inner(self) -> DatabaseHandle<D> {
-        self.0
-    }
-}
 
 /// A clone of a service registered with the application.
 ///
@@ -86,7 +36,7 @@ impl<D: Database> Conn<D> {
 ///     Ok(service.into_inner())
 /// }
 /// impl TypedRouteTree for AppRoutes {
-///     type Needs = RouteNeeds<Conn>;
+///     type Needs = RouteNeeds<Db>;
 ///     fn root_scope(&self) -> &Scope { &self.0 }
 ///     fn mount_typed(self, router: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
 ///         router.mount(self.0.get().route_deps(index))
@@ -154,7 +104,7 @@ pub use cadre_jobs::Enqueue;
 /// async fn index<L: IdentityLoader>(_: &Cx, _: AuthCx<ManagedAuth<L>>) -> Result<String> {
 ///     Ok(String::new())
 /// }
-/// fn mount<L: IdentityLoader>(router: CheckedRouter<RouteNeeds<Conn>>, scope: Scope) {
+/// fn mount<L: IdentityLoader>(router: CheckedRouter<RouteNeeds<Db>>, scope: Scope) {
 ///     router.mount(scope.get().route_deps(index::<L>));
 /// }
 /// ```

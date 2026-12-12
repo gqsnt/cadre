@@ -9,13 +9,14 @@ use std::{
 };
 
 use cadre::{
-    CancellationToken, Db, DefaultQueue, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency,
-    Queue, Runtime, RuntimeBuilder, ScheduleExpr, TestClock, WorkerConfig,
+    CancellationToken, DefaultQueue, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
+    Runtime, RuntimeBuilder, ScheduleExpr, TestClock, WorkerConfig,
     data::{FlashEntry, OutboxEntry, OutboxState},
     db, enqueue_in,
     jiff::{SignedDuration, Timestamp},
     jobs::ProcessOutcome,
     prelude::*,
+    toasty::Db as RawDb,
     topcoat::{
         context::context,
         router::{Body, Listener, StatusCode, request::Request},
@@ -31,8 +32,8 @@ use tokio::{
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn fixture_db() -> Db {
-    let db = Db::builder()
+async fn fixture_db() -> RawDb {
+    let db = RawDb::builder()
         .models(with_framework_models(cadre::toasty::models!()).unwrap())
         .connect("sqlite::memory:")
         .await
@@ -196,7 +197,7 @@ async fn registered_jobs_require_an_explicit_queue() {
     );
 }
 
-fn with_two_queues(db: Db, activity: Arc<Activity>) -> RuntimeBuilder {
+fn with_two_queues(db: RawDb, activity: Arc<Activity>) -> RuntimeBuilder {
     Runtime::builder(db, Profile::Test)
         .service(activity)
         .queue::<DefaultQueue>()

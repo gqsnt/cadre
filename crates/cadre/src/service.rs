@@ -9,8 +9,8 @@ use std::{
 };
 
 use crate::{
-    Clock, Config, ConfigDocument, ConfigRuntimeBuilder, ConfigSection, Database, DatabaseHandle,
-    DatabaseMap, Db, Error, Result, SharedClock, StartupErrors, app::DatabaseDeclaration,
+    Clock, Config, ConfigDocument, ConfigRuntimeBuilder, ConfigSection, Database, DatabaseMap, Db,
+    Error, Result, SharedClock, StartupErrors, app::DatabaseDeclaration, toasty::Db as RawDb,
 };
 
 /// An application service constructed from typed startup inputs.
@@ -54,7 +54,6 @@ pub trait ServiceInputs {
 pub struct Section<C: ConfigSection>(PhantomData<C>);
 /// A configuration section that can be absent.
 pub struct OptionalSection<C: ConfigSection>(PhantomData<C>);
-pub use cadre_jobs::DatabaseInput;
 /// The clock shared by the runtime.
 pub struct AppClock;
 
@@ -94,8 +93,8 @@ impl<C: ConfigSection> ServiceInputs for OptionalSection<C> {
     }
 }
 
-impl<D: Database> ServiceInputs for DatabaseInput<D> {
-    type Values = DatabaseHandle<D>;
+impl<D: Database> ServiceInputs for Db<D> {
+    type Values = Self;
 
     fn resolve(resolver: &ServiceResolver<'_>) -> Result<Self::Values> {
         resolver
@@ -421,7 +420,7 @@ pub(crate) enum ServiceConfig<'a> {
 #[derive(Default)]
 pub(crate) struct ScopedDatabases {
     map: Option<DatabaseMap>,
-    secondaries: HashMap<TypeId, Db>,
+    secondaries: HashMap<TypeId, RawDb>,
 }
 
 impl ScopedDatabases {
@@ -432,7 +431,7 @@ impl ScopedDatabases {
         }
     }
 
-    pub(crate) fn register(&mut self, declaration: &DatabaseDeclaration, db: Db) {
+    pub(crate) fn register(&mut self, declaration: &DatabaseDeclaration, db: RawDb) {
         if declaration.is_primary {
             self.map = Some(DatabaseMap::new(db));
         } else if let Some(map) = self.map.take() {
@@ -442,14 +441,14 @@ impl ScopedDatabases {
         }
     }
 
-    pub(crate) fn handle<D: Database>(&self, clock: SharedClock) -> Option<DatabaseHandle<D>> {
+    pub(crate) fn handle<D: Database>(&self, clock: SharedClock) -> Option<Db<D>> {
         match &self.map {
             Some(map) => map.handle(clock),
             None => self
                 .secondaries
                 .get(&TypeId::of::<D>())
                 .cloned()
-                .map(|db| DatabaseHandle::new(db, clock)),
+                .map(|db| Db::new(db, clock)),
         }
     }
 

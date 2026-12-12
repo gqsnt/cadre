@@ -29,8 +29,8 @@
 //! #[derive(Clone)]
 //! struct Client;
 //! impl define::Service for Client {
-//!     type Inputs = DatabaseInput<PrimaryDb>;
-//!     fn boot(_: DatabaseHandle<PrimaryDb>) -> Result<Self> { Ok(Self) }
+//!     type Inputs = Db;
+//!     fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
 //! }
 //! fn missing<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
 //!     let _ = cadre::app!().service::<Client>().routes::<R>();
@@ -60,7 +60,7 @@
 //!     let _ = cadre::app!().concurrency::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
 //! }
 //! ```
-use crate::{AppClock, ConfigSection, DatabaseInput, Delegated, OptionalSection, Section, Service};
+use crate::{AppClock, ConfigSection, Db, Delegated, OptionalSection, Section, Service};
 pub use cadre_core::env::*;
 
 /// Common mapping for service, HTTP, job and routine inputs. Custom input
@@ -83,8 +83,8 @@ impl<C: ConfigSection> InputNeeds for OptionalSection<C> {
 impl<S: Clone + Send + Sync + 'static> InputNeeds for Service<S> {
     type Needs = crate::RouteNeeds<Self>;
 }
-impl<D> InputNeeds for DatabaseInput<D> {
-    type Needs = Cons<DbKey<D>, Nil>;
+impl<D: crate::Database> InputNeeds for Db<D> {
+    type Needs = crate::RouteNeeds<Self>;
 }
 impl<J: crate::Job> InputNeeds for crate::Enqueue<J> {
     type Needs = crate::RouteNeeds<Self>;

@@ -53,8 +53,19 @@ fn test_backroom() -> cadre::TestLoader<'static> {
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40000);
 
-fn example_bin(compiled: &str, name: &str) -> PathBuf {
-    let compiled = PathBuf::from(compiled);
+fn example_bin(name: &str) -> PathBuf {
+    let compiled = std::env::var_os(format!("CARGO_BIN_EXE_{name}"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            // Cargo normally places integration tests under <profile>/deps.
+            std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join(name)
+        });
     if compiled.is_file() {
         return compiled;
     }
@@ -74,7 +85,7 @@ fn example_bin(compiled: &str, name: &str) -> PathBuf {
 }
 
 fn backroom_command<const N: usize>(directory: &Path, args: [&str; N]) -> String {
-    let output = Command::new(example_bin(env!("CARGO_BIN_EXE_backroom"), "backroom"))
+    let output = Command::new(example_bin("backroom"))
         .current_dir(directory)
         .args(args)
         .output()
@@ -99,7 +110,7 @@ fn cli_help_works_without_config_or_database() {
     }
 
     for command in ["seed", "cli"] {
-        let output = Command::new(example_bin(env!("CARGO_BIN_EXE_backroom"), "backroom"))
+        let output = Command::new(example_bin("backroom"))
             .current_dir(directory.path())
             .args([command, "--config", "missing.toml"])
             .output()
@@ -110,14 +121,11 @@ fn cli_help_works_without_config_or_database() {
                 .contains(&format!("unrecognized subcommand '{command}'"))
         );
     }
-    let output = Command::new(example_bin(
-        env!("CARGO_BIN_EXE_backroom-reconcile-dead"),
-        "backroom-reconcile-dead",
-    ))
-    .current_dir(directory.path())
-    .arg("--help")
-    .output()
-    .unwrap();
+    let output = Command::new(example_bin("backroom-reconcile-dead"))
+        .current_dir(directory.path())
+        .arg("--help")
+        .output()
+        .unwrap();
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("--limit"));
@@ -154,14 +162,11 @@ async fn cli_checks_describes_and_seeds_backroom() {
     );
 
     for _ in 0..2 {
-        let output = Command::new(example_bin(
-            env!("CARGO_BIN_EXE_backroom-seed"),
-            "backroom-seed",
-        ))
-        .current_dir(cwd)
-        .env("CADRE_CONFIG", cwd.join("backroom.toml"))
-        .output()
-        .unwrap();
+        let output = Command::new(example_bin("backroom-seed"))
+            .current_dir(cwd)
+            .env("CADRE_CONFIG", cwd.join("backroom.toml"))
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -225,14 +230,11 @@ master_key = "${secret:master}"
     assert!(output.contains("1 app migrations applied"));
     assert!(output.contains("framework migrations up to date"));
 
-    let output = Command::new(example_bin(
-        env!("CARGO_BIN_EXE_backroom-seed"),
-        "backroom-seed",
-    ))
-    .current_dir(directory.path())
-    .env("CADRE_CONFIG", &config_path)
-    .output()
-    .unwrap();
+    let output = Command::new(example_bin("backroom-seed"))
+        .current_dir(directory.path())
+        .env("CADRE_CONFIG", &config_path)
+        .output()
+        .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("disabled in Production"));
 
@@ -344,14 +346,11 @@ async fn reconcile_dead_requeues_only_the_requested_batch() {
         "[databases.main]\npath = 'backroom.db'\nauto_schema = false\n",
     )
     .unwrap();
-    let output = Command::new(example_bin(
-        env!("CARGO_BIN_EXE_backroom-reconcile-dead"),
-        "backroom-reconcile-dead",
-    ))
-    .current_dir(directory.path())
-    .args(["--limit", "1"])
-    .output()
-    .unwrap();
+    let output = Command::new(example_bin("backroom-reconcile-dead"))
+        .current_dir(directory.path())
+        .args(["--limit", "1"])
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -3161,7 +3160,7 @@ async fn model_schema_matches_migrations() -> cadre::Result<()> {
 
 #[test]
 fn all_migration_files_are_embedded() -> cadre::Result<()> {
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory");
     let dir = std::path::Path::new(&manifest_dir).join("migrations");
     let files = backroom::PRIMARY_SCHEMA.migrations();
     assert_eq!(dir.read_dir()?.count(), files.migrations().len());

@@ -280,7 +280,7 @@ pub trait DeclaresKey<K, I> {}
 
 #[diagnostic::on_unimplemented(
     message = "database `{Self}` is used by this route but not declared in `type Needs`",
-    note = "add `Conn<{Self}>` to `type Needs = RouteNeeds<(...)>`"
+    note = "add `Db<{Self}>` to `type Needs = RouteNeeds<(...)>`"
 )]
 pub trait DeclaredDb<Declared, I> {}
 #[diagnostic::do_not_recommend]

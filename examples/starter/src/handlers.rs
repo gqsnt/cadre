@@ -23,9 +23,9 @@ flash_fields!(CreateNoteForm {
     body => BODY,
 });
 
-pub fn home(cx: &Cx, routes: AppRoutes, mut db: Conn) -> BoxView<'_> {
+pub fn home(cx: &Cx, routes: AppRoutes, mut db: Db) -> BoxView<'_> {
     view! {
-        let notes = Note::all().order_by(Note::fields().id().asc()).exec(&mut *db).await?;
+        let notes = Note::all().order_by(Note::fields().id().asc()).exec(&mut db).await?;
         let flash = cx.flash();
 
         <html lang="en">
@@ -60,7 +60,7 @@ pub fn home(cx: &Cx, routes: AppRoutes, mut db: Conn) -> BoxView<'_> {
 pub async fn create_note(
     cx: &Cx,
     routes: AppRoutes,
-    mut db: Conn,
+    mut db: Db,
     form: ValidatedForm<CreateNoteForm>,
 ) -> Result<SeeOther> {
     let CreateNoteForm { title, body } = form.into_inner();
@@ -81,10 +81,10 @@ pub async fn create_note(
     .await
 }
 
-pub async fn api_notes(_cx: &Cx, mut db: Conn) -> Result<Json<Vec<Note>>> {
+pub async fn api_notes(_cx: &Cx, mut db: Db) -> Result<Json<Vec<Note>>> {
     let notes = Note::all()
         .order_by(Note::fields().id().asc())
-        .exec(&mut *db)
+        .exec(&mut db)
         .await?;
     Ok(Json(notes))
 }

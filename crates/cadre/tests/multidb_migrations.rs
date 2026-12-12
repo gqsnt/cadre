@@ -92,7 +92,29 @@ async fn postgresql_requires_a_url() {
     );
 }
 
-async fn get_visit(cx: &Cx) -> Result<String> {
+async fn get_visit(cx: &Cx, (mut main_db, mut stats): (Db, Db<AnalyticsDb>)) -> Result<String> {
+    let tx: Tx<'_, AnalyticsDb> = stats.begin().await?;
+    assert_eq!(tx.now_utc(), Timestamp::UNIX_EPOCH);
+    assert!(
+        Db::<PrimaryDb>::from_cx(cx)
+            .unwrap_err()
+            .to_string()
+            .contains("while transaction")
+    );
+    assert!(
+        main_db
+            .begin()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("nested")
+    );
+    tx.rollback().await?;
+    let mut tx: Tx<'_> = main_db.begin().await?;
+    assert!(Db::<AnalyticsDb>::from_cx(cx).is_err());
+    assert_eq!(Account::get_by_id(&mut tx, 13).await?.id, 13);
+    tx.commit().await?;
+    assert_eq!(Visit::get_by_id(&mut stats, 7).await?.id, 7);
     let mut analytics = db_for::<AnalyticsDb>(cx)?;
     let visit = Visit::get_by_id(&mut analytics, 7).await?;
     let mut main = db(cx)?;
@@ -108,11 +130,12 @@ async fn configured_databases_are_isolated_and_available_in_http() {
     let app = Runtime::from_config(settings)
         .database::<PrimaryDb>(PRIMARY_SCHEMA)
         .database::<AnalyticsDb>(ANALYTICS_SCHEMA)
+        .clock(TestClock::new(Timestamp::UNIX_EPOCH))
         .mount(
             Scope::root()
                 .lit("visit")
                 .get()
-                .route(get_visit)
+                .route_deps(get_visit)
                 .format(Format::Html),
         )
         .build()
@@ -198,15 +221,23 @@ async fn configured_databases_are_isolated_and_available_in_http() {
 struct RecordVisit;
 
 impl Job for RecordVisit {
-    type Inputs = cadre::DatabaseInput<AnalyticsDb>;
+    type Inputs = (Db, Db<AnalyticsDb>);
     const NAME: &'static str = "test.record_visit";
 
     async fn run(
         self,
         _: &JobCx,
         _delivery: Delivery,
-        mut analytics: cadre::DatabaseHandle<AnalyticsDb>,
+        (main, mut analytics): Self::Inputs,
     ) -> Result<()> {
+        assert!(
+            main.db()
+                .schema()
+                .db
+                .tables
+                .iter()
+                .any(|table| table.name == "accounts")
+        );
         let mut tx = analytics.begin().await?;
         sql::statement("INSERT INTO stats_visits (id) VALUES (9)")
             .exec(&mut tx)
