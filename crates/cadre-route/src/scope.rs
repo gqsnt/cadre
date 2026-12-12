@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use cadre_core::{Concat, Covers, List, Nil};
+use cadre_core::{Concat, Cons, Covers, List, Nil, SvcKey};
 use topcoat::{
     Error, Result,
     context::{ContextMap, Cx, try_context},
@@ -1134,6 +1134,21 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: List>
     pub fn with<T: Any + Send + Sync>(mut self, value: T) -> Self {
         self.context.insert(value);
         self
+    }
+
+    /// Adds a service requirement for a route modifier, retaining all prior needs.
+    #[must_use]
+    pub fn require_service<T: Send + Sync + 'static>(
+        self,
+    ) -> RouteBinding<M, P, S, Cons<SvcKey<T>, N>> {
+        RouteBinding {
+            needs: PhantomData,
+            endpoint: self.endpoint,
+            state: self.state,
+            context: self.context,
+            pre_checks: self.pre_checks,
+            handler: self.handler,
+        }
     }
 
     /// Attaches a fail-closed pre-dispatch check executed before parameter extraction or the handler.

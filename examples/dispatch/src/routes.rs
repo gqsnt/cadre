@@ -226,7 +226,7 @@ impl TypedRouteTree for AppRoutes {
                     .route_deps(handlers::payment_webhook)
                     .protected(Guard::None, Access::Public)
                     .format(Format::Json)
-                    .webhook_from::<PaymentGateway>(PaymentGateway::webhook_verifier),
+                    .webhook_from(PaymentGateway::webhook_verifier),
             )
     }
 }

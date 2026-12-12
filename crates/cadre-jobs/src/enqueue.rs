@@ -25,6 +25,8 @@ struct ProducerRoute {
 }
 
 impl RequestJobProducer {
+    /// Low-level integration hook for constructing the application producer.
+    #[doc(hidden)]
     pub fn new(registry: JobRegistry) -> Self {
         Self {
             registry,
@@ -34,7 +36,8 @@ impl RequestJobProducer {
         }
     }
 
-    /// Bind an admission lane and its optional shared-budget wakeup.
+    /// Low-level integration hook for binding an admission lane and its optional wakeup.
+    #[doc(hidden)]
     pub fn bind_route(
         &mut self,
         name: &'static str,
@@ -44,6 +47,8 @@ impl RequestJobProducer {
         Arc::make_mut(&mut self.routes).insert(name, ProducerRoute { producer, wake });
     }
 
+    /// Low-level integration hook for attaching request correlation to the producer.
+    #[doc(hidden)]
     pub fn from_request(cx: &Cx) -> Result<Self> {
         let mut producer = try_context::<Self>(cx)
             .cloned()

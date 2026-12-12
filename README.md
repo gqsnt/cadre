@@ -43,6 +43,8 @@ In Starter, Backroom and Dispatch, all HTTP handler database, service, job and a
 
 For example, [Backroom’s orders subtree](examples/backroom/src/routes.rs) declares `type Needs = RouteNeeds<(AuthCx<BackroomAuth>, Conn, Enqueue<NotifyRefund>)>;` in its `TypedMountable` implementation. The parent `AppRoutes` implements `TypedRouteTree` and mounts the subtree through a `CheckedRouter<Self::Needs>` in `mount_typed`. Mounting a handler or subtree that needs an undeclared dependency fails to compile. At the application boundary, `.routes::<AppRoutes>()` checks the root tree’s needs together with the builder’s other inputs. Removing the refund job registration breaks the build even if no request ever reaches that handler.
 
+[Dispatch’s payment route](examples/dispatch/src/routes.rs) uses `.webhook_from(PaymentGateway::webhook_verifier)`. The modifier adds `Svc<PaymentGateway>` to the handler’s existing requirements. Declare it in the tree’s `Needs` and register the service on the builder. A supplied verifier via `.webhook(verifier)` adds no service requirement. Both handlers must call `verify_webhook_body` before processing the payload.
+
 See [Dependency checks](docs/dependency-checks.md) for what Rust checks at each step, what Cadre validates at startup, and which lookups can fail during execution.
 
 For a missing database, service, job or auth backend, the compiler names both the missing type and the owner that requires it. Cadre uses the dependency key as `Self` in the registration trait so the diagnostic identifies the exact type.
@@ -55,7 +57,7 @@ The prelude keeps HTTP request helpers and `cx.background()` available through `
 - Use a `Routine` for recurring work. Register it with `.routine::<R>()`. The routine defines its cadence, lease and cursor policy. For example, [Dispatch’s TrackingSweep](examples/dispatch/src/jobs.rs) runs every five minutes and enqueues a `SyncShipment` job for each labeled shipment in an atomic tick.
 - Use `cx.background()?.spawn("refresh", async move { refresh().await })?` for supervised, process-local work that can be lost on restart. The runtime can reject a spawn when capacity is full or shutdown has begun.
 
-The same `Enqueue<J>` works in HTTP handlers, `Job::Inputs` and `Routine::Inputs`, including tuples. Receive it in `run` or store it at routine boot and call `in_tx` inside `Tick::atomic`. Finalizing the builder checks that each declared target is registered, including jobs in shared limit groups. Follow-ups carry the request ID when available. Delegation is explicit. See [dependency checks](docs/dependency-checks.md) for migration from unchecked context methods and the limits of these checks.
+The same `Enqueue<J>` works in HTTP handlers, `Job::Inputs` and `Routine::Inputs`, including tuples. Receive it in `run` or store it at routine boot and call `in_tx` inside `Tick::atomic`. Finalizing the builder checks that each declared target is registered, including jobs in shared limit groups. Follow-ups carry the request ID when available. Delegation is explicit. Typed job and routine producers keep the existing worker polling behavior. Scripts can import the raw `cadre::JobProducer` explicitly. See [dependency checks](docs/dependency-checks.md) for migration from unchecked context methods and the limits of these checks.
 
 Auto-housekeeping registers routines to purge expired flash and idempotency records by default. Use `.housekeeping(Housekeeping::Disabled)` to opt out.
 

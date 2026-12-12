@@ -17,6 +17,12 @@ When a dependency is missing, the point of failure tells you where to fix it.
 | `AuthCx<ManagedAuth<L>>` | `Delegated<ManagedAuth<L>>` in jobs | `.auth_managed::<L>()` for that loader |
 | `Enqueue<J>` | `Enqueue<J>` in jobs and routines | `.job::<J>()` or add that job inside `.concurrency::<L>(...)` |
 
+### Webhook routes
+
+[Dispatch’s payment handler](../examples/dispatch/src/handlers.rs) takes `Conn` and `Enqueue<ProcessPaymentWebhook>`. The [route](../examples/dispatch/src/routes.rs) adds `.webhook_from(PaymentGateway::webhook_verifier)`, which requires `Svc<PaymentGateway>` alongside both handler inputs. The explicit form `.webhook_from::<PaymentGateway>(...)` works too. A checked mount requires the tree to declare the service even when the handler never extracts it. Finalization checks the registration via `.service::<PaymentGateway>()` or `.provide(gateway)`. Passing a verifier directly with `.webhook(verifier)` adds no key.
+
+[HTTP startup](../crates/cadre/src/app.rs) still checks the resolver’s service on raw routes and rejects routes configured with both verifier forms. At request time, the handler must call [`verify_webhook_body`](../crates/cadre-http/src/webhook.rs) with the current time to resolve the verifier and authenticate the raw payload.
+
 ### Full application startup
 
 - **Services and providers.** [ServiceGraph and ServiceResolver](../crates/cadre/src/service.rs) validate declarations for duplicates, missing dependencies and cycles, then resolve and cache values. A service adds its own `Service::Inputs` and runs `boot`. A provided value supplies the exact type with no boot inputs. Registering both for one type is a duplicate. [TestLoader::replace](../crates/cadre/src/runtime.rs) applies a runtime override after finalization. It can skip the replaced service's construction and sections used only by it, but cannot satisfy a missing builder key.
@@ -34,11 +40,12 @@ Declare [`Enqueue<J>`](../crates/cadre-jobs/src/enqueue.rs) alone or in a tuple 
 
 [Dispatch’s TrackingSweep and DailyRollupTrigger](../examples/dispatch/src/jobs.rs) store producers for `SyncShipment` and `RollupDayMetrics` at boot. Calling `in_tx` inside `Tick::atomic` ties the outbox writes to the durable tick and cursor. In a job, follow-ups inherit the originating request ID. Authority defaults to service even for a delegated caller. Use `delegated(actor)` for explicit delegation and `in_tx_with` for enqueue options. Both methods that enqueue require a primary transaction.
 
+Typed producers in jobs and routines retain the existing worker polling behavior. Enqueuing a follow-up does not guarantee an immediate worker wakeup. HTTP producers retain their local admission wakeups where configured. Scripts can explicitly import `cadre::JobProducer` outside the prelude.
+
 Both contexts expose `db()` without an explicit primary input. In [Dispatch jobs](../examples/dispatch/src/jobs.rs), `RollupDayMetrics` reads primary through `JobCx::db()` and declares `DatabaseInput<AnalyticsDb>` for its writes.
 
 ## Where the typed checks stop
 
 - **Raw mounting.** [Dispatch's TenantsRoutes](../examples/dispatch/src/routes.rs) checks its own children with a fresh `CheckedRouter`. A handwritten `TypedMountable` is responsible for that internal check. `mount_public`, `into_inner()` and raw `RouterBuilderExt::mount` bypass coverage. `AppBuilder::routes_with` checks accumulated inputs alone, even for a typed tree. Direct `App` and runtime builders lack that typestate proof.
 - **Direct lookups.** `Boot::service`, [RuntimeScope](../crates/cadre/src/runtime.rs) and explicit [CxUntypedExt](../crates/cadre/src/cx_ext.rs) lookups such as `cx.service::<S>()`, `cx.db_for::<D>()`, `cx.identity::<L>()` and `cx.jobs()` can fail when called. The resulting raw `JobProducer` adds no `Enqueue<J>` requirement. Custom extractors and inputs are checked only as declared.
-- **Dispatch webhook.** [The handler](../examples/dispatch/src/handlers.rs) declares `Conn` and `Enqueue<ProcessPaymentWebhook>`. [The route](../examples/dispatch/src/routes.rs) adds `webhook_from::<PaymentGateway>`. This stores [resolver metadata](../crates/cadre-http/src/webhook.rs) without adding a service key. The root lists `Svc<PaymentGateway>` manually and other jobs independently require it. [HTTP startup](../crates/cadre/src/app.rs) checks the resolver's service against installed services. `verify_webhook_body` resolves the verifier and checks the request at invocation.
 - **Low-level producers.** To migrate `cx.enqueue_in(tx, job, options)` in a job, add `Enqueue<J>` to its inputs and call `jobs.in_tx_with(tx, job, options)` on the supplied handle. In a routine, replace `cx.jobs().enqueue_in(...)` with the handle stored at boot. For unchecked access, explicitly import `cadre::JobCxUntypedExt` or `cadre::RoutineCxUntypedExt` outside the prelude. These calls and direct registry access add no builder keys. The registry checks name, version and Rust type at enqueue. [Jobs<C>](../crates/cadre-jobs/src/catalog.rs) checks catalog membership at compile time and validates the registry when obtaining the handle.

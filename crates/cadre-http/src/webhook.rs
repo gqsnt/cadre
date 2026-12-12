@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use cadre_core::Secret;
+use cadre_core::{Cons, Secret, SvcKey};
 use cadre_route::{MethodMarker, Params, RouteBinding};
 use hmac::{Hmac, Mac};
 use http::{HeaderMap, HeaderName};
@@ -184,6 +184,9 @@ pub trait RouteWebhookExt: Sized {
     #[must_use]
     fn webhook(self, verifier: WebhookVerifier) -> Self;
 
+    /// The binding with the verifier service added to its existing requirements.
+    type WithService<T: Send + Sync + 'static>;
+
     /// Disables origin checking and builds a verifier from the request's service of type `S`.
     ///
     /// The handler must call [`verify_webhook_body`] before processing the payload.
@@ -191,12 +194,14 @@ pub trait RouteWebhookExt: Sized {
     fn webhook_from<S: Send + Sync + 'static>(
         self,
         make: impl Fn(&S) -> WebhookVerifier + Send + Sync + 'static,
-    ) -> Self;
+    ) -> Self::WithService<S>;
 }
 
 impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: cadre_core::List>
     RouteWebhookExt for RouteBinding<M, P, S, N>
 {
+    type WithService<T: Send + Sync + 'static> = RouteBinding<M, P, S, Cons<SvcKey<T>, N>>;
+
     fn webhook(self, verifier: WebhookVerifier) -> Self {
         self.with(OriginPolicy::dangerous_disable()).with(verifier)
     }
@@ -204,8 +209,9 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: cadre_core
     fn webhook_from<T: Send + Sync + 'static>(
         self,
         make: impl Fn(&T) -> WebhookVerifier + Send + Sync + 'static,
-    ) -> Self {
-        self.with(OriginPolicy::dangerous_disable())
+    ) -> Self::WithService<T> {
+        self.require_service::<T>()
+            .with(OriginPolicy::dangerous_disable())
             .with(WebhookResolver {
                 required_service: (TypeId::of::<T>(), type_name::<T>()),
                 resolve: Arc::new(move |cx| try_context::<T>(cx).map(&make)),

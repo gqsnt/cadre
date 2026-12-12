@@ -944,3 +944,68 @@ fn webhook_rejects_short_secrets_and_invalid_tolerances() {
         );
     }
 }
+
+#[tokio::test]
+async fn typed_webhook_preserves_binding_and_handler_dependencies() {
+    use cadre_core::{Cons, Nil, SvcKey};
+    use cadre_http::{RouteWebhookExt, WebhookVerifier, verify_webhook_body};
+    use cadre_route::{CheckedRouter, FromCx};
+
+    struct Gateway(WebhookVerifier);
+    impl Gateway {
+        fn verifier(&self) -> WebhookVerifier {
+            self.0.clone()
+        }
+    }
+
+    #[derive(Clone)]
+    struct Account(u32);
+    impl FromCx for Account {
+        type Needs = Cons<SvcKey<Account>, Nil>;
+        fn from_cx(cx: &Cx) -> Result<Self> {
+            Ok(context::<Account>(cx).clone())
+        }
+    }
+
+    const NOW: i64 = 1_700_000_000;
+    async fn receive(cx: &Cx, state: u32, account: Account, body: Body) -> Result<&'static str> {
+        assert_eq!(state, account.0);
+        assert_eq!(*context::<&'static str>(cx), "metadata");
+        let verified =
+            verify_webhook_body(cx, body, jiff::Timestamp::from_second(NOW).unwrap()).await?;
+        assert_eq!(verified.body.as_ref(), b"event");
+        Ok("ok")
+    }
+
+    let root = Scope::root();
+    let checks = Arc::new(AtomicUsize::new(0));
+    let calls = checks.clone();
+    let hook = root
+        .lit("event")
+        .post()
+        .route_with_deps(42, receive)
+        .with("metadata")
+        .with_precheck(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .webhook_from(Gateway::verifier);
+    let verifier = WebhookVerifier::new(vec![1; 32]).unwrap();
+    let signature = verifier.sign(NOW, b"event");
+    type Needs = Cons<SvcKey<Account>, Cons<SvcKey<Gateway>, Nil>>;
+    let router =
+        CheckedRouter::<Needs>::new(Router::builder().with(Account(42)).with(Gateway(verifier)))
+            .mount(hook)
+            .into_inner()
+            .build();
+    root.assert_all_mounted(&router);
+    let request = request("/event")
+        .method(Method::POST)
+        .header(header::ORIGIN, "https://sender.test")
+        .header("x-webhook-timestamp", NOW.to_string())
+        .header("x-webhook-signature", signature)
+        .body(Body::from("event"))
+        .unwrap();
+    assert_eq!(router.handle(request).await.status(), StatusCode::OK);
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+}

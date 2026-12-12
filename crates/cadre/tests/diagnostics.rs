@@ -488,3 +488,66 @@ where
         ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...)",
     );
 }
+
+const WEBHOOK_TREE: &str = r#"
+#[derive(Clone)]
+struct Gateway;
+impl Gateway {
+    fn verifier(&self) -> cadre::WebhookVerifier { unreachable!() }
+}
+async fn receive(_: &Cx) -> Result<&'static str> { Ok("ok") }
+struct Hooks(Scope);
+impl TypedRouteTree for Hooks {
+    type Needs = NEEDS;
+    fn root_scope(&self) -> &Scope { &self.0 }
+    fn mount_typed(self, router: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
+        let hook = self.0.post().route(receive).webhook_from(Gateway::verifier);
+        router.mount(hook)
+    }
+}
+"#;
+
+#[test]
+fn webhook_from_uses_undeclared_service() {
+    compile_fail(
+        "webhook_from_uses_undeclared_service",
+        &WEBHOOK_TREE.replace("NEEDS", "cadre::Nil"),
+        &[
+            "error[E0277]: service `Gateway` is used by this route but not declared in `type Needs`",
+            "note: add `Svc<Gateway>` to `type Needs = RouteNeeds<(...)>`",
+        ],
+    );
+}
+
+#[test]
+fn webhook_from_missing_registration() {
+    let tree = WEBHOOK_TREE.replace("NEEDS", "RouteNeeds<Svc<Gateway>>");
+    missing_dependency(
+        "webhook_from_missing_registration",
+        &format!(
+            "{tree}\nfn build() {{ cadre::app!().routes_typed_with(|_| Ok(Hooks(Scope::root()))); }}"
+        ),
+        "missing service `Gateway` required by `Hooks`",
+        ".service::<Gateway>() or .provide(...)",
+    );
+}
+
+#[test]
+fn webhook_from_preserves_handler_needs() {
+    compile_fail(
+        "webhook_from_preserves_handler_needs",
+        r#"
+#[derive(Clone)]
+struct Gateway;
+async fn receive(_: &Cx, _: Conn) -> Result<&'static str> { Ok("ok") }
+fn mount(router: CheckedRouter<RouteNeeds<Svc<Gateway>>>, scope: Scope) {
+    let hook = scope.post().route_deps(receive).webhook_from::<Gateway>(|_| unreachable!());
+    router.mount(hook);
+}
+"#,
+        &[
+            "error[E0277]: database `PrimaryDb` is used by this route but not declared in `type Needs`",
+            "note: add `Conn<PrimaryDb>` to `type Needs = RouteNeeds<(...)>`",
+        ],
+    );
+}
