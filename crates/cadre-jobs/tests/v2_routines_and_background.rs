@@ -164,7 +164,7 @@ impl Routine for Fanout {
     async fn tick(&self, _: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
         tick.atomic(async |tx| {
             for _ in 0..2 {
-                self.1.in_tx(tx, PurgeExpiredFlash).await?;
+                self.1.enqueue(tx, PurgeExpiredFlash).await?;
             }
             if self.0.calls.fetch_add(1, SeqCst) == 0 {
                 return Err(Error::msg("rollback"));
@@ -350,7 +350,7 @@ impl Routine for Stale {
             self.0.finished.notified().await;
         }
         tick.atomic(async |tx| {
-            self.1.in_tx(tx, PurgeExpiredFlash).await?;
+            self.1.enqueue(tx, PurgeExpiredFlash).await?;
             Ok(())
         })
         .await

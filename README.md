@@ -46,7 +46,7 @@ impl define::Limit for Mailer {
 
 In an indexed rust-analyzer workspace, request completion after `define::` to find `Service`, `Job`, `Routine`, `Config`, `Database`, `Module` and `Limit`. Use Go to Definition on a trait to inspect its requirements. `define::Module` is experimental.
 
-Use `define::Service` or `cadre::service::Service` for implementations and trait bounds. The root and prelude now export `Service<S>` for dependencies. Other definition traits keep their previous paths, including `ConfigSection` for `define::Config`. Importing the namespace alone leaves trait methods out of scope. For a call such as `MailerService::boot(...)`, use `use cadre::define::Service as _;` if the trait is outside scope.
+Use `define::Service` or `cadre::service::Service` for implementations and trait bounds. The root and prelude now export `Service<S>` for dependencies. For jobs and routines, implement `define::Job` and `define::Routine`. The same traits are available under `cadre::jobs`. In a module, register `Job<J>` and `Routine<R>`. Importing the namespace alone leaves trait methods out of scope. For a call such as `MailerService::boot(...)`, use `use cadre::define::Service as _;` if the trait is outside scope.
 
 Implement `define::Database` for each named database marker. Register its schema once with `.database::<D>(schema)`. Use `Db` for primary and `Db<D>` for a named database in HTTP handlers, jobs, routines and service boot inputs. Each resolves to the same typed handle, so a job with `type Inputs = (Service<AuditSink>, Db<AnalyticsDb>)` can accept `(audit, mut analytics): Self::Inputs`.
 
@@ -64,10 +64,10 @@ In Starter, Backroom and Dispatch, all HTTP handler database, service, job and a
 | --- | --- |
 | `Db` or `Db<D>` | The primary database or the named database `D` via `.database::<D>(schema)` |
 | `Service<S>` | A service via `.service::<S>()` or a supplied value via `.provide(value)` |
-| `Enqueue<J>` | Job `J` via `.job::<J>()` or a shared limit group |
+| `Job<J>` | Job `J` via `.job::<J>()` or a shared limit group |
 | `AuthCx<B>` | Auth backend `B`, such as `ManagedAuth<L>` registered via `.auth_managed::<L>()` |
 
-For example, [Backroom’s orders subtree](examples/backroom/src/routes.rs) declares `type Needs = RouteNeeds<(AuthCx<BackroomAuth>, Db, Enqueue<NotifyRefund>)>;` in its `TypedMountable` implementation. The parent `AppRoutes` implements `TypedRouteTree` and mounts the subtree through a `CheckedRouter<Self::Needs>` in `mount_typed`. Mounting a handler or subtree that needs an undeclared dependency fails to compile. At the application boundary, `.routes::<AppRoutes>()` checks the root tree’s needs together with the builder’s other inputs. Removing the refund job registration breaks the build even if no request ever reaches that handler.
+For example, [Backroom’s orders subtree](examples/backroom/src/routes.rs) declares `type Needs = RouteNeeds<(AuthCx<BackroomAuth>, Db, Job<NotifyRefund>)>;` in its `TypedMountable` implementation. The parent `AppRoutes` implements `TypedRouteTree` and mounts the subtree through a `CheckedRouter<Self::Needs>` in `mount_typed`. Mounting a handler or subtree that needs an undeclared dependency fails to compile. At the application boundary, `.routes::<AppRoutes>()` checks the root tree’s needs together with the builder’s other inputs. Removing the refund job registration breaks the build even if no request ever reaches that handler.
 
 [Dispatch’s payment route](examples/dispatch/src/routes.rs) uses `.webhook_from(PaymentGateway::webhook_verifier)`. The modifier adds `Service<PaymentGateway>` to the handler’s existing requirements. Declare it in the tree’s `Needs` and register the service on the builder. A supplied verifier via `.webhook(verifier)` adds no service requirement. Both handlers must call `verify_webhook_body` before processing the payload.
 
@@ -79,13 +79,13 @@ The prelude keeps HTTP request helpers and `cx.background()` available through `
 
 ### Choosing background work
 
-- Use a `Job` for durable work. Register it with `.job::<J>()` and declare dependencies in `Job::Inputs`. In a handler with `jobs: Enqueue<J>`, `jobs.in_tx(&mut tx, job).await?` writes to the outbox in the same transaction as the business change. Both commit or roll back together.
-- Use a `Routine` for recurring work. Register it with `.routine::<R>()`. The routine defines its cadence, lease and cursor policy. For example, [Dispatch’s TrackingSweep](examples/dispatch/src/jobs.rs) runs every five minutes and enqueues a `SyncShipment` job for each labeled shipment in an atomic tick.
+- Implement `define::Job` for durable work. Register it with `.job::<J>()` and declare dependencies in `define::Job::Inputs`. In a handler with `jobs: Job<J>`, `jobs.enqueue(&mut tx, job).await?` writes to the outbox in the same transaction as the business change. Both commit or roll back together.
+- Implement `define::Routine` for recurring work. Register it with `.routine::<R>()`. The routine defines its cadence, lease and cursor policy. For example, [Dispatch’s TrackingSweep](examples/dispatch/src/jobs.rs) runs every five minutes and enqueues a `SyncShipment` job for each labeled shipment in an atomic tick.
 - Use `cx.background()?.spawn("refresh", async move { refresh().await })?` for supervised, process-local work that can be lost on restart. The runtime can reject a spawn when capacity is full or shutdown has begun.
 
 Use `Service<S>` in handlers, jobs, routines, service boot inputs and HTTP extensions. It dereferences to `S` and `.into_inner()` moves out the value. Jobs and routines with only service inputs can receive `Self::Inputs` directly. Register a service with `.service::<S>()` on the builder or compact plan, or list `Service<S>` in a module’s `Registrations`. A supplied value needs no service implementation.
 
-The same `Enqueue<J>` works in HTTP handlers, `Job::Inputs` and `Routine::Inputs`, including tuples. Receive it in `run` or store it at routine boot and call `in_tx` inside `Tick::atomic`. Finalizing the builder checks that each declared target is registered, including jobs in shared limit groups. Follow-ups carry the request ID when available. Delegation is explicit. Typed job and routine producers keep the existing worker polling behavior. Scripts can import the raw `cadre::JobProducer` explicitly. See [dependency checks](docs/dependency-checks.md) for migration from unchecked context methods and the limits of these checks.
+The same `Job<J>` works in HTTP handlers, `define::Job::Inputs` and `define::Routine::Inputs`, including tuples. Receive it in `run` or store it at routine boot and call `enqueue` inside `Tick::atomic`. Finalizing the builder checks that each declared target is registered, including jobs in shared limit groups. Follow-ups carry the request ID when available. Delegation is explicit. Typed job and routine producers keep the existing worker polling behavior. Scripts can import the raw `cadre::JobProducer` explicitly. See [dependency checks](docs/dependency-checks.md) for migration from unchecked context methods and the limits of these checks.
 
 Auto-housekeeping registers routines to purge expired flash and idempotency records by default. Use `.housekeeping(Housekeeping::Disabled)` to opt out.
 
@@ -103,7 +103,7 @@ In Dispatch tests, import `cadre::define::Service as _` for `MailerService::boot
 
 ### Job concurrency
 
-Each standalone job type defaults to one running job per process. Two different types can run at the same time. Each worker process has its own limits, so adding replicas increases total capacity. Use `.max_concurrent(n)` once, immediately after the job it caps.
+Each standalone job type defaults to one running job per process. Two different types can run at the same time. Each worker process has its own limits, so adding replicas increases total capacity. On the builder or compact plan, use `.max_concurrent(n)` once, immediately after the job it caps. Zero pauses the job.
 
 ```rust
 cadre::app!()

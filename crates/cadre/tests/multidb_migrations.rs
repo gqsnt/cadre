@@ -221,7 +221,7 @@ async fn configured_databases_are_isolated_and_available_in_http() {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RecordVisit;
 
-impl Job for RecordVisit {
+impl define::Job for RecordVisit {
     type Inputs = (Db, Db<AnalyticsDb>);
     const NAME: &'static str = "test.record_visit";
 

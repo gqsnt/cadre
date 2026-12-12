@@ -1,4 +1,4 @@
-use crate::{ActorId, Job, JobEnqueueOptions, JobId, JobProducer, JobRegistry};
+use crate::{ActorId, JobEnqueueOptions, JobId, JobProducer, JobRegistry};
 use cadre_core::env::{Cons, JobKey, Nil};
 use cadre_data::{PrimaryDb, Tx};
 use cadre_route::FromCx;
@@ -65,11 +65,11 @@ impl RequestJobProducer {
         }
     }
 
-    pub async fn enqueue_in<J: Job>(&self, tx: &mut Tx<'_>, job: J) -> Result<JobId> {
+    pub async fn enqueue_in<J: crate::Job>(&self, tx: &mut Tx<'_>, job: J) -> Result<JobId> {
         self.enqueue_with(tx, job, Default::default()).await
     }
 
-    pub async fn enqueue_with<J: Job>(
+    pub async fn enqueue_with<J: crate::Job>(
         &self,
         tx: &mut Tx<'_>,
         job: J,
@@ -105,9 +105,9 @@ impl std::ops::Deref for RequestJobProducer {
 }
 
 /// Transactional producer for one job, supplied to handlers, jobs and routines.
-pub struct Enqueue<J: Job>(RequestJobProducer, PhantomData<fn() -> J>);
+pub struct Job<J>(RequestJobProducer, PhantomData<fn() -> J>);
 
-impl<J: Job> FromCx for Enqueue<J> {
+impl<J: crate::Job> FromCx for Job<J> {
     type Needs = Cons<JobKey<J>, Nil>;
 
     fn from_cx(cx: &Cx) -> Result<Self> {
@@ -115,7 +115,7 @@ impl<J: Job> FromCx for Enqueue<J> {
     }
 }
 
-impl<J: Job> Enqueue<J> {
+impl<J: crate::Job> Job<J> {
     pub(crate) fn for_worker(registry: &JobRegistry, request: Option<&str>) -> Self {
         let mut producer = RequestJobProducer::new(registry.clone());
         producer.request = request.map(str::to_owned);
@@ -127,11 +127,13 @@ impl<J: Job> Enqueue<J> {
         Self(self.0.delegated(actor), PhantomData)
     }
 
-    pub async fn in_tx(&self, tx: &mut Tx<'_, PrimaryDb>, job: J) -> Result<JobId> {
+    /// Write the payload to the outbox in the caller’s primary transaction.
+    pub async fn enqueue(&self, tx: &mut Tx<'_, PrimaryDb>, job: J) -> Result<JobId> {
         self.0.enqueue_in(tx, job).await
     }
 
-    pub async fn in_tx_with(
+    /// Enqueue with explicit options in the same primary transaction.
+    pub async fn enqueue_with(
         &self,
         tx: &mut Tx<'_, PrimaryDb>,
         job: J,

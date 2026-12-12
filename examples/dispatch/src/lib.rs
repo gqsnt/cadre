@@ -45,8 +45,8 @@ pub use services::{
 
 use audit::Audit;
 use cadre::{
-    Service,
-    blueprint::modules::{Capped, Concurrency, High, JobOf, Normal, PlanRoutes, RoutineOf},
+    Job, Routine, Service,
+    blueprint::modules::{Capped, Concurrency, High, Normal, PlanRoutes},
     define,
 };
 use shipping::Shipping;
@@ -103,8 +103,8 @@ struct Reporting;
 
 impl define::Module for Reporting {
     type Registrations = (
-        Capped<JobOf<RollupDayMetrics>, 1>,
-        RoutineOf<DailyRollupTrigger>,
+        Capped<Job<RollupDayMetrics>, 1>,
+        Routine<DailyRollupTrigger>,
     );
 }
 

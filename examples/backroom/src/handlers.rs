@@ -225,7 +225,7 @@ fn request_user_agent(cx: &Cx) -> String {
 pub async fn signup(
     cx: &Cx,
     routes: AppRoutes,
-    (mut db, welcome, auth): (Db, Enqueue<SendWelcomeEmail>, AuthCx<BackroomAuth>),
+    (mut db, welcome, auth): (Db, Job<SendWelcomeEmail>, AuthCx<BackroomAuth>),
     ValidatedForm(input): ValidatedForm<SignupForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
@@ -281,7 +281,7 @@ pub async fn signup(
         .await?;
 
     welcome
-        .in_tx(
+        .enqueue(
             &mut tx,
             SendWelcomeEmail {
                 user_id: user.id,
@@ -522,7 +522,7 @@ async fn refund_order(
     cx: &Cx,
     org_id: OrgId,
     order_id: OrderId,
-    (mut db, notify, auth): (Db, Enqueue<NotifyRefund>, AuthCx<BackroomAuth>),
+    (mut db, notify, auth): (Db, Job<NotifyRefund>, AuthCx<BackroomAuth>),
     input: ApiRefundInput,
     key: Option<IdempotencyKey>,
 ) -> Result<RefundDto> {
@@ -559,7 +559,7 @@ async fn refund_order(
 async fn apply_refund(
     cx: &Cx,
     auth: AuthCx<BackroomAuth>,
-    notify: Enqueue<NotifyRefund>,
+    notify: Job<NotifyRefund>,
     tx: &mut Tx<'_>,
     live_order: &Order,
     amount_cents: i64,
@@ -627,7 +627,7 @@ async fn apply_refund(
         .await?;
 
     notify
-        .in_tx(
+        .enqueue(
             tx,
             NotifyRefund {
                 refund_id: refund.id,
@@ -647,7 +647,7 @@ pub async fn order_refund_form(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
-    deps: (Db, Enqueue<NotifyRefund>, AuthCx<BackroomAuth>),
+    deps: (Db, Job<NotifyRefund>, AuthCx<BackroomAuth>),
     ValidatedForm(input): ValidatedForm<RefundFormInput>,
 ) -> Result<SeeOther> {
     let RefundFormInput {
@@ -670,7 +670,7 @@ pub async fn order_refund_form(
 pub async fn api_refund_json(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
-    deps: (Db, Enqueue<NotifyRefund>, AuthCx<BackroomAuth>),
+    deps: (Db, Job<NotifyRefund>, AuthCx<BackroomAuth>),
     ValidatedJson(input): ValidatedJson<ApiRefundInput>,
 ) -> Result<Json<RefundDto>> {
     let key = cx.idempotency_key()?;

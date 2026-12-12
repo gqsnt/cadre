@@ -1,7 +1,9 @@
+use cadre::define::Job as _;
+use cadre::define::Routine as _;
 use cadre::{
     ConfigDocument, CxUntypedExt, DefaultQueue, On, Queue,
     blueprint::modules::{
-        Capped, Concurrency, High, JobOf, Low, Module, Normal, PlanRoutes, RoutineOf,
+        Capped, Concurrency, High, Job, Low, Module, Normal, PlanRoutes, Routine,
     },
     jobs::{JobAuthKind, ProcessOutcome},
     topcoat::router::{Body, request::Request},
@@ -52,7 +54,7 @@ impl Limit for Budget {
 
 #[derive(Serialize, Deserialize)]
 struct Message;
-impl Job for Message {
+impl define::Job for Message {
     type Inputs = Service<Client>;
     const NAME: &'static str = "message";
     async fn run(self, _: &JobCx, _: Delivery, _: Self::Inputs) -> Result<()> {
@@ -61,8 +63,8 @@ impl Job for Message {
 }
 
 struct Refresh;
-impl Routine for Refresh {
-    type Inputs = (Service<Client>, Enqueue<Message>);
+impl define::Routine for Refresh {
+    type Inputs = (Service<Client>, Job<Message>);
     const NAME: &'static str = "refresh";
     fn cadence() -> Cadence {
         Cadence::every_hours(1)
@@ -112,8 +114,8 @@ impl Module for Shipping {
                 ),
             ),
         >,
-        RoutineOf<Refresh>,
-        JobOf<cadre::PurgeExpiredIdempotency>,
+        Routine<Refresh>,
+        Job<cadre::PurgeExpiredIdempotency>,
     );
 }
 
@@ -309,7 +311,7 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
 
     struct Reporting;
     impl define::Module for Reporting {
-        type Registrations = (Service<Report>, JobOf<Message>, RoutineOf<Refresh>);
+        type Registrations = (Service<Report>, Job<Message>, Routine<Refresh>);
     }
 
     let empty = cadre::app!().plan();
@@ -390,13 +392,13 @@ async fn named_modules_compose_in_both_orders() -> Result<()> {
             (Message::NAME, "high", Some(Budget::NAME), 4),
             (Trace::NAME, "low", Some(Budget::NAME), 2),
             (
-                <cadre::PurgeExpiredFlash as Job>::NAME,
+                <cadre::PurgeExpiredFlash as define::Job>::NAME,
                 "normal",
                 Some(Budget::NAME),
                 0,
             ),
             (
-                <cadre::PurgeExpiredIdempotency as Job>::NAME,
+                <cadre::PurgeExpiredIdempotency as define::Job>::NAME,
                 "normal",
                 None,
                 1,
@@ -515,7 +517,7 @@ async fn standalone_and_catalog_jobs_share_the_default_queue() {
 
 #[derive(Serialize, Deserialize)]
 struct Trace(String);
-impl Job for Trace {
+impl define::Job for Trace {
     type Inputs = ();
     const NAME: &'static str = "trace";
     async fn run(self, cx: &JobCx, _: Delivery, _: ()) -> Result<()> {
@@ -632,7 +634,7 @@ fn document(body: &str) -> ConfigDocument<'static> {
 async fn repeated_module_rejects_duplicate_jobs_like_inline_registration() {
     struct Tracing;
     impl Module for Tracing {
-        type Registrations = JobOf<Trace>;
+        type Registrations = Job<Trace>;
     }
 
     for app in [
@@ -691,7 +693,7 @@ async fn toml_overrides_named_and_inline_group_limits_and_caps() -> Result<()> {
         for (name, priority, cap) in [
             (Message::NAME, "high", 3),
             (Trace::NAME, "low", 1),
-            (<cadre::PurgeExpiredFlash as Job>::NAME, "normal", 0),
+            (<cadre::PurgeExpiredFlash as define::Job>::NAME, "normal", 0),
         ] {
             let job = desc.jobs.iter().find(|job| job.name == name).unwrap();
             assert_eq!(
@@ -704,13 +706,63 @@ async fn toml_overrides_named_and_inline_group_limits_and_caps() -> Result<()> {
 }
 
 #[tokio::test]
+async fn plan_caps_stay_on_their_jobs_across_chunks_and_modules() -> Result<()> {
+    struct Cleanup;
+    impl define::Module for Cleanup {
+        type Registrations = Capped<Job<cadre::PurgeExpiredFlash>, 2>;
+    }
+
+    let plan = || {
+        cadre::app!()
+            .plan()
+            .database::<PrimaryDb>(SCHEMA)
+            .provide(Client("fake".into()))
+            .provide(1_u8)
+            .provide(2_u16)
+            .provide(3_u32)
+            .provide(4_u64)
+            .provide(5_i8)
+            .provide(6_i16)
+            .routine::<Refresh>()
+            // Steps ten and eleven straddle the tuple boundary.
+            .job::<Message>()
+            .max_concurrent(0)
+            .job::<Trace>()
+            .max_concurrent(3)
+            .module::<Cleanup>()
+            .job::<cadre::PurgeExpiredIdempotency>()
+    };
+
+    for (app, last_cap) in [
+        (plan().routes::<Routes>(), 1),
+        (plan().routes_typed_with(|_| Ok(Routes::default())), 1),
+        (plan().max_concurrent(4).routes::<Routes>(), 4),
+    ] {
+        let runtime = app.test().open().await?;
+        let desc = runtime.describe();
+        assert!(desc.routines.iter().any(|r| r.name == Refresh::NAME));
+        assert_eq!(desc.jobs.len(), 4);
+        for (name, cap) in [
+            (Message::NAME, 0),
+            (Trace::NAME, 3),
+            (cadre::PurgeExpiredFlash::NAME, 2),
+            (cadre::PurgeExpiredIdempotency::NAME, last_cap),
+        ] {
+            let job = desc.jobs.iter().find(|job| job.name == name).unwrap();
+            assert_eq!((job.limit, job.cap), (None, Some(cap)));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn named_standalone_caps_apply_only_to_their_jobs() -> Result<()> {
     struct Standalone;
     impl Module for Standalone {
         type Registrations = (
-            Capped<JobOf<Message>, 0>,
-            Capped<JobOf<Trace>, 3>,
-            JobOf<cadre::PurgeExpiredFlash>,
+            Capped<Job<Message>, 0>,
+            Capped<Job<Trace>, 3>,
+            Job<cadre::PurgeExpiredFlash>,
         );
     }
 
@@ -727,7 +779,7 @@ async fn named_standalone_caps_apply_only_to_their_jobs() -> Result<()> {
     for (name, cap) in [
         (Message::NAME, 0),
         (Trace::NAME, 3),
-        (<cadre::PurgeExpiredFlash as Job>::NAME, 1),
+        (<cadre::PurgeExpiredFlash as define::Job>::NAME, 1),
     ] {
         let job = desc.jobs.iter().find(|job| job.name == name).unwrap();
         assert_eq!((job.limit, job.cap), (None, Some(cap)));
@@ -795,7 +847,11 @@ async fn caps_stay_with_their_members_across_groups() -> Result<()> {
     for (name, limit, cap) in [
         (Message::NAME, Budget::NAME, 2),
         (Trace::NAME, Budget::NAME, 4),
-        (<cadre::PurgeExpiredFlash as Job>::NAME, Cleanup::NAME, 0),
+        (
+            <cadre::PurgeExpiredFlash as define::Job>::NAME,
+            Cleanup::NAME,
+            0,
+        ),
     ] {
         let job = desc.jobs.iter().find(|job| job.name == name).unwrap();
         assert_eq!((job.limit, job.cap), (Some(limit), Some(cap)));
@@ -907,7 +963,7 @@ impl define::Service for Payment {
 }
 #[derive(Serialize, Deserialize)]
 struct Charge;
-impl Job for Charge {
+impl define::Job for Charge {
     type Inputs = Service<Payment>;
     const NAME: &'static str = "charge";
     async fn run(self, _: &JobCx, _: Delivery, _: Self::Inputs) -> Result<()> {
@@ -917,8 +973,8 @@ impl Job for Charge {
 
 #[derive(Serialize, Deserialize)]
 struct SubmitCharge;
-impl Job for SubmitCharge {
-    type Inputs = (Enqueue<Charge>, Enqueue<Message>);
+impl define::Job for SubmitCharge {
+    type Inputs = (Job<Charge>, Job<Message>);
     const NAME: &'static str = "submit_charge";
     async fn run(self, _: &JobCx, _: Delivery, _: Self::Inputs) -> Result<()> {
         Ok(())
@@ -931,8 +987,8 @@ mod definition_namespace {
     fn from_legacy<S, J, R, C, D, M, L>()
     where
         S: cadre::service::Service,
-        J: cadre::Job,
-        R: cadre::Routine,
+        J: cadre::jobs::Job,
+        R: cadre::jobs::Routine,
         C: cadre::ConfigSection,
         D: cadre::Database,
         M: cadre::blueprint::modules::Module,
@@ -971,7 +1027,7 @@ mod definition_namespace {
         use super::{
             Budget, Client, Message, Payment, PaymentConfig, Refresh, Routes, SCHEMA, document,
         };
-        use cadre::blueprint::modules::{Concurrency, Normal, PlanRoutes as _, RoutineOf};
+        use cadre::blueprint::modules::{Concurrency, Normal, PlanRoutes as _, Routine};
 
         struct Definitions;
         impl define::Module for Definitions {
@@ -979,7 +1035,7 @@ mod definition_namespace {
                 Service<Client>,
                 Service<Payment>,
                 Concurrency<Budget, 1, Normal<Message>>,
-                RoutineOf<Refresh>,
+                Routine<Refresh>,
             );
         }
 

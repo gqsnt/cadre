@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use cadre::define::Job as _;
 use cadre::{
     CancellationToken, DefaultQueue, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
     Runtime, RuntimeBuilder, ScheduleExpr, TestClock, WorkerConfig,
@@ -66,7 +67,7 @@ struct RecordDefault {
     wait: bool,
 }
 
-impl Job for RecordDefault {
+impl define::Job for RecordDefault {
     type Inputs = cadre::Service<Arc<Activity>>;
     const NAME: &'static str = "test.record_default";
 
@@ -85,7 +86,7 @@ struct RecordMail {
     wait: bool,
 }
 
-impl Job for RecordMail {
+impl define::Job for RecordMail {
     type Inputs = cadre::Service<Arc<Activity>>;
     const NAME: &'static str = "test.record_mail";
 
@@ -211,7 +212,7 @@ fn with_two_queues(db: RawDb, activity: Arc<Activity>) -> RuntimeBuilder {
         })
 }
 
-async fn enqueue<J: Job>(app: &Runtime, job: J) -> cadre::JobId {
+async fn enqueue<J: define::Job>(app: &Runtime, job: J) -> cadre::JobId {
     let mut db = app.db();
     let mut tx = db.begin().await.unwrap();
     let id = app

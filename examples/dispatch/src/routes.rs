@@ -48,7 +48,7 @@ impl TypedMountable for TenantsRoutes {
         AuthCx<ManagedAuth<DispatchIdentity>>,
         Db,
         Service<FraudScorer>,
-        Enqueue<CreateShippingLabel>,
+        Job<CreateShippingLabel>,
     )>;
 
     fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
@@ -157,9 +157,9 @@ impl TypedRouteTree for AppRoutes {
         Db<AnalyticsDb>,
         Service<FraudScorer>,
         Service<PaymentGateway>,
-        Enqueue<CreateShippingLabel>,
-        Enqueue<IssueRefund>,
-        Enqueue<ProcessPaymentWebhook>,
+        Job<CreateShippingLabel>,
+        Job<IssueRefund>,
+        Job<ProcessPaymentWebhook>,
     )>;
 
     fn root_scope(&self) -> &Scope {

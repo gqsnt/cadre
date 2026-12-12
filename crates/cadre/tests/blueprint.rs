@@ -7,11 +7,12 @@ use cadre::{
     Access, Action, ActorId, App, AppClock, Auth, AuthSpec, AuthUser, BindingFormatExt,
     BindingPolicyExt, CancellationToken, Clock, Config, ConfigDocument, ConfigSection,
     CredentialGrant, Cx, CxUntypedExt, Database, Db, Decision, DefaultQueue, DelegatedAction,
-    Delivery, Error, Format, Guard, Housekeeping, HttpExtension, HttpPolicies, IdentityLoader, Job,
+    Delivery, Error, Format, Guard, Housekeeping, HttpExtension, HttpPolicies, IdentityLoader,
     JobCx, JobEnqueueOptions, JobError, JobSchedules, ManagedAuth, MissedTickPolicy, Mountable, On,
     PrimaryDb, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, QueueConfig, Read,
     ResolvedConfig, Resource, Result, RouteTree, RouterBuilderExt, ScheduleExpr, Scope, Secret,
     Service, ServiceOverrides, TestClock, app, define,
+    define::Job as _,
     jiff::{SignedDuration, Timestamp},
     jobs::ProcessOutcome,
     toasty::Db as RawDb,
@@ -326,7 +327,7 @@ impl Queue for MailQueue {
 #[derive(Deserialize, Serialize)]
 struct RetryMail;
 
-impl Job for RetryMail {
+impl define::Job for RetryMail {
     type Inputs = ();
     const NAME: &'static str = "blueprint.retry_mail";
 
@@ -348,7 +349,7 @@ struct ScheduledMail;
 
 type ScheduledWork = (On<MailQueue, (ScheduledMail,)>,);
 
-impl Job for ScheduledMail {
+impl define::Job for ScheduledMail {
     type Inputs = ();
     const NAME: &'static str = "scheduled_mail";
 
@@ -545,7 +546,7 @@ async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
 
 #[derive(Deserialize, Serialize)]
 struct InvalidSchedules;
-impl Job for InvalidSchedules {
+impl define::Job for InvalidSchedules {
     type Inputs = ();
     const NAME: &'static str = "invalid";
     async fn run(self, _: &JobCx, _: Delivery, _: ()) -> Result<()> {
@@ -660,7 +661,7 @@ impl DelegatedAction<Backend, Record> for Inspect {}
 #[derive(Serialize, Deserialize)]
 struct Review;
 
-impl Job for Review {
+impl define::Job for Review {
     type Inputs = (cadre::Service<Audit>, cadre::Delegated<Backend>);
     const NAME: &'static str = "blueprint.review";
 
@@ -808,7 +809,7 @@ async fn both_full_builds_require_inputs_for_unreferenced_services() {
 #[derive(Deserialize, Serialize)]
 struct OtherRetryMail;
 
-impl Job for OtherRetryMail {
+impl define::Job for OtherRetryMail {
     type Inputs = ();
     const NAME: &'static str = RetryMail::NAME;
     const VERSION: u32 = RetryMail::VERSION;

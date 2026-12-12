@@ -19,12 +19,13 @@ use topcoat::router::TrustedProxies;
 use crate::{
     AuthBackend, Clock, ConfigDocument, ConfigRuntimeBuilder, Database, DefaultQueue,
     DelegatedAuthBackend, Error, ErrorMapper, ErrorObserver, Get, HtmlErrorRenderer,
-    IdentityLoader, IntoProblem, Job, JobRegistryBuilder, PrimaryDb, Profile, PurgeExpiredFlash,
+    IdentityLoader, IntoProblem, JobRegistryBuilder, PrimaryDb, Profile, PurgeExpiredFlash,
     PurgeExpiredIdempotency, Queue, RateLimiter, ResolvedConfig, Result, RouteTree, RouteUrl,
     Router, Runtime, ServiceGraph, ServiceInputs, ServiceOverrides, ServiceResolver, StartupErrors,
     SystemClock,
     app::DatabaseDeclaration,
     define,
+    define::Job,
     forms::FlashErrorObserver,
     jobs::{Catalog, CatalogVisitor, Housekeeping},
     service::{ScopedDatabases, ServiceConfig},
@@ -440,7 +441,7 @@ impl App {
         self
     }
 
-    fn add_routine<T: crate::Routine>(&mut self, default: bool) {
+    fn add_routine<T: crate::define::Routine>(&mut self, default: bool) {
         if default
             && self
                 .routine_decls

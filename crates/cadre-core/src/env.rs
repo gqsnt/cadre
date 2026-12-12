@@ -174,7 +174,7 @@ where
 
 #[diagnostic::on_unimplemented(
     message = "unregistered job `{Self}` required by `{Owner}`",
-    note = "register it with .job::<{Self}>() or inside .concurrency::<_>(...) or JobOf<{Self}> in a module"
+    note = "register it with .job::<{Self}>() or inside .concurrency::<_>(...) or Job<{Self}> in a module"
 )]
 pub trait RegisteredJob<Jobs, Owner, I> {}
 #[diagnostic::do_not_recommend]
@@ -300,7 +300,7 @@ impl<Declared: List, S, I> DeclaresKey<SvcKey<S>, I> for Declared where S: Decla
 
 #[diagnostic::on_unimplemented(
     message = "job `{Self}` is used by this route but not declared in `type Needs`",
-    note = "add `Enqueue<{Self}>` to `type Needs = RouteNeeds<(...)>`"
+    note = "add `Job<{Self}>` to `type Needs = RouteNeeds<(...)>`"
 )]
 pub trait DeclaredJob<Declared, I> {}
 #[diagnostic::do_not_recommend]

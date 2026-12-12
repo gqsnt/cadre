@@ -65,7 +65,7 @@ impl OrdersRoutes {
 }
 
 impl TypedMountable for OrdersRoutes {
-    type Needs = RouteNeeds<(AuthCx<BackroomAuth>, Db, Enqueue<NotifyRefund>)>;
+    type Needs = RouteNeeds<(AuthCx<BackroomAuth>, Db, Job<NotifyRefund>)>;
 
     fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
         (&self).mount_into_builder(builder)
@@ -188,8 +188,8 @@ impl TypedRouteTree for AppRoutes {
         AuthCx<BackroomAuth>,
         Db,
         Service<BrandService>,
-        Enqueue<SendWelcomeEmail>,
-        Enqueue<NotifyRefund>,
+        Job<SendWelcomeEmail>,
+        Job<NotifyRefund>,
     )>;
 
     fn root_scope(&self) -> &Scope<()> {

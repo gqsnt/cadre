@@ -19,7 +19,7 @@ pub mod describe;
 pub mod env;
 pub mod extractors;
 pub use env::*;
-pub use extractors::{AuthCx, Enqueue, Service};
+pub use extractors::{AuthCx, Job, Service};
 mod health;
 mod managed_auth;
 mod model_inventory;
@@ -28,6 +28,7 @@ pub mod runtime;
 pub mod service;
 
 pub use app::{ConfigRuntimeBuilder, Runtime, RuntimeBuilder};
+pub use blueprint::modules::Routine;
 pub use blueprint::{
     App, AppBuilder, AuthSpec, Boot, HttpExtension, HttpPolicies, JobGroup, JobSlot,
 };
@@ -108,10 +109,10 @@ pub use jobs::{
     CancellationToken, Catalog, ContainsJob, ContainsQueue, CronConfig, CronSchedule,
     CronScheduleBuilder, CronScheduler, Cursor, DeadFilter, DefaultQueue, Delegated,
     DelegatedAction, DelegatedAuthBackend, DelegatedFor, Delivery, DrainOutcome, Execution,
-    Housekeeping, Job, JobCx, JobCxUntypedExt, JobEnqueueOptions, JobError, JobId, JobInputs,
-    JobNeeds, JobProducer, JobRegistry, JobRegistryBuilder, JobSchedules, Jobs, Lease, LeaseLost,
-    Limit, MissedTickPolicy, On, Priority, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
-    RequeueReport, Routine, RoutineCx, RoutineCxUntypedExt, RoutineInputs, RoutineInputsContext,
+    Housekeeping, JobCx, JobCxUntypedExt, JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds,
+    JobProducer, JobRegistry, JobRegistryBuilder, JobSchedules, Jobs, Lease, LeaseLost, Limit,
+    MissedTickPolicy, On, Priority, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
+    RequeueReport, RoutineCx, RoutineCxUntypedExt, RoutineInputs, RoutineInputsContext,
     RoutineRegistry, RoutineRunner, ScheduleExpr, SchedulePolicy, Scope as AdmissionScope,
     ShutdownReport, SpawnRejected, Supervisor, SupervisorHandle, Tick, WorkPlan, WorkerConfig,
     WorkerPool, enqueue_in, livez, readyz, requeue_dead, shutdown_signal, shutdown_token,

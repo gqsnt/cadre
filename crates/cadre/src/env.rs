@@ -3,7 +3,7 @@
 //!
 //! ```
 //! use cadre::prelude::*;
-//! fn wired<J: Job<Inputs = Service<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() -> App {
+//! fn wired<J: define::Job<Inputs = Service<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() -> App {
 //!     cadre::app!()
 //!         .concurrency::<L>(2, |g| g.job::<J>(Priority::High))
 //!         .provide(String::new())
@@ -41,7 +41,7 @@
 //!
 //! ```compile_fail,E0277
 //! use cadre::prelude::*;
-//! fn standalone<J: Job<Inputs = Service<String>>, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
+//! fn standalone<J: define::Job<Inputs = Service<String>>, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
 //!     let _ = cadre::app!().job::<J>().routes::<R>();
 //! }
 //! ```
@@ -56,7 +56,7 @@
 //!
 //! ```compile_fail,E0277
 //! use cadre::prelude::*;
-//! fn missing<J: Job<Inputs = Service<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
+//! fn missing<J: define::Job<Inputs = Service<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
 //!     let _ = cadre::app!().concurrency::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
 //! }
 //! ```
@@ -86,7 +86,7 @@ impl<S: Clone + Send + Sync + 'static> InputNeeds for Service<S> {
 impl<D: crate::Database> InputNeeds for Db<D> {
     type Needs = crate::RouteNeeds<Self>;
 }
-impl<J: crate::Job> InputNeeds for crate::Enqueue<J> {
+impl<J: crate::define::Job> InputNeeds for crate::Job<J> {
     type Needs = crate::RouteNeeds<Self>;
 }
 impl<B> InputNeeds for Delegated<B> {

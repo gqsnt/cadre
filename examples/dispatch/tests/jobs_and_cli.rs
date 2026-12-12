@@ -12,12 +12,13 @@ use std::{
 };
 
 use cadre::{
-    ActorId, BearerLabel, Cadence, CancellationToken, Clock, ConfigDocument, Cursor, Job,
+    ActorId, BearerLabel, Cadence, CancellationToken, Clock, ConfigDocument, Cursor,
     JobEnqueueOptions, JobId, ManagedAuth, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash,
-    PurgeExpiredIdempotency, ResolvedConfig, Result, Routine, Runtime, RuntimeScope, TestClock,
-    TestLoader,
+    PurgeExpiredIdempotency, ResolvedConfig, Result, Runtime, RuntimeScope, TestClock, TestLoader,
     auth::BearerHash,
     data::{CadreBearerToken, OutboxEntry, OutboxState},
+    define::Job as _,
+    define::Routine as _,
     define::Service as _,
     jobs::ProcessOutcome,
 };
@@ -206,7 +207,11 @@ async fn records(app: &Runtime) -> Result<(Tenant, Account, Shipment, Invoice)> 
     Ok((tenant, owner, shipment, invoice))
 }
 
-async fn enqueue<J: Job>(app: &Runtime, job: J, options: JobEnqueueOptions) -> Result<JobId> {
+async fn enqueue<J: cadre::define::Job>(
+    app: &Runtime,
+    job: J,
+    options: JobEnqueueOptions,
+) -> Result<JobId> {
     let mut main = app.db();
     let mut tx = main.begin().await?;
     let id = app
@@ -235,7 +240,11 @@ fn rollup() -> RollupDayMetrics {
     }
 }
 
-async fn execute<J: Job>(app: &Runtime, job: J, options: JobEnqueueOptions) -> Result<()> {
+async fn execute<J: cadre::define::Job>(
+    app: &Runtime,
+    job: J,
+    options: JobEnqueueOptions,
+) -> Result<()> {
     let id = enqueue(app, job, options).await?;
     let outcome = process(app).await?;
     if outcome != (ProcessOutcome::Acked { id }) {

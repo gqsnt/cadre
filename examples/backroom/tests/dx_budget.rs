@@ -185,10 +185,10 @@ fn check_sources(dir: &Path, example: &str) {
                 "RollupDailyMetrics",
             ]);
             if path.ends_with("src/handlers.rs") {
-                assert_eq!(code.matches(".in_tx(").count(), 3);
+                assert_eq!(code.matches(".enqueue(").count(), 3);
                 assert_eq!(
                     code.matches(
-                        "refunds.delegated(ActorId::from_display(proof.user().id)).in_tx("
+                        "refunds.delegated(ActorId::from_display(proof.user().id)).enqueue("
                     )
                     .count(),
                     1
@@ -212,7 +212,7 @@ fn check_sources(dir: &Path, example: &str) {
                 "JobEnqueueOptions",
             ]);
             if path.ends_with("src/handlers.rs") {
-                assert_eq!(code.matches(".in_tx(").count(), 2);
+                assert_eq!(code.matches(".enqueue(").count(), 2);
             }
             if path.ends_with("src/lib.rs") {
                 forbid(&["connect_memory", "build_app_with"]);

@@ -19,7 +19,7 @@ impl Default for Routes {
 }
 
 impl TypedRouteTree for Routes {
-    type Needs = RouteNeeds<Enqueue<SyncShipment>>;
+    type Needs = RouteNeeds<Job<SyncShipment>>;
 
     fn root_scope(&self) -> &Scope {
         &self.0

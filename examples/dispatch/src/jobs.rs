@@ -2,7 +2,7 @@
 
 use crate::DispatchIdentity;
 use cadre::{
-    Cadence, Cursor, Db, Delegated, DelegatedFor, Delivery, Enqueue, JobCx, JobError, Lease,
+    Cadence, Cursor, Db, Delegated, DelegatedFor, Delivery, Job, JobCx, JobError, Lease,
     ManagedAuth, MissedTickPolicy, Result, RoutineCx, Service, TenantOwned, Tick, define,
 };
 use jiff::{SignedDuration, Timestamp};
@@ -193,10 +193,10 @@ pub struct SyncShipment {
     pub shipment_id: ShipmentId,
 }
 
-pub struct TrackingSweep(Enqueue<SyncShipment>);
+pub struct TrackingSweep(Job<SyncShipment>);
 
 impl define::Routine for TrackingSweep {
-    type Inputs = Enqueue<SyncShipment>;
+    type Inputs = Job<SyncShipment>;
     const NAME: &'static str = "dispatch.tracking_sweep";
     const LEASE: Lease = Lease::Exclusive;
     const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::Skip);
@@ -217,7 +217,7 @@ impl define::Routine for TrackingSweep {
                 .await?;
             for (tenant_id, shipment_id) in shipments {
                 self.0
-                    .in_tx(
+                    .enqueue(
                         tx,
                         SyncShipment {
                             tenant_id,
@@ -373,10 +373,10 @@ mod timestamp {
     }
 }
 
-pub struct DailyRollupTrigger(Enqueue<RollupDayMetrics>);
+pub struct DailyRollupTrigger(Job<RollupDayMetrics>);
 
 impl define::Routine for DailyRollupTrigger {
-    type Inputs = Enqueue<RollupDayMetrics>;
+    type Inputs = Job<RollupDayMetrics>;
     const NAME: &'static str = "dispatch.daily_rollup_trigger";
     const LEASE: Lease = Lease::Exclusive;
     const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::CatchUp {
@@ -393,7 +393,7 @@ impl define::Routine for DailyRollupTrigger {
     async fn tick(&self, _: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
         let end = utc_midnight(tick.scheduled_for())?;
         tick.atomic(async |tx| {
-            self.0.in_tx(tx, RollupDayMetrics { end }).await?;
+            self.0.enqueue(tx, RollupDayMetrics { end }).await?;
             Ok(())
         })
         .await

@@ -7,8 +7,8 @@ use super::{
     WithProvided, WithRoutes, WithService,
 };
 use crate::{
-    Database, Db, HttpExtension, IdentityLoader, IntoProblem, Job, Limit, Priority, Result,
-    Routine, Schema, Service, TypedRouteTree,
+    Database, Db, HttpExtension, IdentityLoader, IntoProblem, Limit, Priority, Result, Schema,
+    Service, TypedRouteTree, define,
     env::{Env, InputNeeds, JobKey, Nil, Satisfies, Store},
 };
 
@@ -18,8 +18,10 @@ pub trait Module {
     type Registrations;
 }
 
-pub struct JobOf<J>(PhantomData<J>);
-pub struct RoutineOf<T>(PhantomData<T>);
+pub use crate::Job;
+
+/// Register a recurring routine in a module or plan.
+pub struct Routine<T>(PhantomData<T>);
 pub struct Concurrency<L, const MAX: usize, Members>(PhantomData<(L, Members)>);
 pub struct High<J>(PhantomData<J>);
 pub struct Normal<J>(PhantomData<J>);
@@ -42,6 +44,10 @@ mod sealed {
 
     pub trait Step {
         type Value;
+    }
+
+    pub trait LastJob: Step {
+        fn set_cap(values: &mut Self::Value, max: usize);
     }
 
     pub trait Push<T: Step>: Step {
@@ -137,9 +143,9 @@ where
 }
 
 impl<Dbs: Store, Svcs: Store, Jobs: Store, Auths: Store, R: Store, I, Slot, J>
-    Apply<AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>> for JobOf<J>
+    Apply<AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>> for Job<J>
 where
-    J: Job,
+    J: define::Job,
     J::Inputs: InputNeeds,
 {
     type Out = WithJob<Dbs, Svcs, Jobs, Auths, R, I, J>;
@@ -150,9 +156,9 @@ where
 }
 
 impl<Dbs: Store, Svcs: Store, Jobs: Store, Auths: Store, R: Store, I, Slot, J, const MAX: usize>
-    Apply<AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>> for Capped<JobOf<J>, MAX>
+    Apply<AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>> for Capped<Job<J>, MAX>
 where
-    J: Job,
+    J: define::Job,
     J::Inputs: InputNeeds,
 {
     type Out =
@@ -163,9 +169,9 @@ where
     }
 }
 
-impl<P, R: Store, I, Slot, T> Apply<AppBuilder<P, R, I, Slot>> for RoutineOf<T>
+impl<P, R: Store, I, Slot, T> Apply<AppBuilder<P, R, I, Slot>> for Routine<T>
 where
-    T: Routine,
+    T: define::Routine,
     T::Inputs: InputNeeds,
 {
     type Out = AppBuilder<P, WithInputs<R, T::Inputs, T>, I>;
@@ -201,7 +207,7 @@ macro_rules! group_member {
     ($member:ident) => {
         impl<R: Store, P: Store, Slot, J> Apply<JobGroup<R, P, Slot>> for $member<J>
         where
-            J: Job,
+            J: define::Job,
             J::Inputs: InputNeeds,
         {
             type Out = WithGroupJob<R, P, J>;
@@ -214,7 +220,7 @@ macro_rules! group_member {
         impl<R: Store, P: Store, Slot, J, const MAX: usize> Apply<JobGroup<R, P, Slot>>
             for Capped<$member<J>, MAX>
         where
-            J: Job,
+            J: define::Job,
             J::Inputs: InputNeeds,
         {
             type Out = JobGroup<WithInputs<R, J::Inputs, J>, P::Push<JobKey<J>>>;
@@ -232,7 +238,7 @@ group_member!(Low);
 
 /// An ordered description of registrations. Only finalization builds the dependency stores.
 #[must_use]
-pub struct AppPlan<Steps: Step = ()> {
+pub struct AppPlan<Steps: Step = (), const CAN_CAP: bool = false> {
     app: App,
     steps: Steps::Value,
 }
@@ -253,6 +259,14 @@ impl<M: Module> Step for M {
 }
 
 impl<T> Step for Service<T> {
+    type Value = PhantomData<fn() -> T>;
+}
+
+impl<J> Step for Job<J> {
+    type Value = Option<usize>;
+}
+
+impl<T> Step for Routine<T> {
     type Value = PhantomData<fn() -> T>;
 }
 
@@ -281,7 +295,7 @@ impl AppBuilder<Env, Nil, Nil> {
     }
 }
 
-impl<S: Step> AppPlan<S> {
+impl<S: Step, const CAN_CAP: bool> AppPlan<S, CAN_CAP> {
     fn append<T: Step>(self, step: T::Value) -> AppPlan<S::Out>
     where
         S: Push<T>,
@@ -290,6 +304,27 @@ impl<S: Step> AppPlan<S> {
             app: self.app,
             steps: S::push(self.steps, step),
         }
+    }
+
+    /// Register a standalone job with an optional adjacent concurrency cap.
+    pub fn job<J: define::Job>(self) -> AppPlan<S::Out, true>
+    where
+        S: Push<Job<J>>,
+        J::Inputs: InputNeeds,
+    {
+        AppPlan {
+            app: self.app,
+            steps: S::push(self.steps, None),
+        }
+    }
+
+    /// Register a routine and check its inputs when routes are finalized.
+    pub fn routine<T: define::Routine>(self) -> AppPlan<S::Out>
+    where
+        S: Push<Routine<T>>,
+        T::Inputs: InputNeeds,
+    {
+        self.append::<Routine<T>>(PhantomData)
     }
 
     pub fn database<D: Database>(self, schema: Schema) -> AppPlan<S::Out>
@@ -345,6 +380,17 @@ impl<S: Step> AppPlan<S> {
     }
 }
 
+impl<S: sealed::LastJob> AppPlan<S, true> {
+    /// Cap the immediately preceding job once. Zero pauses it.
+    pub fn max_concurrent(mut self, max: usize) -> AppPlan<S> {
+        S::set_cap(&mut self.steps, max);
+        AppPlan {
+            app: self.app,
+            steps: self.steps,
+        }
+    }
+}
+
 impl<B> Replay<B> for () {
     type Out = B;
     fn replay((): (), builder: B) -> B {
@@ -367,6 +413,13 @@ macro_rules! plan_tuple {
             fn push(values: Self::Value, step: T::Value) -> <Self::Out as Step>::Value {
                 let ($($tail,)*) = values;
                 ($($tail,)* step,)
+            }
+        }
+
+        impl<Payload, $($tail: Step,)*> sealed::LastJob for ($($tail,)* Job<Payload>,) {
+            fn set_cap(values: &mut Self::Value, max: usize) {
+                let (.., cap) = values;
+                *cap = Some(max);
             }
         }
 
@@ -396,6 +449,33 @@ where
     type Out = (Self, T);
     fn push(values: Self::Value, step: T::Value) -> <Self::Out as Step>::Value {
         (values, step)
+    }
+}
+
+impl<D: Store, S: Store, Jobs: Store, A: Store, R: Store, J: define::Job>
+    Replay<AppBuilder<Env<D, S, Jobs, A>, R>> for Job<J>
+where
+    J::Inputs: InputNeeds,
+{
+    type Out = AppBuilder<Env<D, S, Jobs::Push<JobKey<J>>, A>, WithInputs<R, J::Inputs, J>>;
+
+    fn replay(cap: Option<usize>, builder: AppBuilder<Env<D, S, Jobs, A>, R>) -> Self::Out {
+        let job = builder.job::<J>();
+        match cap {
+            Some(max) => job.max_concurrent(max),
+            None => AppBuilder::wrap(job.app),
+        }
+    }
+}
+
+impl<B, T> Replay<B> for Routine<T>
+where
+    Self: Apply<B>,
+{
+    type Out = <Self as Apply<B>>::Out;
+
+    fn replay(_: Self::Value, builder: B) -> Self::Out {
+        Self::apply(builder)
     }
 }
 
@@ -464,7 +544,7 @@ impl<P, R: Store, E: IntoProblem> Replay<AppBuilder<P, R>> for ErrorType<E> {
     }
 }
 
-impl<S, P, R: Store> Lower for AppPlan<S>
+impl<S, P, R: Store, const CAN_CAP: bool> Lower for AppPlan<S, CAN_CAP>
 where
     S: Replay<AppBuilder, Out = AppBuilder<P, R>>,
 {
@@ -494,4 +574,4 @@ pub trait PlanRoutes<I>: Lower + Sized {
     }
 }
 
-impl<S: Step, I> PlanRoutes<I> for AppPlan<S> where Self: Lower {}
+impl<S: Step, I, const CAN_CAP: bool> PlanRoutes<I> for AppPlan<S, CAN_CAP> where Self: Lower {}

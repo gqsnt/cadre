@@ -116,7 +116,7 @@ pub use catalog::{Catalog, CatalogVisitor, ContainsJob, ContainsQueue, Housekeep
 pub use schedules::{JobSchedules, SchedulePolicy};
 mod engine;
 mod enqueue;
-pub use enqueue::{Enqueue, RequestJobProducer};
+pub use enqueue::{Job as Enqueue, RequestJobProducer};
 mod flash;
 mod idempotency;
 mod job;
@@ -162,7 +162,9 @@ pub use routine::{
 // Job and Routine share these names. Keep glob imports unambiguous.
 impl PurgeExpiredFlash {
     pub const NAME: &'static str = <Self as Job>::NAME;
+    pub const VERSION: u32 = <Self as Job>::VERSION;
 }
 impl PurgeExpiredIdempotency {
     pub const NAME: &'static str = <Self as Job>::NAME;
+    pub const VERSION: u32 = <Self as Job>::VERSION;
 }

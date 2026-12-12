@@ -258,7 +258,7 @@ async fn insert_shipment(
     tx: &mut Tx<'_>,
     tenant_id: TenantId,
     input: &ShipmentInput,
-    labels: Enqueue<CreateShippingLabel>,
+    labels: Job<CreateShippingLabel>,
 ) -> Result<ShipmentReceipt> {
     let now = tx.now_utc();
     let shipment = Shipment::create()
@@ -279,7 +279,7 @@ async fn insert_shipment(
     auth.authorize_in_tx(cx, tx, CreateShipmentAction, &shipment)
         .await?;
     labels
-        .in_tx(
+        .enqueue(
             tx,
             CreateShippingLabel {
                 tenant_id: Some(tenant_id),
@@ -300,7 +300,7 @@ pub async fn shipment_create_form(
     (mut db, fraud, labels, auth): (
         Db,
         Service<FraudScorer>,
-        Enqueue<CreateShippingLabel>,
+        Job<CreateShippingLabel>,
         AuthCx<ManagedAuth<DispatchIdentity>>,
     ),
     ValidatedForm(input): ValidatedForm<ShipmentInput>,
@@ -358,7 +358,7 @@ pub async fn api_create_shipment(
     (mut db, fraud, labels, auth): (
         Db,
         Service<FraudScorer>,
-        Enqueue<CreateShippingLabel>,
+        Job<CreateShippingLabel>,
         AuthCx<ManagedAuth<DispatchIdentity>>,
     ),
     ValidatedJson(input): ValidatedJson<ShipmentInput>,
@@ -401,11 +401,7 @@ pub struct RefundReceipt {
 pub async fn api_refund_invoice(
     cx: &Cx,
     (tenant_id, invoice_id): (TenantId, InvoiceId),
-    (mut db, refunds, auth): (
-        Db,
-        Enqueue<IssueRefund>,
-        AuthCx<ManagedAuth<DispatchIdentity>>,
-    ),
+    (mut db, refunds, auth): (Db, Job<IssueRefund>, AuthCx<ManagedAuth<DispatchIdentity>>),
     ValidatedJson(input): ValidatedJson<RefundInput>,
 ) -> Result<(StatusCode, Json<RefundReceipt>)> {
     let input = input.into_inner();
@@ -437,7 +433,7 @@ pub async fn api_refund_invoice(
                 .await?;
             refunds
                 .delegated(ActorId::from_display(proof.user().id))
-                .in_tx(
+                .enqueue(
                     tx,
                     IssueRefund {
                         tenant_id: Some(tenant_id),
@@ -486,7 +482,7 @@ pub async fn api_tenant_analytics(
 
 pub async fn payment_webhook(
     cx: &Cx,
-    (mut db, webhooks): (Db, Enqueue<ProcessPaymentWebhook>),
+    (mut db, webhooks): (Db, Job<ProcessPaymentWebhook>),
     body: Body,
 ) -> Result<(StatusCode, Json<serde_json::Value>)> {
     let verified = verify_webhook_body(cx, body, now_utc(cx)?).await?;
@@ -498,7 +494,7 @@ pub async fn payment_webhook(
         IdempotencyKey::new(verified.replay_key)?,
         &(),
         async move |tx| {
-            webhooks.in_tx(tx, job).await?;
+            webhooks.enqueue(tx, job).await?;
             Ok(())
         },
     )

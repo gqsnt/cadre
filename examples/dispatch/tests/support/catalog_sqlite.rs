@@ -6,8 +6,10 @@ use crate::{
     ShipmentStatus, SyncShipment, Tenant,
 };
 use cadre::{
-    App, ConfigDocument, Job, Result, Routine, Schema,
+    App, ConfigDocument, Result, Schema,
     data::{CronCursor, OutboxEntry, OutboxState},
+    define::Job as _,
+    define::Routine as _,
 };
 
 fn app() -> App {

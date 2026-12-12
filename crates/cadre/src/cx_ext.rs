@@ -16,7 +16,7 @@ pub(crate) type BackgroundSlot = std::sync::Arc<std::sync::OnceLock<crate::Backg
 pub use cadre_jobs::RequestJobProducer as JobProducer;
 
 /// Low-level lookups that bypass route dependency checks.
-/// Prefer [`crate::Db`], [`crate::Service`], [`crate::Enqueue`] and [`crate::AuthCx`] in handlers.
+/// Prefer [`crate::Db`], [`crate::Service`], [`crate::Job`] and [`crate::AuthCx`] in handlers.
 pub trait CxUntypedExt {
     fn jobs(&self) -> Result<JobProducer>;
 

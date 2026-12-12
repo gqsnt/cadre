@@ -10,9 +10,10 @@ use std::{
 
 use cadre::{
     App, AppClock, Clock, Config, ConfigDocument, ConfigSection, Database, Db, DefaultQueue,
-    Delivery, Job, JobCx, JobEnqueueOptions, MigrationFile, MigrationSet, Mountable, PrimaryDb,
-    Profile, Result, RouteTree, RuntimeLoader, RuntimeScope, Scope, Secret, Service, TestClock,
-    TestLoader, define,
+    Delivery, JobCx, JobEnqueueOptions, MigrationFile, MigrationSet, Mountable, PrimaryDb, Profile,
+    Result, RouteTree, RuntimeLoader, RuntimeScope, Scope, Secret, Service, TestClock, TestLoader,
+    define,
+    define::Job as _,
     toasty::{ModelSet, sql},
     topcoat::router::RouterBuilder,
     verify_framework_migrations_applied,
@@ -558,7 +559,7 @@ async fn requested_service_opens_transitive_database_and_peer_inputs() {
 #[derive(Deserialize, Serialize)]
 struct ReportJob;
 
-impl Job for ReportJob {
+impl define::Job for ReportJob {
     type Inputs = ();
     const NAME: &'static str = "runtime.report";
 

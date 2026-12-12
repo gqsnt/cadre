@@ -20,13 +20,14 @@ use backroom::{
 use cadre::toasty_core::driver::operation::TransactionMode;
 use cadre::{
     Access, ActorId, AuthBackend, BindingPolicyExt, CancellationToken, Clock, ConfigDocument, Cx,
-    Data, DatabaseConfig, DefaultQueue, Driver, Guard, IdempotencyEntry, Job, JobEnqueueOptions,
-    Limit, ManagedAuth, PasswordHasher, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
+    Data, DatabaseConfig, DefaultQueue, Driver, Guard, IdempotencyEntry, JobEnqueueOptions, Limit,
+    ManagedAuth, PasswordHasher, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
     ResolvedConfig, Result, Router, RouterBuilderExt, Scope, TestClock,
     auth::{
         NewSession, PasswordHasherConfig, RotateOutcome, TenantScope, VerifyOutcome, token_hash_hex,
     },
     data::{CadreBearerToken, CadreSession, FlashEntry, OutboxEntry, OutboxState},
+    define::Job as _,
     forms::ProblemBody,
     http::finalize_response,
     jobs::ProcessOutcome,

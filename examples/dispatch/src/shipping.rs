@@ -5,8 +5,8 @@ use crate::{
     TrackingSweep,
 };
 use cadre::{
-    Service,
-    blueprint::modules::{Capped, Concurrency, High, JobOf, Low, RoutineOf},
+    Job, Routine, Service,
+    blueprint::modules::{Capped, Concurrency, High, Low},
     define,
 };
 
@@ -17,7 +17,7 @@ impl define::Module for Shipping {
         Service<FraudScorer>,
         Service<CarrierClient>,
         Concurrency<Carrier, 4, (High<CreateShippingLabel>, Capped<Low<SyncShipment>, 2>)>,
-        JobOf<CancelShipment>,
-        RoutineOf<TrackingSweep>,
+        Job<CancelShipment>,
+        Routine<TrackingSweep>,
     );
 }

@@ -10,7 +10,7 @@ use cadre::{
     jobs::ProcessOutcome,
     prelude::{
         AuthCx, BindingFormatExt, BindingPolicyExt, Cx, Delivery, Format, FromCx, IdentityLoader,
-        Job, JobCx, ManagedAuth, Result, RouterBuilderExt, Scope,
+        JobCx, ManagedAuth, Result, RouterBuilderExt, Scope,
     },
     toasty::Db as RawDb,
     toasty::{self, Executor},
@@ -116,7 +116,7 @@ impl DelegatedAction<ManagedAuth<TestIdentity>, Record> for Inspect {}
 #[derive(Serialize, Deserialize)]
 struct RecordJob(u64);
 
-impl Job for RecordJob {
+impl cadre::define::Job for RecordJob {
     type Inputs = cadre::Delegated<ManagedAuth<TestIdentity>>;
     const NAME: &'static str = "managed_auth.record";
 

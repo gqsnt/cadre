@@ -49,7 +49,7 @@ pub use cadre_jobs::Service;
 ///
 /// ```compile_fail,E0277
 /// use cadre::prelude::*;
-/// fn missing<J: Job, R: TypedRouteTree<Needs = RouteNeeds<Enqueue<J>>> + Default + 'static>() {
+/// fn missing<J: define::Job, R: TypedRouteTree<Needs = RouteNeeds<Job<J>>> + Default + 'static>() {
 ///     cadre::app!().routes::<R>();
 /// }
 /// ```
@@ -58,7 +58,7 @@ pub use cadre_jobs::Service;
 ///
 /// ```compile_fail,E0277
 /// use cadre::prelude::*;
-/// fn missing<L: Limit, R: TypedRouteTree<Needs = RouteNeeds<Enqueue<cadre::PurgeExpiredFlash>>> + Default + 'static>() {
+/// fn missing<L: Limit, R: TypedRouteTree<Needs = RouteNeeds<Job<cadre::PurgeExpiredFlash>>> + Default + 'static>() {
 ///     cadre::app!()
 ///         .concurrency::<L>(1, |g| g.job::<cadre::PurgeExpiredIdempotency>(Priority::Low))
 ///         .routes::<R>();
@@ -71,16 +71,16 @@ pub use cadre_jobs::Service;
 /// use cadre::prelude::*;
 /// fn missing<J, L, R>()
 /// where
-///     J: Job<Inputs = Service<String>>,
+///     J: define::Job<Inputs = Service<String>>,
 ///     L: Limit,
-///     R: TypedRouteTree<Needs = RouteNeeds<Enqueue<J>>> + Default + 'static,
+///     R: TypedRouteTree<Needs = RouteNeeds<Job<J>>> + Default + 'static,
 /// {
 ///     cadre::app!()
 ///         .concurrency::<L>(1, |g| g.job::<J>(Priority::High))
 ///         .routes::<R>();
 /// }
 /// ```
-pub use cadre_jobs::Enqueue;
+pub use cadre_jobs::Enqueue as Job;
 
 /// Request access to a registered auth backend. Guests can extract this handle
 /// too. Use [`Self::identity`] when the handler requires a signed-in user.

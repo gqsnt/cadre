@@ -132,7 +132,7 @@ fn compile_fail(case: &str, source: &str, markers: &[&str]) {
 
 #[test]
 fn optional_service_inputs_are_limited_to_config() {
-    for input in ["Service<String>", "Db", "Enqueue<cadre::PurgeExpiredFlash>"] {
+    for input in ["Service<String>", "Db", "Job<cadre::PurgeExpiredFlash>"] {
         compile_fail(
             input,
             &format!(
@@ -145,7 +145,7 @@ fn optional_service_inputs_are_limited_to_config() {
 
 #[test]
 fn job_inputs_cannot_be_optional() {
-    for input in ["Service<String>", "Db", "Enqueue<cadre::PurgeExpiredFlash>"] {
+    for input in ["Service<String>", "Db", "Job<cadre::PurgeExpiredFlash>"] {
         compile_fail(
             input,
             &format!("fn check() {{ let _ = Option::<{input}>::describe; }}"),
@@ -239,12 +239,12 @@ fn route_missing_job() {
     missing_dependency(
         "route_missing_job",
         r#"
-fn build<R: TypedRouteTree<Needs = RouteNeeds<Enqueue<cadre::PurgeExpiredFlash>>> + Default + 'static>() {
+fn build<R: TypedRouteTree<Needs = RouteNeeds<Job<cadre::PurgeExpiredFlash>>> + Default + 'static>() {
     cadre::app!().routes::<R>();
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `R`",
-        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or JobOf<PurgeExpiredFlash> in a module",
+        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or Job<PurgeExpiredFlash> in a module",
     );
 }
 
@@ -256,7 +256,7 @@ fn delegated_job_missing_auth() {
 fn build<B, J, R>()
 where
     B: cadre::AuthBackend,
-    J: Job<Inputs = Delegated<B>>,
+    J: define::Job<Inputs = Delegated<B>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     cadre::app!().job::<J>().routes::<R>();
@@ -294,7 +294,7 @@ fn shared_job_missing_service() {
         r#"
 fn build<J, L, R>()
 where
-    J: Job<Inputs = Service<String>>,
+    J: define::Job<Inputs = Service<String>>,
     L: Limit,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
@@ -313,7 +313,7 @@ fn routine_missing_service() {
         r#"
 fn build<T, R>()
 where
-    T: Routine<Inputs = Service<String>>,
+    T: define::Routine<Inputs = Service<String>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     cadre::app!().routine::<T>().routes::<R>();
@@ -333,7 +333,7 @@ struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
 fn build<T, R>()
 where
-    T: Routine<Inputs = Db<AnalyticsDb>>,
+    T: define::Routine<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     cadre::app!().routine::<T>().routes::<R>();
@@ -353,7 +353,7 @@ struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
 fn build<J, R>()
 where
-    J: Job<Inputs = Db<AnalyticsDb>>,
+    J: define::Job<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     cadre::app!().job::<J>().routes::<R>();
@@ -529,7 +529,7 @@ fn max_concurrent_requires_an_adjacent_uncapped_job() {
         compile_fail(
             case,
             &format!(
-                "fn build<J: Job<Inputs = ()>, L: Limit>() {{ let _ = cadre::app!().{chain}; }}"
+                "fn build<J: define::Job<Inputs = ()>, L: Limit>() {{ let _ = cadre::app!().{chain}; }}"
             ),
             &["error[E0599]", "no method named `max_concurrent`"],
         );
@@ -543,14 +543,14 @@ fn job_missing_enqueue_target() {
         r#"
 fn build<Producer, R>()
 where
-    Producer: Job<Inputs = ((), Enqueue<cadre::PurgeExpiredFlash>)>,
+    Producer: define::Job<Inputs = ((), Job<cadre::PurgeExpiredFlash>)>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     cadre::app!().job::<Producer>().routes::<R>();
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `Producer`",
-        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or JobOf<PurgeExpiredFlash> in a module",
+        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or Job<PurgeExpiredFlash> in a module",
     );
 }
 
@@ -561,14 +561,14 @@ fn routine_missing_enqueue_target() {
         r#"
 fn build<Producer, R>()
 where
-    Producer: Routine<Inputs = Enqueue<cadre::PurgeExpiredFlash>>,
+    Producer: define::Routine<Inputs = Job<cadre::PurgeExpiredFlash>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     cadre::app!().routine::<Producer>().routes::<R>();
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `Producer`",
-        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or JobOf<PurgeExpiredFlash> in a module",
+        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or Job<PurgeExpiredFlash> in a module",
     );
 }
 
@@ -657,8 +657,8 @@ mod shipping {
 fn build<Carrier, SyncShipment, TrackingSweep, R>()
 where
     Carrier: Limit,
-    SyncShipment: Job<Inputs = (Service<CarrierClient>, Service<AuditSink>)>,
-    TrackingSweep: Routine<Inputs = Enqueue<SyncShipment>>,
+    SyncShipment: define::Job<Inputs = (Service<CarrierClient>, Service<AuditSink>)>,
+    TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = shipping::install!(cadre::app!());
@@ -693,7 +693,7 @@ impl Limit for Carrier {
 #[derive(Serialize, Deserialize)]
 #[serde(crate = "cadre::serde")]
 struct SyncShipment { shipment_id: u64 }
-impl Job for SyncShipment {
+impl define::Job for SyncShipment {
     type Inputs = (Service<CarrierClient>, Service<AuditSink>);
     const NAME: &'static str = "sync_shipment";
     async fn run(self, _: &JobCx, _: Delivery, _: Self::Inputs) -> Result<()> {
@@ -726,8 +726,8 @@ mod shipping {
 }
 fn build<SyncShipment, TrackingSweep, R>(routes: R)
 where
-    SyncShipment: Job<Inputs = ()>,
-    TrackingSweep: Routine<Inputs = Enqueue<SyncShipment>>,
+    SyncShipment: define::Job<Inputs = ()>,
+    TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + 'static,
 {
     let app = shipping::install!(cadre::app!());
@@ -735,7 +735,7 @@ where
 }
 "#,
         "unregistered job `SyncShipment` required by `TrackingSweep`",
-        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or JobOf<SyncShipment> in a module",
+        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or Job<SyncShipment> in a module",
     );
 }
 
@@ -782,15 +782,15 @@ fn named_shipping_missing_sync_names_tracking_sweep() {
     missing_dependency(
         "named_shipping_missing_sync",
         r#"
-use cadre::blueprint::modules::{Module, RoutineOf};
+use cadre::blueprint::modules::{Module, Routine};
 struct Shipping<T>(std::marker::PhantomData<T>);
 impl<T> Module for Shipping<T> {
-    type Registrations = RoutineOf<T>;
+    type Registrations = Routine<T>;
 }
 fn build<SyncShipment, TrackingSweep, R>(routes: R)
 where
-    SyncShipment: Job<Inputs = ()>,
-    TrackingSweep: Routine<Inputs = Enqueue<SyncShipment>>,
+    SyncShipment: define::Job<Inputs = ()>,
+    TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + 'static,
 {
     let app = cadre::app!().module::<Shipping<TrackingSweep>>();
@@ -798,7 +798,7 @@ where
 }
 "#,
         "unregistered job `SyncShipment` required by `TrackingSweep`",
-        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or JobOf<SyncShipment> in a module",
+        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or Job<SyncShipment> in a module",
     );
 }
 
@@ -817,7 +817,7 @@ impl<L, J> Module for Shipping<L, J> {
 fn build<Carrier, SyncShipment, R>()
 where
     Carrier: Limit,
-    SyncShipment: Job<Inputs = Service<CarrierClient>>,
+    SyncShipment: define::Job<Inputs = Service<CarrierClient>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = cadre::app!().module::<Shipping<Carrier, SyncShipment>>();
@@ -834,16 +834,16 @@ fn named_module_missing_database() {
     missing_dependency(
         "named_module_missing_database",
         r#"
-use cadre::blueprint::modules::{Capped, JobOf, Module};
+use cadre::blueprint::modules::{Capped, Job, Module};
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
 struct Metrics<J>(std::marker::PhantomData<J>);
 impl<J> Module for Metrics<J> {
-    type Registrations = Capped<JobOf<J>, 3>;
+    type Registrations = Capped<Job<J>, 3>;
 }
 fn build<RollupDayMetrics, R>()
 where
-    RollupDayMetrics: Job<Inputs = Db<AnalyticsDb>>,
+    RollupDayMetrics: define::Job<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = cadre::app!().module::<Metrics<RollupDayMetrics>>();
@@ -860,15 +860,15 @@ fn named_shipping_missing_auth() {
     missing_dependency(
         "named_shipping_missing_auth",
         r#"
-use cadre::blueprint::modules::{JobOf, Module};
+use cadre::blueprint::modules::{Job, Module};
 struct Shipping<J>(std::marker::PhantomData<J>);
 impl<J> Module for Shipping<J> {
-    type Registrations = JobOf<J>;
+    type Registrations = Job<J>;
 }
 fn build<B, CancelShipment, R>()
 where
     B: cadre::AuthBackend,
-    CancelShipment: Job<Inputs = Delegated<B>>,
+    CancelShipment: define::Job<Inputs = Delegated<B>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = cadre::app!().module::<Shipping<CancelShipment>>();
@@ -890,12 +890,12 @@ fn named_module_closes_pending_job_slots() {
             case,
             &format!(
                 r#"
-use cadre::blueprint::modules::{{JobOf, Module}};
+use cadre::blueprint::modules::{{Job, Module}};
 struct Empty;
 impl Module for Empty {{ type Registrations = (); }}
 struct Shipping<J>(std::marker::PhantomData<J>);
-impl<J> Module for Shipping<J> {{ type Registrations = JobOf<J>; }}
-fn build<J: Job<Inputs = ()>>() {{
+impl<J> Module for Shipping<J> {{ type Registrations = Job<J>; }}
+fn build<J: define::Job<Inputs = ()>>() {{
     let app = cadre::app!().{chain};
     let _ = app.max_concurrent(2);
 }}
@@ -911,16 +911,16 @@ fn plan_missing_database_names_module_job() {
     missing_dependency(
         "plan_missing_database",
         r#"
-use cadre::blueprint::modules::{JobOf, Module, PlanRoutes};
+use cadre::blueprint::modules::{Job, Module, PlanRoutes};
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
 struct Metrics<J>(std::marker::PhantomData<J>);
 impl<J> Module for Metrics<J> {
-    type Registrations = (JobOf<J>,);
+    type Registrations = (Job<J>,);
 }
 fn build<Rollup, R>()
 where
-    Rollup: Job<Inputs = Db<AnalyticsDb>>,
+    Rollup: define::Job<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = cadre::app!().plan().module::<Metrics<Rollup>>();
@@ -989,16 +989,16 @@ fn plan_primary_does_not_cover_analytics() {
     missing_dependency(
         "plan_primary_only",
         r#"
-use cadre::blueprint::modules::{JobOf, Module, PlanRoutes};
+use cadre::blueprint::modules::{Job, Module, PlanRoutes};
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
 struct Reporting<J>(std::marker::PhantomData<J>);
 impl<J> Module for Reporting<J> {
-    type Registrations = JobOf<J>;
+    type Registrations = Job<J>;
 }
 fn build<Rollup, R>(schema: cadre::Schema)
 where
-    Rollup: Job<Inputs = (Db<PrimaryDb>, Db<AnalyticsDb>)>,
+    Rollup: define::Job<Inputs = (Db<PrimaryDb>, Db<AnalyticsDb>)>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = cadre::app!().plan()
@@ -1017,15 +1017,15 @@ fn plan_missing_job_names_shipping_routine() {
     missing_dependency(
         "plan_missing_sync",
         r#"
-use cadre::blueprint::modules::{Module, PlanRoutes, RoutineOf};
+use cadre::blueprint::modules::{Module, PlanRoutes, Routine};
 struct Shipping<T>(std::marker::PhantomData<T>);
 impl<T> Module for Shipping<T> {
-    type Registrations = RoutineOf<T>;
+    type Registrations = Routine<T>;
 }
 fn build<SyncShipment, TrackingSweep, R>(routes: R)
 where
-    SyncShipment: Job<Inputs = ()>,
-    TrackingSweep: Routine<Inputs = Enqueue<SyncShipment>>,
+    SyncShipment: define::Job<Inputs = ()>,
+    TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + 'static,
 {
     let app = cadre::app!().plan().module::<Shipping<TrackingSweep>>();
@@ -1033,7 +1033,7 @@ where
 }
 "#,
         "unregistered job `SyncShipment` required by `TrackingSweep`",
-        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or JobOf<SyncShipment> in a module",
+        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or Job<SyncShipment> in a module",
     );
 }
 
@@ -1042,15 +1042,15 @@ fn plan_missing_managed_auth_names_shipping_job() {
     missing_dependency(
         "plan_missing_managed_auth",
         r#"
-use cadre::blueprint::modules::{JobOf, Module, PlanRoutes};
+use cadre::blueprint::modules::{Job, Module, PlanRoutes};
 struct Shipping<J>(std::marker::PhantomData<J>);
 impl<J> Module for Shipping<J> {
-    type Registrations = JobOf<J>;
+    type Registrations = Job<J>;
 }
 fn build<L, CancelShipment, R>()
 where
     L: IdentityLoader,
-    CancelShipment: Job<Inputs = Delegated<ManagedAuth<L>>>,
+    CancelShipment: define::Job<Inputs = Delegated<ManagedAuth<L>>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = cadre::app!().plan().module::<Shipping<CancelShipment>>();
@@ -1059,5 +1059,92 @@ where
 "#,
         "missing auth backend `cadre::ManagedAuth<L>` required by `CancelShipment`",
         ".auth_managed::<...>() before finalizing routes",
+    );
+}
+
+#[test]
+fn plan_caps_require_an_adjacent_uncapped_job() {
+    for (case, chain) in [
+        (
+            "plan_twice",
+            "job::<J>().max_concurrent(0).max_concurrent(2)",
+        ),
+        ("plan_module_only", "module::<Shipping>().max_concurrent(2)"),
+        ("plan_provider", "job::<J>().provide(42).max_concurrent(2)"),
+        (
+            "plan_routine",
+            "job::<J>().routine::<R>().max_concurrent(2)",
+        ),
+        (
+            "plan_module",
+            "job::<J>().module::<Shipping>().max_concurrent(2)",
+        ),
+    ] {
+        compile_fail(
+            case,
+            &format!(
+                r#"
+struct Shipping;
+impl define::Module for Shipping {{
+    type Registrations = Job<cadre::PurgeExpiredFlash>;
+}}
+fn build<J: define::Job<Inputs = ()>, R: define::Routine<Inputs = ()>>() {{
+    let _ = cadre::app!().plan().{chain};
+}}
+"#
+            ),
+            &["error[E0599]", "no method named `max_concurrent`"],
+        );
+    }
+}
+
+#[test]
+fn direct_plan_preserves_missing_target_owner() {
+    for (method, definition) in [("job", "Job"), ("routine", "Routine")] {
+        missing_dependency(
+            method,
+            &format!(
+                r#"
+use cadre::blueprint::modules::PlanRoutes;
+fn build<Producer, R>()
+where
+    Producer: define::{definition}<Inputs = Job<cadre::PurgeExpiredFlash>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{{
+    cadre::app!().plan().{method}::<Producer>().routes::<R>();
+}}
+"#
+            ),
+            "unregistered job `PurgeExpiredFlash` required by `Producer`",
+            ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or Job<PurgeExpiredFlash> in a module",
+        );
+    }
+}
+
+#[test]
+fn typed_producer_requires_primary_transaction_and_matching_payload() {
+    compile_fail(
+        "wrong_tx",
+        r#"
+struct Analytics;
+impl define::Database for Analytics { const NAME: &'static str = "analytics"; }
+async fn submit<J: define::Job>(jobs: Job<J>, tx: &mut Tx<'_, Analytics>, payload: J) {
+    let _ = jobs.enqueue(tx, payload).await;
+}
+"#,
+        &["error[E0308]", "PrimaryDb", "Analytics"],
+    );
+    compile_fail(
+        "wrong_payload",
+        r#"
+async fn submit<J: define::Job, K: define::Job>(jobs: Job<J>, tx: &mut Tx<'_>, payload: K) {
+    let _ = jobs.enqueue(tx, payload).await;
+}
+"#,
+        &[
+            "error[E0308]",
+            "expected type parameter `J`",
+            "found type parameter `K`",
+        ],
     );
 }

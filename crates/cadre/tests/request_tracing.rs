@@ -179,11 +179,11 @@ struct RecordRequest {
     enqueue_follow_up: bool,
 }
 
-impl Job for RecordRequest {
-    type Inputs = Enqueue<Self>;
+impl define::Job for RecordRequest {
+    type Inputs = Job<Self>;
     const NAME: &'static str = "test.record_request";
 
-    async fn run(self, cx: &JobCx, delivery: Delivery, follow_up: Enqueue<Self>) -> Result<()> {
+    async fn run(self, cx: &JobCx, delivery: Delivery, follow_up: Job<Self>) -> Result<()> {
         assert_eq!(cx.caused_by_request_id(), Some(self.expected_id.as_str()));
         if self.enqueue_follow_up {
             assert_eq!(
@@ -193,7 +193,7 @@ impl Job for RecordRequest {
             let mut db = cx.db();
             let mut tx = db.begin().await?;
             follow_up
-                .in_tx_with(
+                .enqueue_with(
                     &mut tx,
                     Self {
                         enqueue_follow_up: false,

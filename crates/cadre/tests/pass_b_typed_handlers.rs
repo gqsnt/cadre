@@ -46,7 +46,7 @@ struct Notify {
     message: String,
 }
 
-impl Job for Notify {
+impl define::Job for Notify {
     type Inputs = Service<Brand>;
     const NAME: &'static str = "notify";
 
@@ -59,7 +59,7 @@ impl Job for Notify {
     }
 }
 
-type Dependencies = (Db, Service<Brand>, Enqueue<Notify>);
+type Dependencies = (Db, Service<Brand>, Job<Notify>);
 
 async fn refund(
     cx: &Cx,
@@ -77,11 +77,11 @@ async fn refund(
     if input.commit {
         notify
             .delegated(ActorId::new("7"))
-            .in_tx_with(&mut tx, job, JobEnqueueOptions::default().max_attempts(2))
+            .enqueue_with(&mut tx, job, JobEnqueueOptions::default().max_attempts(2))
             .await?;
         tx.commit().await?;
     } else {
-        notify.in_tx(&mut tx, job).await?;
+        notify.enqueue(&mut tx, job).await?;
         tx.rollback().await?;
     }
     Ok("ok")
@@ -201,6 +201,6 @@ fn twelve_extractors_preserve_their_needs() {
         (),
         (),
         (),
-        Enqueue<Notify>,
+        Job<Notify>,
     )>();
 }
