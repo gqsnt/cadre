@@ -85,3 +85,7 @@ mod test_postgres;
 #[cfg(test)]
 #[path = "../tests/support/catalog_sqlite.rs"]
 mod catalog_sqlite;
+
+#[cfg(test)]
+#[path = "../tests/support/composition.rs"]
+mod composition;

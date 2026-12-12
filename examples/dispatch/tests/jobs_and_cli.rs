@@ -21,7 +21,7 @@ use cadre::{
     jobs::ProcessOutcome,
 };
 use dispatch::{
-    Account, AnalyticsDb, AuditSink, CancelShipment, Carrier, CarrierClient, ChargeInvoice,
+    Account, AnalyticsDb, AuditSink, CancelShipment, CarrierClient, ChargeInvoice,
     CreateShippingLabel, DailyMetric, DailyRollupTrigger, Invoice, InvoiceStatus, IssueRefund,
     MailerService, Membership, PaymentGateway, PaymentOperation, ProcessPaymentWebhook,
     PruneAuditTrail, Role, RollupDayMetrics, SendInvoiceEmail, SendShipmentAlert, Shipment,
@@ -1022,59 +1022,122 @@ async fn tracking_sweep_records_a_cursor_with_only_the_primary_database() -> Res
     Ok(())
 }
 
-// Compile the private fragments against Dispatch's public types in this test crate.
-#[path = "../src/audit.rs"]
-mod audit;
-#[path = "../src/shipping.rs"]
-mod shipping;
+#[tokio::test]
+async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<()> {
+    use dispatch::{AppRoutes, Mailer};
+    use std::any::type_name;
 
-mod composition {
-    use super::{audit, shipping};
-    use cadre::prelude::*;
-    use dispatch::{AuditConfig, AuditSink, DispatchIdentity};
-
-    struct Routes(Scope);
-
-    impl Default for Routes {
-        fn default() -> Self {
-            Self(Scope::root())
-        }
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("cadre.toml");
+    let base = test_config::with_targets(
+        "postgresql://offline/main",
+        "postgresql://offline/analytics",
+    );
+    std::fs::write(&config, &base)?;
+    let args = [
+        "dispatch",
+        "--config",
+        config.to_str().unwrap(),
+        "--secrets",
+        "missing.toml",
+        "describe",
+        "--tree",
+    ];
+    let mut human = Vec::new();
+    app().run_with(args, &mut human).await?;
+    let human = String::from_utf8(human)?;
+    for expected in [
+        "Shipping",
+        "Audit",
+        "needs service Audit::AuditSink",
+        "enqueues SyncShipment",
+        "limit Carrier (carrier) max=4",
+        "priority=low cap=2 limit=carrier",
+    ] {
+        assert!(human.contains(expected), "{human}");
     }
 
-    impl TypedRouteTree for Routes {
-        type Needs = RouteNeeds<Enqueue<crate::SyncShipment>>;
-
-        fn root_scope(&self) -> &Scope {
-            &self.0
-        }
-
-        fn mount_typed(self, router: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
-            router
-        }
+    std::fs::write(
+        &config,
+        format!(
+            "{base}\n[limits.carrier]\nmax = 7\n[jobs.policy.\"dispatch.sync_shipment\"]\nconcurrency = 3\n"
+        ),
+    )?;
+    let json = || async {
+        let mut bytes = Vec::new();
+        app()
+            .run_with(args.into_iter().chain(["--json"]), &mut bytes)
+            .await
+            .unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    let output = json().await;
+    assert_eq!(output, json().await);
+    for private in ["postgresql", "dev-carrier-token", config.to_str().unwrap()] {
+        assert!(!output.contains(private));
     }
-
-    #[test]
-    fn fragments_compose_in_either_order() {
-        let app = shipping::install!(cadre::app!());
-        let _ = audit::install!(app)
-            .auth_managed::<DispatchIdentity>()
-            .routes::<Routes>();
-
-        let app = audit::install!(cadre::app!());
-        let _ = shipping::install!(app)
-            .auth_managed::<DispatchIdentity>()
-            .routes_typed_with(|_| Ok(Routes::default()));
+    let tree: serde_json::Value = serde_json::from_str(&output)?;
+    let node = |ty: &str| {
+        tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["rust_type"] == ty)
+            .unwrap()
+    };
+    assert_eq!(node(type_name::<Mailer>())["domain"], "root");
+    assert_eq!(node(type_name::<dispatch::Carrier>())["max"], 7);
+    assert_eq!(node(type_name::<CreateShippingLabel>())["cap"], 7);
+    let sync = node(type_name::<SyncShipment>());
+    assert_eq!(sync["domain"], "Shipping");
+    assert_eq!(sync["priority"], "low");
+    assert_eq!(sync["cap"], 3);
+    assert_eq!(sync["limit"], "carrier");
+    let edge = |owner: &str, kind: &str, target: &str| {
+        tree["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["owner"] == owner && e["kind"] == kind && e["target"] == target)
+            .unwrap()
+    };
+    assert_eq!(
+        edge(
+            type_name::<SyncShipment>(),
+            "service",
+            type_name::<AuditSink>()
+        )["target_domain"],
+        "Audit"
+    );
+    assert_eq!(
+        edge(
+            type_name::<TrackingSweep>(),
+            "enqueue",
+            type_name::<SyncShipment>()
+        )["owner_domain"],
+        "Shipping"
+    );
+    assert_eq!(
+        edge(
+            type_name::<dispatch::DispatchHttp>(),
+            "service",
+            type_name::<AuditSink>()
+        )["target_domain"],
+        "Audit"
+    );
+    for (kind, target) in [
+        ("database", type_name::<AnalyticsDb>()),
+        (
+            "auth",
+            type_name::<ManagedAuth<dispatch::DispatchIdentity>>(),
+        ),
+        ("service", type_name::<PaymentGateway>()),
+        ("enqueue", type_name::<CreateShippingLabel>()),
+    ] {
+        assert_eq!(
+            edge(type_name::<AppRoutes>(), kind, target)["owner_domain"],
+            "root"
+        );
     }
-
-    #[test]
-    fn shipping_accepts_a_provided_sink() -> Result<()> {
-        let sink = AuditSink::boot(AuditConfig {
-            retention_days: 1,
-            environment: "test".into(),
-        })?;
-        let _ = shipping::install!(cadre::app!().provide(sink))
-            .auth_managed::<DispatchIdentity>()
-            .routes::<Routes>();
-        Ok(())
-    }
+    Ok(())
 }

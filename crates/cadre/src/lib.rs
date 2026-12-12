@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod blueprint;
+mod composition;
 pub mod config;
 pub mod cx_ext;
 pub mod database;

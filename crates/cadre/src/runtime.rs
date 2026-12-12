@@ -546,6 +546,9 @@ enum Mode {
     Check,
     /// Show registered routes, databases, queues, jobs, and crons.
     Describe {
+        /// Show declared application dependencies grouped by domain.
+        #[arg(long)]
+        tree: bool,
         /// Emit JSON.
         #[arg(long)]
         json: bool,
@@ -635,7 +638,14 @@ impl App {
             _ => ConfigDocument::load_files(&path, args.secrets.as_deref())?,
         };
         match &mode {
-            Mode::Describe { json } => return app.describe_plan(&document)?.write_to(*json, out),
+            Mode::Describe { json, tree } => {
+                let (plan, graph) = app.describe_plan(&document)?;
+                return if *tree {
+                    graph.write_to(&plan, *json, out)
+                } else {
+                    plan.write_to(*json, out)
+                };
+            }
             Mode::Worker { queues, only } => {
                 return app
                     .background(&document, Some(queues), only, shutdown_signal())
@@ -805,7 +815,7 @@ impl Runtime {
                 self.check_databases().await?;
                 writeln!(out, "OK")?;
             }
-            Mode::Describe { json } => self.write_description(json, out)?,
+            Mode::Describe { json, .. } => self.write_description(json, out)?,
             Mode::Migrate { .. } => unreachable!("migrate is dispatched before full startup"),
         }
         Ok(())
@@ -871,7 +881,13 @@ mod tests {
             );
         }
         runtime
-            .run_mode(Mode::Describe { json: false }, Vec::new())
+            .run_mode(
+                Mode::Describe {
+                    json: false,
+                    tree: false,
+                },
+                Vec::new(),
+            )
             .await
             .unwrap();
     }

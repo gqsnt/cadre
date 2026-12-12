@@ -1,7 +1,20 @@
 //! Type-level dependency lists. Each lookup has its own inferred position,
 //! so declarations can appear in any order and consumers can reuse a key.
 
-use std::marker::PhantomData;
+use std::{any::type_name, marker::PhantomData};
+
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyKind {
+    Database,
+    Service,
+    Auth,
+    Enqueue,
+}
+
+#[doc(hidden)]
+pub type DependencyVisitor<'a> = dyn FnMut(&'static str, DependencyKind, &'static str) + 'a;
 
 pub struct Nil;
 pub struct Cons<H, T>(PhantomData<(H, T)>);
@@ -16,7 +29,10 @@ pub struct AuthKey<B>(PhantomData<B>);
     message = "missing application dependency `{K}`",
     note = "declare the required database, service, job or authentication backend before finalizing routes"
 )]
-pub trait Has<K, I> {}
+pub trait Has<K, I> {
+    #[doc(hidden)]
+    fn visit_need(_: &mut DependencyVisitor<'_>) {}
+}
 impl<K, T> Has<K, Here> for Cons<K, T> {}
 impl<K, H, T: Has<K, I>, I> Has<K, There<I>> for Cons<H, T> {}
 
@@ -44,6 +60,13 @@ impl<Dbs, Svcs, Jobs, Auths, D, Owner, I> Has<Need<DbKey<D>, Owner>, I>
 where
     D: RegisteredDb<Dbs, Owner, I>,
 {
+    fn visit_need(visit: &mut DependencyVisitor<'_>) {
+        visit(
+            type_name::<Owner>(),
+            DependencyKind::Database,
+            type_name::<D>(),
+        );
+    }
 }
 
 #[diagnostic::on_unimplemented(
@@ -59,6 +82,13 @@ impl<Dbs, Svcs, Jobs, Auths, S, Owner, I> Has<Need<SvcKey<S>, Owner>, I>
 where
     S: RegisteredSvc<Svcs, Owner, I>,
 {
+    fn visit_need(visit: &mut DependencyVisitor<'_>) {
+        visit(
+            type_name::<Owner>(),
+            DependencyKind::Service,
+            type_name::<S>(),
+        );
+    }
 }
 
 #[diagnostic::on_unimplemented(
@@ -74,6 +104,13 @@ impl<Dbs, Svcs, Jobs, Auths, J, Owner, I> Has<Need<JobKey<J>, Owner>, I>
 where
     J: RegisteredJob<Jobs, Owner, I>,
 {
+    fn visit_need(visit: &mut DependencyVisitor<'_>) {
+        visit(
+            type_name::<Owner>(),
+            DependencyKind::Enqueue,
+            type_name::<J>(),
+        );
+    }
 }
 
 #[diagnostic::on_unimplemented(
@@ -89,11 +126,25 @@ impl<Dbs, Svcs, Jobs, Auths, B, Owner, I> Has<Need<AuthKey<B>, Owner>, I>
 where
     B: RegisteredAuth<Auths, Owner, I>,
 {
+    fn visit_need(visit: &mut DependencyVisitor<'_>) {
+        visit(type_name::<Owner>(), DependencyKind::Auth, type_name::<B>());
+    }
 }
 
-pub trait Satisfies<Req, I> {}
+pub trait Satisfies<Req, I> {
+    #[doc(hidden)]
+    fn visit_needs(_: &mut DependencyVisitor<'_>) {}
+}
 impl<P> Satisfies<Nil, Nil> for P {}
-impl<P, K, T, I, J> Satisfies<Cons<K, T>, Cons<I, J>> for P where P: Has<K, I> + Satisfies<T, J> {}
+impl<P, K, T, I, J> Satisfies<Cons<K, T>, Cons<I, J>> for P
+where
+    P: Has<K, I> + Satisfies<T, J>,
+{
+    fn visit_needs(visit: &mut DependencyVisitor<'_>) {
+        <P as Has<K, I>>::visit_need(visit);
+        <P as Satisfies<T, J>>::visit_needs(visit);
+    }
+}
 
 pub trait List {
     type Tagged<Owner>: List;

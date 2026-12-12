@@ -26,6 +26,7 @@ use crate::{
     service::{ScopedDatabases, ServiceConfig},
 };
 
+use crate::composition::{Graph, Kind};
 use crate::env::{Concat, Cons, Env, InputNeeds, List, Nil, Satisfies, TagNeeds};
 use cadre_jobs::{Limit, Priority, RoutineRegistry, WorkPlan};
 
@@ -78,12 +79,13 @@ impl<Dbs, Svcs, Jobs, Auths, R: List, I, Slot> AppBuilder<Env<Dbs, Svcs, Jobs, A
     where
         S::Inputs: InputNeeds,
     {
-        AppBuilder::wrap(self.app.service::<S>())
+        AppBuilder::wrap(self.app.register_service::<S>(false))
     }
     pub fn provide<S: Clone + Send + Sync + 'static>(
         mut self,
         fake: S,
     ) -> WithProvided<Dbs, Svcs, Jobs, Auths, R, I, S> {
+        self.app.graph.add::<S>(Kind::Provided, None);
         self.app.services.provide(fake);
         AppBuilder::wrap(self.app)
     }
@@ -122,11 +124,24 @@ impl<P, R: List, I> AppBuilder<P, R, I> {
 }
 
 impl<P, R: List, I, Slot> AppBuilder<P, R, I, Slot> {
+    /// Label a private registration fragment. Both boundaries consume any pending job slot.
+    #[doc(hidden)]
+    pub fn domain<Q, N: List, J, End>(
+        mut self,
+        name: &'static str,
+        install: impl FnOnce(AppBuilder<P, R, I>) -> AppBuilder<Q, N, J, End>,
+    ) -> AppBuilder<Q, N, J> {
+        let previous = self.app.graph.domain.replace(name);
+        let mut app = install(AppBuilder::wrap(self.app)).app;
+        app.graph.domain = previous;
+        AppBuilder::wrap(app)
+    }
+
     pub fn extend<E: HttpExtension>(self) -> AppBuilder<P, WithInputs<R, E::Inputs, E>, I>
     where
         E::Inputs: InputNeeds,
     {
-        AppBuilder::wrap(self.app.extend::<E>())
+        AppBuilder::wrap(self.app.register_extend::<E>(false))
     }
     pub fn error_type<E: IntoProblem>(self) -> AppBuilder<P, R, I> {
         AppBuilder::wrap(self.app.error_type::<E>())
@@ -152,15 +167,21 @@ impl<P, R: List, I, Slot> AppBuilder<P, R, I, Slot> {
         self.app.add_routine::<T>(false);
         AppBuilder::wrap(self.app)
     }
-    fn finish<T: RouteTree + 'static>(
+    fn finish<T: RouteTree + 'static, Needs, Proof>(
         mut self,
         make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,
-    ) -> App {
+        opaque: bool,
+    ) -> App
+    where
+        P: Satisfies<Needs, Proof>,
+    {
+        self.app.graph.add::<T>(Kind::Routes, None).opaque = opaque;
+        self.app.graph.collect::<P, Needs, Proof>();
         if self.app.routine_housekeeping != Some(Housekeeping::Disabled) {
             self.app.add_routine::<PurgeExpiredFlash>(true);
             self.app.add_routine::<PurgeExpiredIdempotency>(true);
         }
-        self.app.routes_with(make)
+        self.app.register_routes(make)
     }
 }
 
@@ -179,7 +200,7 @@ impl<P, Req: List, I, Slot> AppBuilder<P, Req, I, Slot> {
         R: TypedRouteTree + Default + 'static,
         P: Satisfies<Concat<Req, TagNeeds<R::Needs, R>>, I>,
     {
-        self.finish(|_| Ok(R::default()))
+        self.finish::<R, Concat<Req, TagNeeds<R::Needs, R>>, I>(|_| Ok(R::default()), false)
     }
 }
 
@@ -190,7 +211,7 @@ impl<P, Req: List, Slot> AppBuilder<P, Req, Nil, Slot> {
         R: TypedRouteTree + 'static,
         P: Satisfies<Concat<Req, TagNeeds<R::Needs, R>>, I>,
     {
-        self.finish(f)
+        self.finish::<R, Concat<Req, TagNeeds<R::Needs, R>>, I>(f, false)
     }
 }
 
@@ -202,7 +223,7 @@ impl<P, R: List, I, Slot> AppBuilder<P, R, I, Slot> {
     where
         P: Satisfies<R, I>,
     {
-        self.finish(make)
+        self.finish::<T, R, I>(make, true)
     }
     pub fn debug_fallback_dir(&self) -> Option<&Path>
     where
@@ -273,6 +294,7 @@ impl<Dbs, Svcs, Jobs: List, Auths, R: List, N: List, G: List, I, Slot, End>
             slot: (),
             state: PhantomData,
         });
+        self.app.graph.add::<L>(Kind::Limit, Some(L::NAME));
         self.app.limits.push(LimitDecl {
             name: L::NAME,
             max,
@@ -333,6 +355,7 @@ type BootStep = Box<dyn FnOnce(&Boot<'_>) -> Result<BuilderStep>>;
 #[derive(Default)]
 #[must_use]
 pub struct App {
+    graph: Graph,
     debug_fallback_dir: Option<&'static str>,
     pub(crate) databases: Vec<DatabaseDeclaration>,
     pub(crate) services: ServiceGraph,
@@ -378,6 +401,7 @@ impl App {
 
     /// Declares the models, migrations and driver for database D.
     pub fn database<D: Database>(mut self, schema: crate::Schema) -> Self {
+        self.graph.add::<D>(Kind::Database, Some(D::NAME));
         let declaration = DatabaseDeclaration::new::<D>(schema);
         if declaration.is_primary {
             self.databases.insert(0, declaration);
@@ -388,7 +412,12 @@ impl App {
     }
 
     /// Declares a service available to routes, extensions, and peer services.
-    pub fn service<S: Service>(mut self) -> Self {
+    pub fn service<S: Service>(self) -> Self {
+        self.register_service::<S>(true)
+    }
+
+    fn register_service<S: Service>(mut self, opaque: bool) -> Self {
+        self.graph.add::<S>(Kind::Service, None).opaque = opaque;
         self.services.register::<S>();
         self
     }
@@ -402,6 +431,7 @@ impl App {
         {
             return;
         }
+        self.graph.add::<T>(Kind::Routine, Some(T::NAME)).opaque = default;
         self.routine_decls.push(RoutineDecl {
             marker: TypeId::of::<T>(),
             name: T::NAME,
@@ -419,6 +449,7 @@ impl App {
         cap: Option<usize>,
     ) -> JobSlot {
         let mut job = JobDeclaration::new::<J>();
+        self.graph.add::<J>(Kind::Job, Some(J::NAME));
         job.v2 = true;
         job.limit = limit;
         job.priority = priority;
@@ -472,6 +503,7 @@ impl App {
 
     /// Registers the queues, handlers, producers and schedules of a work catalog.
     pub fn work<C: Catalog>(mut self, housekeeping: Housekeeping) -> Self {
+        self.graph.add::<C>(Kind::Catalog, None).opaque = true;
         let registry = std::mem::take(&mut self.registry);
         let jobs = registry.register_catalog::<C>(&mut WorkVisitor(&mut self));
         self.registry = jobs;
@@ -482,7 +514,9 @@ impl App {
     }
 
     /// Configures managed HTTP and delegated job authentication.
-    pub fn auth_managed<L: IdentityLoader>(self) -> Self {
+    pub fn auth_managed<L: IdentityLoader>(mut self) -> Self {
+        self.graph
+            .add::<crate::ManagedAuth<L>>(Kind::Auth, Some("managed"));
         let backend = |db| crate::ManagedAuth::<L>::new(db, L::default());
         self.with_auth(
             "managed",
@@ -491,7 +525,8 @@ impl App {
     }
 
     /// Configures application-owned authentication.
-    pub fn auth<B: AuthBackend>(self, auth: AuthSpec<B>) -> Self {
+    pub fn auth<B: AuthBackend>(mut self, auth: AuthSpec<B>) -> Self {
+        self.graph.add::<B>(Kind::Auth, Some("custom")).opaque = true;
         self.with_auth("custom", Box::new(auth))
     }
 
@@ -510,7 +545,12 @@ impl App {
     }
 
     /// Installs HTTP policies using typed startup dependencies.
-    pub fn extend<X: HttpExtension>(mut self) -> Self {
+    pub fn extend<X: HttpExtension>(self) -> Self {
+        self.register_extend::<X>(true)
+    }
+
+    fn register_extend<X: HttpExtension>(mut self, opaque: bool) -> Self {
+        self.graph.add::<X>(Kind::HttpExtension, None).opaque = opaque;
         let owner = type_name::<X>();
         self.extensions.push(owner);
         self.extension_services.extend(
@@ -542,6 +582,14 @@ impl App {
 
     /// Builds a route tree using typed startup dependencies.
     pub fn routes_with<R: RouteTree + 'static>(
+        mut self,
+        routes: impl FnOnce(&Boot<'_>) -> Result<R> + 'static,
+    ) -> Self {
+        self.graph.add::<R>(Kind::Routes, None).opaque = true;
+        self.register_routes(routes)
+    }
+
+    fn register_routes<R: RouteTree + 'static>(
         mut self,
         routes: impl FnOnce(&Boot<'_>) -> Result<R> + 'static,
     ) -> Self {
@@ -952,7 +1000,7 @@ impl App {
     pub(crate) fn describe_plan(
         mut self,
         document: &ConfigDocument<'_>,
-    ) -> Result<crate::AppDescription> {
+    ) -> Result<(crate::AppDescription, Graph)> {
         self.validate_inputs(&ServiceOverrides::new())?;
         self.validate_database_declarations()?;
         let plan = self.document_jobs(document, |_| true, &[])?;
@@ -996,7 +1044,7 @@ impl App {
         );
         runtime_route_trees.sort_unstable();
         description.runtime_route_trees = runtime_route_trees;
-        Ok(description)
+        Ok((description, self.graph))
     }
 
     pub(crate) async fn background(

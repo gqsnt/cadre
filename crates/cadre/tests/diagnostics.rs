@@ -67,10 +67,9 @@ fn missing_dependency(case: &str, source: &str, headline: &str, fix: &str) {
 }
 
 fn compile_fail(case: &str, source: &str, markers: &[&str]) {
-    let cadre_dir = PathBuf::from(
-        env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
-    );
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+    let cadre_dir =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory"));
+    let cargo = env::var_os("CARGO").expect("Cargo executable");
     let workspace = cadre_dir.parent().unwrap().parent().unwrap();
     // Keep nested Cargo off the outer test build lock and reuse dependencies across runs.
     let target = workspace.join("target/diagnostics-check");
@@ -424,6 +423,14 @@ fn mount<L: IdentityLoader>(router: CheckedRouter<RouteNeeds<Conn>>, scope: Scop
 fn max_concurrent_requires_an_adjacent_uncapped_job() {
     for (case, chain) in [
         ("before_job", "max_concurrent(2)"),
+        (
+            "enter_domain",
+            r#"job::<J>().domain("Inner", |app| app.max_concurrent(2))"#,
+        ),
+        (
+            "leave_domain",
+            r#"domain("Inner", |app| app.job::<J>()).max_concurrent(2)"#,
+        ),
         ("twice", "job::<J>().max_concurrent(2).max_concurrent(1)"),
         ("after_provider", "job::<J>().provide(42).max_concurrent(2)"),
         (

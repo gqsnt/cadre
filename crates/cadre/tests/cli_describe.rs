@@ -515,3 +515,100 @@ async fn production_describe_loads_the_overlay_without_secrets_or_database_files
     assert_eq!(plan["queues"][0]["concurrency"], 3);
     assert!(!path.exists());
 }
+
+#[tokio::test]
+async fn tree_uses_checked_inputs_even_when_a_route_factory_needs_runtime_state() -> Result<()> {
+    #[derive(Clone)]
+    struct Client;
+    impl Service for Client {
+        type Inputs = Shared<WebhookKey>;
+        fn boot(_: WebhookKey) -> Result<Self> {
+            panic!("describe must not boot services")
+        }
+    }
+
+    struct Typed(Scope);
+    impl TypedRouteTree for Typed {
+        type Needs = RouteNeeds<Svc<Client>>;
+        fn root_scope(&self) -> &Scope {
+            &self.0
+        }
+        fn mount_typed(self, router: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
+            router
+        }
+    }
+
+    let dir = TestDir::new();
+    let config = dir.write("cadre.toml", TEST_CONFIG);
+    let args = [
+        "app",
+        "--config",
+        config.to_str().unwrap(),
+        "describe",
+        "--tree",
+        "--json",
+    ];
+    macro_rules! declare {
+        () => {
+            cadre::app!()
+                .database::<PrimaryDb>(EMPTY_SCHEMA)
+                .domain("Outer", |app| {
+                    app.domain("Inner", |app| app.provide(WebhookKey))
+                        .service::<Client>()
+                })
+        };
+    }
+    let mut output = Vec::new();
+    declare!()
+        .routes_typed_with(|boot| {
+            boot.service::<Client>()?;
+            Ok(Typed(Scope::root()))
+        })
+        .run_with(args, &mut output)
+        .await?;
+    let tree: serde_json::Value = serde_json::from_slice(&output)?;
+    let edges = tree["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 2);
+    assert_eq!(edges[0]["owner"], std::any::type_name::<Client>());
+    assert_eq!(edges[0]["owner_domain"], "Outer");
+    assert_eq!(edges[0]["target_domain"], "Inner");
+    assert_eq!(tree["nodes"][1]["kind"], "provided");
+    assert_eq!(edges[1]["owner_domain"], "root");
+    assert_eq!(edges[1]["target_domain"], "Outer");
+
+    output.clear();
+    declare!()
+        .routes_with(|_| Ok(Routes(Scope::root())))
+        .run_with(args, &mut output)
+        .await?;
+    let raw: serde_json::Value = serde_json::from_slice(&output)?;
+    assert_eq!(raw["edges"], serde_json::json!([edges[0]]));
+    assert!(
+        raw["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["kind"] == "routes" && node["opaque"] == true)
+    );
+
+    // Both roles are tagged with Client in the proof. Neither can claim the edge.
+    impl HttpExtension for Client {
+        type Inputs = ();
+        fn install(_: (), _: &mut cadre::HttpPolicies) -> Result<()> {
+            Ok(())
+        }
+    }
+    output.clear();
+    declare!()
+        .extend::<Client>()
+        .routes_with(|_| Ok(Routes(Scope::root())))
+        .run_with(args, &mut output)
+        .await?;
+    let ambiguous: serde_json::Value = serde_json::from_slice(&output)?;
+    assert_eq!(
+        ambiguous["edges"][0]["owner"],
+        std::any::type_name::<Client>()
+    );
+    assert!(ambiguous["edges"][0]["owner_domain"].is_null());
+    Ok(())
+}

@@ -1,7 +1,7 @@
 use std::{fs, path::Path, process::Command};
 
 fn workspace_metadata() -> serde_json::Value {
-    let output = Command::new(env!("CARGO"))
+    let output = Command::new(std::env::var_os("CARGO").expect("Cargo executable"))
         .args([
             "metadata",
             "--offline",

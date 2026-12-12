@@ -2,16 +2,17 @@
 
 macro_rules! install {
     ($app:expr) => {
-        ($app)
-            .service::<$crate::CarrierClient>()
-            .concurrency::<$crate::Carrier>(4, |group| {
-                group
-                    .job::<$crate::CreateShippingLabel>(::cadre::Priority::High)
-                    .job::<$crate::SyncShipment>(::cadre::Priority::Low)
-                    .max_concurrent(2)
-            })
-            .job::<$crate::CancelShipment>()
-            .routine::<$crate::TrackingSweep>()
+        ($app).domain("Shipping", |app| {
+            app.service::<$crate::CarrierClient>()
+                .concurrency::<$crate::Carrier>(4, |group| {
+                    group
+                        .job::<$crate::CreateShippingLabel>(::cadre::Priority::High)
+                        .job::<$crate::SyncShipment>(::cadre::Priority::Low)
+                        .max_concurrent(2)
+                })
+                .job::<$crate::CancelShipment>()
+                .routine::<$crate::TrackingSweep>()
+        })
     };
 }
 

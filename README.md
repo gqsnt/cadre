@@ -123,6 +123,8 @@ The default mode is `serve`. Put global options such as `--config PATH` and `--s
 | `check` | Validates runtime startup and probes database connectivity. | Opens all declared databases and verifies migrations without applying them. | Full runtime. |
 | `describe` | Prints the application plan. Use `--json` for machine-readable output. | Opens no databases. | Reads the base configuration and profile overlay without loading secrets. |
 
+Run `cargo run --offline -p dispatch -- describe --tree` to see which domains provide services, which jobs routines enqueue, and the effective job caps, priorities and shared limits. Add `--json` for the [dependency graph](docs/dependency-checks.md#reading-the-dependency-tree). Both forms use the same secret-free plan validation as `describe`.
+
 ## Production deployment
 
 Set `CADRE_PROFILE=production` and supply a `cadre.toml` with a sibling `cadre.production.toml` overlay for deployment-specific settings. Set the public HTTPS origin, configure persistent databases, and set `auto_schema = false` for each database. Supply a stable `secrets.master_key` of at least 32 bytes and the credentials your services require. A reference such as `${secret:backroom_master}` reads from the secrets file or the corresponding `CADRE_SECRET_BACKROOM_MASTER` environment variable. Keep secret values outside version control.

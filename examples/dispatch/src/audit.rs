@@ -2,9 +2,10 @@
 
 macro_rules! install {
     ($app:expr) => {
-        ($app)
-            .service::<$crate::AuditSink>()
-            .routine::<$crate::PruneAuditTrail>()
+        ($app).domain("Audit", |app| {
+            app.service::<$crate::AuditSink>()
+                .routine::<$crate::PruneAuditTrail>()
+        })
     };
 }
 
