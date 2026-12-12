@@ -23,7 +23,7 @@ Paging reduces compiler recursion depth but lookup still scans pages and the com
 | `AuthCx<ManagedAuth<L>>` | `Delegated<ManagedAuth<L>>` in jobs | `.auth_managed::<L>()` for that loader |
 | `Enqueue<J>` | `Enqueue<J>` in jobs and routines | `.job::<J>()` or add that job inside `.concurrency::<L>(...)` |
 
-### D12 experiment in Dispatch composition
+### D13 experiment in Dispatch composition
 
 [Dispatch's root](../examples/dispatch/src/lib.rs) opts into the experimental [AppPlan](../crates/cadre/src/blueprint/modules.rs) with `cadre::app!().plan()` before any registrations. Import `use cadre::blueprint::modules::PlanRoutes;` explicitly for `.routes::<AppRoutes>()` or `.routes_typed_with(...)`. The trait is outside the prelude. Starter and Backroom keep their fluent builders.
 
@@ -31,18 +31,23 @@ Each binding's type records the steps installed so far. The first two steps are 
 
 Private Rust types implement `Module` with a concrete `Registrations` type. Dispatch installs the following fragments in order.
 
-- `.root::<SharedServices>()` and `.root::<Billing>()` for the shared services and Payments group.
-- `.module::<Shipping>()` for the Shipping domain.
-- `.root::<Notifications>()` and `.root::<Reporting>()` for Mailer, the rollup job and its trigger.
-- `.module::<Audit>()` for the Audit domain.
+- `.module::<Billing>()` owns `ServiceOf<PaymentGateway>` and the Payments group.
+- `.module::<Shipping>()` owns the fraud scorer used by both shipment creation handlers, the carrier client and shipment work.
+- `.module::<Notifications>()` owns `ServiceOf<MailerService>` and the Mailer group.
+- `.module::<Reporting>()` owns `RollupDayMetrics` and `DailyRollupTrigger`.
+- `.module::<Audit>()` owns the audit sink and its retention routine.
 
-A root fragment adds no label to `describe --tree`. A named domain labels only its own registrations. Labels impose no scheduling or visibility rules. Managed auth, the error type and the HTTP extension follow Audit.
+Each module labels its registrations in `describe --tree` through the same named domain on the ordinary builder. Labels impose no scheduling or visibility rules. Both databases, managed auth, the HTTP extension and routes belong to the root. The error type is set between auth and the extension.
+
+After Shipping the inferred type is `AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>, Billing, Shipping)>`. A module contributes only its type. Even an empty enum works without a constructor or `Default`. The plan stores actual schemas and provided values alongside zero-sized markers. After ten steps it nests the completed tuple as the next tuple's first element.
 
 At route finalization the plan replays the steps in order through the ordinary builder. The same registrations supply both the runtime graph and the paged dependency proof. No separate list of module requirements is needed. A later `.provide(value)` can satisfy an earlier input. The plan supports a subset of builder operations. Put individual services, jobs, groups and routines in fragments, or use the ordinary builder for direct calls and raw routes. Compact intermediate types still require the full proof at finalization and remain subject to compiler limits.
 
-[Shipping](../examples/dispatch/src/shipping.rs) registers `ServiceOf<CarrierClient>`, the whole Carrier group, `JobOf<CancelShipment>` and `RoutineOf<TrackingSweep>`. The group shares four slots between `High<CreateShippingLabel>` and `Capped<Low<SyncShipment>, 2>`. Standalone jobs default to one slot. Use `Capped<JobOf<J>, N>` to override one standalone job, with zero pausing it. The root owns the shared Mailer group, both schemas, managed auth for cancellation, routes, HTTP extensions and the remaining work and providers.
+[Shipping](../examples/dispatch/src/shipping.rs) registers `ServiceOf<FraudScorer>`, `ServiceOf<CarrierClient>`, the whole Carrier group, `JobOf<CancelShipment>` and `RoutineOf<TrackingSweep>`. The group shares four slots between `High<CreateShippingLabel>` and `Capped<Low<SyncShipment>, 2>`. Standalone jobs default to one slot. Use `Capped<JobOf<J>, N>` to override one standalone job, with zero pausing it.
 
 [Audit](../examples/dispatch/src/audit.rs) registers only `AuditSink` and `PruneAuditTrail`. Either installation order works. A smaller app can use `.provide(sink)` in place of Audit if it does not need pruning. Without a sink, `SyncShipment` lacks a shared service. Without that job, `TrackingSweep` lacks its enqueue target. These checks apply to the complete builder even when a worker will run only the sweep.
+
+Read the compiler headline for the owner and missing type. For a missing service, add `ServiceOf<AuditSink>` to a module's `Registrations` or use `.service::<AuditSink>()` or `.provide(sink)` on the builder. For a missing enqueue target, `JobOf<SyncShipment>` or `.job::<SyncShipment>()` registers a standalone job. To preserve Dispatch's scheduling, restore `Capped<Low<SyncShipment>, 2>` in Carrier or the equivalent fluent group member inside `.concurrency::<Carrier>(...)`. Choose one registration per provider.
 
 The concrete `Registrations` type lets rustc compute which providers and needs a module adds to the builder. An opaque return such as `impl Module` hides that associated type unless the signature exposes it. Downstream code then lacks the information to apply the tuple and prove the final route requirements.
 
@@ -50,7 +55,7 @@ Group membership and priority come from the typed declaration. TOML can change t
 
 ### Reading the dependency tree
 
-Run `cargo run --offline -p dispatch -- describe --tree`. Under Shipping, `SyncShipment` needs the service `Audit::AuditSink`. The routine `TrackingSweep` enqueues `SyncShipment`. An enqueue edge identifies a producer, so following it does not imply booting the job's dependencies. Mailer remains under `root`. The plan applies configuration overrides before displaying job caps and shared limit maxima.
+Run `cargo run --offline -p dispatch -- describe --tree`. Under Shipping, `SyncShipment` needs the service `Audit::AuditSink`. The routine `TrackingSweep` enqueues `SyncShipment`. An enqueue edge identifies a producer, so following it does not imply booting the job's dependencies. Root routes target `Billing::PaymentGateway` and `Shipping::FraudScorer`. Billing's webhook job and Reporting's rollup also depend on `Audit::AuditSink`. Look under Notifications for Mailer. The plan applies configuration overrides before displaying job caps and shared limit maxima.
 
 `describe --tree --json` emits registration-ordered `nodes` and declaration-ordered `edges` with full Rust type names. These names are display labels and may change between builds. An ambiguous owner or target has a null domain. A provided value satisfies a service edge without adding the service's boot inputs. Plain `describe`, `describe --json` and `Runtime::describe()` retain the flat inventory.
 
@@ -68,7 +73,7 @@ An `unassigned` advisory means a candidate has no declared owner. A `multiple_ow
 
 ### Webhook routes
 
-[Dispatch’s payment handler](../examples/dispatch/src/handlers.rs) takes `Conn` and `Enqueue<ProcessPaymentWebhook>`. The [route](../examples/dispatch/src/routes.rs) adds `.webhook_from(PaymentGateway::webhook_verifier)`, which requires `Svc<PaymentGateway>` alongside both handler inputs. The explicit form `.webhook_from::<PaymentGateway>(...)` works too. A checked mount requires the tree to declare the service even when the handler never extracts it. Finalization checks the registration via `.service::<PaymentGateway>()` or `.provide(gateway)`. Passing a verifier directly with `.webhook(verifier)` adds no key.
+[Dispatch’s payment handler](../examples/dispatch/src/handlers.rs) takes `Conn` and `Enqueue<ProcessPaymentWebhook>`. The [route](../examples/dispatch/src/routes.rs) adds `.webhook_from(PaymentGateway::webhook_verifier)`, which requires `Svc<PaymentGateway>` alongside both handler inputs. The explicit form `.webhook_from::<PaymentGateway>(...)` works too. A checked mount requires the tree to declare the service even when the handler never extracts it. Finalization checks the registration via Billing’s `ServiceOf<PaymentGateway>`, `.service::<PaymentGateway>()` or `.provide(gateway)`. Passing a verifier directly with `.webhook(verifier)` adds no key.
 
 [HTTP startup](../crates/cadre/src/app.rs) still checks the resolver’s service on raw routes and rejects routes configured with both verifier forms. At request time, the handler must call [`verify_webhook_body`](../crates/cadre-http/src/webhook.rs) with the current time to resolve the verifier and authenticate the raw payload.
 
@@ -124,16 +129,16 @@ Cargo must report a rebuilt client for every sample and a rebuilt domain library
 
 Each mode also omits only `S0` from the original registrations. At size 20 expect a single E0277 naming provider `S0` and owner `S10`. JSON records the first error message, primary location, codes and total rendered error lines and UTF-8 bytes. If rustc emits no error record the size covers Cargo stderr. A timeout, overflow, other compile failure, unexpected diagnostic or diagnostic exceeding 32 lines or 1,900 bytes marks the size failed. Inspect each mode even when another fails. The tool continues through the sizes and exits nonzero for failures.
 
-### Probe D12 IDE navigation
+### Probe D13 IDE navigation
 
 Open the repository root with rust-analyzer 1.100.1, enable test code and wait for indexing. Record each destination, any manual steps and the hover text. Compiler checks alone cannot establish navigation quality.
 
 1. In [app_with_schemas](../examples/dispatch/src/lib.rs), use Go to Definition on `Shipping` in `.module::<Shipping>()`. In [Shipping::Registrations](../examples/dispatch/src/shipping.rs), follow `SyncShipment` in `Capped<Low<SyncShipment>, 2>` and `TrackingSweep` in `RoutineOf<TrackingSweep>` to [jobs.rs](../examples/dispatch/src/jobs.rs). Compare with navigation from `Enqueue<SyncShipment>` in the routine's inputs.
-2. Follow `CarrierClient` to [services.rs](../examples/dispatch/src/services.rs). Repeat from `.module::<Audit>()` through [Audit::Registrations](../examples/dispatch/src/audit.rs) to `AuditSink`. Locate both `impl Service` blocks.
+2. Follow `FraudScorer` and `CarrierClient` to [services.rs](../examples/dispatch/src/services.rs). Repeat from `.module::<Audit>()` through [Audit::Registrations](../examples/dispatch/src/audit.rs) to `AuditSink`. Locate all three `impl Service` blocks.
 3. In [inline_shipping](../examples/dispatch/tests/support/composition.rs), repeat the Shipping lookups from the inline `.domain("Shipping", …)` closure. For `CarrierClient`, `CreateShippingLabel`, `SyncShipment`, `CancelShipment` and `TrackingSweep`, compare definition, references, rename preview, completion and implementation in both declarations.
-4. Request completion after the dot before `plan()` on `cadre::app!()`. Follow `Billing` and `Notifications` from their root calls to the private declarations and then to the group members. Check completion for `routes` with `PlanRoutes` in scope.
-5. Hover each of the three `let app` bindings in `app_with_schemas`. Check for both database markers, SharedServices and Billing before Shipping. The next binding should add only `Domain<Shipping>`. The third should add Notifications, Reporting and Audit. Record truncation, missing information or leaked job names and proof types such as `Env` or `Page`.
-6. Compare the before- and after-Shipping hovers with `inline_shipping`. For inlay hints, record default `textDocument/inlayHint` labels containing `AppPlan`, `AppBuilder` or `JobGroup` separately in each function and in the module declarations. Production uses `.routes::<AppRoutes>()` and the inline control uses `.routes_typed_with(|_| Ok(AppRoutes::default()))`. Both composition and finalization differ, so this comparison cannot isolate either effect. Run `cargo test --offline -p dispatch --lib composition::` for the flat and tree JSON comparison and the reverse-order plan with a route factory.
+4. Request completion after the dot before `plan()` on `cadre::app!()`. Follow `Billing` and `Notifications` from their `.module` calls to the private declarations, services and group members. Check completion for `routes` with `PlanRoutes` in scope.
+5. Hover each of the three `let app` bindings in `app_with_schemas`. Expect `AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>, Billing)>` first. The next binding should append only `Shipping`. The third should append `Notifications`, `Reporting` and `Audit` as bare types in order. Record truncation, missing information or leaked job names and proof types such as `Env` or `Page`.
+6. Compare the before- and after-Shipping hovers with `inline_shipping`. For inlay hints, record default `textDocument/inlayHint` labels containing `AppPlan`, `AppBuilder` or `JobGroup` separately in each function and in the module declarations. Production uses `.routes::<AppRoutes>()` and the inline control uses `.routes_typed_with(|_| Ok(AppRoutes::default()))`. Both composition and finalization differ, so this comparison cannot isolate either effect. Run `cargo test --offline -p dispatch --lib composition::` for the flat and tree JSON comparison and the reverse-order plan with a route factory. Run `cargo test --offline -p dispatch --test jobs_and_cli describe_tree` to verify ownership, cross-domain targets and policy overrides.
 
 ### Historical D11 observations and earlier control
 

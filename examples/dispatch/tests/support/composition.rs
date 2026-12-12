@@ -2,9 +2,9 @@ use crate::{
     ANALYTICS_SCHEMA, AnalyticsDb, AppRoutes, AuditConfig, AuditSink, CancelShipment, Carrier,
     CarrierClient, ChargeInvoice, CreateShippingLabel, DailyRollupTrigger, DispatchError,
     DispatchHttp, DispatchIdentity, FraudScorer, IssueRefund, Mailer, MailerService,
-    PRIMARY_SCHEMA, PaymentGateway, Payments, ProcessPaymentWebhook, RollupDayMetrics,
-    SendInvoiceEmail, SendShipmentAlert, SyncShipment, TrackingSweep, audit::Audit,
-    shipping::Shipping,
+    PRIMARY_SCHEMA, PaymentGateway, Payments, ProcessPaymentWebhook, PruneAuditTrail,
+    RollupDayMetrics, SendInvoiceEmail, SendShipmentAlert, SyncShipment, TrackingSweep,
+    audit::Audit, shipping::Shipping,
 };
 use cadre::Priority::{High, Low, Normal};
 use cadre::prelude::*;
@@ -75,16 +75,17 @@ fn inline_shipping() -> cadre::App {
     let app = cadre::app!()
         .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .database::<AnalyticsDb>(ANALYTICS_SCHEMA)
-        .service::<MailerService>()
-        .service::<PaymentGateway>()
-        .service::<FraudScorer>()
-        .concurrency::<Payments>(2, |p| {
-            p.job::<ProcessPaymentWebhook>(High)
-                .job::<IssueRefund>(High)
-                .job::<ChargeInvoice>(Normal)
+        .domain("Billing", |app| {
+            app.service::<PaymentGateway>()
+                .concurrency::<Payments>(2, |p| {
+                    p.job::<ProcessPaymentWebhook>(High)
+                        .job::<IssueRefund>(High)
+                        .job::<ChargeInvoice>(Normal)
+                })
         });
     let app = app.domain("Shipping", |app| {
-        app.service::<CarrierClient>()
+        app.service::<FraudScorer>()
+            .service::<CarrierClient>()
             .concurrency::<Carrier>(4, |group| {
                 group
                     .job::<CreateShippingLabel>(High)
@@ -95,18 +96,25 @@ fn inline_shipping() -> cadre::App {
             .routine::<TrackingSweep>()
     });
     let app = app
-        .concurrency::<Mailer>(2, |m| {
-            m.job::<SendShipmentAlert>(High)
-                .job::<SendInvoiceEmail>(Normal)
+        .domain("Notifications", |app| {
+            app.service::<MailerService>()
+                .concurrency::<Mailer>(2, |m| {
+                    m.job::<SendShipmentAlert>(High)
+                        .job::<SendInvoiceEmail>(Normal)
+                })
         })
-        .job::<RollupDayMetrics>()
-        .max_concurrent(1)
-        .routine::<DailyRollupTrigger>();
-    app.module::<Audit>()
-        .auth_managed::<DispatchIdentity>()
-        .error_type::<DispatchError>()
-        .extend::<DispatchHttp>()
-        .routes_typed_with(|_| Ok(AppRoutes::default()))
+        .domain("Reporting", |app| {
+            app.job::<RollupDayMetrics>()
+                .max_concurrent(1)
+                .routine::<DailyRollupTrigger>()
+        });
+    app.domain("Audit", |app| {
+        app.service::<AuditSink>().routine::<PruneAuditTrail>()
+    })
+    .auth_managed::<DispatchIdentity>()
+    .error_type::<DispatchError>()
+    .extend::<DispatchHttp>()
+    .routes_typed_with(|_| Ok(AppRoutes::default()))
 }
 
 #[tokio::test]

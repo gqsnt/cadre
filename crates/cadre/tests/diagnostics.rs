@@ -61,7 +61,7 @@ fn missing_dependency(case: &str, source: &str, headline: &str, fix: &str) {
         source,
         &[
             &format!("error[E0277]: {headline}"),
-            &format!("note: register it with {fix} before finalizing routes"),
+            &format!("note: register it with {fix}"),
         ],
     );
 }
@@ -140,7 +140,7 @@ fn build<R: TypedRouteTree<Needs = RouteNeeds<Conn>> + Default + 'static>() {
 }
 "#,
         "missing database `PrimaryDb` required by `R`",
-        ".database::<PrimaryDb>(...)",
+        ".database::<PrimaryDb>(...) before finalizing routes",
     );
 }
 
@@ -154,7 +154,7 @@ fn build<R: TypedRouteTree<Needs = RouteNeeds<Svc<String>>> + Default + 'static>
 }
 "#,
         "missing service `std::string::String` required by `R`",
-        ".service::<std::string::String>() or .provide(...)",
+        ".service::<std::string::String>() or .provide(...) or ServiceOf<std::string::String> in a module",
     );
 }
 
@@ -168,7 +168,7 @@ fn build<R: TypedRouteTree<Needs = RouteNeeds<Enqueue<cadre::PurgeExpiredFlash>>
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `R`",
-        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...)",
+        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or JobOf<PurgeExpiredFlash> in a module",
     );
 }
 
@@ -187,7 +187,7 @@ where
 }
 "#,
         "missing auth backend `B` required by `J`",
-        ".auth_managed::<...>()",
+        ".auth_managed::<...>() before finalizing routes",
     );
 }
 
@@ -207,7 +207,7 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
 }
 "#,
         "missing service `std::string::String` required by `Client`",
-        ".service::<std::string::String>() or .provide(...)",
+        ".service::<std::string::String>() or .provide(...) or ServiceOf<std::string::String> in a module",
     );
 }
 
@@ -226,7 +226,7 @@ where
 }
 "#,
         "missing service `std::string::String` required by `J`",
-        ".service::<std::string::String>() or .provide(...)",
+        ".service::<std::string::String>() or .provide(...) or ServiceOf<std::string::String> in a module",
     );
 }
 
@@ -244,7 +244,7 @@ where
 }
 "#,
         "missing service `std::string::String` required by `T`",
-        ".service::<std::string::String>() or .provide(...)",
+        ".service::<std::string::String>() or .provide(...) or ServiceOf<std::string::String> in a module",
     );
 }
 
@@ -264,7 +264,7 @@ where
 }
 "#,
         "missing database `AnalyticsDb` required by `T`",
-        ".database::<AnalyticsDb>(...)",
+        ".database::<AnalyticsDb>(...) before finalizing routes",
     );
 }
 
@@ -284,7 +284,7 @@ where
 }
 "#,
         "missing database `AnalyticsDb` required by `J`",
-        ".database::<AnalyticsDb>(...)",
+        ".database::<AnalyticsDb>(...) before finalizing routes",
     );
 }
 
@@ -302,7 +302,7 @@ where
 }
 "#,
         "missing service `std::string::String` required by `E`",
-        ".service::<std::string::String>() or .provide(...)",
+        ".service::<std::string::String>() or .provide(...) or ServiceOf<std::string::String> in a module",
     );
 }
 
@@ -316,7 +316,7 @@ fn build<R: TypedRouteTree<Needs = RouteNeeds<Svc<String>>> + 'static>(routes: R
 }
 "#,
         "missing service `std::string::String` required by `R`",
-        ".service::<std::string::String>() or .provide(...)",
+        ".service::<std::string::String>() or .provide(...) or ServiceOf<std::string::String> in a module",
     );
 }
 
@@ -396,7 +396,7 @@ where
 }
 "#,
         "missing auth backend `cadre::ManagedAuth<L>` required by `R`",
-        ".auth_managed::<...>()",
+        ".auth_managed::<...>() before finalizing routes",
     );
 }
 
@@ -474,7 +474,7 @@ where
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `Producer`",
-        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...)",
+        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or JobOf<PurgeExpiredFlash> in a module",
     );
 }
 
@@ -492,7 +492,7 @@ where
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `Producer`",
-        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...)",
+        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or JobOf<PurgeExpiredFlash> in a module",
     );
 }
 
@@ -535,7 +535,7 @@ fn webhook_from_missing_registration() {
             "{tree}\nfn build() {{ cadre::app!().routes_typed_with(|_| Ok(Hooks(Scope::root()))); }}"
         ),
         "missing service `Gateway` required by `Hooks`",
-        ".service::<Gateway>() or .provide(...)",
+        ".service::<Gateway>() or .provide(...) or ServiceOf<Gateway> in a module",
     );
 }
 
@@ -590,7 +590,7 @@ where
 }
 "#,
         "missing service `AuditSink` required by `SyncShipment`",
-        ".service::<AuditSink>() or .provide(...)",
+        ".service::<AuditSink>() or .provide(...) or ServiceOf<AuditSink> in a module",
     );
 }
 
@@ -633,7 +633,7 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
 }
 "#,
         "missing service `AuditSink` required by `SyncShipment`",
-        ".service::<AuditSink>() or .provide(...)",
+        ".service::<AuditSink>() or .provide(...) or ServiceOf<AuditSink> in a module",
     );
 }
 
@@ -659,7 +659,7 @@ where
 }
 "#,
         "unregistered job `SyncShipment` required by `TrackingSweep`",
-        ".job::<SyncShipment>() or inside .concurrency::<_>(...)",
+        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or JobOf<SyncShipment> in a module",
     );
 }
 
@@ -697,7 +697,7 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
         "missing_service_across_pages",
         &source,
         "missing service `S0` required by `S150`",
-        ".service::<S0>() or .provide(...)",
+        ".service::<S0>() or .provide(...) or ServiceOf<S0> in a module",
     );
 }
 
@@ -722,7 +722,7 @@ where
 }
 "#,
         "unregistered job `SyncShipment` required by `TrackingSweep`",
-        ".job::<SyncShipment>() or inside .concurrency::<_>(...)",
+        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or JobOf<SyncShipment> in a module",
     );
 }
 
@@ -749,7 +749,7 @@ where
 }
 "#,
         "missing service `CarrierClient` required by `SyncShipment`",
-        ".service::<CarrierClient>() or .provide(...)",
+        ".service::<CarrierClient>() or .provide(...) or ServiceOf<CarrierClient> in a module",
     );
 }
 
@@ -775,7 +775,7 @@ where
 }
 "#,
         "missing database `AnalyticsDb` required by `RollupDayMetrics`",
-        ".database::<AnalyticsDb>(...)",
+        ".database::<AnalyticsDb>(...) before finalizing routes",
     );
 }
 
@@ -800,7 +800,7 @@ where
 }
 "#,
         "missing auth backend `B` required by `CancelShipment`",
-        ".auth_managed::<...>()",
+        ".auth_managed::<...>() before finalizing routes",
     );
 }
 
@@ -831,7 +831,7 @@ fn build<J: Job<Inputs = ()>>() {{
 }
 
 #[test]
-fn plan_missing_database_names_root_job() {
+fn plan_missing_database_names_module_job() {
     missing_dependency(
         "plan_missing_database",
         r#"
@@ -847,12 +847,12 @@ where
     Rollup: Job<Inputs = DatabaseInput<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().plan().root::<Metrics<Rollup>>();
+    let app = cadre::app!().plan().module::<Metrics<Rollup>>();
     app.routes::<R>();
 }
 "#,
         "missing database `AnalyticsDb` required by `Rollup`",
-        ".database::<AnalyticsDb>(...)",
+        ".database::<AnalyticsDb>(...) before finalizing routes",
     );
 }
 
@@ -880,7 +880,7 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + 'static>(routes: R) {
 }
 "#,
         "missing service `Audit` required by `Ledger`",
-        ".service::<Audit>() or .provide(...)",
+        ".service::<Audit>() or .provide(...) or ServiceOf<Audit> in a module",
     );
 }
 
@@ -903,12 +903,12 @@ where
 {
     let app = cadre::app!().plan()
         .database::<PrimaryDb>(schema)
-        .root::<Reporting<Rollup>>();
+        .module::<Reporting<Rollup>>();
     app.routes::<R>();
 }
 "#,
         "missing database `AnalyticsDb` required by `Rollup`",
-        ".database::<AnalyticsDb>(...)",
+        ".database::<AnalyticsDb>(...) before finalizing routes",
     );
 }
 
@@ -933,7 +933,7 @@ where
 }
 "#,
         "unregistered job `SyncShipment` required by `TrackingSweep`",
-        ".job::<SyncShipment>() or inside .concurrency::<_>(...)",
+        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or JobOf<SyncShipment> in a module",
     );
 }
 
@@ -958,6 +958,6 @@ where
 }
 "#,
         "missing auth backend `cadre::ManagedAuth<L>` required by `CancelShipment`",
-        ".auth_managed::<...>()",
+        ".auth_managed::<...>() before finalizing routes",
     );
 }

@@ -41,14 +41,18 @@ mod sealed {
 
     pub struct Domain<M>(super::PhantomData<M>);
 
-    pub trait Push<T> {
-        type Out;
-        fn push(self, step: T) -> Self::Out;
+    pub trait Step {
+        type Value;
     }
 
-    pub trait Replay<B> {
+    pub trait Push<T: Step>: Step {
+        type Out: Step;
+        fn push(values: Self::Value, step: T::Value) -> <Self::Out as Step>::Value;
+    }
+
+    pub trait Replay<B>: Step {
         type Out;
-        fn replay(self, builder: B) -> Self::Out;
+        fn replay(value: Self::Value, builder: B) -> Self::Out;
     }
 
     pub trait Lower {
@@ -58,7 +62,7 @@ mod sealed {
     }
 }
 
-use sealed::{Apply, Lower, Push, Replay};
+use sealed::{Apply, Lower, Push, Replay, Step};
 
 impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     /// Install a named module, closing any pending standalone job slot.
@@ -229,18 +233,37 @@ group_member!(Low);
 
 /// An ordered description of registrations. Only finalization builds the dependency stores.
 #[must_use]
-pub struct AppPlan<Steps = ()> {
+pub struct AppPlan<Steps: Step = ()> {
     app: App,
-    steps: Steps,
+    steps: Steps::Value,
 }
 
 pub struct Db<D>(Schema, PhantomData<D>);
-pub struct Domain<M>(PhantomData<M>);
-pub struct Root<M>(PhantomData<M>);
+
 pub struct Auth<L>(PhantomData<L>);
 pub struct Extend<E>(PhantomData<E>);
 pub struct ErrorType<E>(PhantomData<E>);
 pub struct Provide<S>(S);
+
+// A module is only a type-level instruction. Its marker neither constructs
+// nor owns M, so the plan inherits no auto-trait requirements from it.
+impl<M: Module> Step for M {
+    type Value = PhantomData<fn() -> M>;
+}
+
+impl Step for () {
+    type Value = ();
+}
+
+macro_rules! stored_steps {
+    ($($step:ident),*) => {
+        $(impl<T> Step for $step<T> {
+            type Value = Self;
+        })*
+    };
+}
+
+stored_steps!(Db, Provide, Auth, Extend, ErrorType);
 
 #[doc(hidden)]
 impl AppBuilder<Env, Nil, Nil> {
@@ -253,14 +276,14 @@ impl AppBuilder<Env, Nil, Nil> {
     }
 }
 
-impl<S> AppPlan<S> {
-    fn append<T>(self, step: T) -> AppPlan<S::Out>
+impl<S: Step> AppPlan<S> {
+    fn append<T: Step>(self, step: T::Value) -> AppPlan<S::Out>
     where
         S: Push<T>,
     {
         AppPlan {
             app: self.app,
-            steps: self.steps.push(step),
+            steps: S::push(self.steps, step),
         }
     }
 
@@ -268,36 +291,28 @@ impl<S> AppPlan<S> {
     where
         S: Push<Db<D>>,
     {
-        self.append(Db::<D>(schema, PhantomData))
+        self.append::<Db<D>>(Db::<D>(schema, PhantomData))
     }
 
     pub fn module<M: Module>(self) -> AppPlan<S::Out>
     where
-        S: Push<Domain<M>>,
+        S: Push<M>,
     {
-        self.append(Domain::<M>(PhantomData))
-    }
-
-    /// Install registrations without adding a domain label.
-    pub fn root<M: Module>(self) -> AppPlan<S::Out>
-    where
-        S: Push<Root<M>>,
-    {
-        self.append(Root::<M>(PhantomData))
+        self.append::<M>(PhantomData)
     }
 
     pub fn provide<T: Clone + Send + Sync + 'static>(self, value: T) -> AppPlan<S::Out>
     where
         S: Push<Provide<T>>,
     {
-        self.append(Provide(value))
+        self.append::<Provide<T>>(Provide(value))
     }
 
     pub fn auth_managed<L: IdentityLoader>(self) -> AppPlan<S::Out>
     where
         S: Push<Auth<L>>,
     {
-        self.append(Auth::<L>(PhantomData))
+        self.append::<Auth<L>>(Auth::<L>(PhantomData))
     }
 
     pub fn extend<E: HttpExtension>(self) -> AppPlan<S::Out>
@@ -305,20 +320,20 @@ impl<S> AppPlan<S> {
         S: Push<Extend<E>>,
         E::Inputs: InputNeeds,
     {
-        self.append(Extend::<E>(PhantomData))
+        self.append::<Extend<E>>(Extend::<E>(PhantomData))
     }
 
     pub fn error_type<E: IntoProblem>(self) -> AppPlan<S::Out>
     where
         S: Push<ErrorType<E>>,
     {
-        self.append(ErrorType::<E>(PhantomData))
+        self.append::<ErrorType<E>>(ErrorType::<E>(PhantomData))
     }
 }
 
 impl<B> Replay<B> for () {
     type Out = B;
-    fn replay(self, builder: B) -> B {
+    fn replay((): (), builder: B) -> B {
         builder
     }
 }
@@ -328,25 +343,29 @@ impl<B> Replay<B> for () {
 macro_rules! plan_tuple {
     () => {};
     ($head:ident $(, $tail:ident)*) => {
-        impl<T, $($tail,)*> Push<T> for ($($tail,)*) {
+        impl<$head: Step, $($tail: Step,)*> Step for ($head, $($tail,)*) {
+            type Value = ($head::Value, $($tail::Value,)*);
+        }
+
+        impl<T: Step, $($tail: Step,)*> Push<T> for ($($tail,)*) {
             type Out = ($($tail,)* T,);
             #[allow(non_snake_case)]
-            fn push(self, step: T) -> Self::Out {
-                let ($($tail,)*) = self;
+            fn push(values: Self::Value, step: T::Value) -> <Self::Out as Step>::Value {
+                let ($($tail,)*) = values;
                 ($($tail,)* step,)
             }
         }
 
-        impl<Builder, $head, $($tail,)*> Replay<Builder> for ($head, $($tail,)*)
+        impl<Builder, $head, $($tail: Step,)*> Replay<Builder> for ($head, $($tail,)*)
         where
             $head: Replay<Builder>,
-            ($($tail,)*): Replay<$head::Out>,
+            ($($tail,)*): Replay<$head::Out, Value = ($($tail::Value,)*)>,
         {
             type Out = <($($tail,)*) as Replay<$head::Out>>::Out;
             #[allow(non_snake_case)]
-            fn replay(self, builder: Builder) -> Self::Out {
-                let ($head, $($tail,)*) = self;
-                ($($tail,)*).replay($head.replay(builder))
+            fn replay(values: Self::Value, builder: Builder) -> Self::Out {
+                let ($head, $($tail,)*) = values;
+                <($($tail,)*)>::replay(($($tail,)*), $head::replay($head, builder))
             }
         }
 
@@ -355,30 +374,24 @@ macro_rules! plan_tuple {
 }
 plan_tuple!(A, B, C, D, E, F, G, H, I, J);
 
-impl<T, A, B, C, D, E, F, G, H, I, J> Push<T> for (A, B, C, D, E, F, G, H, I, J) {
+impl<T, A, B, C, D, E, F, G, H, I, J> Push<T> for (A, B, C, D, E, F, G, H, I, J)
+where
+    Self: Step,
+    T: Step,
+{
     type Out = (Self, T);
-    fn push(self, step: T) -> Self::Out {
-        (self, step)
+    fn push(values: Self::Value, step: T::Value) -> <Self::Out as Step>::Value {
+        (values, step)
     }
 }
 
-impl<B, M: Module> Replay<B> for Domain<M>
+impl<B, M: Module> Replay<B> for M
 where
     sealed::Domain<M>: Apply<B>,
 {
     type Out = <sealed::Domain<M> as Apply<B>>::Out;
-    fn replay(self, builder: B) -> Self::Out {
+    fn replay(_: Self::Value, builder: B) -> Self::Out {
         sealed::Domain::<M>::apply(builder)
-    }
-}
-
-impl<P, R: Store, M: Module, Q, N: Store, End> Replay<AppBuilder<P, R>> for Root<M>
-where
-    M::Registrations: Apply<AppBuilder<P, R>, Out = AppBuilder<Q, N, Nil, End>>,
-{
-    type Out = AppBuilder<Q, N>;
-    fn replay(self, builder: AppBuilder<P, R>) -> Self::Out {
-        AppBuilder::wrap(M::Registrations::apply(builder).app)
     }
 }
 
@@ -386,8 +399,8 @@ impl<D: Store, S: Store, J: Store, A: Store, R: Store, T: Database>
     Replay<AppBuilder<Env<D, S, J, A>, R>> for Db<T>
 {
     type Out = WithDatabase<D, S, J, A, R, Nil, T>;
-    fn replay(self, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
-        builder.database::<T>(self.0)
+    fn replay(value: Self, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
+        builder.database::<T>(value.0)
     }
 }
 
@@ -395,8 +408,8 @@ impl<D: Store, S: Store, J: Store, A: Store, R: Store, T: Clone + Send + Sync + 
     Replay<AppBuilder<Env<D, S, J, A>, R>> for Provide<T>
 {
     type Out = WithProvided<D, S, J, A, R, Nil, T>;
-    fn replay(self, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
-        builder.provide(self.0)
+    fn replay(value: Self, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
+        builder.provide(value.0)
     }
 }
 
@@ -404,7 +417,7 @@ impl<D: Store, S: Store, J: Store, A: Store, R: Store, L: IdentityLoader>
     Replay<AppBuilder<Env<D, S, J, A>, R>> for Auth<L>
 {
     type Out = WithAuth<D, S, J, A, R, Nil, L>;
-    fn replay(self, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
+    fn replay(_: Self, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
         builder.auth_managed::<L>()
     }
 }
@@ -414,14 +427,14 @@ where
     E::Inputs: InputNeeds,
 {
     type Out = AppBuilder<P, WithInputs<R, E::Inputs, E>>;
-    fn replay(self, builder: AppBuilder<P, R>) -> Self::Out {
+    fn replay(_: Self, builder: AppBuilder<P, R>) -> Self::Out {
         builder.extend::<E>()
     }
 }
 
 impl<P, R: Store, E: IntoProblem> Replay<AppBuilder<P, R>> for ErrorType<E> {
     type Out = AppBuilder<P, R>;
-    fn replay(self, builder: AppBuilder<P, R>) -> Self::Out {
+    fn replay(_: Self, builder: AppBuilder<P, R>) -> Self::Out {
         builder.error_type::<E>()
     }
 }
@@ -433,7 +446,7 @@ where
     type P = P;
     type Req = R;
     fn lower(self) -> AppBuilder<P, R> {
-        self.steps.replay(AppBuilder::wrap(self.app))
+        S::replay(self.steps, AppBuilder::wrap(self.app))
     }
 }
 
@@ -456,4 +469,4 @@ pub trait PlanRoutes<I>: Lower + Sized {
     }
 }
 
-impl<S, I> PlanRoutes<I> for AppPlan<S> where Self: Lower {}
+impl<S: Step, I> PlanRoutes<I> for AppPlan<S> where Self: Lower {}

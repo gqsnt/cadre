@@ -117,7 +117,7 @@ impl Module for Shipping {
     );
 }
 
-struct Clients;
+enum Clients {}
 impl Module for Clients {
     type Registrations = ServiceOf<Client>;
 }
@@ -129,7 +129,7 @@ impl Database for AnalyticsDb {
 
 #[tokio::test]
 async fn plan_bindings_show_only_installed_steps() -> Result<()> {
-    use cadre::blueprint::modules::{AppPlan, Db, Domain, Provide, Root};
+    use cadre::blueprint::modules::{AppPlan, Db, Provide};
     use std::any::{type_name, type_name_of_val};
 
     let app = cadre::app!().plan();
@@ -144,22 +144,15 @@ async fn plan_bindings_show_only_installed_steps() -> Result<()> {
         type_name_of_val(&app),
         type_name::<AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>)>>()
     );
-    let app = app.root::<Clients>();
+    let app = app.module::<Clients>();
     assert_eq!(
         type_name_of_val(&app),
-        type_name::<AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>, Root<Clients>)>>()
+        type_name::<AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>, Clients)>>()
     );
     let app = app.module::<Shipping>();
     assert_eq!(
         type_name_of_val(&app),
-        type_name::<
-            AppPlan<(
-                Db<PrimaryDb>,
-                Db<AnalyticsDb>,
-                Root<Clients>,
-                Domain<Shipping>
-            )>,
-        >()
+        type_name::<AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>, Clients, Shipping)>>()
     );
     let app = app.provide(String::from("fake"));
     assert_eq!(
@@ -168,8 +161,8 @@ async fn plan_bindings_show_only_installed_steps() -> Result<()> {
             AppPlan<(
                 Db<PrimaryDb>,
                 Db<AnalyticsDb>,
-                Root<Clients>,
-                Domain<Shipping>,
+                Clients,
+                Shipping,
                 Provide<String>
             )>,
         >()
@@ -192,6 +185,41 @@ async fn plan_bindings_show_only_installed_steps() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn plan_replays_across_tuple_chunks() -> Result<()> {
+    struct Services<T>(std::marker::PhantomData<T>);
+    impl<T> Module for Services<T> {
+        type Registrations = ServiceOf<T>;
+    }
+
+    let app = cadre::app!()
+        .plan()
+        .module::<Shipping>()
+        .provide(1_u8)
+        .provide(2_u16)
+        .provide(3_u32)
+        .provide(4_u64)
+        .provide(5_i8)
+        .provide(6_i16)
+        .provide(7_i32)
+        .provide(8_i64)
+        .module::<Services<Client>>()
+        .provide(String::from("fake"))
+        .database::<PrimaryDb>(SCHEMA);
+    let runtime = app
+        .routes_typed_with(|boot| {
+            assert_eq!(boot.service::<u8>()?, 1);
+            assert_eq!(boot.service::<i64>()?, 8);
+            assert_eq!(boot.service::<Client>()?.0, "fake");
+            Ok(Routes::default())
+        })
+        .test()
+        .open()
+        .await?;
+    assert!(runtime.routine_runner().is_some());
+    Ok(())
+}
+
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
@@ -207,7 +235,7 @@ async fn plan_preserves_registration_order_and_root_labels() -> Result<()> {
         .plan()
         .database::<PrimaryDb>(SCHEMA)
         .module::<Shipping>()
-        .root::<Clients>()
+        .module::<Clients>()
         .provide(String::from("fake"))
         .routes::<Routes>()
         .run_with(
@@ -243,7 +271,7 @@ async fn plan_preserves_registration_order_and_root_labels() -> Result<()> {
             ("job", "Shipping"),
             ("routine", "Shipping"),
             ("job", "Shipping"),
-            ("service", "root"),
+            ("service", "Clients"),
             ("provided", "root"),
             ("routes", "root"),
             // Finalization adds the two default housekeeping routines.
@@ -261,12 +289,12 @@ async fn named_modules_compose_in_both_orders() -> Result<()> {
             .plan()
             .module::<Shipping>()
             .provide(String::from("fake"))
-            .root::<Clients>()
+            .module::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
             .routes::<Routes>(),
         cadre::app!()
             .plan()
-            .root::<Clients>()
+            .module::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
             .module::<Shipping>()
             .provide(String::from("fake"))

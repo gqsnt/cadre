@@ -59,12 +59,11 @@ fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::
         .plan()
         .database::<cadre::PrimaryDb>(primary)
         .database::<AnalyticsDb>(analytics)
-        .root::<SharedServices>()
-        .root::<Billing>();
+        .module::<Billing>();
     let app = app.module::<Shipping>();
     let app = app
-        .root::<Notifications>()
-        .root::<Reporting>()
+        .module::<Notifications>()
+        .module::<Reporting>()
         .module::<Audit>();
     app.auth_managed::<DispatchIdentity>()
         .error_type::<DispatchError>()
@@ -72,35 +71,30 @@ fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::
         .routes::<AppRoutes>()
 }
 
-struct SharedServices;
-
-impl Module for SharedServices {
-    type Registrations = (
-        ServiceOf<MailerService>,
-        ServiceOf<PaymentGateway>,
-        ServiceOf<FraudScorer>,
-    );
-}
-
 struct Billing;
 
 impl Module for Billing {
-    type Registrations = Concurrency<
-        Payments,
-        2,
-        (
-            High<ProcessPaymentWebhook>,
-            High<IssueRefund>,
-            Normal<ChargeInvoice>,
-        ),
-    >;
+    type Registrations = (
+        ServiceOf<PaymentGateway>,
+        Concurrency<
+            Payments,
+            2,
+            (
+                High<ProcessPaymentWebhook>,
+                High<IssueRefund>,
+                Normal<ChargeInvoice>,
+            ),
+        >,
+    );
 }
 
 struct Notifications;
 
 impl Module for Notifications {
-    type Registrations =
-        Concurrency<Mailer, 2, (High<SendShipmentAlert>, Normal<SendInvoiceEmail>)>;
+    type Registrations = (
+        ServiceOf<MailerService>,
+        Concurrency<Mailer, 2, (High<SendShipmentAlert>, Normal<SendInvoiceEmail>)>,
+    );
 }
 
 struct Reporting;

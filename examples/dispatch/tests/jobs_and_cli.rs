@@ -1024,7 +1024,7 @@ async fn tracking_sweep_records_a_cursor_with_only_the_primary_database() -> Res
 
 #[tokio::test]
 async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<()> {
-    use dispatch::{AppRoutes, Mailer};
+    use dispatch::{AppRoutes, Carrier, DispatchHttp, FraudScorer, Mailer, Payments};
     use std::any::type_name;
 
     let dir = tempfile::tempdir()?;
@@ -1085,7 +1085,34 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
             .find(|n| n["rust_type"] == ty)
             .unwrap()
     };
-    assert_eq!(node(type_name::<Mailer>())["domain"], "root");
+    for (ty, domain) in [
+        (type_name::<PrimaryDb>(), "root"),
+        (type_name::<AnalyticsDb>(), "root"),
+        (type_name::<AppRoutes>(), "root"),
+        (type_name::<DispatchHttp>(), "root"),
+        (type_name::<PaymentGateway>(), "Billing"),
+        (type_name::<Payments>(), "Billing"),
+        (type_name::<ProcessPaymentWebhook>(), "Billing"),
+        (type_name::<IssueRefund>(), "Billing"),
+        (type_name::<ChargeInvoice>(), "Billing"),
+        (type_name::<FraudScorer>(), "Shipping"),
+        (type_name::<CarrierClient>(), "Shipping"),
+        (type_name::<Carrier>(), "Shipping"),
+        (type_name::<CreateShippingLabel>(), "Shipping"),
+        (type_name::<SyncShipment>(), "Shipping"),
+        (type_name::<CancelShipment>(), "Shipping"),
+        (type_name::<TrackingSweep>(), "Shipping"),
+        (type_name::<MailerService>(), "Notifications"),
+        (type_name::<Mailer>(), "Notifications"),
+        (type_name::<SendShipmentAlert>(), "Notifications"),
+        (type_name::<SendInvoiceEmail>(), "Notifications"),
+        (type_name::<RollupDayMetrics>(), "Reporting"),
+        (type_name::<DailyRollupTrigger>(), "Reporting"),
+        (type_name::<AuditSink>(), "Audit"),
+        (type_name::<PruneAuditTrail>(), "Audit"),
+    ] {
+        assert_eq!(node(ty)["domain"], domain, "{ty}");
+    }
     assert_eq!(node(type_name::<dispatch::Carrier>())["max"], 7);
     assert_eq!(node(type_name::<CreateShippingLabel>())["cap"], 7);
     let sync = node(type_name::<SyncShipment>());
@@ -1125,19 +1152,31 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
         )["target_domain"],
         "Audit"
     );
-    for (kind, target) in [
-        ("database", type_name::<AnalyticsDb>()),
+    for (kind, target, domain) in [
+        ("database", type_name::<PrimaryDb>(), "root"),
+        ("database", type_name::<AnalyticsDb>(), "root"),
         (
             "auth",
             type_name::<ManagedAuth<dispatch::DispatchIdentity>>(),
+            "root",
         ),
-        ("service", type_name::<PaymentGateway>()),
-        ("enqueue", type_name::<CreateShippingLabel>()),
+        ("service", type_name::<PaymentGateway>(), "Billing"),
+        ("enqueue", type_name::<IssueRefund>(), "Billing"),
+        ("enqueue", type_name::<ProcessPaymentWebhook>(), "Billing"),
+        ("service", type_name::<FraudScorer>(), "Shipping"),
+        ("enqueue", type_name::<CreateShippingLabel>(), "Shipping"),
     ] {
-        assert_eq!(
-            edge(type_name::<AppRoutes>(), kind, target)["owner_domain"],
-            "root"
-        );
+        let dependency = edge(type_name::<AppRoutes>(), kind, target);
+        assert_eq!(dependency["owner_domain"], "root");
+        assert_eq!(dependency["target_domain"], domain, "{target}");
+    }
+    for (owner, domain) in [
+        (type_name::<ProcessPaymentWebhook>(), "Billing"),
+        (type_name::<RollupDayMetrics>(), "Reporting"),
+    ] {
+        let dependency = edge(owner, "service", type_name::<AuditSink>());
+        assert_eq!(dependency["owner_domain"], domain);
+        assert_eq!(dependency["target_domain"], "Audit");
     }
     Ok(())
 }
