@@ -118,6 +118,7 @@ fn check_sources(dir: &Path, example: &str) {
             "DispatchWork",
             "fn schedules(",
             ".routes(|_| Ok(AppRoutes::new()))",
+            ".routes_typed",
             "Jobs::", // Includes Jobs::<...>::from_http in handlers.
             ".queue::",
             ".cron(",
@@ -130,7 +131,7 @@ fn check_sources(dir: &Path, example: &str) {
             "const OPEN_DATABASES",
         ]);
         if path.ends_with("src/lib.rs") {
-            let finalize = ".routes_typed::<AppRoutes,_>()";
+            let finalize = ".routes::<AppRoutes>()";
             assert!(
                 code.contains(finalize),
                 "{example} must finalize with {finalize}"
@@ -138,11 +139,11 @@ fn check_sources(dir: &Path, example: &str) {
         }
         if path.ends_with("src/handlers.rs") {
             forbid(&[
-                "cx.db()",
+                "cx.db(",
                 "cx.db_for",
                 "cx.database",
                 "cx.service::<",
-                "cx.jobs()",
+                "cx.jobs(",
             ]);
         }
         if path.ends_with("main.rs") {

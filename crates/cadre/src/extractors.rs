@@ -6,8 +6,8 @@ use std::{
 };
 
 use crate::{
-    ActorId, Cons, Cx, CxExt, Database, DatabaseHandle, DbKey, FromCx, Job, JobEnqueueOptions,
-    JobId, JobKey, JobProducer, Nil, PrimaryDb, Result, SvcKey, Tx,
+    ActorId, Cons, Cx, CxUntypedExt, Database, DatabaseHandle, DbKey, FromCx, Job,
+    JobEnqueueOptions, JobId, JobKey, JobProducer, Nil, PrimaryDb, Result, SvcKey, Tx,
 };
 
 /// A database handle carrying the request's transaction guard.
@@ -19,7 +19,7 @@ use crate::{
 /// struct AnalyticsDb;
 /// impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
 /// fn missing<R: TypedRouteTree<Needs = RouteNeeds<Conn<AnalyticsDb>>> + Default + 'static>() {
-///     cadre::app!().routes_typed::<R, _>();
+///     cadre::app!().routes::<R>();
 /// }
 /// ```
 pub struct Conn<D: Database = PrimaryDb>(DatabaseHandle<D>);
@@ -67,7 +67,7 @@ impl<D: Database> Conn<D> {
 ///     fn boot(_: ()) -> Result<Self> { Ok(Self) }
 /// }
 /// fn missing<R: TypedRouteTree<Needs = RouteNeeds<Svc<Brand>>> + Default + 'static>() {
-///     cadre::app!().routes_typed::<R, _>();
+///     cadre::app!().routes::<R>();
 /// }
 /// ```
 ///
@@ -116,7 +116,7 @@ impl<S: Clone + Send + Sync + 'static> Svc<S> {
 /// ```compile_fail,E0277
 /// use cadre::prelude::*;
 /// fn missing<J: Job, R: TypedRouteTree<Needs = RouteNeeds<Enqueue<J>>> + Default + 'static>() {
-///     cadre::app!().routes_typed::<R, _>();
+///     cadre::app!().routes::<R>();
 /// }
 /// ```
 ///
@@ -127,7 +127,7 @@ impl<S: Clone + Send + Sync + 'static> Svc<S> {
 /// fn missing<L: Limit, R: TypedRouteTree<Needs = RouteNeeds<Enqueue<cadre::PurgeExpiredFlash>>> + Default + 'static>() {
 ///     cadre::app!()
 ///         .share::<L>(1, |g| g.job::<cadre::PurgeExpiredIdempotency>(Priority::Low))
-///         .routes_typed::<R, _>();
+///         .routes::<R>();
 /// }
 /// ```
 ///
@@ -143,7 +143,7 @@ impl<S: Clone + Send + Sync + 'static> Svc<S> {
 /// {
 ///     cadre::app!()
 ///         .share::<L>(1, |g| g.job::<J>(Priority::High))
-///         .routes_typed::<R, _>();
+///         .routes::<R>();
 /// }
 /// ```
 pub struct Enqueue<J: Job>(JobProducer, PhantomData<fn() -> J>);

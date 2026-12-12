@@ -1,8 +1,8 @@
 use std::fmt;
 
 use cadre::{
-    Access, Db, FlashPayload, Guard, Profile, PublicOrigin, Runtime, Secret, SignedHref,
-    SignedUrlConfig,
+    Access, CxUntypedExt, Db, FlashPayload, Guard, Profile, PublicOrigin, Runtime, Secret,
+    SignedHref, SignedUrlConfig,
     auth::SignedUrlKeyRing,
     data::TenantKey,
     jiff::SignedDuration,

@@ -133,17 +133,26 @@ impl<P, R: List, I> AppBuilder<P, R, I> {
     }
 }
 
-// The method's inferred I supplies the proof, leaving no further group steps.
-impl<P, Req: List> AppBuilder<P, Req, Nil> {
+impl<P, Req: List, I> AppBuilder<P, Req, I> {
     /// Check both application inputs and the route tree's dependencies.
-    pub fn routes_typed<R, I>(self) -> App
+    /// Legacy trees can still be built with [`Self::routes_with`].
+    ///
+    /// ```compile_fail,E0277
+    /// use cadre::prelude::*;
+    /// fn legacy<R: RouteTree + Default + 'static>() {
+    ///     cadre::app!().routes::<R>();
+    /// }
+    /// ```
+    pub fn routes<R>(self) -> App
     where
         R: TypedRouteTree + Default + 'static,
         P: Satisfies<Concat<Req, R::Needs>, I>,
     {
-        self.routes_typed_with::<R, I>(|_| Ok(R::default()))
+        self.finish(|_| Ok(R::default()))
     }
+}
 
+impl<P, Req: List> AppBuilder<P, Req, Nil> {
     /// Build a checked route tree using boot-time state.
     pub fn routes_typed_with<R, I>(self, f: impl FnOnce(&Boot<'_>) -> Result<R> + 'static) -> App
     where
@@ -158,9 +167,6 @@ impl<P, R: List, I> AppBuilder<P, R, I>
 where
     P: Satisfies<R, I>,
 {
-    pub fn routes<T: RouteTree + Default + 'static>(self) -> App {
-        self.routes_with(|_| Ok(T::default()))
-    }
     pub fn routes_with<T: RouteTree + 'static>(
         self,
         make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,

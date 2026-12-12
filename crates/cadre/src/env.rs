@@ -3,7 +3,7 @@
 //!
 //! ```
 //! use cadre::prelude::*;
-//! fn wired<J: Job<Inputs = Shared<String>>, L: Limit, R: RouteTree + Default + 'static>() -> App {
+//! fn wired<J: Job<Inputs = Shared<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() -> App {
 //!     cadre::app!()
 //!         .share::<L>(2, |g| g.job::<J>(Priority::High))
 //!         .provide(String::new())
@@ -32,14 +32,14 @@
 //!     type Inputs = DatabaseInput<PrimaryDb>;
 //!     fn boot(_: DatabaseHandle<PrimaryDb>) -> Result<Self> { Ok(Self) }
 //! }
-//! fn missing<R: RouteTree + Default + 'static>() {
+//! fn missing<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
 //!     let _ = cadre::app!().service::<Client>().routes::<R>();
 //! }
 //! ```
 //!
 //! ```compile_fail
 //! use cadre::prelude::*;
-//! fn standalone<R: RouteTree + Default + 'static>() {
+//! fn standalone<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
 //!     let _ = cadre::app!().job::<cadre::PurgeExpiredFlash>(Priority::High).routes::<R>();
 //! }
 //! ```
@@ -54,7 +54,7 @@
 //!
 //! ```compile_fail
 //! use cadre::prelude::*;
-//! fn missing<J: Job<Inputs = Shared<String>>, L: Limit, R: RouteTree + Default + 'static>() {
+//! fn missing<J: Job<Inputs = Shared<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
 //!     let _ = cadre::app!().share::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
 //! }
 //! ```

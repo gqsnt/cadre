@@ -26,13 +26,27 @@ pub fn app() -> cadre::App {
 }
 ```
 
-The typestate builder `AppBuilder<Provided, Required>` tracks the databases, services and managed auth you provide and the dependencies declared by typed inputs. Rust infers an additional proof parameter. Finalizing with `.routes::<AppRoutes>()` requires all declared inputs to be satisfied at compile time and builds the route tree using `Default`.
+The typestate builder `AppBuilder<Provided, Required>` tracks the databases, services, jobs and managed auth you provide and the dependencies declared by typed inputs. Rust infers an additional proof parameter. Finalizing with `.routes::<AppRoutes>()` requires all declared inputs to be satisfied at compile time and builds the route tree using `Default`.
 
 Choose a driver and migrations in Rust with `Schema::sqlite(models, migrations)` or `Schema::postgres(models, migrations)`. Use `.database::<D>(schema)` for both the primary database and named databases such as Dispatch’s `AnalyticsDb`. The corresponding configuration section supplies the path or connection URL.
 
+### Pass B — compile-checked HTTP handlers
+
+In Starter, Backroom and Dispatch, 100% of HTTP handler database, service and job dependencies are checked end to end at compile time. Declare them as handler parameters with extractors from `cadre::prelude::*`.
+
+| Extractor | Required registration |
+| --- | --- |
+| `Conn` or `Conn<D>` | The primary database or the named database `D` via `.database::<D>(schema)` |
+| `Svc<S>` | A service via `.service::<S>()` or a supplied value via `.provide(value)` |
+| `Enqueue<J>` | Job `J` via `.job::<J>()` or a shared limit group |
+
+For example, [Backroom’s orders subtree](examples/backroom/src/routes.rs) declares `type Needs = RouteNeeds<(Conn, Enqueue<NotifyRefund>)>;` in its `TypedMountable` implementation. The parent `AppRoutes` implements `TypedRouteTree` and mounts the subtree through a `CheckedRouter<Self::Needs>` in `mount_typed`. Mounting a handler or subtree that needs an undeclared dependency fails to compile. At the application boundary, `.routes::<AppRoutes>()` checks the root tree’s needs together with the builder’s other inputs. Removing the refund job registration breaks the build even if no request ever reaches that handler.
+
+The prelude keeps HTTP request helpers and `cx.background()` available through `CxExt`. Low-level code can explicitly import `cadre::CxUntypedExt` for direct database, service and job lookups that bypass these compile-time checks.
+
 ### Choosing background work
 
-- Use a `Job` for durable work. Register it with `.job::<J>()` and declare dependencies in `Job::Inputs`. In a handler, `cx.jobs()?.enqueue_in(&mut tx, job).await?` writes to the outbox in the same transaction as the business change. Both commit or roll back together.
+- Use a `Job` for durable work. Register it with `.job::<J>()` and declare dependencies in `Job::Inputs`. In a handler with `jobs: Enqueue<J>`, `jobs.in_tx(&mut tx, job).await?` writes to the outbox in the same transaction as the business change. Both commit or roll back together.
 - Use a `Routine` for recurring work. Register it with `.routine::<R>()`. The routine defines its cadence, lease and cursor policy. For example, [Dispatch’s TrackingSweep](examples/dispatch/src/jobs.rs) runs every five minutes and enqueues a `SyncShipment` job for each labeled shipment in an atomic tick.
 - Use `cx.background()?.spawn("refresh", async move { refresh().await })?` for supervised, process-local work that can be lost on restart. The runtime can reject a spawn when capacity is full or shutdown has begun.
 

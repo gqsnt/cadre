@@ -6,20 +6,17 @@ use std::sync::{
 use cadre::{
     Access, Action, ActorId, App, AppClock, Auth, AuthSpec, AuthUser, BindingFormatExt,
     BindingPolicyExt, CancellationToken, Clock, Config, ConfigDocument, ConfigSection,
-    CredentialGrant, Cx, Database, DatabaseHandle, DatabaseInput, Db, Decision, DefaultQueue,
-    DelegatedAction, Delivery, Error, Format, Guard, Housekeeping, HttpExtension, HttpPolicies,
-    IdentityLoader, Job, JobCx, JobEnqueueOptions, JobError, JobSchedules, ManagedAuth,
-    MissedTickPolicy, Mountable, On, OptionalSection, PrimaryDb, Profile, PurgeExpiredFlash,
-    PurgeExpiredIdempotency, Queue, QueueConfig, Read, Resource, Result, RouteTree,
-    RouterBuilderExt, ScheduleExpr, Scope, Secret, Section, Service, ServiceOverrides, Shared,
-    TestClock, app,
+    CredentialGrant, Cx, CxUntypedExt, Database, DatabaseHandle, DatabaseInput, Db, Decision,
+    DefaultQueue, DelegatedAction, Delivery, Error, Format, Guard, Housekeeping, HttpExtension,
+    HttpPolicies, IdentityLoader, Job, JobCx, JobEnqueueOptions, JobError, JobSchedules,
+    ManagedAuth, MissedTickPolicy, Mountable, On, OptionalSection, PrimaryDb, Profile,
+    PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, QueueConfig, Read, Resource, Result,
+    RouteTree, RouterBuilderExt, ScheduleExpr, Scope, Secret, Section, Service, ServiceOverrides,
+    Shared, TestClock, app,
     jiff::{SignedDuration, Timestamp},
     jobs::ProcessOutcome,
     toasty::{Executor, ModelSet},
-    topcoat::{
-        context::context,
-        router::{Body, RouterBuilder, StatusCode, request::Request},
-    },
+    topcoat::router::{Body, RouterBuilder, StatusCode, request::Request},
 };
 use serde::{Deserialize, Serialize};
 
@@ -609,7 +606,7 @@ fn make_backend(db: Db) -> Backend {
 
 async fn check_auth(cx: &Cx) -> Result<&'static str> {
     Auth::<Backend>::backend(cx)?;
-    assert_eq!(&*context::<Audit>(cx).label, "http");
+    assert_eq!(&*cx.service::<Audit>()?.label, "http");
     Ok("ready")
 }
 

@@ -1,9 +1,10 @@
 use std::str;
 
 use cadre::{
-    CancellationToken, Db, DefaultQueue, Profile, RequestId, Runtime, TraceLayer, WorkerPool,
+    CancellationToken, CxUntypedExt, Db, DefaultQueue, Profile, RequestId, Runtime, TraceLayer,
+    WorkerPool,
     data::OutboxEntry,
-    db, enqueue_in,
+    enqueue_in,
     forms::ProblemBody,
     jobs::ProcessOutcome,
     prelude::*,
@@ -203,7 +204,7 @@ impl Job for RecordRequest {
 }
 
 async fn queue_job(cx: &Cx) -> Result<&'static str> {
-    let mut db = db(cx)?;
+    let mut db = cx.db()?;
     let mut tx = db.begin().await?;
     enqueue_in(
         cx,

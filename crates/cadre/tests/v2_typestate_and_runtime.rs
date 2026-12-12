@@ -1,5 +1,5 @@
 use cadre::{
-    ConfigDocument, DefaultQueue, On, Queue,
+    ConfigDocument, CxUntypedExt, DefaultQueue, On, Queue,
     jobs::{JobAuthKind, ProcessOutcome},
     topcoat::router::{Body, request::Request},
 };
@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use cadre::{MigrationSet, prelude::*, toasty::ModelSet, topcoat::router::RouterBuilder};
+use cadre::{MigrationSet, prelude::*, toasty::ModelSet};
 use serde::{Deserialize, Serialize};
 
 const SCHEMA: Schema = Schema::sqlite(ModelSet::new, MigrationSet::new(&[]));
@@ -22,13 +22,14 @@ impl Default for Routes {
         Self(Scope::root())
     }
 }
-impl RouteTree for Routes {
+impl TypedRouteTree for Routes {
+    type Needs = cadre::Nil;
+
     fn root_scope(&self) -> &Scope {
         &self.0
     }
-}
-impl Mountable for Routes {
-    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
+
+    fn mount_typed(self, builder: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
         builder
     }
 }
@@ -219,13 +220,14 @@ async fn correlated_delegation_and_supervised_background() -> Result<()> {
 
 #[derive(Default)]
 struct SubmitRoutes(Routes);
-impl RouteTree for SubmitRoutes {
+impl TypedRouteTree for SubmitRoutes {
+    type Needs = cadre::Nil;
+
     fn root_scope(&self) -> &Scope {
-        self.0.root_scope()
+        TypedRouteTree::root_scope(&self.0)
     }
-}
-impl Mountable for SubmitRoutes {
-    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
+
+    fn mount_typed(self, builder: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
         builder.mount(
             self.0
                 .0

@@ -1,5 +1,23 @@
 //! Common imports for authoring Cadre applications and request handlers.
 //!
+//! Low-level lookups require an explicit import of [`crate::CxUntypedExt`].
+//!
+//! ```compile_fail,E0599
+//! use cadre::prelude::*;
+//! fn lookup(cx: &Cx) { let _ = cx.db(); }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use cadre::prelude::*;
+//! struct S;
+//! fn lookup(cx: &Cx) { let _ = cx.service::<S>(); }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use cadre::prelude::*;
+//! fn lookup(cx: &Cx) { let _ = cx.jobs(); }
+//! ```
+//!
 //! Import migration helpers explicitly from `cadre::database`.
 //!
 //! ```compile_fail,E0432

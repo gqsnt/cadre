@@ -20,7 +20,7 @@ pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema::sqlite(|| toasty::model
 pub fn app() -> cadre::App {
     cadre::app!()
         .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
-        .routes_typed::<AppRoutes, _>()
+        .routes::<AppRoutes>()
 }
 
 /// Installs the welcome note once.

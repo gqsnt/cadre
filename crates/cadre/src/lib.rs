@@ -57,7 +57,7 @@ pub use core::{
     AfterCommit, Clock, Format, Profile, PublicOrigin, RequestId, Secret, SharedClock, SystemClock,
     TestClock,
 };
-pub use cx_ext::CxExt;
+pub use cx_ext::{CxExt, CxUntypedExt};
 pub use data::{
     AuthUser, BearerTokenMetadata, CadreApp, ClearStaleDecision, Data, Database, DatabaseHandle,
     DatabaseMap, DbAuth, DelegatedAuthRecheck, Driver, ExecAuthBackend, ExecDelegatedActor,

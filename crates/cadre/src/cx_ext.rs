@@ -98,10 +98,10 @@ impl std::ops::Deref for JobProducer {
     }
 }
 
-/// Ergonomic access to Cadre services and request state from a Topcoat handler.
-pub trait CxExt {
+/// Low-level lookups that bypass route dependency checks.
+/// Prefer [`crate::Conn`], [`crate::Svc`] and [`crate::Enqueue`] in handlers.
+pub trait CxUntypedExt {
     fn jobs(&self) -> Result<JobProducer>;
-    fn background(&self) -> Result<crate::Background>;
 
     /// Gets the primary database handle, subject to the request's transaction guard.
     #[track_caller]
@@ -117,6 +117,11 @@ pub trait CxExt {
 
     /// Borrows a typed service registered with the application.
     fn service<T: Send + Sync + 'static>(&self) -> Result<&T>;
+}
+
+/// HTTP request operations and supervised background work.
+pub trait CxExt {
+    fn background(&self) -> Result<crate::Background>;
 
     /// Borrows the configured password hasher.
     fn password_hasher(&self) -> Result<&PasswordHasher>;
@@ -162,18 +167,11 @@ pub trait CxExt {
     fn try_identity<L: IdentityLoader>(&self) -> Result<Option<Identity<'_, ManagedAuth<L>>>>;
 }
 
-impl CxExt for Cx {
+impl CxUntypedExt for Cx {
     fn jobs(&self) -> Result<JobProducer> {
         let mut producer = self.service::<JobProducer>()?.clone();
         producer.request = self.request_id().cloned();
         Ok(producer)
-    }
-
-    fn background(&self) -> Result<crate::Background> {
-        self.service::<BackgroundSlot>()?
-            .get()
-            .cloned()
-            .ok_or_else(|| Error::msg("background supervisor unavailable"))
     }
 
     #[track_caller]
@@ -197,6 +195,15 @@ impl CxExt for Cx {
                 type_name::<T>()
             ))
         })
+    }
+}
+
+impl CxExt for Cx {
+    fn background(&self) -> Result<crate::Background> {
+        self.service::<BackgroundSlot>()?
+            .get()
+            .cloned()
+            .ok_or_else(|| Error::msg("background supervisor unavailable"))
     }
 
     fn password_hasher(&self) -> Result<&PasswordHasher> {
