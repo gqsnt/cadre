@@ -7,7 +7,9 @@ pub mod cx_ext;
 pub mod database;
 pub mod describe;
 pub mod env;
+pub mod extractors;
 pub use env::*;
+pub use extractors::{Conn, Enqueue, Svc};
 mod health;
 mod managed_auth;
 pub mod prelude;
@@ -103,8 +105,9 @@ pub use jobs::{
 };
 pub use managed_auth::{IdentityRecentAuth, clear_stale_session_response};
 pub use route::{
-    Delete, Endpoint, Get, Head, Mountable, Options, Patch, Post, Put, RouteTree, RouteUrl,
-    RouterBuilderExt, SafeRedirect, Scope,
+    CheckedRouter, Delete, Endpoint, FromCx, Get, Head, Mountable, Options, Patch, Post, Put,
+    RouteNeeds, RouteTree, RouteUrl, RouterBuilderExt, SafeRedirect, Scope, TypedMountable,
+    TypedRouteTree,
 };
 pub use runtime::{RuntimeLoader, RuntimeScope, TestLoader};
 pub use service::{

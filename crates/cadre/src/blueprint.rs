@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::RouterBuilderExt;
+use crate::{RouterBuilderExt, TypedRouteTree};
 use cadre_jobs::{JobInputs, JobSchedules};
 use jiff::SignedDuration;
 use topcoat::router::TrustedProxies;
@@ -26,7 +26,7 @@ use crate::{
     service::{ScopedDatabases, ServiceConfig},
 };
 
-use crate::env::{AuthKey, Cons, DbKey, InputNeeds, List, Nil, Satisfies, SvcKey};
+use crate::env::{AuthKey, Concat, Cons, DbKey, InputNeeds, JobKey, List, Nil, Satisfies, SvcKey};
 use cadre_jobs::{Limit, Priority, RoutineRegistry, WorkPlan};
 
 /// The third parameter is inferred from the final dependency proof and the
@@ -45,6 +45,7 @@ impl<I> AppBuilder<Nil, Nil, I> {
 }
 type WithService<P, R, I, S> =
     AppBuilder<Cons<SvcKey<S>, P>, WithInputs<R, <S as Service>::Inputs>, I>;
+type WithJob<P, R, I, J> = AppBuilder<Cons<JobKey<J>, P>, WithInputs<R, <J as Job>::Inputs>, I>;
 type WithInputs<R, T> = <R as List>::Join<<T as InputNeeds>::Needs>;
 impl<P, R: List, I> AppBuilder<P, R, I> {
     fn wrap(app: App) -> Self {
@@ -99,14 +100,14 @@ impl<P, R: List, I> AppBuilder<P, R, I> {
         self.app.routine_housekeeping = Some(setting);
         self
     }
-    pub fn job<J: Job>(mut self) -> AppBuilder<P, WithInputs<R, J::Inputs>, I>
+    pub fn job<J: Job>(mut self) -> WithJob<P, R, I, J>
     where
         J::Inputs: InputNeeds,
     {
         self.app.record_job::<J>(None, Priority::Normal, None);
         AppBuilder::wrap(self.app)
     }
-    pub fn job_max<J: Job>(mut self, max: usize) -> AppBuilder<P, WithInputs<R, J::Inputs>, I>
+    pub fn job_max<J: Job>(mut self, max: usize) -> WithJob<P, R, I, J>
     where
         J::Inputs: InputNeeds,
     {
@@ -120,15 +121,7 @@ impl<P, R: List, I> AppBuilder<P, R, I> {
         self.app.add_routine::<T>(false);
         AppBuilder::wrap(self.app)
     }
-}
-impl<P, R: List, I> AppBuilder<P, R, I>
-where
-    P: Satisfies<R, I>,
-{
-    pub fn routes<T: RouteTree + Default + 'static>(self) -> App {
-        self.routes_with(|_| Ok(T::default()))
-    }
-    pub fn routes_with<T: RouteTree + 'static>(
+    fn finish<T: RouteTree + 'static>(
         mut self,
         make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,
     ) -> App {
@@ -138,40 +131,69 @@ where
         }
         self.app.routes_with(make)
     }
+}
+
+// The method's inferred I supplies the proof, leaving no further group steps.
+impl<P, Req: List> AppBuilder<P, Req, Nil> {
+    /// Check both application inputs and the route tree's dependencies.
+    pub fn routes_typed<R, I>(self) -> App
+    where
+        R: TypedRouteTree + Default + 'static,
+        P: Satisfies<Concat<Req, R::Needs>, I>,
+    {
+        self.routes_typed_with::<R, I>(|_| Ok(R::default()))
+    }
+
+    /// Build a checked route tree using boot-time state.
+    pub fn routes_typed_with<R, I>(self, f: impl FnOnce(&Boot<'_>) -> Result<R> + 'static) -> App
+    where
+        R: TypedRouteTree + 'static,
+        P: Satisfies<Concat<Req, R::Needs>, I>,
+    {
+        self.finish(f)
+    }
+}
+
+impl<P, R: List, I> AppBuilder<P, R, I>
+where
+    P: Satisfies<R, I>,
+{
+    pub fn routes<T: RouteTree + Default + 'static>(self) -> App {
+        self.routes_with(|_| Ok(T::default()))
+    }
+    pub fn routes_with<T: RouteTree + 'static>(
+        self,
+        make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,
+    ) -> App {
+        self.finish(make)
+    }
     pub fn debug_fallback_dir(&self) -> Option<&Path> {
         self.app.debug_fallback_dir()
     }
 }
 
 type GroupStep = Box<dyn FnOnce(&mut App, &'static str)>;
-/// Return the completed group from the closure so its inputs are checked.
+type WithGroupJob<R, P, J> = JobGroup<WithInputs<R, <J as Job>::Inputs>, Cons<JobKey<J>, P>>;
+/// Return the completed group so both its inputs and registered jobs are checked.
 #[must_use]
-pub struct JobGroup<R> {
+pub struct JobGroup<R, P = Nil> {
     steps: Vec<GroupStep>,
-    state: PhantomData<R>,
+    state: PhantomData<(R, P)>,
 }
-impl<R: List> JobGroup<R> {
-    pub fn job<J: Job>(self, priority: Priority) -> JobGroup<WithInputs<R, J::Inputs>>
+impl<R: List, P> JobGroup<R, P> {
+    pub fn job<J: Job>(self, priority: Priority) -> WithGroupJob<R, P, J>
     where
         J::Inputs: InputNeeds,
     {
         self.add::<J>(priority, None)
     }
-    pub fn job_max<J: Job>(
-        self,
-        priority: Priority,
-        max: usize,
-    ) -> JobGroup<WithInputs<R, J::Inputs>>
+    pub fn job_max<J: Job>(self, priority: Priority, max: usize) -> WithGroupJob<R, P, J>
     where
         J::Inputs: InputNeeds,
     {
         self.add::<J>(priority, Some(max))
     }
-    fn add<J: Job>(
-        mut self,
-        priority: Priority,
-        max: Option<usize>,
-    ) -> JobGroup<WithInputs<R, J::Inputs>>
+    fn add<J: Job>(mut self, priority: Priority, max: Option<usize>) -> WithGroupJob<R, P, J>
     where
         J::Inputs: InputNeeds,
     {
@@ -184,12 +206,12 @@ impl<R: List> JobGroup<R> {
         }
     }
 }
-impl<P, R: List, N: List, I> AppBuilder<P, R, (N, I)> {
+impl<P: List, R: List, N: List, G: List, I> AppBuilder<P, R, (N, G, I)> {
     pub fn share<L: Limit>(
         mut self,
         max: usize,
-        configure: impl FnOnce(JobGroup<Nil>) -> JobGroup<N>,
-    ) -> AppBuilder<P, R::Join<N>, I> {
+        configure: impl FnOnce(JobGroup<Nil>) -> JobGroup<N, G>,
+    ) -> AppBuilder<G::Join<P>, R::Join<N>, I> {
         let group = configure(JobGroup {
             steps: vec![],
             state: PhantomData,

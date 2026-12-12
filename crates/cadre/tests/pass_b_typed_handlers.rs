@@ -1,0 +1,205 @@
+use cadre::{
+    ActorId, CancellationToken, MigrationSet,
+    data::garde::{Path, Report, Validate},
+    jobs::{JobAuthKind, ProcessOutcome},
+    prelude::*,
+    toasty::{ModelSet, sql},
+    topcoat::router::{Body, request::Request},
+};
+use serde::{Deserialize, Serialize};
+
+const SCHEMA: Schema = Schema::sqlite(ModelSet::new, MigrationSet::new(&[]));
+
+#[derive(Clone)]
+struct Brand(&'static str);
+
+impl Service for Brand {
+    type Inputs = ();
+    fn boot(_: ()) -> Result<Self> {
+        Ok(Self("Cadre"))
+    }
+}
+
+struct Budget;
+impl Limit for Budget {
+    const NAME: &'static str = "notifications";
+}
+
+#[derive(Deserialize)]
+struct Refund {
+    amount: u32,
+    commit: bool,
+}
+
+impl Validate for Refund {
+    type Context = ();
+    fn validate_into(&self, _: &(), path: &mut dyn FnMut() -> Path, report: &mut Report) {
+        if self.amount == 0 {
+            report.append(path(), cadre::data::garde::Error::new("zero refund"));
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Notify {
+    request: String,
+    message: String,
+}
+
+impl Job for Notify {
+    type Inputs = Shared<Brand>;
+    const NAME: &'static str = "notify";
+
+    async fn run(self, cx: &JobCx, delivery: Delivery, brand: Brand) -> Result<()> {
+        assert_eq!(self.message, format!("{} refunded 42", brand.0));
+        assert_eq!(cx.caused_by_request_id(), Some(self.request.as_str()));
+        assert_eq!(cx.auth().kind(), JobAuthKind::Delegated(&ActorId::new("7")));
+        assert_eq!(delivery.max_attempts(), 2);
+        Ok(())
+    }
+}
+
+type Dependencies = (Conn, Svc<Brand>, Enqueue<Notify>);
+
+async fn refund(
+    cx: &Cx,
+    (mut conn, brand, notify): Dependencies,
+    input: ValidatedForm<Refund>,
+) -> Result<&'static str> {
+    let mut tx = conn.begin().await?;
+    sql::statement("INSERT INTO refunds (id) VALUES (1)")
+        .exec(&mut tx)
+        .await?;
+    let job = Notify {
+        request: cx.request_id().unwrap().to_string(),
+        message: format!("{} refunded {}", brand.0, input.amount),
+    };
+    if input.commit {
+        notify
+            .delegated(ActorId::new("7"))
+            .in_tx_with(&mut tx, job, JobEnqueueOptions::default().max_attempts(2))
+            .await?;
+        tx.commit().await?;
+    } else {
+        notify.in_tx(&mut tx, job).await?;
+        tx.rollback().await?;
+    }
+    Ok("ok")
+}
+
+struct AppRoutes(Scope);
+impl Default for AppRoutes {
+    fn default() -> Self {
+        Self(Scope::root())
+    }
+}
+impl TypedRouteTree for AppRoutes {
+    type Needs = RouteNeeds<Dependencies>;
+    fn root_scope(&self) -> &Scope {
+        &self.0
+    }
+    fn mount_typed(self, router: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
+        router.mount(
+            self.0
+                .lit("refund")
+                .post()
+                .route_deps(refund)
+                .format(Format::Html),
+        )
+    }
+}
+
+#[tokio::test]
+async fn validated_refund_and_notification_commit_together() -> Result<()> {
+    let runtime = cadre::app!()
+        .share::<Budget>(2, |g| g.job::<Notify>(Priority::High))
+        .service::<Brand>()
+        .database::<PrimaryDb>(SCHEMA)
+        .routes_typed::<AppRoutes, _>()
+        .test()
+        .open()
+        .await?;
+    let mut db = runtime.db().db();
+    sql::statement("CREATE TABLE refunds (id INTEGER PRIMARY KEY)")
+        .exec(&mut db)
+        .await?;
+    let worker = runtime.admission().unwrap();
+    for (form, status, rows) in [
+        ("amount=0&commit=true", 422, 0),
+        ("amount=42&commit=false", 200, 0),
+        ("amount=42&commit=true", 200, 1),
+    ] {
+        let request = Request::post("/refund")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form))?;
+        assert_eq!(runtime.router().handle(request).await.status(), status);
+        assert_eq!(
+            sql::query("SELECT id FROM refunds")
+                .exec(&mut db)
+                .await?
+                .len(),
+            rows
+        );
+        assert_eq!(
+            sql::query("SELECT id FROM cadre_outbox")
+                .exec(&mut db)
+                .await?
+                .len(),
+            rows
+        );
+    }
+    let outcome = worker.process_one(CancellationToken::new()).await?;
+    assert!(
+        matches!(outcome, ProcessOutcome::Acked { .. }),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn standalone_and_capped_registrations_provide_the_job() -> Result<()> {
+    let apps = [
+        cadre::app!()
+            .database::<PrimaryDb>(SCHEMA)
+            .provide(Brand("A"))
+            .job::<Notify>()
+            .routes_typed_with::<AppRoutes, _>(|boot| {
+                assert_eq!(boot.service::<Brand>()?.0, "A");
+                Ok(AppRoutes::default())
+            }),
+        cadre::app!()
+            .database::<PrimaryDb>(SCHEMA)
+            .service::<Brand>()
+            .job_max::<Notify>(1)
+            .routes_typed::<AppRoutes, _>(),
+        cadre::app!()
+            .database::<PrimaryDb>(SCHEMA)
+            .service::<Brand>()
+            .share::<Budget>(2, |g| g.job_max::<Notify>(Priority::Normal, 1))
+            .routes_typed::<AppRoutes, _>(),
+    ];
+    for app in apps {
+        let runtime = app.test().open().await?;
+        assert_eq!(runtime.jobs().registered_jobs().len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn twelve_extractors_preserve_their_needs() {
+    fn check<T: FromCx<Needs = RouteNeeds<Dependencies>>>() {}
+    check::<(
+        (),
+        (),
+        (),
+        Conn,
+        (),
+        (),
+        (),
+        Svc<Brand>,
+        (),
+        (),
+        (),
+        Enqueue<Notify>,
+    )>();
+}

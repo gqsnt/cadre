@@ -963,6 +963,9 @@ pub trait FromCx: Sized + Send + 'static {
     fn from_cx(cx: &Cx) -> Result<Self>;
 }
 
+/// Dependencies of a handler extractor or tuple of extractors.
+pub type RouteNeeds<T> = <T as FromCx>::Needs;
+
 impl FromCx for () {
     type Needs = Nil;
     fn from_cx(_: &Cx) -> Result<Self> {
@@ -991,6 +994,12 @@ tuple_from_cx!(A, B, C);
 tuple_from_cx!(A, B, C, D);
 tuple_from_cx!(A, B, C, D, E);
 tuple_from_cx!(A, B, C, D, E, F);
+tuple_from_cx!(A, B, C, D, E, F, G);
+tuple_from_cx!(A, B, C, D, E, F, G, H);
+tuple_from_cx!(A, B, C, D, E, F, G, H, I);
+tuple_from_cx!(A, B, C, D, E, F, G, H, I, J);
+tuple_from_cx!(A, B, C, D, E, F, G, H, I, J, K);
+tuple_from_cx!(A, B, C, D, E, F, G, H, I, J, K, L);
 
 /// A mount whose required environment is visible to the compiler.
 pub trait TypedMountable {

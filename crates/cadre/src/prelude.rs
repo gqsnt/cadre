@@ -22,13 +22,14 @@
 
 pub use crate::{
     AdmissionScope, App, AppBuilder, AuthSpec, Background, BackgroundConfig, BindingFormatExt,
-    BindingPolicyExt, Cadence, Cursor, Cx, CxExt, Database, DatabaseHandle, DatabaseInput,
-    Delegated, DelegatedFor, Delivery, Driver, Endpoint, Error, Execution, Flash, FlashView,
-    Flashable, Format, Get, HealthRoutes, Housekeeping, HttpExtension, Identity, IdentityLoader,
-    IntoProblem, Job, JobCx, JobEnqueueOptions, JobInputs, JobNeeds, JobProducer, Lease, Limit,
-    ManagedAuth, Mountable, Post, PrimaryDb, Priority, Problem, Result, RouteBodyLimitExt,
-    RouteCorsExt, RouteLimitExt, RouteTree, RouteUrl, RouteWebhookExt, RouterBuilderExt, Routine,
-    RoutineCx, RoutineInputs, SafeRedirect, Schema, Scope, Section, Service, Shared, SpawnRejected,
-    TenantOwned, Tick, Tx, Validated, ValidatedForm, ValidatedJson, ValidatedQuery, flash_fields,
+    BindingPolicyExt, Cadence, CheckedRouter, Conn, Cursor, Cx, CxExt, Database, DatabaseHandle,
+    DatabaseInput, Delegated, DelegatedFor, Delivery, Driver, Endpoint, Enqueue, Error, Execution,
+    Flash, FlashView, Flashable, Format, FromCx, Get, HealthRoutes, Housekeeping, HttpExtension,
+    Identity, IdentityLoader, IntoProblem, Job, JobCx, JobEnqueueOptions, JobInputs, JobNeeds,
+    JobProducer, Lease, Limit, ManagedAuth, Mountable, Post, PrimaryDb, Priority, Problem, Result,
+    RouteBodyLimitExt, RouteCorsExt, RouteLimitExt, RouteNeeds, RouteTree, RouteUrl,
+    RouteWebhookExt, RouterBuilderExt, Routine, RoutineCx, RoutineInputs, SafeRedirect, Schema,
+    Scope, Section, Service, Shared, SpawnRejected, Svc, TenantOwned, Tick, Tx, TypedMountable,
+    TypedRouteTree, Validated, ValidatedForm, ValidatedJson, ValidatedQuery, flash_fields,
     id_types, load_in_tenant, now_utc, request_id,
 };

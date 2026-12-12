@@ -194,7 +194,7 @@ pub use redirect::SafeRedirect;
 pub use scope::{
     BodyExtract, CheckedRouter, CxExtract, Endpoint, FromCx, FromQuery, Mountable, NoExtract,
     PageBinding, PageHandler, PageHandlerWith, QueryExtract, RouteBinding, RouteConflict,
-    RouteConflicts, RouteHandler, RouteHandlerWith, RouteTree, RouterBuilderExt, Scope,
+    RouteConflicts, RouteHandler, RouteHandlerWith, RouteNeeds, RouteTree, RouterBuilderExt, Scope,
     TypedMountable, TypedRouteTree, UnmountedEndpoint, UnmountedEndpoints, verify_route_conflicts,
 };
 pub use url::{FormAction, FormAttrs, RouteUrl};
