@@ -1154,9 +1154,7 @@ impl Action<MemAuthBackend, TestRecord> for ArchiveRecord {
     }
 }
 
-impl DelegatedAction<TestRecord> for ArchiveRecord {
-    type Backend = MemAuthBackend;
-}
+impl DelegatedAction<MemAuthBackend, TestRecord> for ArchiveRecord {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DelegatedSqlJob;

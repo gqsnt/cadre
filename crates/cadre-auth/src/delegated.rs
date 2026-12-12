@@ -66,9 +66,11 @@ pub trait DelegatedAuthBackend<B: AuthBackend>: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<B::Membership>>> + Send;
 }
 
-/// Associates a delegated action with the backend used to authorize it.
-pub trait DelegatedAction<R: Resource>: Action<Self::Backend, R> {
-    type Backend: AuthBackend<TenantId = R::TenantId>;
+/// Opts an action into delegated execution for this specific backend and resource.
+/// Each policy that workers may invoke needs its own explicit implementation.
+pub trait DelegatedAction<B: AuthBackend, R: Resource<TenantId = B::TenantId>>:
+    Action<B, R>
+{
 }
 
 /// Proof that delegated authorization reloaded the actor and any tenant membership, and
@@ -149,6 +151,22 @@ pub enum DelegatedAuthError {
 /// Reloads an actor and the membership for the resource's tenant, then evaluates the action.
 ///
 /// A proof is minted only when the action returns [`Decision::Allow`].
+///
+/// A request policy alone cannot mint a delegated proof.
+///
+/// ```compile_fail,E0277
+/// use cadre_auth::{Action, ActorId, AuthBackend, DelegatedAuthBackend, Resource, authorize_delegated};
+///
+/// async fn request_only<B, D, R, A>(db: &D, id: &ActorId, action: A, record: &R)
+/// where
+///     B: AuthBackend,
+///     D: DelegatedAuthBackend<B>,
+///     R: Resource<TenantId = B::TenantId>,
+///     A: Action<B, R>,
+/// {
+///     authorize_delegated(db, id, action, record).await.unwrap();
+/// }
+/// ```
 pub async fn authorize_delegated<'r, B, D, R, A>(
     backend: &D,
     actor_id: &ActorId,
@@ -159,7 +177,7 @@ where
     B: AuthBackend,
     D: DelegatedAuthBackend<B>,
     R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R>,
+    A: DelegatedAction<B, R>,
 {
     let loaded = backend
         .load_delegated_actor(actor_id)

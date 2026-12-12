@@ -14,7 +14,8 @@ use std::{
 use cadre::{
     ActorId, BearerLabel, Cadence, CancellationToken, Clock, Config, ConfigDocument, Cursor, Job,
     JobEnqueueOptions, JobId, ManagedAuth, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash,
-    PurgeExpiredIdempotency, Result, Routine, Runtime, RuntimeScope, TestClock, TestLoader,
+    PurgeExpiredIdempotency, Result, Routine, Runtime, RuntimeScope, Service, TestClock,
+    TestLoader,
     auth::BearerHash,
     data::{CadreBearerToken, OutboxEntry, OutboxState},
     jobs::ProcessOutcome,
@@ -253,10 +254,10 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
         return Ok(());
     };
     let config = config()?;
-    let payments = PaymentGateway::new(config.require()?)?;
-    let carrier = CarrierClient::new(config.require()?);
-    let mailer = MailerService::new(config.require()?);
-    let audit = AuditSink::new(config.require()?);
+    let payments = PaymentGateway::boot(config.require()?)?;
+    let carrier = CarrierClient::boot(config.require()?)?;
+    let mailer = MailerService::boot(config.require()?)?;
+    let audit = AuditSink::boot(config.require()?)?;
     let app = fixture(&pg.url, TestClock::new(now()))?
         .replace(payments.clone())
         .replace(carrier.clone())
@@ -524,8 +525,8 @@ async fn jobs_crossing_delivery_deadline_do_not_call_providers() -> Result<()> {
     };
     let clock = DeadlineClock::default();
     let config = config()?;
-    let payments = PaymentGateway::new(config.require()?)?;
-    let mailer = MailerService::new(config.require()?);
+    let payments = PaymentGateway::boot(config.require()?)?;
+    let mailer = MailerService::boot(config.require()?)?;
     let app = fixture(&pg.url, clock)?
         .replace(payments.clone())
         .replace(mailer.clone())

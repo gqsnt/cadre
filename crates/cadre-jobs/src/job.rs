@@ -821,7 +821,23 @@ pub struct DelegatedFor<B: AuthBackend> {
 }
 
 impl<B: AuthBackend> DelegatedFor<B> {
-    /// Reloads the actor and membership using the action's declared backend.
+    /// Reloads the actor and membership using the delivery's declared backend.
+    /// Opting in for another backend with the same tenant ID type is insufficient.
+    ///
+    /// ```compile_fail,E0277
+    /// use cadre_auth::{Action, AuthBackend, DelegatedAction, Resource};
+    /// use cadre_jobs::DelegatedFor;
+    ///
+    /// async fn wrong_backend<B, Other, R, A>(auth: DelegatedFor<B>, action: A, record: &R)
+    /// where
+    ///     B: AuthBackend,
+    ///     Other: AuthBackend<TenantId = B::TenantId>,
+    ///     R: Resource<TenantId = B::TenantId>,
+    ///     A: Action<B, R> + DelegatedAction<Other, R>,
+    /// {
+    ///     auth.authorize_action(action, record).await.unwrap();
+    /// }
+    /// ```
     pub async fn authorize_action<'r, R, A>(
         &self,
         action: A,
@@ -829,7 +845,7 @@ impl<B: AuthBackend> DelegatedFor<B> {
     ) -> Result<DelegatedProof<'r, B, R, A>>
     where
         R: Resource<TenantId = B::TenantId>,
-        A: DelegatedAction<R, Backend = B>,
+        A: DelegatedAction<B, R>,
     {
         let actor_id = match self.auth.kind() {
             JobAuthKind::Delegated(actor_id) => actor_id,
@@ -859,6 +875,24 @@ impl<B: AuthBackend> DelegatedFor<B> {
 
     /// Rechecks the registered database backend's actor, membership and action on the
     /// transaction performing the protected write.
+    /// Opting in for another resource does not authorize this write.
+    ///
+    /// ```compile_fail,E0277
+    /// use cadre_auth::{Action, AuthBackend, DelegatedAction, Resource};
+    /// use cadre_data::{DelegatedAuthRecheck, Tx};
+    /// use cadre_jobs::DelegatedFor;
+    ///
+    /// async fn wrong_resource<B, R, Other, A>(
+    ///     auth: DelegatedFor<B>, tx: &mut Tx<'_>, action: A, record: &R,
+    /// ) where
+    ///     B: AuthBackend + DelegatedAuthRecheck,
+    ///     R: Resource<TenantId = B::TenantId>,
+    ///     Other: Resource<TenantId = B::TenantId>,
+    ///     A: Action<B, R> + DelegatedAction<B, Other>,
+    /// {
+    ///     auth.authorize_action_in::<R, A>(tx, action, record).await.unwrap();
+    /// }
+    /// ```
     pub async fn authorize_action_in<R, A>(
         &self,
         tx: &mut Tx<'_>,
@@ -867,7 +901,7 @@ impl<B: AuthBackend> DelegatedFor<B> {
     ) -> Result<()>
     where
         R: Resource<TenantId = B::TenantId>,
-        A: DelegatedAction<R, Backend = B>,
+        A: DelegatedAction<B, R>,
         B: DelegatedAuthRecheck,
     {
         let JobAuthKind::Delegated(actor) = self.auth.kind() else {

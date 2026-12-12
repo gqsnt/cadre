@@ -1,4 +1,4 @@
-use cadre::PrimaryDb;
+use cadre::{PrimaryDb, Service};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -42,7 +42,7 @@ const GUEST_CSRF_COOKIE: &str = "__Host-cadre_guest_csrf";
 fn test_backroom() -> cadre::TestLoader<'static> {
     backroom::app()
         .test()
-        .replace(MailProvider::new())
+        .replace(MailProvider::default())
         .config(|config| {
             config.set_app_name("backroom".into());
             config.set_public_origin(Some(ORIGIN.into()));
@@ -2096,7 +2096,7 @@ async fn m5_livez_and_readyz_flip_on_supervisor_drain() {
 #[tokio::test]
 async fn m5_html_refund_enqueues_notify_refund_and_worker_delivers_exactly_once() {
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
-    let mail = MailProvider::new();
+    let mail = MailProvider::default();
     let app = test_backroom()
         .clock(clock.clone())
         .replace(mail.clone())
@@ -2198,7 +2198,7 @@ async fn m5_html_refund_enqueues_notify_refund_and_worker_delivers_exactly_once(
 #[tokio::test]
 async fn m5_notify_refund_past_max_age_dead_letters_with_zero_dispatches() {
     let clock = TestClock::new("2026-12-09T12:00:00Z".parse::<Timestamp>().unwrap());
-    let mail = MailProvider::new();
+    let mail = MailProvider::default();
     let app = test_backroom()
         .clock(clock.clone())
         .replace(mail.clone())
@@ -2473,10 +2473,11 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
         Some(SESSION_COOKIE_BASE)
     );
 
-    let mail = MailProvider::from_config(config.require::<MailConfig>().unwrap());
-    let mail_config = mail.config().unwrap();
+    let mail_config = config.require::<MailConfig>().unwrap();
     assert_eq!(mail_config.from, "receipts@backroom.example");
     assert_eq!(mail_config.api_key.expose(), "dev-local-mail-key");
+    let mail = MailProvider::boot(mail_config).unwrap();
+    assert_eq!(mail.sender(), Some("receipts@backroom.example"));
     let directory = tempfile::tempdir().unwrap();
     let build = || {
         backroom::app()

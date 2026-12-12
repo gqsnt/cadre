@@ -181,9 +181,7 @@ impl Action<ManagedAuth<DispatchIdentity>, Shipment> for CancelShipmentAction {
     }
 }
 
-impl DelegatedAction<Shipment> for CancelShipmentAction {
-    type Backend = ManagedAuth<DispatchIdentity>;
-}
+impl DelegatedAction<ManagedAuth<DispatchIdentity>, Shipment> for CancelShipmentAction {}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ApproveRefund;
@@ -228,13 +226,9 @@ impl Action<ManagedAuth<DispatchIdentity>, Invoice> for RefundAccess {
     }
 }
 
-impl DelegatedAction<Invoice> for RefundAccess {
-    type Backend = ManagedAuth<DispatchIdentity>;
-}
+impl DelegatedAction<ManagedAuth<DispatchIdentity>, Invoice> for RefundAccess {}
 
-impl DelegatedAction<Invoice> for ApproveRefund {
-    type Backend = ManagedAuth<DispatchIdentity>;
-}
+impl DelegatedAction<ManagedAuth<DispatchIdentity>, Invoice> for ApproveRefund {}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ReadAnalyticsAction;

@@ -7,15 +7,16 @@ use std::path::{Path, PathBuf};
 
 use cadre::{
     Action, ActorId, AuthBackend, AuthSessionTx, BearerLabel, ConfigDocument, CredentialGrant,
-    Decision, ManagedAuth, PrimaryDb, Result,
+    Decision, ManagedAuth, PrimaryDb, Result, Service,
     auth::{BearerHash, NewSession, RotateOutcome, authorize_delegated, token_hash_hex},
     data::CadreSession,
     verify_framework_migrations_applied, verify_migrations_applied,
 };
 use dispatch::{
     Account, AnalyticsDb, ApproveRefund, AuditSink, CarrierClient, DeviceSessionMeta,
-    DispatchIdentity, DispatchScopes, Invoice, InvoiceStatus, MailerService, Membership,
-    PaymentGateway, Role, ShipmentId, Tenant, TrackingStatus, app,
+    DispatchIdentity, DispatchScopes, FraudScorer, Invoice, InvoiceStatus, MailerConfig,
+    MailerService, Membership, PaymentGateway, PaymentsConfig, Role, ShipmentId, Tenant,
+    TrackingStatus, app,
 };
 use jiff::{SignedDuration, Timestamp};
 use topcoat::session::TokenHash;
@@ -237,6 +238,32 @@ async fn bearer_and_delegated_refunds_use_current_tenant_membership() -> Result<
     Ok(())
 }
 
+#[test]
+fn providers_boot_from_typed_settings() -> Result<()> {
+    let config =
+        ConfigDocument::from_toml_str_with_env(include_str!("../cadre.toml"), None, |_| None)?;
+    let mail = config.require::<MailerConfig>()?;
+    assert_eq!(mail.api_key.expose(), "dev-mailer-key");
+    assert_eq!(
+        MailerService::boot(mail)?.sender(),
+        "dispatch@dispatch.example"
+    );
+
+    let audit = AuditSink::boot(config.require()?)?;
+    assert_eq!(audit.retention_days(), 30);
+    assert_eq!(audit.environment(), "development");
+
+    let fraud = FraudScorer::boot(config.require()?)?;
+    assert!(fraud.allows(None));
+    assert!(fraud.allows(Some(70)));
+    assert!(!fraud.allows(Some(71)));
+
+    let mut payments = config.require::<PaymentsConfig>()?;
+    payments.webhook_secret = String::from("short").into();
+    assert!(PaymentGateway::boot(payments).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn payment_and_carrier_retries_reuse_provider_results() -> Result<()> {
     let runtime = app()
@@ -329,13 +356,10 @@ async fn development_config_and_both_migrations() -> Result<()> {
         .open()
         .await?;
     assert_eq!(
-        runtime.service::<MailerService>()?.config().from,
+        runtime.service::<MailerService>()?.sender(),
         "dispatch@dispatch.example"
     );
-    assert_eq!(
-        runtime.service::<AuditSink>()?.config().environment,
-        "development"
-    );
+    assert_eq!(runtime.service::<AuditSink>()?.environment(), "development");
     let main = runtime.db()?.db();
     let analytics = runtime.db_for::<AnalyticsDb>()?.db();
     verify_migrations_applied(&main, &dispatch::PRIMARY_SCHEMA.migrations()).await?;

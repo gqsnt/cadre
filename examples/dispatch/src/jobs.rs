@@ -459,7 +459,7 @@ impl Routine for PruneAuditTrail {
             cx.now_utc(),
             None,
             "audit_retention_sweep",
-            json!({ "retention_days": self.0.config().retention_days }),
+            json!({ "retention_days": self.0.retention_days() }),
         ));
         Ok(())
     }

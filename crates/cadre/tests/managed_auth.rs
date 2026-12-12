@@ -110,9 +110,7 @@ impl Action<ManagedAuth<TestIdentity>, Record> for Inspect {
     }
 }
 
-impl DelegatedAction<Record> for Inspect {
-    type Backend = ManagedAuth<TestIdentity>;
-}
+impl DelegatedAction<ManagedAuth<TestIdentity>, Record> for Inspect {}
 
 #[derive(Serialize, Deserialize)]
 struct RecordJob(u64);

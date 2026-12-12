@@ -61,6 +61,18 @@ The same `Enqueue<J>` works in HTTP handlers, `Job::Inputs` and `Routine::Inputs
 
 Auto-housekeeping registers routines to purge expired flash and idempotency records by default. Use `.housekeeping(Housekeeping::Disabled)` to opt out.
 
+### Migrating delegated actions and example services
+
+The new marker is a source-breaking change. Replace `impl DelegatedAction<Order> for ArchiveOrderAction { type Backend = BackroomAuth; }` with the following implementation alongside the existing `Action` policy.
+
+```rust
+impl DelegatedAction<BackroomAuth, Order> for ArchiveOrderAction {}
+```
+
+Opt in separately for each backend and resource pair that may run on behalf of an actor. Generic callers now need `A: DelegatedAction<B, R>`, including callers of `cadre_auth::authorize_delegated` that previously needed only `Action<B, R>`. Calls such as `auth.authorize_action(ArchiveOrderAction, &order).await?` still infer the types. Workers still reload current grants and evaluate the same policy.
+
+In Dispatch tests, import `cadre::Service` and replace `MailerService::new(config.require()?)` with `MailerService::boot(config.require()?)?`. Use `mailer.sender()` for the sender and `config.require::<MailerConfig>()?` to test settings. Backroom uses `MailProvider::boot` for configured mail, `MailProvider::default()` for the fake and `BrandService::boot(None)?` for default branding.
+
 ### Job concurrency
 
 Each standalone job type defaults to one running job per process. Two different types can run at the same time. Each worker process has its own limits, so adding replicas increases total capacity. Use `.max_concurrent(n)` once, immediately after the job it caps.

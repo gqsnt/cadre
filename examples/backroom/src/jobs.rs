@@ -39,7 +39,7 @@ pub struct SentMail {
 /// (`delivery.ensure_before_deadline(cx)?`) at the exact dispatch boundary.
 #[derive(Clone, Default)]
 pub struct MailProvider {
-    config: Option<MailConfig>,
+    sender: Option<String>,
     sent_by_key: Arc<Mutex<HashMap<String, SentMail>>>,
     dispatch_attempts: Arc<Mutex<usize>>,
 }
@@ -48,28 +48,18 @@ impl Service for MailProvider {
     type Inputs = Section<MailConfig>;
 
     fn boot(config: MailConfig) -> Result<Self> {
-        Ok(Self::from_config(config))
+        Ok(Self {
+            sender: Some(config.from),
+            ..Self::default()
+        })
     }
 }
 
 impl MailProvider {
+    /// The unconfigured test fake has no sender.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[must_use]
-    pub fn from_config(config: MailConfig) -> Self {
-        Self {
-            config: Some(config),
-            ..Self::default()
-        }
-    }
-
-    /// Returns the settings supplied when the mail adapter was configured.
-    #[must_use]
-    pub fn config(&self) -> Option<&MailConfig> {
-        self.config.as_ref()
+    pub fn sender(&self) -> Option<&str> {
+        self.sender.as_deref()
     }
 
     /// Dispatches `subject`/`body` idempotently using `delivery.idempotency_key()`.

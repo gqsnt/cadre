@@ -34,7 +34,7 @@ pub struct SentMail {
 
 #[derive(Clone)]
 pub struct MailerService {
-    config: MailerConfig,
+    sender: String,
     sent: Arc<Mutex<HashMap<String, SentMail>>>,
 }
 
@@ -42,20 +42,16 @@ impl Service for MailerService {
     type Inputs = Section<MailerConfig>;
 
     fn boot(config: MailerConfig) -> Result<Self> {
-        Ok(Self::new(config))
+        Ok(Self {
+            sender: config.from,
+            sent: Arc::default(),
+        })
     }
 }
 
 impl MailerService {
-    pub fn new(config: MailerConfig) -> Self {
-        Self {
-            config,
-            sent: Arc::default(),
-        }
-    }
-
-    pub fn config(&self) -> &MailerConfig {
-        &self.config
+    pub fn sender(&self) -> &str {
+        &self.sender
     }
 
     pub async fn send_idempotent(
@@ -118,7 +114,6 @@ pub struct PaymentReceipt {
 #[derive(Clone)]
 pub struct PaymentGateway {
     verifier: WebhookVerifier,
-    config: PaymentsConfig,
     #[cfg(test)]
     on_refund: Option<Arc<dyn Fn() + Send + Sync>>,
     receipts: Arc<Mutex<HashMap<(PaymentOperation, String), PaymentReceipt>>>,
@@ -128,25 +123,16 @@ impl Service for PaymentGateway {
     type Inputs = Section<PaymentsConfig>;
 
     fn boot(config: PaymentsConfig) -> Result<Self> {
-        Self::new(config)
-    }
-}
-
-impl PaymentGateway {
-    pub fn new(config: PaymentsConfig) -> Result<Self> {
         Ok(Self {
             verifier: WebhookVerifier::new(config.webhook_secret.expose().as_bytes().to_vec())?,
-            config,
             #[cfg(test)]
             on_refund: None,
             receipts: Arc::default(),
         })
     }
+}
 
-    pub fn config(&self) -> &PaymentsConfig {
-        &self.config
-    }
-
+impl PaymentGateway {
     pub fn webhook_verifier(&self) -> WebhookVerifier {
         self.verifier.clone()
     }
@@ -239,30 +225,20 @@ struct CarrierState {
 
 #[derive(Clone)]
 pub struct CarrierClient {
-    config: CarrierConfig,
     state: Arc<Mutex<CarrierState>>,
 }
 
 impl Service for CarrierClient {
     type Inputs = Section<CarrierConfig>;
 
-    fn boot(config: CarrierConfig) -> Result<Self> {
-        Ok(Self::new(config))
+    fn boot(_: CarrierConfig) -> Result<Self> {
+        Ok(Self {
+            state: Arc::default(),
+        })
     }
 }
 
 impl CarrierClient {
-    pub fn new(config: CarrierConfig) -> Self {
-        Self {
-            config,
-            state: Arc::default(),
-        }
-    }
-
-    pub fn config(&self) -> &CarrierConfig {
-        &self.config
-    }
-
     pub fn create_label_idempotent(
         &self,
         key: &str,
@@ -333,31 +309,25 @@ impl ConfigSection for FraudConfig {
 
 #[derive(Clone)]
 pub struct FraudScorer {
-    config: FraudConfig,
+    max_risk_score: u32,
+    strict_mode: bool,
 }
 
 impl Service for FraudScorer {
     type Inputs = Section<FraudConfig>;
 
     fn boot(config: FraudConfig) -> Result<Self> {
-        Ok(Self::new(config))
+        Ok(Self {
+            max_risk_score: config.max_risk_score,
+            strict_mode: config.strict_mode,
+        })
     }
 }
 
 impl FraudScorer {
-    pub fn new(config: FraudConfig) -> Self {
-        Self { config }
-    }
-
-    pub fn config(&self) -> &FraudConfig {
-        &self.config
-    }
-
     /// Strict mode also declines requests whose risk score is unavailable.
     pub fn allows(&self, risk_score: Option<u32>) -> bool {
-        risk_score.map_or(!self.config.strict_mode, |score| {
-            score <= self.config.max_risk_score
-        })
+        risk_score.map_or(!self.strict_mode, |score| score <= self.max_risk_score)
     }
 }
 
@@ -383,7 +353,8 @@ pub struct AuditEvent {
 
 #[derive(Clone)]
 pub struct AuditSink {
-    config: AuditConfig,
+    retention_days: u32,
+    environment: String,
     events: Arc<Mutex<Vec<AuditEvent>>>,
 }
 
@@ -391,20 +362,21 @@ impl Service for AuditSink {
     type Inputs = Section<AuditConfig>;
 
     fn boot(config: AuditConfig) -> Result<Self> {
-        Ok(Self::new(config))
+        Ok(Self {
+            retention_days: config.retention_days,
+            environment: config.environment,
+            events: Arc::default(),
+        })
     }
 }
 
 impl AuditSink {
-    pub fn new(config: AuditConfig) -> Self {
-        Self {
-            config,
-            events: Arc::default(),
-        }
+    pub fn retention_days(&self) -> u32 {
+        self.retention_days
     }
 
-    pub fn config(&self) -> &AuditConfig {
-        &self.config
+    pub fn environment(&self) -> &str {
+        &self.environment
     }
 
     pub fn record(&self, event: AuditEvent) {
@@ -441,7 +413,7 @@ mod tests {
         let probe_db = Arc::new(std::sync::OnceLock::<toasty::Db>::new());
         let probe = probe_db.clone();
         let handle = tokio::runtime::Handle::current();
-        let mut gateway = PaymentGateway::new(config.require()?)?;
+        let mut gateway = PaymentGateway::boot(config.require()?)?;
         gateway.on_refund = Some(Arc::new(move || {
             // Any still-open transaction that read invoices would conflict with this lock.
             tokio::task::block_in_place(|| {

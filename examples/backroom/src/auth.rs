@@ -124,6 +124,4 @@ impl Action<BackroomAuth, Order> for ArchiveOrderAction {
     }
 }
 
-impl DelegatedAction<Order> for ArchiveOrderAction {
-    type Backend = BackroomAuth;
-}
+impl DelegatedAction<BackroomAuth, Order> for ArchiveOrderAction {}

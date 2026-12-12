@@ -5,7 +5,7 @@ mod test_config;
 use cadre::{BearerLabel, ManagedAuth, PrimaryDb};
 use cadre::{
     BindingFormatExt, BindingPolicyExt, Clock, ConfigDocument, Cx, Format, Guard, Mountable,
-    Result, RouteTree, RouterBuilderExt, Runtime, Scope, TestClock, auth::Access,
+    Result, RouteTree, RouterBuilderExt, Runtime, Scope, Service, TestClock, auth::Access,
     data::OutboxEntry,
 };
 use dispatch::{
@@ -61,8 +61,8 @@ impl RouteTree for CarrierProbe {
 
 async fn fixture(url: &str, clock: TestClock) -> Result<(Runtime, PaymentGateway, AuditSink)> {
     let config = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None)?;
-    let payments = PaymentGateway::new(config.require()?)?;
-    let audit = AuditSink::new(config.require()?);
+    let payments = PaymentGateway::boot(config.require()?)?;
+    let audit = AuditSink::boot(config.require()?)?;
     let app = app()
         .routes_with(|_| Ok(CarrierProbe(Scope::root())))
         .test()

@@ -641,9 +641,7 @@ impl Action<Backend, Record> for Inspect {
     }
 }
 
-impl DelegatedAction<Record> for Inspect {
-    type Backend = Backend;
-}
+impl DelegatedAction<Backend, Record> for Inspect {}
 
 #[derive(Serialize, Deserialize)]
 struct Review;
