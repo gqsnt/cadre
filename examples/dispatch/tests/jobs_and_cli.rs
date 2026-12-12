@@ -21,7 +21,7 @@ use cadre::{
     jobs::ProcessOutcome,
 };
 use dispatch::{
-    Account, AnalyticsDb, AuditSink, CancelShipment, CarrierClient, ChargeInvoice,
+    Account, AnalyticsDb, AuditSink, CancelShipment, Carrier, CarrierClient, ChargeInvoice,
     CreateShippingLabel, DailyMetric, DailyRollupTrigger, Invoice, InvoiceStatus, IssueRefund,
     MailerService, Membership, PaymentGateway, PaymentOperation, ProcessPaymentWebhook,
     PruneAuditTrail, Role, RollupDayMetrics, SendInvoiceEmail, SendShipmentAlert, Shipment,
@@ -1020,4 +1020,61 @@ async fn tracking_sweep_records_a_cursor_with_only_the_primary_database() -> Res
     }
     assert!(!analytics.exists());
     Ok(())
+}
+
+// Compile the private fragments against Dispatch's public types in this test crate.
+#[path = "../src/audit.rs"]
+mod audit;
+#[path = "../src/shipping.rs"]
+mod shipping;
+
+mod composition {
+    use super::{audit, shipping};
+    use cadre::prelude::*;
+    use dispatch::{AuditConfig, AuditSink, DispatchIdentity};
+
+    struct Routes(Scope);
+
+    impl Default for Routes {
+        fn default() -> Self {
+            Self(Scope::root())
+        }
+    }
+
+    impl TypedRouteTree for Routes {
+        type Needs = RouteNeeds<Enqueue<crate::SyncShipment>>;
+
+        fn root_scope(&self) -> &Scope {
+            &self.0
+        }
+
+        fn mount_typed(self, router: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
+            router
+        }
+    }
+
+    #[test]
+    fn fragments_compose_in_either_order() {
+        let app = shipping::install!(cadre::app!());
+        let _ = audit::install!(app)
+            .auth_managed::<DispatchIdentity>()
+            .routes::<Routes>();
+
+        let app = audit::install!(cadre::app!());
+        let _ = shipping::install!(app)
+            .auth_managed::<DispatchIdentity>()
+            .routes_typed_with(|_| Ok(Routes::default()));
+    }
+
+    #[test]
+    fn shipping_accepts_a_provided_sink() -> Result<()> {
+        let sink = AuditSink::boot(AuditConfig {
+            retention_days: 1,
+            environment: "test".into(),
+        })?;
+        let _ = shipping::install!(cadre::app!().provide(sink))
+            .auth_managed::<DispatchIdentity>()
+            .routes::<Routes>();
+        Ok(())
+    }
 }

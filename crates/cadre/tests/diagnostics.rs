@@ -551,3 +551,64 @@ fn mount(router: CheckedRouter<RouteNeeds<Svc<Gateway>>>, scope: Scope) {
         ],
     );
 }
+
+#[test]
+fn shipping_without_audit_names_the_grouped_job() {
+    missing_dependency(
+        "shipping_without_audit",
+        r#"
+#[derive(Clone)]
+struct AuditSink;
+#[derive(Clone)]
+struct CarrierClient;
+mod shipping {
+    macro_rules! install {
+        ($app:expr) => {
+            ($app).provide($crate::CarrierClient)
+                .concurrency::<Carrier>(4, |g| g.job::<SyncShipment>(Priority::Low).max_concurrent(2))
+                .routine::<TrackingSweep>()
+        };
+    }
+    pub(crate) use install;
+}
+fn build<Carrier, SyncShipment, TrackingSweep, R>()
+where
+    Carrier: Limit,
+    SyncShipment: Job<Inputs = (Shared<CarrierClient>, Shared<AuditSink>)>,
+    TrackingSweep: Routine<Inputs = Enqueue<SyncShipment>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    let app = shipping::install!(cadre::app!());
+    app.routes::<R>();
+}
+"#,
+        "missing service `AuditSink` required by `SyncShipment`",
+        ".service::<AuditSink>() or .provide(...)",
+    );
+}
+
+#[test]
+fn shipping_without_sync_names_the_producing_routine() {
+    missing_dependency(
+        "shipping_without_sync",
+        r#"
+mod shipping {
+    macro_rules! install {
+        ($app:expr) => { ($app).routine::<TrackingSweep>() };
+    }
+    pub(crate) use install;
+}
+fn build<SyncShipment, TrackingSweep, R>(routes: R)
+where
+    SyncShipment: Job<Inputs = ()>,
+    TrackingSweep: Routine<Inputs = Enqueue<SyncShipment>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + 'static,
+{
+    let app = shipping::install!(cadre::app!());
+    app.routes_typed_with(move |_| Ok(routes));
+}
+"#,
+        "unregistered job `SyncShipment` required by `TrackingSweep`",
+        ".job::<SyncShipment>() or inside .concurrency::<_>(...)",
+    );
+}

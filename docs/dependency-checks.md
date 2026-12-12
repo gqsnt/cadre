@@ -17,6 +17,16 @@ When a dependency is missing, the point of failure tells you where to fix it.
 | `AuthCx<ManagedAuth<L>>` | `Delegated<ManagedAuth<L>>` in jobs | `.auth_managed::<L>()` for that loader |
 | `Enqueue<J>` | `Enqueue<J>` in jobs and routines | `.job::<J>()` or add that job inside `.concurrency::<L>(...)` |
 
+### Composing Dispatch domains
+
+[Dispatch's root](../examples/dispatch/src/lib.rs) opts into two crate-private expression macros. Each takes a builder expression once and expands to ordinary `AppBuilder` calls. Rust infers the resulting builder type and checks all accumulated inputs at `routes` or `routes_typed_with`. Neither fragment finalizes the app or maintains a separate list of requirements.
+
+[Shipping](../examples/dispatch/src/shipping.rs) keeps the carrier client, the whole Carrier group, standalone cancellation and tracking together. Keep each explicit `max_concurrent` immediately after its job, inside the group for `SyncShipment`. The root owns the shared Mailer group, both schemas, managed auth for cancellation, routes, HTTP extensions and the remaining work and providers.
+
+[Audit](../examples/dispatch/src/audit.rs) registers only `AuditSink` and `PruneAuditTrail`. Either installation order works. A smaller app can use `.provide(sink)` in place of Audit if it does not need pruning. Without a sink, `SyncShipment` lacks a shared service. Without that job, `TrackingSweep` lacks its enqueue target. These checks apply to the complete builder even when a worker will run only the sweep.
+
+This is a local organization choice. Starter and Backroom keep their flat registration chains. There is no new framework API or runtime metadata.
+
 ### Webhook routes
 
 [Dispatch’s payment handler](../examples/dispatch/src/handlers.rs) takes `Conn` and `Enqueue<ProcessPaymentWebhook>`. The [route](../examples/dispatch/src/routes.rs) adds `.webhook_from(PaymentGateway::webhook_verifier)`, which requires `Svc<PaymentGateway>` alongside both handler inputs. The explicit form `.webhook_from::<PaymentGateway>(...)` works too. A checked mount requires the tree to declare the service even when the handler never extracts it. Finalization checks the registration via `.service::<PaymentGateway>()` or `.provide(gateway)`. Passing a verifier directly with `.webhook(verifier)` adds no key.

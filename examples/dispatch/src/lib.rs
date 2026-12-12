@@ -1,5 +1,6 @@
 //! Dispatch fulfillment and billing example.
 
+mod audit;
 pub mod auth;
 pub mod extensions;
 pub mod handlers;
@@ -9,6 +10,7 @@ pub mod models;
 pub mod ops;
 pub mod routes;
 pub mod services;
+mod shipping;
 
 pub use auth::{
     ApproveRefund, CancelShipmentAction, CreateShipmentAction, DeviceSessionMeta, DispatchIdentity,
@@ -41,7 +43,7 @@ pub use services::{
     PaymentsConfig, SentMail, TrackingStatus,
 };
 
-use cadre::Priority::{High, Low, Normal};
+use cadre::Priority::{High, Normal};
 
 /// Declares Dispatch's databases, services, jobs, routines, and HTTP application.
 pub fn app() -> cadre::App {
@@ -49,34 +51,27 @@ pub fn app() -> cadre::App {
 }
 
 fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::App {
-    cadre::app!()
+    let app = cadre::app!()
         .database::<cadre::PrimaryDb>(primary)
         .database::<AnalyticsDb>(analytics)
         .service::<MailerService>()
         .service::<PaymentGateway>()
-        .service::<CarrierClient>()
         .service::<FraudScorer>()
-        .service::<AuditSink>()
         .concurrency::<Payments>(2, |p| {
             p.job::<ProcessPaymentWebhook>(High)
                 .job::<IssueRefund>(High)
                 .job::<ChargeInvoice>(Normal)
-        })
-        .concurrency::<Carrier>(4, |c| {
-            c.job::<CreateShippingLabel>(High)
-                .job::<SyncShipment>(Low)
-                .max_concurrent(2)
-        })
+        });
+    let app = shipping::install!(app);
+    let app = app
         .concurrency::<Mailer>(2, |m| {
             m.job::<SendShipmentAlert>(High)
                 .job::<SendInvoiceEmail>(Normal)
         })
-        .job::<CancelShipment>()
         .job::<RollupDayMetrics>()
         .max_concurrent(1)
-        .routine::<TrackingSweep>()
-        .routine::<DailyRollupTrigger>()
-        .routine::<PruneAuditTrail>()
+        .routine::<DailyRollupTrigger>();
+    audit::install!(app)
         .auth_managed::<DispatchIdentity>()
         .error_type::<DispatchError>()
         .extend::<DispatchHttp>()
