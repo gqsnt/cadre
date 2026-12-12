@@ -747,14 +747,9 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
         invoice_id: invoice.id,
     };
     let default = JobEnqueueOptions::default();
+    let other_job = enqueue(&app, rollup(), default.clone()).await?;
     let live_dead = enqueue(&app, charge.clone(), default.clone()).await?;
-    let expired = enqueue(
-        &app,
-        charge,
-        default.clone().max_age(SignedDuration::from_secs(1)),
-    )
-    .await?;
-    let other_job = enqueue(&app, rollup(), default).await?;
+    let expired = enqueue(&app, charge, default.max_age(SignedDuration::from_secs(1))).await?;
     for id in [live_dead, expired, other_job] {
         outbox(&app, id)
             .await?
@@ -766,25 +761,28 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
             .await?;
     }
     clock.advance(SignedDuration::from_secs(1));
-    runtime
+    let report = runtime
         .requeue_dead(cadre::DeadFilter {
-            queue: Some("default".to_owned()),
+            job_name: Some(ChargeInvoice::NAME.to_owned()),
             limit: 1.try_into()?,
         })
         .await?;
+    assert_eq!(report.requeued, 1);
     let requeued = outbox(&app, live_dead).await?;
     assert_eq!(requeued.state, OutboxState::Ready);
     assert_eq!(requeued.attempt, 1);
     assert!(requeued.last_error.is_none());
     assert_eq!(outbox(&app, expired).await?.state, OutboxState::Dead);
     assert_eq!(outbox(&app, other_job).await?.state, OutboxState::Dead);
-    runtime
+    let report = runtime
         .requeue_dead(cadre::DeadFilter {
-            queue: None,
+            job_name: None,
             limit: 50.try_into()?,
         })
         .await?;
+    assert_eq!(report.requeued, 1);
     assert_eq!(outbox(&app, other_job).await?.state, OutboxState::Ready);
+    assert_eq!(outbox(&app, expired).await?.state, OutboxState::Dead);
 
     for _ in 0..2 {
         backfill_metrics(&runtime, tenant.id, 2).await?;

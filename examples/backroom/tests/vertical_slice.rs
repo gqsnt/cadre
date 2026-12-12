@@ -290,7 +290,7 @@ async fn reconcile_dead_requeues_only_the_requested_batch() {
             .unwrap();
     }
     let filter = cadre::DeadFilter {
-        queue: None,
+        job_name: None,
         limit: 10.try_into().unwrap(),
     };
     let mut tx = db.begin().await.unwrap();

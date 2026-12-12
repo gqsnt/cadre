@@ -166,6 +166,43 @@ impl FakeProvider {
 }
 
 #[tokio::test]
+async fn requeue_dead_limits_matching_jobs_in_id_order() -> Result<()> {
+    let mut db = fresh_db().await;
+    for name in [UnregisteredJob::NAME, ReceiptJob::NAME, ReceiptJob::NAME] {
+        OutboxEntry::create()
+            .queue("default")
+            .state(OutboxState::Dead)
+            .job_name(name)
+            .job_version(1)
+            .payload_json("{}")
+            .auth_kind("service")
+            .generation(5)
+            .attempt(3)
+            .max_attempts(3)
+            .run_at(t0())
+            .created_at(t0())
+            .exec(&mut db)
+            .await?;
+    }
+
+    let filter = cadre_jobs::DeadFilter {
+        job_name: Some(ReceiptJob::NAME.to_owned()),
+        limit: 1.try_into()?,
+    };
+    let report = cadre_jobs::requeue_dead(&mut db, filter, t0()).await?;
+    assert_eq!(report.requeued, 1);
+    let rows = OutboxEntry::all()
+        .order_by(OutboxEntry::fields().id().asc())
+        .exec(&mut db)
+        .await?;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].state, OutboxState::Dead);
+    assert_eq!(rows[1].state, OutboxState::Ready);
+    assert_eq!(rows[2].state, OutboxState::Dead);
+    Ok(())
+}
+
+#[tokio::test]
 async fn unregistered_job_fails_in_tx_and_options_enforce_max_age_and_rollback() {
     let mut db = fresh_db().await;
     let clock = TestClock::new(t0());

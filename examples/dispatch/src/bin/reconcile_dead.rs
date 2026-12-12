@@ -5,13 +5,13 @@ use cadre::Result;
 
 fn main() -> Result<()> {
     let Some(mut options) = common::options(
-        "dispatch-reconcile-dead [--queue QUEUE] [--limit N]",
-        &["--queue", "--limit"],
+        "dispatch-reconcile-dead [--job JOB] [--limit N]",
+        &["--job", "--limit"],
     )?
     else {
         return Ok(());
     };
-    let queue = options.remove("--queue");
+    let job_name = options.remove("--job");
     let limit = common::value(&options, "--limit", Some(50))?;
     dispatch::app()
         .runtime()
@@ -19,7 +19,7 @@ fn main() -> Result<()> {
         .run(async move |runtime| {
             if let Some(limit) = std::num::NonZeroUsize::new(limit) {
                 runtime
-                    .requeue_dead(cadre::DeadFilter { queue, limit })
+                    .requeue_dead(cadre::DeadFilter { job_name, limit })
                     .await?;
             }
             Ok(())

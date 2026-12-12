@@ -42,10 +42,10 @@ impl SqlDialect {
     }
 }
 
-/// Queue and batch size for dead-letter recovery.
+/// Optional job name and batch size for dead-letter recovery.
 #[derive(Clone, Debug)]
 pub struct DeadFilter {
-    pub queue: Option<String>,
+    pub job_name: Option<String>,
     pub limit: std::num::NonZeroUsize,
 }
 
@@ -61,30 +61,35 @@ pub async fn requeue_dead(
     now: Timestamp,
 ) -> Result<RequeueReport> {
     let cap = SqlDialect::from_capability(exec.capability());
-    let (queue_clause, batch_limit) = if filter.queue.is_some() {
-        ("AND queue = {3}", "{4}")
+    let (job_clause, batch_limit) = if filter.job_name.is_some() {
+        ("AND job_name = {3}", "{4}")
     } else {
         ("", "{3}")
     };
-    let lock = if cap.is_postgres {
-        " FOR UPDATE SKIP LOCKED"
-    } else {
-        ""
-    };
-    let sql = render_sql(
-        &cap,
-        &format!(
-            "UPDATE {OUTBOX_TABLE_NAME} SET state = 'ready', attempt = 1, run_at = {{1}},
-         lease_until = NULL, last_error = NULL WHERE state = 'dead' AND id IN (
-         SELECT id FROM {OUTBOX_TABLE_NAME} WHERE state = 'dead'
+    let batch = format!(
+        "SELECT id FROM {OUTBOX_TABLE_NAME} WHERE state = 'dead'
          AND (deadline_utc IS NULL OR deadline_utc > {{2}})
-         {queue_clause} ORDER BY id LIMIT {batch_limit}{lock})"
-        ),
-    )?;
+         {job_clause} ORDER BY id LIMIT {batch_limit}"
+    );
+    let update = format!(
+        "UPDATE {OUTBOX_TABLE_NAME} SET state = 'ready', attempt = 1, run_at = {{1}},
+         lease_until = NULL, last_error = NULL"
+    );
+    let template = if cap.is_postgres {
+        // Materialize once so a PostgreSQL 18 rescan cannot lock another batch.
+        format!(
+            "WITH batch AS MATERIALIZED ({batch} FOR UPDATE SKIP LOCKED)
+             {update} FROM batch WHERE {OUTBOX_TABLE_NAME}.id = batch.id
+             AND {OUTBOX_TABLE_NAME}.state = 'dead'"
+        )
+    } else {
+        format!("{update} WHERE state = 'dead' AND id IN ({batch})")
+    };
+    let sql = render_sql(&cap, &template)?;
     let time = timestamp_bind_value(cap.native_timestamp, now);
     let mut statement = toasty::sql::statement(sql).bind(time.clone()).bind(time);
-    if let Some(queue) = filter.queue {
-        statement = statement.bind(queue);
+    if let Some(job_name) = filter.job_name {
+        statement = statement.bind(job_name);
     }
     let statement = statement.bind(i64::try_from(filter.limit.get()).unwrap_or(i64::MAX));
     Ok(RequeueReport {
