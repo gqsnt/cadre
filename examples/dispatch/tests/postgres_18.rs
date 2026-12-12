@@ -71,6 +71,9 @@ async fn migrate_and_boot(dir: &Path, main: &str, analytics: &str) -> Result<()>
     let app = app()
         .build_with_document(&document, Default::default(), Arc::new(SystemClock))
         .await?;
+    assert!(app.admission().is_some());
+    assert!(app.routine_runner().is_some());
+    assert_eq!(app.describe().routines.len(), 5);
     let mut primary = app.db();
     assert_eq!(
         cadre::data::CadreSession::all()

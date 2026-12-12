@@ -2,11 +2,11 @@
 use std::time::Duration;
 
 use crate::{
-    ANALYTICS_SCHEMA, AnalyticsDb, DailyMetric, DispatchWork, PRIMARY_SCHEMA, RollupDailyMetrics,
-    Tenant,
+    ANALYTICS_SCHEMA, AnalyticsDb, DailyMetric, PRIMARY_SCHEMA, RollupDayMetrics, Shipment,
+    ShipmentStatus, SyncShipment, Tenant,
 };
 use cadre::{
-    App, ConfigDocument, JobEnqueueOptions, Result, Schema,
+    App, ConfigDocument, Job, Result, Routine, Schema,
     data::{CronCursor, OutboxEntry, OutboxState},
 };
 
@@ -18,7 +18,7 @@ fn app() -> App {
 }
 
 #[tokio::test]
-async fn selected_worker_and_cron_resolve_only_their_inputs() -> Result<()> {
+async fn selected_worker_and_tracking_sweep_resolve_only_their_inputs() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = dir.path().join("cadre.toml");
     let source = include_str!("../../cadre.toml")
@@ -41,20 +41,26 @@ async fn selected_worker_and_cron_resolve_only_their_inputs() -> Result<()> {
         .open()
         .await?;
     let mut main = scope.db()?;
-    Tenant::create()
+    let tenant = Tenant::create()
         .name("analytics tenant")
         .exec(&mut main)
         .await?;
     let mut tx = main.begin().await?;
     let id = scope
-        .jobs_for::<DispatchWork>()?
-        .enqueue_in(&mut tx, RollupDailyMetrics, JobEnqueueOptions::default())
+        .jobs()?
+        .enqueue_in(
+            &mut tx,
+            RollupDayMetrics {
+                end: "2026-03-05T00:00:00Z".parse()?,
+            },
+        )
         .await?;
     tx.commit().await?;
 
     let args = ["dispatch", "--config", config.to_str().unwrap()];
     let worker = app().run_with(
-        args.into_iter().chain(["worker", "--queues", "analytics"]),
+        args.into_iter()
+            .chain(["worker", "--only", RollupDayMetrics::NAME]),
         Vec::new(),
     );
     let delivery = async {
@@ -78,7 +84,41 @@ async fn selected_worker_and_cron_resolve_only_their_inputs() -> Result<()> {
     // Opening the analytics database now would create this file.
     let unused = dir.path().join("unused.db");
     std::fs::write(&config, source.replace("analytics.db", "unused.db"))?;
-    let cron = app().run_with(args.into_iter().chain(["cron"]), Vec::new());
+    let shipment = Shipment::create()
+        .tenant_id(tenant.id)
+        .reference("SHIP-1")
+        .status(ShipmentStatus::Labeled)
+        .created_at(jiff::Timestamp::now())
+        .exec(&mut main)
+        .await?;
+    crate::enqueue_sync(scope.db()?, scope.jobs()?, shipment.id).await?;
+    let worker = app().run_with(
+        args.into_iter()
+            .chain(["worker", "--only", SyncShipment::NAME]),
+        Vec::new(),
+    );
+    let delivery = async {
+        let fields = OutboxEntry::fields();
+        while OutboxEntry::filter(fields.job_name().eq(SyncShipment::NAME))
+            .filter(fields.state().eq(OutboxState::Done))
+            .count()
+            .exec(&mut main)
+            .await?
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<(), cadre::Error>(())
+    };
+    tokio::select! {
+        result = worker => panic!("tracking worker exited before delivery: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(10), delivery) => result??,
+    }
+    let sweep = app().run_with(
+        args.into_iter()
+            .chain(["worker", "--only", crate::TrackingSweep::NAME]),
+        Vec::new(),
+    );
     let cursor = async {
         while CronCursor::all().count().exec(&mut main).await? == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -86,7 +126,7 @@ async fn selected_worker_and_cron_resolve_only_their_inputs() -> Result<()> {
         Ok::<(), cadre::Error>(())
     };
     tokio::select! {
-        result = cron => panic!("cron exited before persisting a cursor: {result:?}"),
+        result = sweep => panic!("tracking sweep exited before persisting a cursor: {result:?}"),
         result = tokio::time::timeout(Duration::from_secs(10), cursor) => result??,
     }
     assert!(!unused.exists());

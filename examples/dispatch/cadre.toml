@@ -27,21 +27,25 @@ enabled = true
 ttl_secs = 120
 max_payload_bytes = 16384
 
-[cron]
+[routines]
 lease_duration_secs = 45
 
-[jobs.queues.critical]
-concurrency = 2
+[jobs]
 lease_duration_secs = 60
+
+[jobs.policy."dispatch.charge_invoice"]
 backoff_base_secs = 2
 backoff_max_secs = 120
 
-[jobs.queues.notifications]
-concurrency = 2
-lease_duration_secs = 60
+[jobs.policy."dispatch.process_payment_webhook"]
+backoff_base_secs = 2
+backoff_max_secs = 120
 
-[jobs.queues.analytics]
-concurrency = 1
+[jobs.policy."dispatch.issue_refund"]
+backoff_base_secs = 2
+backoff_max_secs = 120
+
+[jobs.policy."dispatch.rollup_day_metrics"]
 lease_duration_secs = 90
 
 [services.mailer]

@@ -1,7 +1,7 @@
 //! Dispatch's browser, bearer API, and payment webhook handlers.
 
 use cadre::{
-    ActorId, Auth, FlashPayload, IdempotencyKey, JobEnqueueOptions, Paged, PerPage,
+    ActorId, Auth, FlashPayload, IdempotencyKey, Paged, PerPage,
     auth::{BearerHash, LoginOptions, PasswordHashError, VerifyOutcome},
     data::ToastyErrorExt,
     guest_csrf_token,
@@ -273,14 +273,13 @@ async fn insert_shipment(
         })?;
     Auth::<ManagedAuth<DispatchIdentity>>::authorize_in_tx(cx, tx, CreateShipmentAction, &shipment)
         .await?;
-    Jobs::<crate::DispatchWork>::from_http(cx)?
+    cx.jobs()?
         .enqueue_in(
             tx,
             CreateShippingLabel {
                 tenant_id: Some(tenant_id),
                 shipment_id: shipment.id,
             },
-            JobEnqueueOptions::default(),
         )
         .await?;
     Ok(ShipmentReceipt {
@@ -425,14 +424,14 @@ pub async fn api_refund_invoice(
                 &invoice,
             )
             .await?;
-            Jobs::<crate::DispatchWork>::from_http(cx)?
+            cx.jobs()?
+                .delegated(ActorId::from_display(proof.user().id))
                 .enqueue_in(
                     tx,
                     IssueRefund {
                         tenant_id: Some(tenant_id),
                         invoice_id,
                     },
-                    JobEnqueueOptions::default().delegated(ActorId::from_display(proof.user().id)),
                 )
                 .await?;
             Ok(RefundReceipt {
@@ -485,9 +484,7 @@ pub async fn payment_webhook(cx: &Cx, body: Body) -> Result<(StatusCode, Json<se
         IdempotencyKey::new(verified.replay_key)?,
         &(),
         async move |tx| {
-            Jobs::<crate::DispatchWork>::from_http(cx)?
-                .enqueue_in(tx, job, JobEnqueueOptions::default())
-                .await?;
+            cx.jobs()?.enqueue_in(tx, job).await?;
             Ok(())
         },
     )

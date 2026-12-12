@@ -125,6 +125,35 @@ fn check_sources(dir: &Path, example: &str) {
         if path.ends_with("main.rs") {
             forbid(&["#[rustfmt::skip]", "env::var"]);
         }
+        if example == "dispatch" {
+            forbid(&[
+                "DispatchWork",
+                "CriticalQueue",
+                "AnalyticsQueue",
+                "NotificationsQueue",
+                "DefaultQueue",
+                ".work::",
+                ".housekeeping(",
+                "Jobs::",
+                "JobEnqueueOptions",
+                "JobSchedules",
+                "CronTick",
+                "jobs_for::",
+                "worker_pool_for::",
+                "SyncCarrierTracking",
+                "RollupDailyMetrics",
+            ]);
+            if path.ends_with("src/handlers.rs") {
+                assert_eq!(code.matches("cx.jobs()?.enqueue_in(").count(), 2);
+                assert_eq!(
+                    code.matches(
+                        "cx.jobs()?.delegated(ActorId::from_display(proof.user().id)).enqueue_in("
+                    )
+                    .count(),
+                    1
+                );
+            }
+        }
         if example == "dispatch" && path.ends_with("src/auth.rs") {
             forbid(&[
                 "cadre_sessions",

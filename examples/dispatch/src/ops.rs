@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use cadre::{
-    BearerLabel, Error, JobEnqueueOptions, ManagedAuth, PasswordHasher, Result, RuntimeScope,
+    BearerLabel, Error, JobProducer, ManagedAuth, PasswordHasher, Result, RuntimeScope,
     auth::PasswordHasherConfig,
     data::{CadreBearerToken, OutboxEntry},
 };
@@ -11,8 +11,8 @@ use jiff::{SignedDuration, tz::TimeZone};
 
 use crate::{
     Account, AnalyticsDb, DailyMetric, DispatchIdentity, DispatchScopes, Invoice, InvoiceStatus,
-    Membership, Role, Shipment, ShipmentId, ShipmentStatus, SyncCarrierTracking, TelemetryEvent,
-    Tenant, TenantId,
+    Membership, Role, Shipment, ShipmentId, ShipmentStatus, SyncShipment, TelemetryEvent, Tenant,
+    TenantId,
     metrics::{utc_midnight, write_daily_metric},
 };
 
@@ -177,11 +177,7 @@ pub async fn audit_summary(
         "analytics daily_metrics={metrics} telemetry_events={telemetry}"
     )?;
     for job in recent_jobs {
-        writeln!(
-            output,
-            "job {} {} {} {:?}",
-            job.id, job.queue, job.job_name, job.state
-        )?;
+        writeln!(output, "job {} {} {:?}", job.id, job.job_name, job.state)?;
     }
     Ok(())
 }
@@ -252,7 +248,7 @@ pub async fn rotate_api_key(
 /// Enqueues a carrier tracking sync using the runtime clock.
 pub async fn enqueue_sync(
     mut db: cadre::DatabaseHandle,
-    jobs: cadre::Jobs<crate::DispatchWork>,
+    jobs: JobProducer,
     shipment_id: ShipmentId,
 ) -> Result<()> {
     let mut tx = db.begin().await?;
@@ -264,11 +260,10 @@ pub async fn enqueue_sync(
         .ok_or_else(|| Error::msg("shipment not found"))?;
     jobs.enqueue_in(
         &mut tx,
-        SyncCarrierTracking {
-            tenant_id: Some(tenant_id),
-            shipment_id: Some(shipment_id),
+        SyncShipment {
+            tenant_id,
+            shipment_id,
         },
-        JobEnqueueOptions::default(),
     )
     .await?;
     tx.commit().await?;

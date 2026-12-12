@@ -1,16 +1,17 @@
-//! Dispatch's typed outbox jobs, worker queues, and recurring schedules.
+//! Dispatch's typed outbox jobs, shared limits, and routines.
 
 use crate::DispatchIdentity;
-pub use cadre::DefaultQueue;
+use cadre::{
+    Cadence, Cursor, Delivery, Job, JobCx, JobError, Lease, Limit, MissedTickPolicy, Result,
+    Routine, RoutineCx, Tick,
+};
 use cadre::{
     DatabaseHandle, DatabaseInput, Delegated, DelegatedFor, ManagedAuth, Shared, TenantOwned,
 };
-use cadre::{
-    Delivery, Job, JobCx, JobError, JobSchedules, PrimaryDb, Queue, Result, data::CronTick,
-};
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::num::NonZeroU32;
 use toasty::Executor;
 
 use crate::{
@@ -20,25 +21,19 @@ use crate::{
     metrics::{utc_midnight, write_daily_metric},
 };
 
-pub struct CriticalQueue;
-
-impl Queue for CriticalQueue {
-    type Db = PrimaryDb;
-    const NAME: &'static str = "critical";
+pub struct Payments;
+impl Limit for Payments {
+    const NAME: &'static str = "payments";
 }
 
-pub struct NotificationsQueue;
-
-impl Queue for NotificationsQueue {
-    type Db = PrimaryDb;
-    const NAME: &'static str = "notifications";
+pub struct Carrier;
+impl Limit for Carrier {
+    const NAME: &'static str = "carrier";
 }
 
-pub struct AnalyticsQueue;
-
-impl Queue for AnalyticsQueue {
-    type Db = PrimaryDb;
-    const NAME: &'static str = "analytics";
+pub struct Mailer;
+impl Limit for Mailer {
+    const NAME: &'static str = "mailer";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,7 +88,7 @@ impl Job for ProcessPaymentWebhook {
         }
         tx.commit().await?;
         audit.record(audit_event(
-            cx,
+            cx.now_utc(),
             Some(invoice.tenant_id),
             "payment_webhook",
             json!({ "invoice_id": invoice.id }),
@@ -193,24 +188,54 @@ impl Job for CreateShippingLabel {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncCarrierTracking {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<TenantId>,
-    /// An individual shipment for an on-demand sync, or all labeled shipments for cron.
-    pub shipment_id: Option<ShipmentId>,
+pub struct SyncShipment {
+    pub tenant_id: TenantId,
+    pub shipment_id: ShipmentId,
 }
 
-impl Job for SyncCarrierTracking {
-    type Inputs = (Shared<CarrierClient>, Shared<AuditSink>);
-    const NAME: &'static str = "dispatch.sync_carrier_tracking";
+pub struct TrackingSweep;
 
-    fn schedules(s: &mut JobSchedules<Self>) {
-        s.every_minutes(SyncCarrierTracking::NAME, 5, |_| SyncCarrierTracking {
-            tenant_id: None,
-            shipment_id: None,
-        })
-        .skip_missed();
+impl Routine for TrackingSweep {
+    type Inputs = ();
+    const NAME: &'static str = "dispatch.tracking_sweep";
+    const LEASE: Lease = Lease::Exclusive;
+    const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::Skip);
+
+    fn cadence() -> Cadence {
+        Cadence::every_minutes(5)
     }
+    fn boot((): ()) -> Result<Self> {
+        Ok(Self)
+    }
+
+    async fn tick(&self, cx: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
+        tick.atomic(async |tx| {
+            let fields = Shipment::fields();
+            let shipments = Shipment::filter(fields.status().eq(ShipmentStatus::Labeled))
+                .select((fields.tenant_id(), fields.id()))
+                .exec(tx)
+                .await?;
+            for (tenant_id, shipment_id) in shipments {
+                cx.jobs()
+                    .enqueue_in(
+                        tx,
+                        SyncShipment {
+                            tenant_id,
+                            shipment_id,
+                        },
+                        Default::default(),
+                    )
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+impl Job for SyncShipment {
+    type Inputs = (Shared<CarrierClient>, Shared<AuditSink>);
+    const NAME: &'static str = "dispatch.sync_shipment";
 
     async fn run(
         self,
@@ -218,32 +243,20 @@ impl Job for SyncCarrierTracking {
         _: Delivery,
         (carrier, audit): (CarrierClient, AuditSink),
     ) -> Result<()> {
-        let shipments = match self.shipment_id {
-            Some(id) => vec![load_shipment(&mut cx.db(), self.tenant_id, id).await?],
-            None => {
-                let mut shipments =
-                    Shipment::filter(Shipment::fields().status().eq(ShipmentStatus::Labeled));
-                if let Some(tenant) = self.tenant_id {
-                    shipments = shipments.filter(Shipment::fields().tenant_id().eq(tenant));
-                }
-                shipments.exec(&mut cx.db()).await?
-            }
-        };
-        for shipment in shipments {
-            let status = shipment
-                .tracking_number
-                .as_deref()
-                .and_then(|number| carrier.sync_tracking(number));
-            audit.record(audit_event(
-                cx,
-                Some(shipment.tenant_id),
-                "carrier_tracking_sync",
-                json!({
-                    "shipment_id": shipment.id,
-                    "status": status.map(|value| format!("{value:?}")),
-                }),
-            ));
-        }
+        let shipment = load_shipment(&mut cx.db(), Some(self.tenant_id), self.shipment_id).await?;
+        let status = shipment
+            .tracking_number
+            .as_deref()
+            .and_then(|number| carrier.sync_tracking(number));
+        audit.record(audit_event(
+            cx.now_utc(),
+            Some(shipment.tenant_id),
+            "carrier_tracking_sync",
+            json!({
+                "shipment_id": shipment.id,
+                "status": status.map(|value| format!("{value:?}")),
+            }),
+        ));
         Ok(())
     }
 }
@@ -346,41 +359,69 @@ impl Job for SendShipmentAlert {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RollupDailyMetrics;
+pub struct RollupDayMetrics {
+    #[serde(with = "timestamp")]
+    pub end: Timestamp,
+}
 
-impl Job for RollupDailyMetrics {
-    type Inputs = (Shared<AuditSink>, DatabaseInput<AnalyticsDb>);
-    const NAME: &'static str = "dispatch.rollup_daily_metrics";
+mod timestamp {
+    use jiff::Timestamp;
+    use serde::{Deserialize, Deserializer, Serializer};
 
-    fn schedules(s: &mut JobSchedules<Self>) {
-        JobSchedules::cron(
-            s,
-            RollupDailyMetrics::NAME,
-            "0 2 * * *",
-            "America/New_York",
-            |_| RollupDailyMetrics,
-        )
-        .catch_up(3);
+    pub fn serialize<S: Serializer>(value: &Timestamp, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
     }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Timestamp, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+pub struct DailyRollupTrigger;
+
+impl Routine for DailyRollupTrigger {
+    type Inputs = ();
+    const NAME: &'static str = "dispatch.daily_rollup_trigger";
+    const LEASE: Lease = Lease::Exclusive;
+    const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::CatchUp {
+        max: NonZeroU32::new(3).unwrap(),
+    });
+
+    fn cadence() -> Cadence {
+        Cadence::cron("0 2 * * *", "America/New_York")
+    }
+    fn boot((): ()) -> Result<Self> {
+        Ok(Self)
+    }
+
+    async fn tick(&self, cx: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
+        let end = utc_midnight(tick.scheduled_for())?;
+        tick.atomic(async |tx| {
+            cx.jobs()
+                .enqueue_in(tx, RollupDayMetrics { end }, Default::default())
+                .await?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+impl Job for RollupDayMetrics {
+    type Inputs = (Shared<AuditSink>, DatabaseInput<AnalyticsDb>);
+    const NAME: &'static str = "dispatch.rollup_day_metrics";
 
     async fn run(
         self,
         cx: &JobCx,
-        delivery: Delivery,
+        _: Delivery,
         (audit, mut analytics): (AuditSink, DatabaseHandle<AnalyticsDb>),
     ) -> Result<()> {
         let mut db = cx.db();
         let shipment_count = Shipment::all().count().exec(&mut db).await?;
         let invoice_count = Invoice::all().count().exec(&mut db).await?;
-        // A catch-up delivery rolls up the day preceding its original scheduled tick.
-        let tick = CronTick::fields();
-        let scheduled_for = CronTick::filter(tick.schedule_id().eq(Self::NAME))
-            .filter(tick.outbox_id().eq(delivery.id()))
-            .select(tick.scheduled_for_utc())
-            .first()
-            .exec(&mut db)
-            .await?;
-        let end = utc_midnight(scheduled_for.unwrap_or_else(|| cx.now_utc()))?;
+        let end = self.end;
         let start = end.checked_sub(SignedDuration::from_hours(24))?;
         let tenants = Tenant::all()
             .select(Tenant::fields().id())
@@ -392,7 +433,7 @@ impl Job for RollupDailyMetrics {
         }
         tx.commit().await?;
         audit.record(audit_event(
-            cx,
+            cx.now_utc(),
             None,
             "daily_metrics_rollup",
             json!({ "shipment_count": shipment_count, "invoice_count": invoice_count }),
@@ -401,31 +442,27 @@ impl Job for RollupDailyMetrics {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PruneAuditTrail;
+pub struct PruneAuditTrail(AuditSink);
 
-impl Job for PruneAuditTrail {
+impl Routine for PruneAuditTrail {
     type Inputs = Shared<AuditSink>;
     const NAME: &'static str = "dispatch.prune_audit_trail";
-    const MAX_PAYLOAD_BYTES: usize = 4096;
+    const LEASE: Lease = Lease::Exclusive;
+    const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::RunLatest);
 
-    fn schedules(s: &mut JobSchedules<Self>) {
-        JobSchedules::cron(
-            s,
-            PruneAuditTrail::NAME,
-            "0 3 * * *",
-            "Europe/Paris",
-            |_| PruneAuditTrail,
-        )
-        .run_latest();
+    fn cadence() -> Cadence {
+        Cadence::cron("0 3 * * *", "Europe/Paris")
+    }
+    fn boot(audit: AuditSink) -> Result<Self> {
+        Ok(Self(audit))
     }
 
-    async fn run(self, cx: &JobCx, _: Delivery, audit: AuditSink) -> Result<()> {
-        audit.record(audit_event(
-            cx,
+    async fn tick(&self, cx: &RoutineCx, _: &mut Tick<'_>) -> Result<()> {
+        self.0.record(audit_event(
+            cx.now_utc(),
             None,
             "audit_retention_sweep",
-            json!({ "retention_days": audit.config().retention_days }),
+            json!({ "retention_days": self.0.config().retention_days }),
         ));
         Ok(())
     }
@@ -478,7 +515,7 @@ async fn load_shipment(
 }
 
 fn audit_event(
-    cx: &JobCx,
+    occurred_at: Timestamp,
     tenant_id: Option<TenantId>,
     action: &str,
     detail: serde_json::Value,
@@ -487,7 +524,7 @@ fn audit_event(
         tenant_id,
         action: action.to_owned(),
         detail,
-        occurred_at: cx.now_utc(),
+        occurred_at,
         is_error: false,
     }
 }

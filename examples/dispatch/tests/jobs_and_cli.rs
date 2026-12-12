@@ -12,20 +12,20 @@ use std::{
 };
 
 use cadre::{
-    ActorId, BearerLabel, CancellationToken, Clock, Config, ConfigDocument, Job, JobEnqueueOptions,
-    JobId, ManagedAuth, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash, PurgeExpiredIdempotency,
-    Result, Runtime, RuntimeScope, ScheduleExpr, TestClock, TestLoader,
+    ActorId, BearerLabel, Cadence, CancellationToken, Clock, Config, ConfigDocument, Cursor, Job,
+    JobEnqueueOptions, JobId, ManagedAuth, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash,
+    PurgeExpiredIdempotency, Result, Routine, Runtime, RuntimeScope, TestClock, TestLoader,
     auth::BearerHash,
     data::{CadreBearerToken, OutboxEntry, OutboxState},
-    jobs::{BackoffPolicy, ProcessOutcome, SingleTickOutcome},
+    jobs::ProcessOutcome,
 };
 use dispatch::{
     Account, AnalyticsDb, AuditSink, CancelShipment, CarrierClient, ChargeInvoice,
-    CreateShippingLabel, DailyMetric, Invoice, InvoiceStatus, IssueRefund, MailerService,
-    Membership, PaymentGateway, PaymentOperation, ProcessPaymentWebhook, PruneAuditTrail, Role,
-    RollupDailyMetrics, SendInvoiceEmail, SendShipmentAlert, Shipment, ShipmentStatus,
-    SyncCarrierTracking, Tenant, TrackingStatus, app, audit_summary, backfill_metrics,
-    enqueue_sync, rotate_api_key,
+    CreateShippingLabel, DailyMetric, DailyRollupTrigger, Invoice, InvoiceStatus, IssueRefund,
+    MailerService, Membership, PaymentGateway, PaymentOperation, ProcessPaymentWebhook,
+    PruneAuditTrail, Role, RollupDayMetrics, SendInvoiceEmail, SendShipmentAlert, Shipment,
+    ShipmentStatus, SyncShipment, Tenant, TrackingStatus, TrackingSweep, app, audit_summary,
+    backfill_metrics, enqueue_sync, rotate_api_key,
 };
 use jiff::{SignedDuration, Timestamp};
 
@@ -65,85 +65,97 @@ async fn open_ops(app_runtime: &Runtime, clock: TestClock) -> Result<RuntimeScop
 }
 
 #[tokio::test]
-async fn registers_dispatch_queues_jobs_and_cron() -> Result<()> {
+async fn registers_dispatch_limits_jobs_and_routines() -> Result<()> {
     let Some(pg) = support::Postgres::start()? else {
         return Ok(());
     };
     let app = fixture(&pg.url, TestClock::new(now()))?.open().await?;
+    let desc = app.describe();
     assert_eq!(
-        app.queue_names(),
-        ["analytics", "critical", "default", "notifications"]
-    );
-    let worker = app.config().unwrap().jobs().queues["critical"].to_worker_config("critical")?;
-    assert_eq!(worker.concurrency, 2);
-    assert_eq!(worker.lease_duration, SignedDuration::from_secs(60));
-    assert_ne!(worker.backoff, BackoffPolicy::default());
-    assert_eq!(worker.backoff.base, SignedDuration::from_secs(2));
-    assert_eq!(worker.backoff.max, SignedDuration::from_secs(120));
-
-    let registered = app.jobs().registered_jobs();
-    let expected = [
-        (ChargeInvoice::NAME, 1, "critical"),
-        (ProcessPaymentWebhook::NAME, 2, "critical"),
-        (IssueRefund::NAME, 1, "critical"),
-        (CreateShippingLabel::NAME, 1, "default"),
-        (SyncCarrierTracking::NAME, 1, "default"),
-        (CancelShipment::NAME, 1, "default"),
-        (SendInvoiceEmail::NAME, 1, "notifications"),
-        (SendShipmentAlert::NAME, 1, "notifications"),
-        (RollupDailyMetrics::NAME, 1, "analytics"),
-        (PruneAuditTrail::NAME, 1, "analytics"),
-        (PurgeExpiredFlash::NAME, 1, "default"),
-        (PurgeExpiredIdempotency::NAME, 1, "default"),
-    ];
-    assert_eq!(registered.len(), expected.len());
-    for spec in expected {
-        assert!(registered.contains(&spec), "missing job {spec:?}");
-    }
-
-    let schedules = app.cron_scheduler().unwrap().schedules();
-    assert_eq!(schedules.len(), 5);
-    let schedule = |id| {
-        schedules
+        desc.limits
             .iter()
-            .find(|schedule| schedule.id() == id)
-            .unwrap()
-    };
-    for (id, minutes) in [
-        (PurgeExpiredFlash::NAME, 15),
-        (PurgeExpiredIdempotency::NAME, 15),
-        (SyncCarrierTracking::NAME, 5),
+            .map(|l| (l.name, l.max))
+            .collect::<Vec<_>>(),
+        [("carrier", 4), ("mailer", 2), ("payments", 2)]
+    );
+    let jobs = app.config().unwrap().jobs();
+    assert_eq!(jobs.lease_duration_secs, Some(60));
+    for name in [
+        ChargeInvoice::NAME,
+        ProcessPaymentWebhook::NAME,
+        IssueRefund::NAME,
     ] {
-        assert!(matches!(
-            schedule(id).expr(),
-            ScheduleExpr::Every { interval, anchor_utc }
-                if *interval == SignedDuration::from_mins(minutes)
-                    && *anchor_utc == Timestamp::UNIX_EPOCH
-        ));
+        let policy = &jobs.policy[name];
+        assert_eq!(policy.backoff_base_secs, Some(2));
+        assert_eq!(policy.backoff_max_secs, Some(120));
     }
     assert_eq!(
-        schedule(SyncCarrierTracking::NAME).policy(),
-        MissedTickPolicy::Skip
+        jobs.policy[RollupDayMetrics::NAME].lease_duration_secs,
+        Some(90)
     );
-    for (id, zone, policy) in [
+    let expected = [
+        (ChargeInvoice::NAME, 1, Some("payments"), "normal"),
+        (ProcessPaymentWebhook::NAME, 2, Some("payments"), "high"),
+        (IssueRefund::NAME, 1, Some("payments"), "high"),
+        (CreateShippingLabel::NAME, 1, Some("carrier"), "high"),
+        (SyncShipment::NAME, 1, Some("carrier"), "low"),
+        (CancelShipment::NAME, 1, None, "normal"),
+        (SendInvoiceEmail::NAME, 1, Some("mailer"), "normal"),
+        (SendShipmentAlert::NAME, 1, Some("mailer"), "high"),
+        (RollupDayMetrics::NAME, 1, None, "normal"),
+    ];
+    assert_eq!(desc.jobs.len(), expected.len());
+    assert_eq!(app.jobs().registered_jobs().len(), expected.len());
+    for (name, version, limit, priority) in expected {
+        let job = desc.jobs.iter().find(|j| j.name == name).unwrap();
+        assert_eq!(
+            (job.version, job.limit, job.priority),
+            (version, limit, priority)
+        );
+        if name == SyncShipment::NAME {
+            assert_eq!(job.cap, Some(2));
+        }
+        if name == RollupDayMetrics::NAME {
+            assert_eq!(job.cap, Some(1));
+        }
+    }
+
+    assert_eq!(desc.routines.len(), 5);
+    for (name, cadence, cursor) in [
         (
-            RollupDailyMetrics::NAME,
-            "America/New_York",
-            MissedTickPolicy::CatchUp {
+            PurgeExpiredFlash::NAME,
+            Cadence::every_hours(1),
+            Cursor::Memory,
+        ),
+        (
+            PurgeExpiredIdempotency::NAME,
+            Cadence::every_hours(1),
+            Cursor::Memory,
+        ),
+        (
+            TrackingSweep::NAME,
+            Cadence::every_minutes(5),
+            Cursor::Durable(MissedTickPolicy::Skip),
+        ),
+        (
+            DailyRollupTrigger::NAME,
+            Cadence::cron("0 2 * * *", "America/New_York"),
+            Cursor::Durable(MissedTickPolicy::CatchUp {
                 max: NonZeroU32::new(3).unwrap(),
-            },
+            }),
         ),
         (
             PruneAuditTrail::NAME,
-            "Europe/Paris",
-            MissedTickPolicy::RunLatest,
+            Cadence::cron("0 3 * * *", "Europe/Paris"),
+            Cursor::Durable(MissedTickPolicy::RunLatest),
         ),
     ] {
-        assert!(matches!(
-            schedule(id).expr(),
-            ScheduleExpr::Cron { tz, .. } if tz.iana_name() == Some(zone)
-        ));
-        assert_eq!(schedule(id).policy(), policy);
+        let routine = desc.routines.iter().find(|r| r.name == name).unwrap();
+        assert!(routine.enabled);
+        assert_eq!(routine.lease, "exclusive");
+        assert_eq!(routine.lease_duration_secs, 45);
+        assert_eq!(routine.cadence, format!("{cadence:?}"));
+        assert_eq!(routine.cursor, format!("{cursor:?}").to_lowercase());
     }
     Ok(())
 }
@@ -185,42 +197,38 @@ async fn records(app: &Runtime) -> Result<(Tenant, Account, Shipment, Invoice)> 
     Ok((tenant, owner, shipment, invoice))
 }
 
-async fn enqueue<J, P>(app: &Runtime, job: J, options: JobEnqueueOptions) -> Result<JobId>
-where
-    J: Job,
-    dispatch::DispatchWork: cadre::ContainsJob<J, P>,
-{
+async fn enqueue<J: Job>(app: &Runtime, job: J, options: JobEnqueueOptions) -> Result<JobId> {
     let mut main = app.db();
     let mut tx = main.begin().await?;
     let id = app
-        .jobs()
-        .jobs_for::<dispatch::DispatchWork>()?
-        .enqueue_in(&mut tx, job, options)
+        .admission()
+        .unwrap()
+        .producer()
+        .enqueue_with(&mut tx, job, options)
         .await?;
     tx.commit().await?;
     Ok(id)
 }
 
-async fn process<J: Job>(app: &Runtime) -> Result<ProcessOutcome> {
-    let (_, _, queue) = app
-        .jobs()
-        .registered_jobs()
-        .into_iter()
-        .find(|&(name, version, _)| (name, version) == (J::NAME, J::VERSION))
-        .unwrap();
-    app.worker_pool(queue)
-        .unwrap()
-        .process_one(CancellationToken::new())
-        .await
+async fn process(app: &Runtime) -> Result<ProcessOutcome> {
+    for arbiter in app.admissions() {
+        let outcome = arbiter.process_one(CancellationToken::new()).await?;
+        if outcome != ProcessOutcome::Idle {
+            return Ok(outcome);
+        }
+    }
+    Ok(ProcessOutcome::Idle)
 }
 
-async fn execute<J, P>(app: &Runtime, job: J, options: JobEnqueueOptions) -> Result<()>
-where
-    J: Job,
-    dispatch::DispatchWork: cadre::ContainsJob<J, P>,
-{
+fn rollup() -> RollupDayMetrics {
+    RollupDayMetrics {
+        end: "2026-03-05T00:00:00Z".parse().unwrap(),
+    }
+}
+
+async fn execute<J: Job>(app: &Runtime, job: J, options: JobEnqueueOptions) -> Result<()> {
     let id = enqueue(app, job, options).await?;
-    let outcome = process::<J>(app).await?;
+    let outcome = process(app).await?;
     if outcome != (ProcessOutcome::Acked { id }) {
         let row = outbox(app, id).await?;
         panic!("{} returned {outcome:?}: {:?}", J::NAME, row.last_error);
@@ -272,7 +280,7 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
     )
     .await?;
     assert_eq!(
-        process::<ProcessPaymentWebhook>(&app).await?,
+        process(&app).await?,
         ProcessOutcome::DeadLettered { id: mismatched }
     );
     assert_eq!(
@@ -312,7 +320,7 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
     )
     .await?;
     assert_eq!(
-        process::<IssueRefund>(&app).await?,
+        process(&app).await?,
         ProcessOutcome::DeadLettered { id: unauthorized }
     );
     execute(
@@ -358,15 +366,14 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
     let tracking = labeled.tracking_number.unwrap();
     assert_eq!(carrier.labels()[0].tracking_number, tracking);
     carrier.set_tracking_status(&tracking, TrackingStatus::InTransit)?;
-    execute(
-        &app,
-        SyncCarrierTracking {
-            tenant_id: None,
-            shipment_id: None,
-        },
-        default.clone(),
-    )
-    .await?;
+    let runner = app.routine_runner().unwrap();
+    assert_eq!(runner.tick_once().await?, 1);
+    let sync = OutboxEntry::filter(OutboxEntry::fields().job_name().eq(SyncShipment::NAME))
+        .first()
+        .exec(&mut main)
+        .await?
+        .unwrap();
+    assert_eq!(process(&app).await?, ProcessOutcome::Acked { id: sync.id });
     execute(
         &app,
         CancelShipment {
@@ -409,8 +416,14 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
             .all(|message| message.to == to)
     );
 
-    execute(&app, RollupDailyMetrics, default.clone()).await?;
-    execute(&app, PruneAuditTrail, default).await?;
+    execute(&app, rollup(), default.clone()).await?;
+    runner
+        .seed_cursor(
+            PruneAuditTrail::NAME,
+            now() - SignedDuration::from_hours(24),
+        )
+        .await?;
+    assert_eq!(runner.tick_once().await?, 1);
     let events = audit.events();
     assert_eq!(events.len(), 4);
     assert_eq!(events[0].tenant_id, Some(tenant.id));
@@ -435,7 +448,7 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
         .status(InvoiceStatus::Paid)
         .exec(&mut main)
         .await?;
-    execute(&app, RollupDailyMetrics, JobEnqueueOptions::default()).await?;
+    execute(&app, rollup(), JobEnqueueOptions::default()).await?;
     let metrics = DailyMetric::all().exec(&mut analytics).await?;
     assert_eq!(metrics.len(), 1);
     assert_eq!(metrics[0].id, metric.id);
@@ -450,24 +463,22 @@ async fn rollup_catch_up_uses_the_scheduled_day() -> Result<()> {
     };
     let app = fixture(&pg.url, TestClock::new(now()))?.open().await?;
     let (tenant, _, _, _) = records(&app).await?;
-    let scheduler = app.cron_scheduler().unwrap();
-    let schedule = scheduler
-        .schedules()
-        .iter()
-        .find(|schedule| schedule.id() == RollupDailyMetrics::NAME)
-        .unwrap();
-    for days_ago in [2, 1, 0] {
-        let scheduled_for = now() - SignedDuration::from_hours(days_ago * 24 + 5);
-        let SingleTickOutcome::Committed(id) = scheduler
-            .commit_single_tick(schedule, scheduled_for, now())
-            .await?
-        else {
-            panic!("expected a new rollup tick");
-        };
-        assert_eq!(
-            process::<RollupDailyMetrics>(&app).await?,
-            ProcessOutcome::Acked { id }
-        );
+    let runner = app.routine_runner().unwrap();
+    runner.seed_cursor(TrackingSweep::NAME, now()).await?;
+    runner
+        .seed_cursor(
+            DailyRollupTrigger::NAME,
+            now() - SignedDuration::from_hours(96),
+        )
+        .await?;
+    assert_eq!(runner.tick_once().await?, 3);
+    let rows = OutboxEntry::filter(OutboxEntry::fields().job_name().eq(RollupDayMetrics::NAME))
+        .order_by(OutboxEntry::fields().id().asc())
+        .exec(&mut app.db())
+        .await?;
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(process(&app).await?, ProcessOutcome::Acked { id: row.id });
     }
     let mut analytics = app.db_for::<AnalyticsDb>()?;
     let metrics = DailyMetric::all()
@@ -540,11 +551,11 @@ async fn jobs_crossing_delivery_deadline_do_not_call_providers() -> Result<()> {
     )
     .await?;
     assert_eq!(
-        process::<ChargeInvoice>(&app).await?,
+        process(&app).await?,
         ProcessOutcome::DeadLettered { id: charge }
     );
     assert_eq!(
-        process::<SendInvoiceEmail>(&app).await?,
+        process(&app).await?,
         ProcessOutcome::DeadLettered { id: email }
     );
     for id in [charge, email] {
@@ -743,8 +754,8 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
         default.clone().max_age(SignedDuration::from_secs(1)),
     )
     .await?;
-    let other_queue = enqueue(&app, RollupDailyMetrics, default).await?;
-    for id in [live_dead, expired, other_queue] {
+    let other_job = enqueue(&app, rollup(), default).await?;
+    for id in [live_dead, expired, other_job] {
         outbox(&app, id)
             .await?
             .update()
@@ -757,7 +768,7 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
     clock.advance(SignedDuration::from_secs(1));
     runtime
         .requeue_dead(cadre::DeadFilter {
-            queue: Some("critical".to_owned()),
+            queue: Some("default".to_owned()),
             limit: 1.try_into()?,
         })
         .await?;
@@ -766,14 +777,14 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
     assert_eq!(requeued.attempt, 1);
     assert!(requeued.last_error.is_none());
     assert_eq!(outbox(&app, expired).await?.state, OutboxState::Dead);
-    assert_eq!(outbox(&app, other_queue).await?.state, OutboxState::Dead);
+    assert_eq!(outbox(&app, other_job).await?.state, OutboxState::Dead);
     runtime
         .requeue_dead(cadre::DeadFilter {
             queue: None,
             limit: 50.try_into()?,
         })
         .await?;
-    assert_eq!(outbox(&app, other_queue).await?.state, OutboxState::Ready);
+    assert_eq!(outbox(&app, other_job).await?.state, OutboxState::Ready);
 
     for _ in 0..2 {
         backfill_metrics(&runtime, tenant.id, 2).await?;
@@ -849,26 +860,18 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
             .is_none()
     );
 
-    enqueue_sync(
-        runtime.db()?,
-        runtime.jobs_for::<dispatch::DispatchWork>()?,
-        shipment.id,
-    )
-    .await?;
-    let sync = OutboxEntry::filter(
-        OutboxEntry::fields()
-            .job_name()
-            .eq(SyncCarrierTracking::NAME),
-    )
-    .first()
-    .exec(&mut main)
-    .await?
-    .unwrap();
-    let job: SyncCarrierTracking = serde_json::from_str(&sync.payload_json)?;
+    enqueue_sync(runtime.db()?, runtime.jobs()?, shipment.id).await?;
+    let sync = OutboxEntry::filter(OutboxEntry::fields().job_name().eq(SyncShipment::NAME))
+        .first()
+        .exec(&mut main)
+        .await?
+        .unwrap();
+    let job: SyncShipment = serde_json::from_str(&sync.payload_json)?;
     assert_eq!(sync.state, OutboxState::Ready);
     assert_eq!(sync.queue, "default");
     assert_eq!(sync.run_at, clock.now_utc());
-    assert_eq!(job.shipment_id, Some(shipment.id));
+    assert_eq!(job.shipment_id, shipment.id);
+    assert_eq!(job.tenant_id, tenant.id);
 
     let mut output = Vec::new();
     audit_summary(&runtime, 1, &mut output).await?;
@@ -882,7 +885,7 @@ async fn dispatch_ops_operate_on_the_configured_databases() -> Result<()> {
             .count(),
         1
     );
-    assert!(output.contains(SyncCarrierTracking::NAME));
+    assert!(output.contains(SyncShipment::NAME));
     assert_eq!(DailyMetric::all().count().exec(&mut analytics).await?, 2);
     assert_eq!(OutboxEntry::all().count().exec(&mut main).await?, 4);
     Ok(())
@@ -907,10 +910,7 @@ async fn filtered_analytics_worker_delivers_without_payment_secrets() -> Result<
         .exec(&mut main)
         .await?;
     let mut tx = main.begin().await?;
-    let id = scope
-        .jobs_for::<dispatch::DispatchWork>()?
-        .enqueue_in(&mut tx, RollupDailyMetrics, Default::default())
-        .await?;
+    let id = scope.jobs()?.enqueue_in(&mut tx, rollup()).await?;
     tx.commit().await?;
 
     let source =
@@ -936,8 +936,8 @@ async fn filtered_analytics_worker_delivers_without_payment_secrets() -> Result<
                 "--config",
                 config.to_str().unwrap(),
                 "worker",
-                "--queues",
-                "analytics",
+                "--only",
+                RollupDayMetrics::NAME,
             ],
             Vec::new(),
         );
@@ -963,7 +963,7 @@ async fn filtered_analytics_worker_delivers_without_payment_secrets() -> Result<
 }
 
 #[tokio::test]
-async fn cron_records_a_cursor_with_only_the_primary_database() -> Result<()> {
+async fn tracking_sweep_records_a_cursor_with_only_the_primary_database() -> Result<()> {
     let Some(pg) = support::Postgres::start()? else {
         return Ok(());
     };
@@ -995,8 +995,15 @@ async fn cron_records_a_cursor_with_only_the_primary_database() -> Result<()> {
         .open()
         .await?;
     let mut db = scope.db()?;
-    let cron = dispatch::app().run_with(
-        ["dispatch", "--config", config.to_str().unwrap(), "cron"],
+    let sweep = dispatch::app().run_with(
+        [
+            "dispatch",
+            "--config",
+            config.to_str().unwrap(),
+            "worker",
+            "--only",
+            TrackingSweep::NAME,
+        ],
         Vec::new(),
     );
     let first_cursor = async {
@@ -1006,7 +1013,7 @@ async fn cron_records_a_cursor_with_only_the_primary_database() -> Result<()> {
         Ok::<(), cadre::Error>(())
     };
     tokio::select! {
-        result = cron => panic!("cron exited before persisting a cursor: {result:?}"),
+        result = sweep => panic!("tracking sweep exited before persisting a cursor: {result:?}"),
         result = tokio::time::timeout(Duration::from_secs(10), first_cursor) => result??,
     }
     assert!(!analytics.exists());

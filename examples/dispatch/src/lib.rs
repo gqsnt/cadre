@@ -24,9 +24,9 @@ pub use handlers::{
     logout, payment_webhook, shipment_create_form, shipment_label, shipments_index,
 };
 pub use jobs::{
-    AnalyticsQueue, CancelShipment, ChargeInvoice, CreateShippingLabel, CriticalQueue,
-    DefaultQueue, IssueRefund, NotificationsQueue, ProcessPaymentWebhook, PruneAuditTrail,
-    RollupDailyMetrics, SendInvoiceEmail, SendShipmentAlert, SyncCarrierTracking,
+    CancelShipment, Carrier, ChargeInvoice, CreateShippingLabel, DailyRollupTrigger, IssueRefund,
+    Mailer, Payments, ProcessPaymentWebhook, PruneAuditTrail, RollupDayMetrics, SendInvoiceEmail,
+    SendShipmentAlert, SyncShipment, TrackingSweep,
 };
 pub use models::{
     ANALYTICS_SCHEMA, Account, AccountId, AnalyticsDb, DailyMetric, DailyMetricId, Invoice,
@@ -41,17 +41,9 @@ pub use services::{
     PaymentsConfig, SentMail, TrackingStatus,
 };
 
-use cadre::{Housekeeping, On};
+use cadre::Priority::{High, Low, Normal};
 
-/// Queue placement for every Dispatch job.
-pub type DispatchWork = (
-    On<DefaultQueue, (CreateShippingLabel, SyncCarrierTracking, CancelShipment)>,
-    On<CriticalQueue, (ChargeInvoice, ProcessPaymentWebhook, IssueRefund)>,
-    On<NotificationsQueue, (SendInvoiceEmail, SendShipmentAlert)>,
-    On<AnalyticsQueue, (RollupDailyMetrics, PruneAuditTrail)>,
-);
-
-/// Declares Dispatch's databases, services, job queues, schedules, and HTTP application.
+/// Declares Dispatch's databases, services, jobs, routines, and HTTP application.
 pub fn app() -> cadre::App {
     app_with_schemas(PRIMARY_SCHEMA, ANALYTICS_SCHEMA)
 }
@@ -65,7 +57,24 @@ fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::
         .service::<CarrierClient>()
         .service::<FraudScorer>()
         .service::<AuditSink>()
-        .work::<DispatchWork>(Housekeeping::Enabled)
+        .share::<Payments>(2, |p| {
+            p.job::<ProcessPaymentWebhook>(High)
+                .job::<IssueRefund>(High)
+                .job::<ChargeInvoice>(Normal)
+        })
+        .share::<Carrier>(4, |c| {
+            c.job::<CreateShippingLabel>(High)
+                .job_max::<SyncShipment>(Low, 2)
+        })
+        .share::<Mailer>(2, |m| {
+            m.job::<SendShipmentAlert>(High)
+                .job::<SendInvoiceEmail>(Normal)
+        })
+        .job::<CancelShipment>()
+        .job_max::<RollupDayMetrics>(1)
+        .routine::<TrackingSweep>()
+        .routine::<DailyRollupTrigger>()
+        .routine::<PruneAuditTrail>()
         .auth_managed::<DispatchIdentity>()
         .error_type::<DispatchError>()
         .extend::<DispatchHttp>()

@@ -422,6 +422,19 @@ async fn bearer_routes_enforce_policies_and_enqueue_once_per_idempotency_scope()
 
     let outbox = OutboxEntry::all().exec(&mut db).await?;
     assert_eq!(outbox.len(), 3);
+    let refund = outbox
+        .iter()
+        .find(|row| row.job_name == "dispatch.issue_refund")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<cadre::ActorId>(refund.delegated_actor_json.as_deref().unwrap())?,
+        cadre::ActorId::from_display(owner.id)
+    );
+    assert!(
+        outbox
+            .iter()
+            .any(|row| row.job_name == "dispatch.process_payment_webhook" && row.job_version == 2)
+    );
     assert_eq!(
         outbox
             .iter()

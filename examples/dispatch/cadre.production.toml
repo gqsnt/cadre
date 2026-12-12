@@ -19,6 +19,27 @@ auto_schema = false
 [secrets]
 master_key = '${secret:dispatch_master}'
 
+[routines]
+lease_duration_secs = 45
+
+[jobs]
+lease_duration_secs = 60
+
+[jobs.policy."dispatch.charge_invoice"]
+backoff_base_secs = 2
+backoff_max_secs = 120
+
+[jobs.policy."dispatch.process_payment_webhook"]
+backoff_base_secs = 2
+backoff_max_secs = 120
+
+[jobs.policy."dispatch.issue_refund"]
+backoff_base_secs = 2
+backoff_max_secs = 120
+
+[jobs.policy."dispatch.rollup_day_metrics"]
+lease_duration_secs = 90
+
 [services.mailer]
 api_key = '${secret:mailer_api_key}'
 

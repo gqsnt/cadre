@@ -428,12 +428,8 @@ impl AuditSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Account, CriticalQueue, Invoice, InvoiceStatus, IssueRefund, Membership, Role, Tenant,
-    };
-    use cadre::{
-        ActorId, CancellationToken, ConfigDocument, JobEnqueueOptions, jobs::ProcessOutcome,
-    };
+    use crate::{Account, Invoice, InvoiceStatus, IssueRefund, Membership, Role, Tenant};
+    use cadre::{ActorId, CancellationToken, ConfigDocument, jobs::ProcessOutcome};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn refund_provider_runs_without_a_write_transaction() -> Result<()> {
@@ -491,24 +487,20 @@ mod tests {
             .created_at(tx.now_utc())
             .exec(&mut tx)
             .await?;
-        let id = app
-            .jobs()
-            .jobs_for::<crate::DispatchWork>()?
+        let arbiter = app.admission().unwrap();
+        let id = arbiter
+            .producer()
+            .delegated(ActorId::from_display(owner.id))
             .enqueue_in(
                 &mut tx,
                 IssueRefund {
                     tenant_id: Some(tenant.id),
                     invoice_id: invoice.id,
                 },
-                JobEnqueueOptions::default().delegated(ActorId::from_display(owner.id)),
             )
             .await?;
         tx.commit().await?;
-        let result = app
-            .worker_pool_for::<CriticalQueue>()
-            .unwrap()
-            .process_one(CancellationToken::new())
-            .await?;
+        let result = arbiter.process_one(CancellationToken::new()).await?;
         assert_eq!(result, ProcessOutcome::Acked { id });
         assert_eq!(gateway.receipts().len(), 1);
         Ok(())
