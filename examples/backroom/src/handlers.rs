@@ -3,9 +3,8 @@
 use std::fmt;
 
 use cadre::{
-    FlashPayload, IdempotencyKey, Paged, PerPage,
+    AuthCx, FlashPayload, IdempotencyKey, Paged, PerPage,
     auth::{BearerHash, LoginOptions, PasswordHashError, VerifyOutcome},
-    clear_stale_session_response,
     data::ToastyErrorExt,
     guest_csrf_token,
     prelude::*,
@@ -26,7 +25,7 @@ use topcoat::{
 
 use crate::{
     BrandService,
-    auth::{AppAuth, BackroomIdentity, RefundAccess, RefundOrder, SessionMeta},
+    auth::{BackroomAuth, RefundAccess, RefundOrder, SessionMeta},
     jobs::{NotifyRefund, SendWelcomeEmail},
     models::{
         AuditEvent, Membership, Order, OrderId, OrderStatus, Org, OrgId, Refund, RefundId, Role,
@@ -146,9 +145,13 @@ pub fn hash_secret(raw: &str) -> String {
     BearerHash::from_raw(raw).to_hex()
 }
 
-pub fn home(cx: &Cx, routes: AppRoutes, branding: Svc<BrandService>) -> BoxView<'_> {
+pub fn home(
+    cx: &Cx,
+    routes: AppRoutes,
+    (branding, auth): (Svc<BrandService>, AuthCx<BackroomAuth>),
+) -> BoxView<'_> {
     view! {
-        let identity = cx.try_identity::<BackroomIdentity>()?;
+        let identity = auth.try_identity(cx)?;
         <html>
             <body>
                 <h1>(branding.company_name())</h1>
@@ -196,8 +199,13 @@ pub fn login_page(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
     .boxed()
 }
 
-pub async fn session_reset(cx: &Cx, routes: AppRoutes) -> Result<Response> {
-    clear_stale_session_response::<BackroomIdentity>(cx, routes.login.url_static()).await
+pub async fn session_reset(
+    cx: &Cx,
+    routes: AppRoutes,
+    auth: AuthCx<BackroomAuth>,
+) -> Result<Response> {
+    auth.clear_stale_session_response(cx, routes.login.url_static())
+        .await
 }
 
 fn request_user_agent(cx: &Cx) -> String {
@@ -212,12 +220,12 @@ fn request_user_agent(cx: &Cx) -> String {
 
 /// Realistic atomic signup: creates User (enforcing DB UNIQUE email -> field-level 422),
 /// default Org, Admin Membership, session with custom `SessionMeta { user_agent }` via
-/// `AppAuth::login_in_tx_with`, AuditEvent, and welcome Outbox entry in ONE `IMMEDIATE`
+/// `auth.login_in_tx_with`, AuditEvent, and welcome Outbox entry in ONE `IMMEDIATE`
 /// transaction — staging the session cookie ONLY after `tx.commit()`.
 pub async fn signup(
     cx: &Cx,
     routes: AppRoutes,
-    (mut db, welcome): (Conn, Enqueue<SendWelcomeEmail>),
+    (mut db, welcome, auth): (Conn, Enqueue<SendWelcomeEmail>, AuthCx<BackroomAuth>),
     ValidatedForm(input): ValidatedForm<SignupForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
@@ -252,15 +260,16 @@ pub async fn signup(
         .exec(&mut tx)
         .await?;
 
-    let cookie = AppAuth::login_in_tx_with(
-        cx,
-        &mut tx,
-        &user,
-        LoginOptions::with_meta(SessionMeta {
-            user_agent: user_agent.clone(),
-        }),
-    )
-    .await?;
+    let cookie = auth
+        .login_in_tx_with(
+            cx,
+            &mut tx,
+            &user,
+            LoginOptions::with_meta(SessionMeta {
+                user_agent: user_agent.clone(),
+            }),
+        )
+        .await?;
 
     AuditEvent::create()
         .user_id(user.id)
@@ -292,12 +301,12 @@ pub async fn signup(
 }
 
 /// Realistic atomic login: updates `last_login_at`, persists session with custom `SessionMeta`
-/// and optional `remember_me` TTL (30 days vs default 24h) via `AppAuth::login_in_tx_with`,
+/// and optional `remember_me` TTL (30 days vs default 24h) via `auth.login_in_tx_with`,
 /// and writes an `AuditEvent` inside ONE transaction before staging the session cookie.
 pub async fn login(
     cx: &Cx,
     routes: AppRoutes,
-    mut db: Conn,
+    (mut db, auth): (Conn, AuthCx<BackroomAuth>),
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
@@ -345,7 +354,7 @@ pub async fn login(
     if input.remember_me {
         options = options.with_ttl(SignedDuration::from_hours(24 * 30));
     }
-    let cookie = AppAuth::login_in_tx_with(cx, &mut tx, &user, options).await?;
+    let cookie = auth.login_in_tx_with(cx, &mut tx, &user, options).await?;
 
     AuditEvent::create()
         .user_id(user.id)
@@ -366,8 +375,12 @@ pub async fn login(
 /// Realistic atomic logout: revokes the active session via `Identity::logout_in` and records
 /// an `AuditEvent` inside ONE transaction, staging the expired cookie ONLY after commit confirms
 /// revocation via `tx.commit_and(cookie)`.
-pub async fn logout(cx: &Cx, routes: AppRoutes, mut db: Conn) -> Result<SeeOther> {
-    let identity = cx.identity::<BackroomIdentity>()?;
+pub async fn logout(
+    cx: &Cx,
+    routes: AppRoutes,
+    (mut db, auth): (Conn, AuthCx<BackroomAuth>),
+) -> Result<SeeOther> {
+    let identity = auth.identity(cx)?;
     let user_id = identity.user().id;
     let mut tx = db.begin().await?;
     let now = tx.now_utc();
@@ -440,7 +453,7 @@ pub fn order_show(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
-    mut db: Conn,
+    (mut db, auth): (Conn, AuthCx<BackroomAuth>),
 ) -> BoxView<'_> {
     view! {
         let order = Order::in_tenant(org_id, order_id)
@@ -449,7 +462,7 @@ pub fn order_show(
             .await?
             .ok_or_else(not_found)?;
 
-        let identity = cx.identity::<BackroomIdentity>()?;
+        let identity = auth.identity(cx)?;
         let can_refund = identity.can(RefundOrder, &order)?;
         let receipt_url = routes.receipt.url((org_id, order_id))?;
         let receipt = cx.sign_url(&receipt_url, SignedDuration::from_mins(15))?;
@@ -509,7 +522,7 @@ async fn refund_order(
     cx: &Cx,
     org_id: OrgId,
     order_id: OrderId,
-    (mut db, notify): (Conn, Enqueue<NotifyRefund>),
+    (mut db, notify, auth): (Conn, Enqueue<NotifyRefund>, AuthCx<BackroomAuth>),
     input: ApiRefundInput,
     key: Option<IdempotencyKey>,
 ) -> Result<RefundDto> {
@@ -523,8 +536,8 @@ async fn refund_order(
     let reason = input.reason.as_str();
     let dto = if let Some(key) = key {
         // A replay still requires live authority. Only a new refund requires a paid order.
-        let access = cx
-            .identity::<BackroomIdentity>()?
+        let access = auth
+            .identity(cx)?
             .authorize_in(&mut tx, RefundAccess, &live_order)
             .await?;
         let actor_id = access.user().id;
@@ -533,11 +546,11 @@ async fn refund_order(
             let order = cadre::load_in_tenant::<Order>(&access, order_id, tx)
                 .await?
                 .ok_or_else(not_found)?;
-            apply_refund(cx, notify, tx, &order, amount_cents, reason).await
+            apply_refund(cx, auth, notify, tx, &order, amount_cents, reason).await
         })
         .await?
     } else {
-        apply_refund(cx, notify, &mut tx, &live_order, amount_cents, reason).await?
+        apply_refund(cx, auth, notify, &mut tx, &live_order, amount_cents, reason).await?
     };
     tx.commit().await?;
     Ok(dto)
@@ -545,6 +558,7 @@ async fn refund_order(
 
 async fn apply_refund(
     cx: &Cx,
+    auth: AuthCx<BackroomAuth>,
     notify: Enqueue<NotifyRefund>,
     tx: &mut Tx<'_>,
     live_order: &Order,
@@ -555,8 +569,8 @@ async fn apply_refund(
     let order_id = live_order.id;
 
     // Authoritative 1-step in-transaction check of live session/bearer + membership + order.
-    let proof = cx
-        .identity::<BackroomIdentity>()?
+    let proof = auth
+        .identity(cx)?
         .authorize_in(tx, RefundOrder, live_order)
         .await?;
 
@@ -633,7 +647,7 @@ pub async fn order_refund_form(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
-    deps: (Conn, Enqueue<NotifyRefund>),
+    deps: (Conn, Enqueue<NotifyRefund>, AuthCx<BackroomAuth>),
     ValidatedForm(input): ValidatedForm<RefundFormInput>,
 ) -> Result<SeeOther> {
     let RefundFormInput {
@@ -656,7 +670,7 @@ pub async fn order_refund_form(
 pub async fn api_refund_json(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
-    deps: (Conn, Enqueue<NotifyRefund>),
+    deps: (Conn, Enqueue<NotifyRefund>, AuthCx<BackroomAuth>),
     ValidatedJson(input): ValidatedJson<ApiRefundInput>,
 ) -> Result<Json<RefundDto>> {
     let key = cx.idempotency_key()?;

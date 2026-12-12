@@ -3,7 +3,7 @@
 use std::{num::NonZeroU32, time::Duration};
 
 use cadre::{
-    CorsPolicy, Guard, GuestCsrfExt, RateLimit,
+    AuthCx, CorsPolicy, Guard, GuestCsrfExt, RateLimit,
     auth::{Access, TenantScope},
     http::LimitKey,
     prelude::*,
@@ -11,8 +11,8 @@ use cadre::{
 use topcoat::router::RouterBuilder;
 
 use crate::{
-    AnalyticsDb, CreateShippingLabel, FraudScorer, InvoiceId, IssueRefund, PaymentGateway,
-    ProcessPaymentWebhook, ShipmentId, TenantId, handlers,
+    AnalyticsDb, CreateShippingLabel, DispatchIdentity, FraudScorer, InvoiceId, IssueRefund,
+    PaymentGateway, ProcessPaymentWebhook, ShipmentId, TenantId, handlers,
 };
 
 const TENANT_ID: &str = "tenant_id";
@@ -44,7 +44,12 @@ impl TenantsRoutes {
 }
 
 impl TypedMountable for TenantsRoutes {
-    type Needs = RouteNeeds<(Conn, Svc<FraudScorer>, Enqueue<CreateShippingLabel>)>;
+    type Needs = RouteNeeds<(
+        AuthCx<ManagedAuth<DispatchIdentity>>,
+        Conn,
+        Svc<FraudScorer>,
+        Enqueue<CreateShippingLabel>,
+    )>;
 
     fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
         (&self).mount_into_builder(builder)
@@ -147,6 +152,7 @@ impl TypedMountable for PublicHealth {
 
 impl TypedRouteTree for AppRoutes {
     type Needs = RouteNeeds<(
+        AuthCx<ManagedAuth<DispatchIdentity>>,
         Conn,
         Conn<AnalyticsDb>,
         Svc<FraudScorer>,

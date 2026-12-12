@@ -8,7 +8,7 @@
 use std::num::NonZeroU32;
 
 use cadre::{
-    Guard, GuestCsrfExt, RateLimit,
+    AuthCx, Guard, GuestCsrfExt, RateLimit,
     auth::{Access, TenantScope},
     http::LimitKey,
     prelude::*,
@@ -17,7 +17,7 @@ use cadre::{
 use topcoat::router::{Router, RouterBuilder};
 
 use crate::{
-    BrandService, handlers,
+    BackroomAuth, BrandService, handlers,
     jobs::{NotifyRefund, SendWelcomeEmail},
     models::{OrderId, OrgId},
 };
@@ -65,7 +65,7 @@ impl OrdersRoutes {
 }
 
 impl TypedMountable for OrdersRoutes {
-    type Needs = RouteNeeds<(Conn, Enqueue<NotifyRefund>)>;
+    type Needs = RouteNeeds<(AuthCx<BackroomAuth>, Conn, Enqueue<NotifyRefund>)>;
 
     fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
         (&self).mount_into_builder(builder)
@@ -185,6 +185,7 @@ impl TypedMountable for PublicHealth {
 
 impl TypedRouteTree for AppRoutes {
     type Needs = RouteNeeds<(
+        AuthCx<BackroomAuth>,
         Conn,
         Svc<BrandService>,
         Enqueue<SendWelcomeEmail>,
@@ -225,7 +226,7 @@ impl TypedRouteTree for AppRoutes {
             )
             .mount(
                 self.session_reset
-                    .route_with(self.clone(), handlers::session_reset)
+                    .route_with_deps(self.clone(), handlers::session_reset)
                     .csrf_exempt()
                     .protected(Guard::None, Access::Public)
                     .format(Format::Html),

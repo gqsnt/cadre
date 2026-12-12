@@ -1,7 +1,7 @@
 //! Dispatch's browser, bearer API, and payment webhook handlers.
 
 use cadre::{
-    ActorId, Auth, FlashPayload, IdempotencyKey, Paged, PerPage,
+    ActorId, AuthCx, FlashPayload, IdempotencyKey, Paged, PerPage,
     auth::{BearerHash, LoginOptions, PasswordHashError, VerifyOutcome},
     data::ToastyErrorExt,
     guest_csrf_token,
@@ -72,7 +72,7 @@ pub fn login_page(cx: &Cx, routes: AppRoutes, (): ()) -> BoxView<'_> {
 pub async fn login_submit(
     cx: &Cx,
     routes: AppRoutes,
-    mut db: Conn,
+    (mut db, auth): (Conn, AuthCx<ManagedAuth<DispatchIdentity>>),
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
@@ -124,20 +124,20 @@ pub async fn login_submit(
         None => routes.login.url_static(),
     };
     let redirect = cx.safe_redirect(input.next.as_deref(), &fallback);
-    let cookie = Auth::<ManagedAuth<DispatchIdentity>>::login_in_tx_with(
-        cx,
-        &mut tx,
-        &user,
-        LoginOptions::with_meta(meta),
-    )
-    .await?;
+    let cookie = auth
+        .login_in_tx_with(cx, &mut tx, &user, LoginOptions::with_meta(meta))
+        .await?;
     tx.commit_and(cookie).await?;
     Ok(redirect.into_see_other())
 }
 
-pub async fn logout(cx: &Cx, routes: AppRoutes, mut db: Conn) -> Result<SeeOther> {
+pub async fn logout(
+    cx: &Cx,
+    routes: AppRoutes,
+    (mut db, auth): (Conn, AuthCx<ManagedAuth<DispatchIdentity>>),
+) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
-    let cookie = Auth::<ManagedAuth<DispatchIdentity>>::logout_in_tx(cx, &mut tx).await?;
+    let cookie = auth.logout_in_tx(cx, &mut tx).await?;
     tx.commit_and(cookie).await?;
     Ok(routes.login.url_static().see_other())
 }
@@ -154,7 +154,7 @@ pub fn shipments_index(
     cx: &Cx,
     tenant_id: TenantId,
     routes: TenantsRoutes,
-    mut db: Conn,
+    (mut db, auth): (Conn, AuthCx<ManagedAuth<DispatchIdentity>>),
 ) -> BoxView<'_> {
     view! {
         let query = Validated::<Paged<ShipmentFilter>>::from_query(cx)?.into_inner();
@@ -168,7 +168,7 @@ pub fn shipments_index(
         };
         let next = cx.next_cursor(&page, &binding)?;
         let flash: FlashView<'_> = cx.flash();
-        let csrf = Auth::<ManagedAuth<DispatchIdentity>>::csrf_field(cx)?;
+        let csrf = auth.csrf_field(cx)?;
         let create = routes.shipment_create_form.url(tenant_id)?;
 
         <html lang="en">
@@ -254,6 +254,7 @@ pub struct ShipmentReceipt {
 
 async fn insert_shipment(
     cx: &Cx,
+    auth: AuthCx<ManagedAuth<DispatchIdentity>>,
     tx: &mut Tx<'_>,
     tenant_id: TenantId,
     input: &ShipmentInput,
@@ -275,7 +276,7 @@ async fn insert_shipment(
                 Error::from(error)
             }
         })?;
-    Auth::<ManagedAuth<DispatchIdentity>>::authorize_in_tx(cx, tx, CreateShipmentAction, &shipment)
+    auth.authorize_in_tx(cx, tx, CreateShipmentAction, &shipment)
         .await?;
     labels
         .in_tx(
@@ -296,18 +297,19 @@ pub async fn shipment_create_form(
     cx: &Cx,
     tenant_id: TenantId,
     routes: TenantsRoutes,
-    (mut db, fraud, labels): (Conn, Svc<FraudScorer>, Enqueue<CreateShippingLabel>),
+    (mut db, fraud, labels, auth): (
+        Conn,
+        Svc<FraudScorer>,
+        Enqueue<CreateShippingLabel>,
+        AuthCx<ManagedAuth<DispatchIdentity>>,
+    ),
     ValidatedForm(input): ValidatedForm<ShipmentInput>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
     let target = routes.shipments_index.url(tenant_id)?;
     let mut tx = db.begin().await?;
-    Auth::<ManagedAuth<DispatchIdentity>>::authorize_tenant_in_tx(
-        cx,
-        &mut tx,
-        CreateShipmentAction,
-    )
-    .await?;
+    auth.authorize_tenant_in_tx(cx, &mut tx, CreateShipmentAction)
+        .await?;
     if !fraud.allows(input.risk_score) {
         tx.rollback().await?;
         return Flash::redirect_field_error(
@@ -319,7 +321,7 @@ pub async fn shipment_create_form(
         )
         .await;
     }
-    insert_shipment(cx, &mut tx, tenant_id, &input, labels).await?;
+    insert_shipment(cx, auth, &mut tx, tenant_id, &input, labels).await?;
     tx.commit().await?;
     Flash::put_redirect(cx, target, FlashPayload::message("Shipment created.")).await
 }
@@ -353,18 +355,20 @@ pub fn shipment_label(
 pub async fn api_create_shipment(
     cx: &Cx,
     tenant_id: TenantId,
-    (mut db, fraud, labels): (Conn, Svc<FraudScorer>, Enqueue<CreateShippingLabel>),
+    (mut db, fraud, labels, auth): (
+        Conn,
+        Svc<FraudScorer>,
+        Enqueue<CreateShippingLabel>,
+        AuthCx<ManagedAuth<DispatchIdentity>>,
+    ),
     ValidatedJson(input): ValidatedJson<ShipmentInput>,
 ) -> Result<(StatusCode, Json<ShipmentReceipt>)> {
     let input = input.into_inner();
     let key = cx.idempotency_key()?;
     let mut tx = db.begin().await?;
-    let proof = Auth::<ManagedAuth<DispatchIdentity>>::authorize_tenant_in_tx(
-        cx,
-        &mut tx,
-        CreateShipmentAction,
-    )
-    .await?;
+    let proof = auth
+        .authorize_tenant_in_tx(cx, &mut tx, CreateShipmentAction)
+        .await?;
     let binding = (proof.user().id, tenant_id, &input);
     let request = &input;
     let receipt = tx
@@ -372,7 +376,7 @@ pub async fn api_create_shipment(
             if !fraud.allows(request.risk_score) {
                 return Err(DispatchError::FraudBlocked.into());
             }
-            insert_shipment(cx, tx, tenant_id, request, labels).await
+            insert_shipment(cx, auth, tx, tenant_id, request, labels).await
         })
         .await?;
     tx.commit().await?;
@@ -397,7 +401,11 @@ pub struct RefundReceipt {
 pub async fn api_refund_invoice(
     cx: &Cx,
     (tenant_id, invoice_id): (TenantId, InvoiceId),
-    (mut db, refunds): (Conn, Enqueue<IssueRefund>),
+    (mut db, refunds, auth): (
+        Conn,
+        Enqueue<IssueRefund>,
+        AuthCx<ManagedAuth<DispatchIdentity>>,
+    ),
     ValidatedJson(input): ValidatedJson<RefundInput>,
 ) -> Result<(StatusCode, Json<RefundReceipt>)> {
     let input = input.into_inner();
@@ -408,9 +416,9 @@ pub async fn api_refund_invoice(
         .exec(&mut tx)
         .await?
         .ok_or_else(not_found)?;
-    let access =
-        Auth::<ManagedAuth<DispatchIdentity>>::authorize_in_tx(cx, &mut tx, RefundAccess, &invoice)
-            .await?;
+    let access = auth
+        .authorize_in_tx(cx, &mut tx, RefundAccess, &invoice)
+        .await?;
     let binding = (access.user().id, tenant_id, invoice_id, &input);
     let amount = input.amount_cents;
     let receipt = tx
@@ -424,13 +432,9 @@ pub async fn api_refund_invoice(
             {
                 return Err(DispatchError::InvoiceNotRefundable.into());
             }
-            let proof = Auth::<ManagedAuth<DispatchIdentity>>::authorize_in_tx(
-                cx,
-                tx,
-                ApproveRefund,
-                &invoice,
-            )
-            .await?;
+            let proof = auth
+                .authorize_in_tx(cx, tx, ApproveRefund, &invoice)
+                .await?;
             refunds
                 .delegated(ActorId::from_display(proof.user().id))
                 .in_tx(
@@ -461,9 +465,9 @@ pub struct AnalyticsMetric {
 pub async fn api_tenant_analytics(
     cx: &Cx,
     tenant_id: TenantId,
-    mut db: Conn<AnalyticsDb>,
+    (mut db, auth): (Conn<AnalyticsDb>, AuthCx<ManagedAuth<DispatchIdentity>>),
 ) -> Result<Json<Vec<AnalyticsMetric>>> {
-    Auth::<ManagedAuth<DispatchIdentity>>::authorize_tenant_read(cx, ReadAnalyticsAction)?;
+    auth.authorize_tenant_read(cx, ReadAnalyticsAction)?;
     let metrics = DailyMetric::filter(DailyMetric::fields().tenant_id().eq(tenant_id))
         .order_by(DailyMetric::fields().day().desc())
         .exec(&mut *db)
