@@ -187,7 +187,7 @@ impl TypedRouteTree for AppRoutes {
     type Needs = RouteNeeds<(
         AuthCx<BackroomAuth>,
         Conn,
-        Svc<BrandService>,
+        Service<BrandService>,
         Enqueue<SendWelcomeEmail>,
         Enqueue<NotifyRefund>,
     )>;

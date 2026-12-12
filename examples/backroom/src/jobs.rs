@@ -105,7 +105,7 @@ impl MailProvider {
     }
 }
 
-/// Shared concurrency limit for outbound email.
+/// Concurrency limit shared by outbound email jobs.
 pub struct Mailer;
 
 impl define::Limit for Mailer {
@@ -121,13 +121,13 @@ pub struct NotifyRefund {
 }
 
 impl define::Job for NotifyRefund {
-    type Inputs = Shared<MailProvider>;
+    type Inputs = Service<MailProvider>;
     const NAME: &'static str = "backroom.notify_refund";
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 5;
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
 
-    async fn run(self, cx: &JobCx, delivery: Delivery, mail: MailProvider) -> Result<()> {
+    async fn run(self, cx: &JobCx, delivery: Delivery, mail: Self::Inputs) -> Result<()> {
         let mut db = cx.db();
         let Some(refund) = Refund::filter(Refund::fields().id().eq(self.refund_id))
             .first()
@@ -165,7 +165,7 @@ pub struct SendWelcomeEmail {
 }
 
 impl define::Job for SendWelcomeEmail {
-    type Inputs = (Shared<BrandService>, Shared<MailProvider>);
+    type Inputs = (Service<BrandService>, Service<MailProvider>);
     const NAME: &'static str = "backroom.send_welcome_email";
     const VERSION: u32 = 1;
     const MAX_ATTEMPTS: u32 = 5;
@@ -175,7 +175,7 @@ impl define::Job for SendWelcomeEmail {
         self,
         cx: &JobCx,
         delivery: Delivery,
-        (branding, mail): (BrandService, MailProvider),
+        (branding, mail): Self::Inputs,
     ) -> Result<()> {
         let mut db = cx.db();
         let Some(user) = User::filter(User::fields().id().eq(self.user_id))

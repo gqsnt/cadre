@@ -150,7 +150,7 @@ where
 
 #[diagnostic::on_unimplemented(
     message = "missing service `{Self}` required by `{Owner}`",
-    note = "register it with .service::<{Self}>() or .provide(...) or ServiceOf<{Self}> in a module"
+    note = "register it with .service::<{Self}>() or .provide(...) or Service<{Self}> in a module"
 )]
 pub trait RegisteredSvc<Svcs, Owner, I> {}
 #[diagnostic::do_not_recommend]
@@ -290,7 +290,7 @@ impl<Declared: List, D, I> DeclaresKey<DbKey<D>, I> for Declared where D: Declar
 
 #[diagnostic::on_unimplemented(
     message = "service `{Self}` is used by this route but not declared in `type Needs`",
-    note = "add `Svc<{Self}>` to `type Needs = RouteNeeds<(...)>`"
+    note = "add `Service<{Self}>` to `type Needs = RouteNeeds<(...)>`"
 )]
 pub trait DeclaredSvc<Declared, I> {}
 #[diagnostic::do_not_recommend]

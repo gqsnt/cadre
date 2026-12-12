@@ -106,7 +106,7 @@ async fn help_lists_the_seven_builtin_modes_without_loading_config() {
 #[derive(Clone)]
 struct WebhookKey;
 
-impl cadre::Service for WebhookKey {
+impl cadre::define::Service for WebhookKey {
     type Inputs = ();
     fn boot(_: ()) -> Result<Self> {
         Ok(Self)
@@ -520,16 +520,16 @@ async fn production_describe_loads_the_overlay_without_secrets_or_database_files
 async fn tree_uses_checked_inputs_even_when_a_route_factory_needs_runtime_state() -> Result<()> {
     #[derive(Clone)]
     struct Client;
-    impl Service for Client {
-        type Inputs = Shared<WebhookKey>;
-        fn boot(_: WebhookKey) -> Result<Self> {
+    impl define::Service for Client {
+        type Inputs = Service<WebhookKey>;
+        fn boot(_: Self::Inputs) -> Result<Self> {
             panic!("describe must not boot services")
         }
     }
 
     struct Typed(Scope);
     impl TypedRouteTree for Typed {
-        type Needs = RouteNeeds<Svc<Client>>;
+        type Needs = RouteNeeds<Service<Client>>;
         fn root_scope(&self) -> &Scope {
             &self.0
         }
@@ -646,7 +646,7 @@ mod inventory {
 
     #[derive(Clone)]
     struct NeverBoot;
-    impl Service for NeverBoot {
+    impl define::Service for NeverBoot {
         type Inputs = ();
         fn boot(_: ()) -> Result<Self> {
             panic!("model discovery must not start services")
@@ -800,9 +800,9 @@ mod inventory {
 async fn tree_preserves_input_order_across_pages_with_late_providers() -> Result<()> {
     #[derive(Clone)]
     struct Consumer<const N: usize>;
-    impl<const N: usize> Service for Consumer<N> {
-        type Inputs = (Shared<[u8; N]>, Shared<String>);
-        fn boot(_: ([u8; N], String)) -> Result<Self> {
+    impl<const N: usize> define::Service for Consumer<N> {
+        type Inputs = (Service<[u8; N]>, Service<String>);
+        fn boot(_: Self::Inputs) -> Result<Self> {
             panic!("describe must not boot services")
         }
     }

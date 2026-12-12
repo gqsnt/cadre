@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use cadre::{
     Action, ActorId, AuthBackend, AuthSessionTx, BearerLabel, ConfigDocument, CredentialGrant,
-    Decision, ManagedAuth, PrimaryDb, Result, Service,
+    Decision, ManagedAuth, PrimaryDb, Result,
     auth::{BearerHash, NewSession, RotateOutcome, authorize_delegated, token_hash_hex},
     data::CadreSession,
+    define::Service as _,
     verify_framework_migrations_applied, verify_migrations_applied,
 };
 use dispatch::{

@@ -100,9 +100,9 @@ pub struct RoutineInputsContext<'a>(&'a RoutineCx);
 /// fn bad<B: cadre_auth::AuthBackend>() { check::<Delegated<B>>(); }
 /// ```
 /// ```compile_fail,E0277
-/// use cadre_jobs::{RoutineInputs,Shared,Delegated};
+/// use cadre_jobs::{RoutineInputs,Service,Delegated};
 /// fn check<T: RoutineInputs>() {}
-/// fn bad<B: cadre_auth::AuthBackend>() { check::<(Shared<String>,((),Delegated<B>))>(); }
+/// fn bad<B: cadre_auth::AuthBackend>() { check::<(Service<String>,((),Delegated<B>))>(); }
 /// ```
 /// ```compile_fail,E0308
 /// use cadre_jobs::{RoutineCx, RoutineInputs};
@@ -127,6 +127,16 @@ impl RoutineInputs for () {
         Ok(())
     }
 }
+impl<S: Clone + Send + Sync + 'static> RoutineInputs for crate::Service<S> {
+    type Values = Self;
+    fn describe(needs: &mut crate::JobNeeds) {
+        Shared::<S>::describe(needs);
+    }
+    fn resolve(cx: &RoutineInputsContext<'_>) -> Result<Self> {
+        Shared::<S>::resolve(cx).map(Self::from)
+    }
+}
+
 impl<S: Clone + Send + Sync + 'static> RoutineInputs for Shared<S> {
     fn describe(needs: &mut crate::JobNeeds) {
         needs.service::<S>();

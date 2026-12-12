@@ -66,10 +66,10 @@ struct RecordDefault {
 }
 
 impl Job for RecordDefault {
-    type Inputs = cadre::Shared<Arc<Activity>>;
+    type Inputs = cadre::Service<Arc<Activity>>;
     const NAME: &'static str = "test.record_default";
 
-    async fn run(self, _: &JobCx, _: Delivery, activity: Arc<Activity>) -> Result<()> {
+    async fn run(self, _: &JobCx, _: Delivery, activity: Self::Inputs) -> Result<()> {
         activity.default_calls.fetch_add(1, Ordering::SeqCst);
         activity.default_started.notify_one();
         if self.wait {
@@ -85,10 +85,10 @@ struct RecordMail {
 }
 
 impl Job for RecordMail {
-    type Inputs = cadre::Shared<Arc<Activity>>;
+    type Inputs = cadre::Service<Arc<Activity>>;
     const NAME: &'static str = "test.record_mail";
 
-    async fn run(self, _: &JobCx, _: Delivery, activity: Arc<Activity>) -> Result<()> {
+    async fn run(self, _: &JobCx, _: Delivery, activity: Self::Inputs) -> Result<()> {
         activity.mail_calls.fetch_add(1, Ordering::SeqCst);
         activity.mail_started.notify_one();
         if self.wait {

@@ -1,4 +1,4 @@
-use cadre::{PrimaryDb, Service};
+use cadre::{PrimaryDb, define::Service as _};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},

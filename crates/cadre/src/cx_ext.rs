@@ -1,14 +1,9 @@
 //! Cadre operations on the Topcoat request context.
 
-use std::any::type_name;
-
 use jiff::SignedDuration;
 use serde::Serialize;
 use toasty::stmt::{Page, Value};
-use topcoat::{
-    context::try_context,
-    router::{request::try_method, try_route},
-};
+use topcoat::router::{request::try_method, try_route};
 
 use crate::{
     Auth, Cx, Database, DatabaseHandle, Error, FlashView, Get, Head, IdempotencyKey, Identity,
@@ -21,7 +16,7 @@ pub(crate) type BackgroundSlot = std::sync::Arc<std::sync::OnceLock<crate::Backg
 pub use cadre_jobs::RequestJobProducer as JobProducer;
 
 /// Low-level lookups that bypass route dependency checks.
-/// Prefer [`crate::Conn`], [`crate::Svc`], [`crate::Enqueue`] and [`crate::AuthCx`] in handlers.
+/// Prefer [`crate::Conn`], [`crate::Service`], [`crate::Enqueue`] and [`crate::AuthCx`] in handlers.
 pub trait CxUntypedExt {
     fn jobs(&self) -> Result<JobProducer>;
 
@@ -109,12 +104,7 @@ impl CxUntypedExt for Cx {
     }
 
     fn service<T: Send + Sync + 'static>(&self) -> Result<&T> {
-        try_context(self).ok_or_else(|| {
-            Error::msg(format!(
-                "application service `{}` is missing from request context (register with App::service)",
-                type_name::<T>()
-            ))
-        })
+        crate::Service::<T>::request_ref(self)
     }
 
     fn identity<L: IdentityLoader>(&self) -> Result<Identity<'_, ManagedAuth<L>>> {

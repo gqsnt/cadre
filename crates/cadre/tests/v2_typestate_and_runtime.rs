@@ -1,7 +1,7 @@
 use cadre::{
     ConfigDocument, CxUntypedExt, DefaultQueue, On, Queue,
     blueprint::modules::{
-        Capped, Concurrency, High, JobOf, Low, Module, Normal, PlanRoutes, RoutineOf, ServiceOf,
+        Capped, Concurrency, High, JobOf, Low, Module, Normal, PlanRoutes, RoutineOf,
     },
     jobs::{JobAuthKind, ProcessOutcome},
     topcoat::router::{Body, request::Request},
@@ -39,10 +39,10 @@ impl TypedRouteTree for Routes {
 
 #[derive(Clone)]
 struct Client(String);
-impl Service for Client {
-    type Inputs = (Shared<String>, (DatabaseInput<PrimaryDb>,));
-    fn boot((value, _): (String, (DatabaseHandle<PrimaryDb>,))) -> Result<Self> {
-        Ok(Self(value))
+impl define::Service for Client {
+    type Inputs = (Service<String>, (DatabaseInput<PrimaryDb>,));
+    fn boot((value, _): (Service<String>, (DatabaseHandle<PrimaryDb>,))) -> Result<Self> {
+        Ok(Self(value.into_inner()))
     }
 }
 struct Budget;
@@ -53,21 +53,21 @@ impl Limit for Budget {
 #[derive(Serialize, Deserialize)]
 struct Message;
 impl Job for Message {
-    type Inputs = Shared<Client>;
+    type Inputs = Service<Client>;
     const NAME: &'static str = "message";
-    async fn run(self, _: &JobCx, _: Delivery, _: Client) -> Result<()> {
+    async fn run(self, _: &JobCx, _: Delivery, _: Self::Inputs) -> Result<()> {
         Ok(())
     }
 }
 
 struct Refresh;
 impl Routine for Refresh {
-    type Inputs = (Shared<Client>, Enqueue<Message>);
+    type Inputs = (Service<Client>, Enqueue<Message>);
     const NAME: &'static str = "refresh";
     fn cadence() -> Cadence {
         Cadence::every_hours(1)
     }
-    fn boot((client, _): (Client, Enqueue<Message>)) -> Result<Self> {
+    fn boot((client, _): Self::Inputs) -> Result<Self> {
         assert_eq!(client.0, "fake");
         Ok(Self)
     }
@@ -119,7 +119,7 @@ impl Module for Shipping {
 
 enum Clients {}
 impl Module for Clients {
-    type Registrations = ServiceOf<Client>;
+    type Registrations = Service<Client>;
 }
 
 struct AnalyticsDb;
@@ -189,7 +189,7 @@ async fn plan_bindings_show_only_installed_steps() -> Result<()> {
 async fn plan_replays_across_tuple_chunks() -> Result<()> {
     struct Services<T>(std::marker::PhantomData<T>);
     impl<T> Module for Services<T> {
-        type Registrations = ServiceOf<T>;
+        type Registrations = Service<T>;
     }
 
     let app = cadre::app!()
@@ -279,6 +279,59 @@ async fn plan_preserves_registration_order_and_root_labels() -> Result<()> {
             ("routine", "root"),
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> {
+    use cadre::blueprint::modules::AppPlan;
+
+    #[derive(Clone)]
+    struct Report(String);
+    impl define::Service for Report {
+        type Inputs = Service<Client>;
+
+        fn boot(client: Self::Inputs) -> Result<Self> {
+            Ok(Self(client.into_inner().0))
+        }
+    }
+
+    struct Reporting;
+    impl define::Module for Reporting {
+        type Registrations = (Service<Report>, JobOf<Message>, RoutineOf<Refresh>);
+    }
+
+    let empty = cadre::app!().plan();
+    let size = std::mem::size_of_val(&empty);
+    let direct: AppPlan<(cadre::Service<Client>,)> = empty.service::<Client>();
+    assert_eq!(std::mem::size_of_val(&direct), size);
+    for app in [
+        direct
+            .module::<Reporting>()
+            .provide(String::from("fake"))
+            .database::<PrimaryDb>(SCHEMA)
+            .routes_typed_with(|boot| {
+                assert_eq!(boot.service::<Report>()?.0, "fake");
+                Ok(Routes::default())
+            }),
+        cadre::app!()
+            .plan()
+            .database::<PrimaryDb>(SCHEMA)
+            .provide(String::from("fake"))
+            .module::<Reporting>()
+            .service::<Client>()
+            .routes::<Routes>(),
+    ] {
+        let runtime = app.test().open().await?;
+        assert!(runtime.routine_runner().is_some());
+        assert!(
+            runtime
+                .describe()
+                .routines
+                .iter()
+                .any(|r| r.name == Refresh::NAME)
+        );
+    }
     Ok(())
 }
 
@@ -835,7 +888,7 @@ impl cadre::ConfigSection for PaymentConfig {
 }
 #[derive(Clone)]
 struct Payment;
-impl Service for Payment {
+impl define::Service for Payment {
     type Inputs = Section<PaymentConfig>;
     fn boot(config: PaymentConfig) -> Result<Self> {
         assert!(!config.key.expose().is_empty());
@@ -845,9 +898,9 @@ impl Service for Payment {
 #[derive(Serialize, Deserialize)]
 struct Charge;
 impl Job for Charge {
-    type Inputs = Shared<Payment>;
+    type Inputs = Service<Payment>;
     const NAME: &'static str = "charge";
-    async fn run(self, _: &JobCx, _: Delivery, _: Payment) -> Result<()> {
+    async fn run(self, _: &JobCx, _: Delivery, _: Self::Inputs) -> Result<()> {
         Ok(())
     }
 }
@@ -867,7 +920,7 @@ mod definition_namespace {
 
     fn from_legacy<S, J, R, C, D, M, L>()
     where
-        S: cadre::Service,
+        S: cadre::service::Service,
         J: cadre::Job,
         R: cadre::Routine,
         C: cadre::ConfigSection,
@@ -908,15 +961,13 @@ mod definition_namespace {
         use super::{
             Budget, Client, Message, Payment, PaymentConfig, Refresh, Routes, SCHEMA, document,
         };
-        use cadre::blueprint::modules::{
-            Concurrency, Normal, PlanRoutes as _, RoutineOf, ServiceOf,
-        };
+        use cadre::blueprint::modules::{Concurrency, Normal, PlanRoutes as _, RoutineOf};
 
         struct Definitions;
         impl define::Module for Definitions {
             type Registrations = (
-                ServiceOf<Client>,
-                ServiceOf<Payment>,
+                Service<Client>,
+                Service<Payment>,
                 Concurrency<Budget, 1, Normal<Message>>,
                 RoutineOf<Refresh>,
             );

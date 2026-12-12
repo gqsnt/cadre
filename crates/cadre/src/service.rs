@@ -54,7 +54,7 @@ pub trait ServiceInputs {
 pub struct Section<C: ConfigSection>(PhantomData<C>);
 /// A configuration section that can be absent.
 pub struct OptionalSection<C: ConfigSection>(PhantomData<C>);
-pub use cadre_jobs::{DatabaseInput, Shared};
+pub use cadre_jobs::DatabaseInput;
 /// The clock shared by the runtime.
 pub struct AppClock;
 
@@ -109,11 +109,11 @@ impl<D: Database> ServiceInputs for DatabaseInput<D> {
     }
 }
 
-impl<S: Clone + Send + Sync + 'static> ServiceInputs for Shared<S> {
-    type Values = S;
+impl<S: Clone + Send + Sync + 'static> ServiceInputs for crate::Service<S> {
+    type Values = Self;
 
-    fn resolve(resolver: &ServiceResolver<'_>) -> Result<S> {
-        resolver.service()
+    fn resolve(resolver: &ServiceResolver<'_>) -> Result<Self> {
+        resolver.service::<S>().map(Self::from)
     }
 
     fn dependencies() -> Vec<TypeId> {

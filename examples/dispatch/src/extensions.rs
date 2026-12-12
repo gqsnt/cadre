@@ -11,7 +11,7 @@ use std::{
 
 use cadre::{
     AppClock, Clock, Cx, CxExt, Error, ErrorMapper, ErrorObserver, HtmlErrorRenderer,
-    HttpExtension, HttpPolicies, IdempotencyScope, IntoProblem, Problem, Result, Shared,
+    HttpExtension, HttpPolicies, IdempotencyScope, IntoProblem, Problem, Result, Service,
     forms::{FlashErrorObserver, escape_html},
     http::{BucketCheck, LimitDecision, LimitFuture, LocalRateLimiter, RateLimiter},
     now_utc,
@@ -24,12 +24,13 @@ use crate::{AppRoutes, AuditEvent, AuditSink};
 pub struct DispatchHttp;
 
 impl HttpExtension for DispatchHttp {
-    type Inputs = (AppClock, Shared<AuditSink>);
+    type Inputs = (AppClock, Service<AuditSink>);
 
     fn install(
-        (clock, audit): (Arc<dyn Clock>, AuditSink),
+        (clock, audit): (Arc<dyn Clock>, Service<AuditSink>),
         policies: &mut HttpPolicies,
     ) -> Result<()> {
+        let audit = audit.into_inner();
         policies
             .rate_limiter(Arc::new(ObservingRateLimiter::new(
                 clock.clone(),

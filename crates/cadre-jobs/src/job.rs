@@ -447,7 +447,51 @@ impl JobNeeds {
     }
 }
 
-/// A cloned service from the runtime service graph.
+/// An owned service dependency, cloned once from the runtime.
+#[derive(Clone, Debug)]
+pub struct Service<S>(S);
+
+impl<S> Service<S> {
+    pub fn into_inner(self) -> S {
+        self.0
+    }
+}
+
+impl<S> From<S> for Service<S> {
+    fn from(value: S) -> Self {
+        Self(value)
+    }
+}
+
+impl<S> std::ops::Deref for Service<S> {
+    type Target = S;
+
+    fn deref(&self) -> &S {
+        &self.0
+    }
+}
+
+impl<S: Send + Sync + 'static> Service<S> {
+    #[doc(hidden)]
+    pub fn request_ref(cx: &Cx) -> Result<&S> {
+        try_context(cx).ok_or_else(|| {
+            Error::msg(format!(
+                "application service `{}` is missing from request context (register with App::service)",
+                type_name::<S>()
+            ))
+        })
+    }
+}
+
+impl<S: Clone + Send + Sync + 'static> cadre_route::FromCx for Service<S> {
+    type Needs = cadre_core::env::Cons<cadre_core::env::SvcKey<S>, cadre_core::env::Nil>;
+
+    fn from_cx(cx: &Cx) -> Result<Self> {
+        Self::request_ref(cx).cloned().map(Self)
+    }
+}
+
+/// Low-level worker input resolving directly to the underlying value.
 pub struct Shared<S>(PhantomData<S>);
 /// A handle to the database identified by D.
 pub struct DatabaseInput<D>(PhantomData<D>);
@@ -503,6 +547,20 @@ impl Resolve for () {
 impl JobInputs for () {
     type Values = ();
     fn describe(_: &mut JobNeeds) {}
+}
+
+impl<S: Clone + Send + Sync + 'static> Resolve for Service<S> {
+    type Output = Self;
+    fn resolve(cx: &InputsContext<'_>) -> Result<Self> {
+        Shared::<S>::resolve(cx).map(Self)
+    }
+}
+
+impl<S: Clone + Send + Sync + 'static> JobInputs for Service<S> {
+    type Values = Self;
+    fn describe(needs: &mut JobNeeds) {
+        Shared::<S>::describe(needs);
+    }
 }
 
 impl<S: Clone + Send + Sync + 'static> Resolve for Shared<S> {
@@ -1298,7 +1356,7 @@ impl JobRegistryBuilder {
         self
     }
 
-    /// Registers a shared service available to workers via [`Shared<T>`].
+    /// Registers a shared service available to workers via [`Service<T>`].
     ///
     /// Registering the same concrete type `T` twice is reported as a build error.
     #[must_use]

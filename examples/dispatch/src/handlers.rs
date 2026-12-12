@@ -299,7 +299,7 @@ pub async fn shipment_create_form(
     routes: TenantsRoutes,
     (mut db, fraud, labels, auth): (
         Conn,
-        Svc<FraudScorer>,
+        Service<FraudScorer>,
         Enqueue<CreateShippingLabel>,
         AuthCx<ManagedAuth<DispatchIdentity>>,
     ),
@@ -357,7 +357,7 @@ pub async fn api_create_shipment(
     tenant_id: TenantId,
     (mut db, fraud, labels, auth): (
         Conn,
-        Svc<FraudScorer>,
+        Service<FraudScorer>,
         Enqueue<CreateShippingLabel>,
         AuthCx<ManagedAuth<DispatchIdentity>>,
     ),

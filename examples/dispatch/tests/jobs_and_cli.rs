@@ -14,10 +14,10 @@ use std::{
 use cadre::{
     ActorId, BearerLabel, Cadence, CancellationToken, Clock, Config, ConfigDocument, Cursor, Job,
     JobEnqueueOptions, JobId, ManagedAuth, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash,
-    PurgeExpiredIdempotency, Result, Routine, Runtime, RuntimeScope, Service, TestClock,
-    TestLoader,
+    PurgeExpiredIdempotency, Result, Routine, Runtime, RuntimeScope, TestClock, TestLoader,
     auth::BearerHash,
     data::{CadreBearerToken, OutboxEntry, OutboxState},
+    define::Service as _,
     jobs::ProcessOutcome,
 };
 use dispatch::{

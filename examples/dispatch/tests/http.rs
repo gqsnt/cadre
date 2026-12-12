@@ -5,8 +5,8 @@ mod test_config;
 use cadre::{BearerLabel, ManagedAuth, PrimaryDb};
 use cadre::{
     BindingFormatExt, BindingPolicyExt, Clock, ConfigDocument, Cx, Format, Guard, Mountable,
-    Result, RouteTree, RouterBuilderExt, Runtime, Scope, Service, TestClock, auth::Access,
-    data::OutboxEntry,
+    Result, RouteTree, RouterBuilderExt, Runtime, Scope, TestClock, auth::Access,
+    data::OutboxEntry, define::Service as _,
 };
 use dispatch::{
     Account, AnalyticsDb, AuditSink, CarrierGatewayError, DailyMetric, DispatchIdentity,

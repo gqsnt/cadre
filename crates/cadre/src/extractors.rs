@@ -12,7 +12,7 @@ use crate::{
     Action, Auth, AuthBackend, AuthKey, AuthRecheck, AuthSessionTx, Cons, CredentialGrant, Cx,
     CxUntypedExt, Database, DatabaseHandle, DbKey, FromCx, Get, Head, Identity, IdentityLoader,
     ManagedAuth, Nil, PrimaryDb, Proof, Read, ReadProof, Resource, Result, RouteUrl, SessionCookie,
-    SignedHref, SvcKey, Tx, Write,
+    SignedHref, Tx, Write,
     auth::{LoginOptions, TenantAction, TenantProof, TenantReadProof},
 };
 
@@ -68,11 +68,11 @@ impl<D: Database> Conn<D> {
 /// use cadre::prelude::*;
 /// #[derive(Clone)]
 /// struct Brand;
-/// impl Service for Brand {
+/// impl define::Service for Brand {
 ///     type Inputs = ();
 ///     fn boot(_: ()) -> Result<Self> { Ok(Self) }
 /// }
-/// fn missing<R: TypedRouteTree<Needs = RouteNeeds<Svc<Brand>>> + Default + 'static>() {
+/// fn missing<R: TypedRouteTree<Needs = RouteNeeds<Service<Brand>>> + Default + 'static>() {
 ///     cadre::app!().routes::<R>();
 /// }
 /// ```
@@ -82,7 +82,7 @@ impl<D: Database> Conn<D> {
 /// ```compile_fail,E0277
 /// use cadre::prelude::*;
 /// struct AppRoutes(Scope);
-/// async fn index(_: &Cx, service: Svc<String>) -> Result<String> {
+/// async fn index(_: &Cx, service: Service<String>) -> Result<String> {
 ///     Ok(service.into_inner())
 /// }
 /// impl TypedRouteTree for AppRoutes {
@@ -93,29 +93,7 @@ impl<D: Database> Conn<D> {
 ///     }
 /// }
 /// ```
-pub struct Svc<S: Clone + Send + Sync + 'static>(S);
-
-impl<S: Clone + Send + Sync + 'static> FromCx for Svc<S> {
-    type Needs = Cons<SvcKey<S>, Nil>;
-
-    fn from_cx(cx: &Cx) -> Result<Self> {
-        cx.service::<S>().cloned().map(Self)
-    }
-}
-
-impl<S: Clone + Send + Sync + 'static> Deref for Svc<S> {
-    type Target = S;
-
-    fn deref(&self) -> &S {
-        &self.0
-    }
-}
-
-impl<S: Clone + Send + Sync + 'static> Svc<S> {
-    pub fn into_inner(self) -> S {
-        self.0
-    }
-}
+pub use cadre_jobs::Service;
 
 /// A transactional producer restricted to one registered job type.
 ///
@@ -143,7 +121,7 @@ impl<S: Clone + Send + Sync + 'static> Svc<S> {
 /// use cadre::prelude::*;
 /// fn missing<J, L, R>()
 /// where
-///     J: Job<Inputs = Shared<String>>,
+///     J: Job<Inputs = Service<String>>,
 ///     L: Limit,
 ///     R: TypedRouteTree<Needs = RouteNeeds<Enqueue<J>>> + Default + 'static,
 /// {

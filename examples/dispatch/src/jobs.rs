@@ -3,7 +3,7 @@
 use crate::DispatchIdentity;
 use cadre::{
     Cadence, Cursor, DatabaseHandle, DatabaseInput, Delegated, DelegatedFor, Delivery, Enqueue,
-    JobCx, JobError, Lease, ManagedAuth, MissedTickPolicy, Result, RoutineCx, Shared, TenantOwned,
+    JobCx, JobError, Lease, ManagedAuth, MissedTickPolicy, Result, RoutineCx, Service, TenantOwned,
     Tick, define,
 };
 use jiff::{SignedDuration, Timestamp};
@@ -42,12 +42,12 @@ pub struct ChargeInvoice {
 }
 
 impl define::Job for ChargeInvoice {
-    type Inputs = Shared<PaymentGateway>;
+    type Inputs = Service<PaymentGateway>;
     const NAME: &'static str = "dispatch.charge_invoice";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
     const MAX_ATTEMPTS: u32 = 5;
 
-    async fn run(self, cx: &JobCx, delivery: Delivery, payments: PaymentGateway) -> Result<()> {
+    async fn run(self, cx: &JobCx, delivery: Delivery, payments: Self::Inputs) -> Result<()> {
         let invoice = load_invoice(&mut cx.db(), self.tenant_id, self.invoice_id).await?;
         let key = delivery.idempotency_key();
         delivery.ensure_before_deadline(cx)?;
@@ -64,12 +64,12 @@ pub struct ProcessPaymentWebhook {
 }
 
 impl define::Job for ProcessPaymentWebhook {
-    type Inputs = Shared<AuditSink>;
+    type Inputs = Service<AuditSink>;
     const NAME: &'static str = "dispatch.process_payment_webhook";
     const VERSION: u32 = 2;
     const MAX_ATTEMPTS: u32 = 8;
 
-    async fn run(self, cx: &JobCx, _: Delivery, audit: AuditSink) -> Result<()> {
+    async fn run(self, cx: &JobCx, _: Delivery, audit: Self::Inputs) -> Result<()> {
         let mut db = cx.db();
         let mut tx = db.begin().await?;
         let mut invoice = load_invoice(&mut tx, self.tenant_id, self.invoice_id).await?;
@@ -104,7 +104,7 @@ pub struct IssueRefund {
 
 impl define::Job for IssueRefund {
     type Inputs = (
-        Shared<PaymentGateway>,
+        Service<PaymentGateway>,
         Delegated<ManagedAuth<DispatchIdentity>>,
     );
     const NAME: &'static str = "dispatch.issue_refund";
@@ -114,7 +114,10 @@ impl define::Job for IssueRefund {
         self,
         cx: &JobCx,
         delivery: Delivery,
-        (payments, auth): (PaymentGateway, DelegatedFor<ManagedAuth<DispatchIdentity>>),
+        (payments, auth): (
+            Service<PaymentGateway>,
+            DelegatedFor<ManagedAuth<DispatchIdentity>>,
+        ),
     ) -> Result<()> {
         let mut db = cx.db();
         let mut tx = db.begin().await?;
@@ -163,11 +166,11 @@ pub struct CreateShippingLabel {
 }
 
 impl define::Job for CreateShippingLabel {
-    type Inputs = Shared<CarrierClient>;
+    type Inputs = Service<CarrierClient>;
     const NAME: &'static str = "dispatch.create_shipping_label";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(12));
 
-    async fn run(self, cx: &JobCx, delivery: Delivery, carrier: CarrierClient) -> Result<()> {
+    async fn run(self, cx: &JobCx, delivery: Delivery, carrier: Self::Inputs) -> Result<()> {
         let mut shipment = load_shipment(&mut cx.db(), self.tenant_id, self.shipment_id).await?;
         if shipment.status != ShipmentStatus::Pending {
             return Ok(());
@@ -231,15 +234,10 @@ impl define::Routine for TrackingSweep {
 }
 
 impl define::Job for SyncShipment {
-    type Inputs = (Shared<CarrierClient>, Shared<AuditSink>);
+    type Inputs = (Service<CarrierClient>, Service<AuditSink>);
     const NAME: &'static str = "dispatch.sync_shipment";
 
-    async fn run(
-        self,
-        cx: &JobCx,
-        _: Delivery,
-        (carrier, audit): (CarrierClient, AuditSink),
-    ) -> Result<()> {
+    async fn run(self, cx: &JobCx, _: Delivery, (carrier, audit): Self::Inputs) -> Result<()> {
         let shipment = load_shipment(&mut cx.db(), Some(self.tenant_id), self.shipment_id).await?;
         let status = shipment
             .tracking_number
@@ -310,11 +308,11 @@ pub struct SendInvoiceEmail {
 }
 
 impl define::Job for SendInvoiceEmail {
-    type Inputs = Shared<MailerService>;
+    type Inputs = Service<MailerService>;
     const NAME: &'static str = "dispatch.send_invoice_email";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(23));
 
-    async fn run(self, cx: &JobCx, delivery: Delivery, mailer: MailerService) -> Result<()> {
+    async fn run(self, cx: &JobCx, delivery: Delivery, mailer: Self::Inputs) -> Result<()> {
         let invoice = load_invoice(&mut cx.db(), self.tenant_id, self.invoice_id).await?;
         mailer
             .send_idempotent(
@@ -337,11 +335,11 @@ pub struct SendShipmentAlert {
 }
 
 impl define::Job for SendShipmentAlert {
-    type Inputs = Shared<MailerService>;
+    type Inputs = Service<MailerService>;
     const NAME: &'static str = "dispatch.send_shipment_alert";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(6));
 
-    async fn run(self, cx: &JobCx, delivery: Delivery, mailer: MailerService) -> Result<()> {
+    async fn run(self, cx: &JobCx, delivery: Delivery, mailer: Self::Inputs) -> Result<()> {
         let shipment = load_shipment(&mut cx.db(), self.tenant_id, self.shipment_id).await?;
         mailer
             .send_idempotent(
@@ -404,14 +402,14 @@ impl define::Routine for DailyRollupTrigger {
 }
 
 impl define::Job for RollupDayMetrics {
-    type Inputs = (Shared<AuditSink>, DatabaseInput<AnalyticsDb>);
+    type Inputs = (Service<AuditSink>, DatabaseInput<AnalyticsDb>);
     const NAME: &'static str = "dispatch.rollup_day_metrics";
 
     async fn run(
         self,
         cx: &JobCx,
         _: Delivery,
-        (audit, mut analytics): (AuditSink, DatabaseHandle<AnalyticsDb>),
+        (audit, mut analytics): (Service<AuditSink>, DatabaseHandle<AnalyticsDb>),
     ) -> Result<()> {
         let mut db = cx.db();
         let shipment_count = Shipment::all().count().exec(&mut db).await?;
@@ -440,7 +438,7 @@ impl define::Job for RollupDayMetrics {
 pub struct PruneAuditTrail(AuditSink);
 
 impl define::Routine for PruneAuditTrail {
-    type Inputs = Shared<AuditSink>;
+    type Inputs = Service<AuditSink>;
     const NAME: &'static str = "dispatch.prune_audit_trail";
     const LEASE: Lease = Lease::Exclusive;
     const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::RunLatest);
@@ -448,8 +446,8 @@ impl define::Routine for PruneAuditTrail {
     fn cadence() -> Cadence {
         Cadence::cron("0 3 * * *", "Europe/Paris")
     }
-    fn boot(audit: AuditSink) -> Result<Self> {
-        Ok(Self(audit))
+    fn boot(audit: Self::Inputs) -> Result<Self> {
+        Ok(Self(audit.into_inner()))
     }
 
     async fn tick(&self, cx: &RoutineCx, _: &mut Tick<'_>) -> Result<()> {

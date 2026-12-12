@@ -18,7 +18,6 @@ pub trait Module {
     type Registrations;
 }
 
-pub struct ServiceOf<S>(PhantomData<S>);
 pub struct JobOf<J>(PhantomData<J>);
 pub struct RoutineOf<T>(PhantomData<T>);
 pub struct Concurrency<L, const MAX: usize, Members>(PhantomData<(L, Members)>);
@@ -125,9 +124,9 @@ macro_rules! tuple_registrations {
 tuple_registrations!(A, B, C, D, E, F, G, H, I, J);
 
 impl<Dbs: Store, Svcs: Store, Jobs: Store, Auths: Store, R: Store, I, Slot, S>
-    Apply<AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>> for ServiceOf<S>
+    Apply<AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>> for Service<S>
 where
-    S: Service,
+    S: crate::define::Service,
     S::Inputs: InputNeeds,
 {
     type Out = WithService<Dbs, Svcs, Jobs, Auths, R, I, S>;
@@ -251,6 +250,10 @@ impl<M: Module> Step for M {
     type Value = PhantomData<fn() -> M>;
 }
 
+impl<T> Step for Service<T> {
+    type Value = PhantomData<fn() -> T>;
+}
+
 impl Step for () {
     type Value = ();
 }
@@ -299,6 +302,15 @@ impl<S: Step> AppPlan<S> {
         S: Push<M>,
     {
         self.append::<M>(PhantomData)
+    }
+
+    /// Register a service at this position without constructing it until boot.
+    pub fn service<T: crate::define::Service>(self) -> AppPlan<S::Out>
+    where
+        S: Push<Service<T>>,
+        T::Inputs: InputNeeds,
+    {
+        self.append::<Service<T>>(PhantomData)
     }
 
     pub fn provide<T: Clone + Send + Sync + 'static>(self, value: T) -> AppPlan<S::Out>
@@ -382,6 +394,17 @@ where
     type Out = (Self, T);
     fn push(values: Self::Value, step: T::Value) -> <Self::Out as Step>::Value {
         (values, step)
+    }
+}
+
+impl<B, T> Replay<B> for Service<T>
+where
+    Self: Apply<B>,
+{
+    type Out = <Self as Apply<B>>::Out;
+
+    fn replay(_: Self::Value, builder: B) -> Self::Out {
+        Self::apply(builder)
     }
 }
 

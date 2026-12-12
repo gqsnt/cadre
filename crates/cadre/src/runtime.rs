@@ -16,8 +16,8 @@ use tokio::net::TcpListener;
 
 use crate::{
     App, Clock, Config, ConfigDocument, Database, DatabaseConfig, DatabaseHandle, Db, Driver,
-    Error, JobRegistry, PrimaryDb, Profile, Result, Runtime, Service, ServiceOverrides,
-    SharedClock, SystemClock,
+    Error, JobRegistry, PrimaryDb, Profile, Result, Runtime, ServiceOverrides, SharedClock,
+    SystemClock, define,
     jobs::shutdown_signal,
     service::{ScopedDatabases, ServiceConfig, ServiceResolver, ServiceValues},
 };
@@ -165,7 +165,7 @@ impl<'env> RuntimeLoader<'env> {
         self
     }
 
-    pub fn service<S: Service>(mut self) -> Self {
+    pub fn service<S: define::Service>(mut self) -> Self {
         self.services.push((TypeId::of::<S>(), type_name::<S>()));
         self
     }

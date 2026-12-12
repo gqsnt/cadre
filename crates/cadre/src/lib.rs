@@ -19,7 +19,7 @@ pub mod describe;
 pub mod env;
 pub mod extractors;
 pub use env::*;
-pub use extractors::{AuthCx, Conn, Enqueue, Svc};
+pub use extractors::{AuthCx, Conn, Enqueue, Service};
 mod health;
 mod managed_auth;
 mod model_inventory;
@@ -125,8 +125,8 @@ pub use route::{
 };
 pub use runtime::{RuntimeLoader, RuntimeScope, TestLoader};
 pub use service::{
-    AppClock, DatabaseInput, OptionalSection, Section, Service, ServiceGraph, ServiceInputs,
-    ServiceOverrides, ServiceResolver, Shared,
+    AppClock, DatabaseInput, OptionalSection, Section, ServiceGraph, ServiceInputs,
+    ServiceOverrides, ServiceResolver,
 };
 pub use toasty::Db;
 pub use topcoat::{Error, Result, context::Cx, router::Router};

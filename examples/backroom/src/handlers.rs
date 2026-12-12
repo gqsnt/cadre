@@ -148,7 +148,7 @@ pub fn hash_secret(raw: &str) -> String {
 pub fn home(
     cx: &Cx,
     routes: AppRoutes,
-    (branding, auth): (Svc<BrandService>, AuthCx<BackroomAuth>),
+    (branding, auth): (Service<BrandService>, AuthCx<BackroomAuth>),
 ) -> BoxView<'_> {
     view! {
         let identity = auth.try_identity(cx)?;
@@ -517,7 +517,7 @@ pub fn order_receipt(cx: &Cx, (org_id, order_id): (OrgId, OrderId), mut db: Conn
     .boxed()
 }
 
-/// Shared atomic refund transaction used by both HTML form and JSON API handlers.
+/// Atomic refund transaction used by both HTML form and JSON API handlers.
 async fn refund_order(
     cx: &Cx,
     org_id: OrgId,

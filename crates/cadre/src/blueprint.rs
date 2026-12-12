@@ -21,9 +21,9 @@ use crate::{
     DelegatedAuthBackend, Error, ErrorMapper, ErrorObserver, Get, HtmlErrorRenderer,
     IdentityLoader, IntoProblem, Job, JobRegistryBuilder, PrimaryDb, Profile, PurgeExpiredFlash,
     PurgeExpiredIdempotency, Queue, RateLimiter, Result, RouteTree, RouteUrl, Router, Runtime,
-    Service, ServiceGraph, ServiceInputs, ServiceOverrides, ServiceResolver, StartupErrors,
-    SystemClock,
+    ServiceGraph, ServiceInputs, ServiceOverrides, ServiceResolver, StartupErrors, SystemClock,
     app::DatabaseDeclaration,
+    define,
     forms::FlashErrorObserver,
     jobs::{Catalog, CatalogVisitor, Housekeeping},
     service::{ScopedDatabases, ServiceConfig},
@@ -70,7 +70,7 @@ type WithDatabase<Dbs, Svcs, Jobs, Auths, R, I, D> =
 type WithProvided<Dbs, Svcs, Jobs, Auths, R, I, S> =
     AppBuilder<Env<Dbs, <Svcs as Store>::Push<SvcKey<S>>, Jobs, Auths>, R, I>;
 type WithService<Dbs, Svcs, Jobs, Auths, R, I, S> =
-    WithProvided<Dbs, Svcs, Jobs, Auths, WithInputs<R, <S as Service>::Inputs, S>, I, S>;
+    WithProvided<Dbs, Svcs, Jobs, Auths, WithInputs<R, <S as define::Service>::Inputs, S>, I, S>;
 type WithJob<Dbs, Svcs, Jobs, Auths, R, I, J> = AppBuilder<
     Env<Dbs, Svcs, <Jobs as Store>::Push<JobKey<J>>, Auths>,
     WithInputs<R, <J as Job>::Inputs, J>,
@@ -89,7 +89,7 @@ impl<Dbs: Store, Svcs: Store, Jobs: Store, Auths: Store, R: Store, I, Slot>
     ) -> WithDatabase<Dbs, Svcs, Jobs, Auths, R, I, D> {
         AppBuilder::wrap(self.app.database::<D>(schema))
     }
-    pub fn service<S: Service>(self) -> WithService<Dbs, Svcs, Jobs, Auths, R, I, S>
+    pub fn service<S: define::Service>(self) -> WithService<Dbs, Svcs, Jobs, Auths, R, I, S>
     where
         S::Inputs: InputNeeds,
     {
@@ -428,11 +428,11 @@ impl App {
     }
 
     /// Declares a service available to routes, extensions, and peer services.
-    pub fn service<S: Service>(self) -> Self {
+    pub fn service<S: define::Service>(self) -> Self {
         self.register_service::<S>(true)
     }
 
-    fn register_service<S: Service>(mut self, opaque: bool) -> Self {
+    fn register_service<S: define::Service>(mut self, opaque: bool) -> Self {
         self.graph.add::<S>(Kind::Service, None).opaque = opaque;
         self.services.register::<S>();
         self

@@ -123,18 +123,18 @@ impl TypedRouteTree for Routes {
 
 
 def domain_source(size, edit=False):
-    parts = [ROUTES, "use cadre::blueprint::modules::{Module, ServiceOf};\n"]
+    parts = [ROUTES]
     half = (size + 1) // 2
     for i in range(size):
         provider = f"S{i - half}"
-        inputs, value = ("()", "()") if i < half else (f"Shared<{provider}>", provider)
+        inputs = "()" if i < half else f"Service<{provider}>"
         derives = "Clone, Debug" if edit and i == 0 else "Clone"
         parts.append(f"""
 #[derive({derives})]
 pub struct S{i};
-impl Service for S{i} {{
+impl define::Service for S{i} {{
     type Inputs = {inputs};
-    fn boot(_: {value}) -> Result<Self> {{ Ok(Self) }}
+    fn boot(_: Self::Inputs) -> Result<Self> {{ Ok(Self) }}
 }}
 """)
     for start in range(0, size, 10):
@@ -156,11 +156,11 @@ macro_rules! {name} {{
 """)
             module = "Missing" if omit else f"Group{start}"
             members = "".join(
-                f"ServiceOf<S{i}>, " for i in range(start + int(omit), min(start + 10, size))
+                f"Service<S{i}>, " for i in range(start + int(omit), min(start + 10, size))
             )
             parts.append(f"""
 pub struct {module};
-impl Module for {module} {{
+impl define::Module for {module} {{
     type Registrations = ({members});
 }}
 """)

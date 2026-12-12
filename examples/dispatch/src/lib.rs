@@ -45,9 +45,8 @@ pub use services::{
 
 use audit::Audit;
 use cadre::{
-    blueprint::modules::{
-        Capped, Concurrency, High, JobOf, Normal, PlanRoutes, RoutineOf, ServiceOf,
-    },
+    Service,
+    blueprint::modules::{Capped, Concurrency, High, JobOf, Normal, PlanRoutes, RoutineOf},
     define,
 };
 use shipping::Shipping;
@@ -78,7 +77,7 @@ struct Billing;
 
 impl define::Module for Billing {
     type Registrations = (
-        ServiceOf<PaymentGateway>,
+        Service<PaymentGateway>,
         Concurrency<
             Payments,
             2,
@@ -95,7 +94,7 @@ struct Notifications;
 
 impl define::Module for Notifications {
     type Registrations = (
-        ServiceOf<MailerService>,
+        Service<MailerService>,
         Concurrency<Mailer, 2, (High<SendShipmentAlert>, Normal<SendInvoiceEmail>)>,
     );
 }
@@ -118,5 +117,7 @@ mod test_postgres;
 mod catalog_sqlite;
 
 #[cfg(test)]
-#[path = "../tests/support/composition.rs"]
-mod composition;
+mod composition {
+    use cadre::define::Service as _;
+    include!("../tests/support/composition.rs");
+}

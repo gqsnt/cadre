@@ -13,7 +13,7 @@ const SCHEMA: Schema = Schema::sqlite(ModelSet::new, MigrationSet::new(&[]));
 #[derive(Clone)]
 struct Brand(&'static str);
 
-impl Service for Brand {
+impl define::Service for Brand {
     type Inputs = ();
     fn boot(_: ()) -> Result<Self> {
         Ok(Self("Cadre"))
@@ -47,10 +47,10 @@ struct Notify {
 }
 
 impl Job for Notify {
-    type Inputs = Shared<Brand>;
+    type Inputs = Service<Brand>;
     const NAME: &'static str = "notify";
 
-    async fn run(self, cx: &JobCx, delivery: Delivery, brand: Brand) -> Result<()> {
+    async fn run(self, cx: &JobCx, delivery: Delivery, brand: Self::Inputs) -> Result<()> {
         assert_eq!(self.message, format!("{} refunded 42", brand.0));
         assert_eq!(cx.caused_by_request_id(), Some(self.request.as_str()));
         assert_eq!(cx.auth().kind(), JobAuthKind::Delegated(&ActorId::new("7")));
@@ -59,7 +59,7 @@ impl Job for Notify {
     }
 }
 
-type Dependencies = (Conn, Svc<Brand>, Enqueue<Notify>);
+type Dependencies = (Conn, Service<Brand>, Enqueue<Notify>);
 
 async fn refund(
     cx: &Cx,
@@ -197,7 +197,7 @@ fn twelve_extractors_preserve_their_needs() {
         (),
         (),
         (),
-        Svc<Brand>,
+        Service<Brand>,
         (),
         (),
         (),

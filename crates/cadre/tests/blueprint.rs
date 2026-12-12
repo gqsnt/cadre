@@ -12,7 +12,7 @@ use cadre::{
     ManagedAuth, MissedTickPolicy, Mountable, On, OptionalSection, PrimaryDb, Profile,
     PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, QueueConfig, Read, Resource, Result,
     RouteTree, RouterBuilderExt, ScheduleExpr, Scope, Secret, Section, Service, ServiceOverrides,
-    Shared, TestClock, app,
+    TestClock, app, define,
     jiff::{SignedDuration, Timestamp},
     jobs::ProcessOutcome,
     toasty::{Executor, ModelSet},
@@ -68,7 +68,7 @@ struct Audit {
     clock: Arc<dyn Clock>,
 }
 
-impl Service for Audit {
+impl define::Service for Audit {
     type Inputs = (Section<AuditConfig>, AppClock);
 
     fn boot((config, clock): (AuditConfig, Arc<dyn Clock>)) -> Result<Self> {
@@ -91,7 +91,7 @@ impl ConfigSection for MailConfig {
 #[derive(Clone)]
 struct Mailer(Arc<str>);
 
-impl Service for Mailer {
+impl define::Service for Mailer {
     type Inputs = Section<MailConfig>;
 
     fn boot(config: MailConfig) -> Result<Self> {
@@ -121,20 +121,25 @@ struct Report {
     enabled: Option<bool>,
 }
 
-impl Service for Report {
+impl define::Service for Report {
     type Inputs = (
-        Shared<Audit>,
+        Service<Audit>,
         OptionalSection<Options>,
         DatabaseInput<ReportingDb>,
-        Shared<Mailer>,
+        Service<Mailer>,
     );
 
     fn boot(
-        (audit, options, db, mailer): (Audit, Option<Options>, DatabaseHandle<ReportingDb>, Mailer),
+        (audit, options, db, mailer): (
+            Service<Audit>,
+            Option<Options>,
+            DatabaseHandle<ReportingDb>,
+            Service<Mailer>,
+        ),
     ) -> Result<Self> {
         Ok(Self {
-            audit,
-            mailer,
+            audit: audit.into_inner(),
+            mailer: mailer.into_inner(),
             db: db.db(),
             enabled: options.map(|options| options.enabled),
         })
@@ -263,18 +268,18 @@ struct Left;
 #[derive(Clone)]
 struct Right;
 
-impl Service for Left {
-    type Inputs = Shared<Right>;
+impl define::Service for Left {
+    type Inputs = Service<Right>;
 
-    fn boot(_: Right) -> Result<Self> {
+    fn boot(_: Self::Inputs) -> Result<Self> {
         Ok(Self)
     }
 }
 
-impl Service for Right {
-    type Inputs = Shared<Left>;
+impl define::Service for Right {
+    type Inputs = Service<Left>;
 
-    fn boot(_: Left) -> Result<Self> {
+    fn boot(_: Self::Inputs) -> Result<Self> {
         Ok(Self)
     }
 }
@@ -647,14 +652,14 @@ impl DelegatedAction<Backend, Record> for Inspect {}
 struct Review;
 
 impl Job for Review {
-    type Inputs = (cadre::Shared<Audit>, cadre::Delegated<Backend>);
+    type Inputs = (cadre::Service<Audit>, cadre::Delegated<Backend>);
     const NAME: &'static str = "blueprint.review";
 
     async fn run(
         self,
         _: &JobCx,
         _: Delivery,
-        (audit, auth): (Audit, cadre::DelegatedFor<Backend>),
+        (audit, auth): (Service<Audit>, cadre::DelegatedFor<Backend>),
     ) -> Result<()> {
         let proof = auth.authorize_action(Inspect, &Record).await?;
         assert_eq!(proof.user().id(), 7);
@@ -666,10 +671,10 @@ impl Job for Review {
 struct Extension;
 
 impl HttpExtension for Extension {
-    type Inputs = (AppClock, Shared<Audit>, OptionalSection<Options>);
+    type Inputs = (AppClock, Service<Audit>, OptionalSection<Options>);
 
     fn install(
-        (clock, audit, options): (Arc<dyn Clock>, Audit, Option<Options>),
+        (clock, audit, options): (Arc<dyn Clock>, Service<Audit>, Option<Options>),
         policies: &mut HttpPolicies,
     ) -> Result<()> {
         if !Arc::ptr_eq(&clock, &audit.clock) || !options.is_some_and(|options| options.enabled) {

@@ -47,7 +47,7 @@ impl TypedMountable for TenantsRoutes {
     type Needs = RouteNeeds<(
         AuthCx<ManagedAuth<DispatchIdentity>>,
         Conn,
-        Svc<FraudScorer>,
+        Service<FraudScorer>,
         Enqueue<CreateShippingLabel>,
     )>;
 
@@ -155,8 +155,8 @@ impl TypedRouteTree for AppRoutes {
         AuthCx<ManagedAuth<DispatchIdentity>>,
         Conn,
         Conn<AnalyticsDb>,
-        Svc<FraudScorer>,
-        Svc<PaymentGateway>,
+        Service<FraudScorer>,
+        Service<PaymentGateway>,
         Enqueue<CreateShippingLabel>,
         Enqueue<IssueRefund>,
         Enqueue<ProcessPaymentWebhook>,

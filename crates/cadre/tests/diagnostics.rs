@@ -149,12 +149,12 @@ fn route_missing_service() {
     missing_dependency(
         "route_missing_service",
         r#"
-fn build<R: TypedRouteTree<Needs = RouteNeeds<Svc<String>>> + Default + 'static>() {
+fn build<R: TypedRouteTree<Needs = RouteNeeds<Service<String>>> + Default + 'static>() {
     cadre::app!().routes::<R>();
 }
 "#,
         "missing service `std::string::String` required by `R`",
-        ".service::<std::string::String>() or .provide(...) or ServiceOf<std::string::String> in a module",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
     );
 }
 
@@ -198,16 +198,16 @@ fn service_missing_input() {
         r#"
 #[derive(Clone)]
 struct Client;
-impl Service for Client {
-    type Inputs = Shared<String>;
-    fn boot(_: String) -> Result<Self> { Ok(Self) }
+impl define::Service for Client {
+    type Inputs = Service<String>;
+    fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
 }
 fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
     cadre::app!().service::<Client>().routes::<R>();
 }
 "#,
         "missing service `std::string::String` required by `Client`",
-        ".service::<std::string::String>() or .provide(...) or ServiceOf<std::string::String> in a module",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
     );
 }
 
@@ -218,7 +218,7 @@ fn shared_job_missing_service() {
         r#"
 fn build<J, L, R>()
 where
-    J: Job<Inputs = Shared<String>>,
+    J: Job<Inputs = Service<String>>,
     L: Limit,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
@@ -226,7 +226,7 @@ where
 }
 "#,
         "missing service `std::string::String` required by `J`",
-        ".service::<std::string::String>() or .provide(...) or ServiceOf<std::string::String> in a module",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
     );
 }
 
@@ -237,14 +237,14 @@ fn routine_missing_service() {
         r#"
 fn build<T, R>()
 where
-    T: Routine<Inputs = Shared<String>>,
+    T: Routine<Inputs = Service<String>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     cadre::app!().routine::<T>().routes::<R>();
 }
 "#,
         "missing service `std::string::String` required by `T`",
-        ".service::<std::string::String>() or .provide(...) or ServiceOf<std::string::String> in a module",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
     );
 }
 
@@ -295,14 +295,14 @@ fn http_extension_missing_service() {
         r#"
 fn build<E, R>()
 where
-    E: HttpExtension<Inputs = Shared<String>>,
+    E: HttpExtension<Inputs = Service<String>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     cadre::app!().extend::<E>().routes::<R>();
 }
 "#,
         "missing service `std::string::String` required by `E`",
-        ".service::<std::string::String>() or .provide(...) or ServiceOf<std::string::String> in a module",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
     );
 }
 
@@ -311,12 +311,12 @@ fn routes_typed_with_missing_service() {
     missing_dependency(
         "routes_typed_with_missing_service",
         r#"
-fn build<R: TypedRouteTree<Needs = RouteNeeds<Svc<String>>> + 'static>(routes: R) {
+fn build<R: TypedRouteTree<Needs = RouteNeeds<Service<String>>> + 'static>(routes: R) {
     cadre::app!().routes_typed_with(move |_| Ok(routes));
 }
 "#,
         "missing service `std::string::String` required by `R`",
-        ".service::<std::string::String>() or .provide(...) or ServiceOf<std::string::String> in a module",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
     );
 }
 
@@ -326,7 +326,7 @@ fn handler_uses_undeclared_service() {
         "handler_uses_undeclared_service",
         r#"
 struct AppRoutes(Scope);
-async fn index(_: &Cx, service: Svc<String>) -> Result<String> {
+async fn index(_: &Cx, service: Service<String>) -> Result<String> {
     Ok(service.into_inner())
 }
 impl TypedRouteTree for AppRoutes {
@@ -339,7 +339,7 @@ impl TypedRouteTree for AppRoutes {
 "#,
         &[
             "error[E0277]: service `std::string::String` is used by this route but not declared in `type Needs`",
-            "note: add `Svc<std::string::String>` to `type Needs = RouteNeeds<(...)>`",
+            "note: add `Service<std::string::String>` to `type Needs = RouteNeeds<(...)>`",
         ],
     );
 }
@@ -372,13 +372,13 @@ fn subtree_uses_undeclared_service() {
         r#"
 #[derive(Clone)]
 struct Client;
-fn mount<R: TypedRouteTree<Needs = RouteNeeds<Svc<Client>>>>(router: CheckedRouter<cadre::Nil>, sub: R) {
+fn mount<R: TypedRouteTree<Needs = RouteNeeds<Service<Client>>>>(router: CheckedRouter<cadre::Nil>, sub: R) {
     router.mount_sub(sub);
 }
 "#,
         &[
             "error[E0277]: service `Client` is used by this route but not declared in `type Needs`",
-            "note: add `Svc<Client>` to `type Needs = RouteNeeds<(...)>`",
+            "note: add `Service<Client>` to `type Needs = RouteNeeds<(...)>`",
         ],
     );
 }
@@ -521,21 +521,21 @@ fn webhook_from_uses_undeclared_service() {
         &WEBHOOK_TREE.replace("NEEDS", "cadre::Nil"),
         &[
             "error[E0277]: service `Gateway` is used by this route but not declared in `type Needs`",
-            "note: add `Svc<Gateway>` to `type Needs = RouteNeeds<(...)>`",
+            "note: add `Service<Gateway>` to `type Needs = RouteNeeds<(...)>`",
         ],
     );
 }
 
 #[test]
 fn webhook_from_missing_registration() {
-    let tree = WEBHOOK_TREE.replace("NEEDS", "RouteNeeds<Svc<Gateway>>");
+    let tree = WEBHOOK_TREE.replace("NEEDS", "RouteNeeds<Service<Gateway>>");
     missing_dependency(
         "webhook_from_missing_registration",
         &format!(
             "{tree}\nfn build() {{ cadre::app!().routes_typed_with(|_| Ok(Hooks(Scope::root()))); }}"
         ),
         "missing service `Gateway` required by `Hooks`",
-        ".service::<Gateway>() or .provide(...) or ServiceOf<Gateway> in a module",
+        ".service::<Gateway>() or .provide(...) or Service<Gateway> in a module",
     );
 }
 
@@ -547,7 +547,7 @@ fn webhook_from_preserves_handler_needs() {
 #[derive(Clone)]
 struct Gateway;
 async fn receive(_: &Cx, _: Conn) -> Result<&'static str> { Ok("ok") }
-fn mount(router: CheckedRouter<RouteNeeds<Svc<Gateway>>>, scope: Scope) {
+fn mount(router: CheckedRouter<RouteNeeds<Service<Gateway>>>, scope: Scope) {
     let hook = scope.post().route_deps(receive).webhook_from::<Gateway>(|_| unreachable!());
     router.mount(hook);
 }
@@ -581,7 +581,7 @@ mod shipping {
 fn build<Carrier, SyncShipment, TrackingSweep, R>()
 where
     Carrier: Limit,
-    SyncShipment: Job<Inputs = (Shared<CarrierClient>, Shared<AuditSink>)>,
+    SyncShipment: Job<Inputs = (Service<CarrierClient>, Service<AuditSink>)>,
     TrackingSweep: Routine<Inputs = Enqueue<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
@@ -590,7 +590,7 @@ where
 }
 "#,
         "missing service `AuditSink` required by `SyncShipment`",
-        ".service::<AuditSink>() or .provide(...) or ServiceOf<AuditSink> in a module",
+        ".service::<AuditSink>() or .provide(...) or Service<AuditSink> in a module",
     );
 }
 
@@ -599,14 +599,14 @@ fn named_shipping_module_without_audit_names_the_grouped_job() {
     missing_dependency(
         "named_shipping_module_without_audit",
         r#"
-use cadre::blueprint::modules::{Capped, Concurrency, Low, Module, ServiceOf};
+use cadre::blueprint::modules::{Capped, Concurrency, Low, Module};
 use cadre::serde::{Deserialize, Serialize};
 
 #[derive(Clone)]
 struct AuditSink;
 #[derive(Clone)]
 struct CarrierClient;
-impl Service for CarrierClient {
+impl define::Service for CarrierClient {
     type Inputs = ();
     fn boot(_: ()) -> Result<Self> { Ok(Self) }
 }
@@ -618,22 +618,22 @@ impl Limit for Carrier {
 #[serde(crate = "cadre::serde")]
 struct SyncShipment { shipment_id: u64 }
 impl Job for SyncShipment {
-    type Inputs = (Shared<CarrierClient>, Shared<AuditSink>);
+    type Inputs = (Service<CarrierClient>, Service<AuditSink>);
     const NAME: &'static str = "sync_shipment";
-    async fn run(self, _: &JobCx, _: Delivery, _: (CarrierClient, AuditSink)) -> Result<()> {
+    async fn run(self, _: &JobCx, _: Delivery, _: Self::Inputs) -> Result<()> {
         Ok(())
     }
 }
 struct Shipping;
 impl Module for Shipping {
-    type Registrations = (ServiceOf<CarrierClient>, Concurrency<Carrier, 4, (Capped<Low<SyncShipment>, 2>,)>);
+    type Registrations = (Service<CarrierClient>, Concurrency<Carrier, 4, (Capped<Low<SyncShipment>, 2>,)>);
 }
 fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
     cadre::app!().module::<Shipping>().routes::<R>();
 }
 "#,
         "missing service `AuditSink` required by `SyncShipment`",
-        ".service::<AuditSink>() or .provide(...) or ServiceOf<AuditSink> in a module",
+        ".service::<AuditSink>() or .provide(...) or Service<AuditSink> in a module",
     );
 }
 
@@ -671,13 +671,13 @@ fn missing_service_across_provider_and_requirement_pages() {
 struct S0;
 #[derive(Clone)]
 struct S150;
-impl Service for S150 {
-    type Inputs = Shared<S0>;
-    fn boot(_: S0) -> Result<Self> { Ok(Self) }
+impl define::Service for S150 {
+    type Inputs = Service<S0>;
+    fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
 }
 #[derive(Clone)]
 struct Other<const N: usize>;
-impl<const N: usize> Service for Other<N> {
+impl<const N: usize> define::Service for Other<N> {
     type Inputs = ();
     fn boot(_: ()) -> Result<Self> { Ok(Self) }
 }
@@ -697,7 +697,7 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
         "missing_service_across_pages",
         &source,
         "missing service `S0` required by `S150`",
-        ".service::<S0>() or .provide(...) or ServiceOf<S0> in a module",
+        ".service::<S0>() or .provide(...) or Service<S0> in a module",
     );
 }
 
@@ -741,7 +741,7 @@ impl<L, J> Module for Shipping<L, J> {
 fn build<Carrier, SyncShipment, R>()
 where
     Carrier: Limit,
-    SyncShipment: Job<Inputs = Shared<CarrierClient>>,
+    SyncShipment: Job<Inputs = Service<CarrierClient>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = cadre::app!().module::<Shipping<Carrier, SyncShipment>>();
@@ -749,7 +749,7 @@ where
 }
 "#,
         "missing service `CarrierClient` required by `SyncShipment`",
-        ".service::<CarrierClient>() or .provide(...) or ServiceOf<CarrierClient> in a module",
+        ".service::<CarrierClient>() or .provide(...) or Service<CarrierClient> in a module",
     );
 }
 
@@ -857,22 +857,46 @@ where
 }
 
 #[test]
-fn plan_factory_missing_service_names_module_owner() {
+fn direct_plan_service_names_missing_provider_and_owner() {
     missing_dependency(
-        "plan_factory_missing_service",
+        "direct_plan_missing_service",
         r#"
-use cadre::blueprint::modules::{Module, PlanRoutes, ServiceOf};
+use cadre::blueprint::modules::PlanRoutes;
 #[derive(Clone)]
 struct Audit;
 #[derive(Clone)]
 struct Ledger;
-impl Service for Ledger {
-    type Inputs = Shared<Audit>;
-    fn boot(_: Audit) -> Result<Self> { Ok(Self) }
+impl define::Service for Ledger {
+    type Inputs = Service<Audit>;
+    fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
+}
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
+    let plan = cadre::app!().plan().service::<Ledger>().provide(42_u32);
+    plan.routes::<R>();
+}
+"#,
+        "missing service `Audit` required by `Ledger`",
+        ".service::<Audit>() or .provide(...) or Service<Audit> in a module",
+    );
+}
+
+#[test]
+fn plan_factory_missing_service_names_module_owner() {
+    missing_dependency(
+        "plan_factory_missing_service",
+        r#"
+use cadre::blueprint::modules::{Module, PlanRoutes};
+#[derive(Clone)]
+struct Audit;
+#[derive(Clone)]
+struct Ledger;
+impl define::Service for Ledger {
+    type Inputs = Service<Audit>;
+    fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
 }
 struct Billing;
 impl Module for Billing {
-    type Registrations = (ServiceOf<Ledger>,);
+    type Registrations = (Service<Ledger>,);
 }
 fn build<R: TypedRouteTree<Needs = cadre::Nil> + 'static>(routes: R) {
     let app = cadre::app!().plan().module::<Billing>().provide(42_u32);
@@ -880,7 +904,7 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + 'static>(routes: R) {
 }
 "#,
         "missing service `Audit` required by `Ledger`",
-        ".service::<Audit>() or .provide(...) or ServiceOf<Audit> in a module",
+        ".service::<Audit>() or .provide(...) or Service<Audit> in a module",
     );
 }
 

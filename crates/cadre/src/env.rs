@@ -3,7 +3,7 @@
 //!
 //! ```
 //! use cadre::prelude::*;
-//! fn wired<J: Job<Inputs = Shared<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() -> App {
+//! fn wired<J: Job<Inputs = Service<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() -> App {
 //!     cadre::app!()
 //!         .concurrency::<L>(2, |g| g.job::<J>(Priority::High))
 //!         .provide(String::new())
@@ -15,9 +15,9 @@
 //! use cadre::prelude::*;
 //! #[derive(Clone)]
 //! struct Client;
-//! impl Service for Client {
-//!     type Inputs = Shared<String>;
-//!     fn boot(_: String) -> Result<Self> { Ok(Self) }
+//! impl define::Service for Client {
+//!     type Inputs = Service<String>;
+//!     fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
 //! }
 //! fn missing<R: RouteTree + 'static>(routes: R) {
 //!     let _ = cadre::app!().service::<Client>().routes_with(move |_| Ok(routes));
@@ -28,7 +28,7 @@
 //! use cadre::prelude::*;
 //! #[derive(Clone)]
 //! struct Client;
-//! impl Service for Client {
+//! impl define::Service for Client {
 //!     type Inputs = DatabaseInput<PrimaryDb>;
 //!     fn boot(_: DatabaseHandle<PrimaryDb>) -> Result<Self> { Ok(Self) }
 //! }
@@ -41,7 +41,7 @@
 //!
 //! ```compile_fail,E0277
 //! use cadre::prelude::*;
-//! fn standalone<J: Job<Inputs = Shared<String>>, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
+//! fn standalone<J: Job<Inputs = Service<String>>, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
 //!     let _ = cadre::app!().job::<J>().routes::<R>();
 //! }
 //! ```
@@ -56,11 +56,11 @@
 //!
 //! ```compile_fail,E0277
 //! use cadre::prelude::*;
-//! fn missing<J: Job<Inputs = Shared<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
+//! fn missing<J: Job<Inputs = Service<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
 //!     let _ = cadre::app!().concurrency::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
 //! }
 //! ```
-use crate::{AppClock, ConfigSection, DatabaseInput, Delegated, OptionalSection, Section, Shared};
+use crate::{AppClock, ConfigSection, DatabaseInput, Delegated, OptionalSection, Section, Service};
 pub use cadre_core::env::*;
 
 /// Common mapping for service, HTTP, job and routine inputs. Custom input
@@ -80,8 +80,8 @@ impl<C: ConfigSection> InputNeeds for Section<C> {
 impl<C: ConfigSection> InputNeeds for OptionalSection<C> {
     type Needs = Nil;
 }
-impl<S> InputNeeds for Shared<S> {
-    type Needs = Cons<SvcKey<S>, Nil>;
+impl<S: Clone + Send + Sync + 'static> InputNeeds for Service<S> {
+    type Needs = crate::RouteNeeds<Self>;
 }
 impl<D> InputNeeds for DatabaseInput<D> {
     type Needs = Cons<DbKey<D>, Nil>;

@@ -12,7 +12,7 @@ use cadre::{
     App, AppClock, Clock, ConfigDocument, ConfigSection, Database, DatabaseHandle, DatabaseInput,
     DefaultQueue, Delivery, Job, JobCx, JobEnqueueOptions, MigrationFile, MigrationSet, Mountable,
     PrimaryDb, Profile, Result, RouteTree, RuntimeLoader, RuntimeScope, Scope, Secret, Section,
-    Service, Shared, TestClock, TestLoader,
+    Service, TestClock, TestLoader, define,
     toasty::{ModelSet, sql},
     topcoat::router::RouterBuilder,
     verify_framework_migrations_applied,
@@ -58,7 +58,7 @@ impl ConfigSection for MailConfig {
 #[derive(Clone)]
 struct Mailer(Secret<String>);
 
-impl Service for Mailer {
+impl define::Service for Mailer {
     type Inputs = Section<MailConfig>;
 
     fn boot(config: MailConfig) -> Result<Self> {
@@ -72,13 +72,16 @@ struct Reporting {
     clock: Arc<dyn Clock>,
 }
 
-impl Service for Reporting {
-    type Inputs = (Shared<Mailer>, DatabaseInput<AnalyticsDb>, AppClock);
+impl define::Service for Reporting {
+    type Inputs = (Service<Mailer>, DatabaseInput<AnalyticsDb>, AppClock);
 
     fn boot(
-        (mailer, _, clock): (Mailer, DatabaseHandle<AnalyticsDb>, Arc<dyn Clock>),
+        (mailer, _, clock): (Service<Mailer>, DatabaseHandle<AnalyticsDb>, Arc<dyn Clock>),
     ) -> Result<Self> {
-        Ok(Self { mailer, clock })
+        Ok(Self {
+            mailer: mailer.into_inner(),
+            clock,
+        })
     }
 }
 
