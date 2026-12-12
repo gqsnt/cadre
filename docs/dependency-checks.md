@@ -122,7 +122,21 @@ Open the repository root with rust-analyzer 1.100.1, enable test code and wait f
 3. In [inline_shipping](../examples/dispatch/tests/support/composition.rs), repeat the Shipping lookups from the inline `.domain("Shipping", …)` closure. For `CarrierClient`, `CreateShippingLabel`, `SyncShipment`, `CancelShipment` and `TrackingSweep`, compare definition, references, rename preview, completion and implementation in both declarations.
 4. Compare hovers on the `let app` bindings immediately before and after Shipping. Record truncation or missing type information. Production uses `.routes::<AppRoutes>()`. Only the inline control uses `.routes_typed_with(|_| Ok(AppRoutes::default()))`. Both check dependencies at finalization. Since both the declaration and finalizer differ, this comparison cannot isolate either effect. The offline test `named_and_inline_shipping_describe_the_same_app` checks flat and tree JSON equality.
 
-For the earlier comparison on `c8380a4`, the director's rust-analyzer 1.100.1 protocol probe with test cfg enabled found all five operations worked for all five symbols in both declarations. Both used `routes`, and both post-Shipping `app` hovers measured 1,575 characters. The changed control has no IDE measurements yet. Manual IDE feedback is pending.
+For the earlier comparison on `c8380a4`, the director's rust-analyzer 1.100.1 protocol probe with test cfg enabled found all five operations worked for all five symbols in both declarations. Both used `routes`, and both post-Shipping `app` hovers measured 1,575 characters.
+
+### D11 decision on `3f80ff7`
+
+Keep experimental named modules in Dispatch for domain composition and existing fluent calls for small apps. Registrations remain the single source of truth. Rust checks dependencies at compile time when the app is finalized. Defer public stabilization until builder hovers and inlay hints are easier to read.
+
+Manual tests confirmed Go to Definition, references, rename preview and completion. The named syntax was readable, but the builder hover was still too large. Screenshots also showed repeated inline type hints throughout the chains.
+
+The external rust-analyzer 1.100.1 protocol probe with test cfg enabled measured the following on `3f80ff7`. Only the inline control switched to `routes_typed_with`, so the shorter post-Shipping `app` hover came from the finalizer. The hint counts cover only default `textDocument/inlayHint` labels containing `AppBuilder` or `JobGroup`. No editor changes are required.
+
+| Scope | Hover characters | Inlay hints |
+| --- | ---: | ---: |
+| Dispatch `app_with_schemas` | 1,575 | 22 |
+| Inline control `inline_shipping` | 1,152 | 30 |
+| Named `Shipping` declaration | — | 0 |
 
 ### D8 decision on `ae9ea2b`
 
