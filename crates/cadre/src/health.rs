@@ -59,3 +59,11 @@ impl Mountable for HealthRoutes {
             .fold(builder, |builder, route| builder.mount(route))
     }
 }
+
+impl cadre_route::TypedMountable for HealthRoutes {
+    type Needs = cadre_core::Nil;
+
+    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
+        self.mount_into(builder)
+    }
+}

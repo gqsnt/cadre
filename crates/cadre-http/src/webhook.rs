@@ -194,8 +194,8 @@ pub trait RouteWebhookExt: Sized {
     ) -> Self;
 }
 
-impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteWebhookExt
-    for RouteBinding<M, P, S>
+impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: cadre_core::List>
+    RouteWebhookExt for RouteBinding<M, P, S, N>
 {
     fn webhook(self, verifier: WebhookVerifier) -> Self {
         self.with(OriginPolicy::dangerous_disable()).with(verifier)

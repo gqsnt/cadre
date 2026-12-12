@@ -13,8 +13,8 @@ pub trait RouteBodyLimitExt: Sized {
     fn body_limit(self, max_bytes: usize) -> Self;
 }
 
-impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteBodyLimitExt
-    for RouteBinding<M, P, S>
+impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: cadre_core::List>
+    RouteBodyLimitExt for RouteBinding<M, P, S, N>
 {
     fn body_limit(self, max_bytes: usize) -> Self {
         self.with(BodyLimit::max(max_bytes))
@@ -22,7 +22,9 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteBodyLimi
     }
 }
 
-impl<P: Params, S: Clone + Send + Sync + 'static> RouteBodyLimitExt for PageBinding<P, S> {
+impl<P: Params, S: Clone + Send + Sync + 'static, N: cadre_core::List> RouteBodyLimitExt
+    for PageBinding<P, S, N>
+{
     fn body_limit(self, max_bytes: usize) -> Self {
         self.with(BodyLimit::max(max_bytes))
             .with(BodyLimitBytes(max_bytes))

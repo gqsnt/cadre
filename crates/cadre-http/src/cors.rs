@@ -108,8 +108,8 @@ pub trait RouteCorsExt: Sized {
     fn cors(self, policy: CorsPolicy) -> Self;
 }
 
-impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteCorsExt
-    for RouteBinding<M, P, S>
+impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: cadre_core::List> RouteCorsExt
+    for RouteBinding<M, P, S, N>
 {
     fn cors(self, policy: CorsPolicy) -> Self {
         let origin_policy =

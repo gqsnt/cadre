@@ -142,6 +142,41 @@
 //!     .param::<u64>("f")
 //!     .param::<u64>("g");
 //! ```
+//!
+//! 10. Checked mounts require every key declared by the handler's [`FromCx`] argument.
+//!     This route needs a service that is absent from [`cadre_core::Nil`]:
+//!
+//! ```compile_fail,E0277
+//! use cadre_core::{Cons, Nil, SvcKey};
+//! use cadre_route::{CheckedRouter, FromCx, Scope};
+//! use topcoat::{Result, context::Cx, router::Router};
+//!
+//! struct Client;
+//! impl FromCx for Client {
+//!     type Needs = Cons<SvcKey<Client>, Nil>;
+//!     fn from_cx(_: &Cx) -> Result<Self> { Ok(Self) }
+//! }
+//! async fn index(_: &Cx, _: Client) -> Result<&'static str> { Ok("ok") }
+//! let route = Scope::root().get().route_deps(index);
+//! let _ = CheckedRouter::<Nil>::new(Router::builder()).mount(route);
+//! ```
+//!
+//! A service key cannot substitute for a database key, even within a tuple:
+//!
+//! ```compile_fail,E0277
+//! use cadre_core::{Cons, DbKey, Nil, SvcKey};
+//! use cadre_route::{CheckedRouter, FromCx, Scope};
+//! use topcoat::{Result, context::Cx, router::Router, view::BoxView};
+//!
+//! struct Store;
+//! impl FromCx for Store {
+//!     type Needs = Cons<DbKey<Store>, Nil>;
+//!     fn from_cx(_: &Cx) -> Result<Self> { Ok(Self) }
+//! }
+//! fn index(_: &Cx, _: ((), Store)) -> BoxView<'_> { unimplemented!() }
+//! let page = Scope::root().get().page_deps(index);
+//! let _ = CheckedRouter::<Cons<SvcKey<Store>, Nil>>::new(Router::builder()).mount(page);
+//! ```
 
 mod codec;
 mod method;
@@ -157,9 +192,9 @@ pub use method::{
 pub use params::{ParamSegment, Params, PushParam};
 pub use redirect::SafeRedirect;
 pub use scope::{
-    BodyExtract, Endpoint, FromQuery, Mountable, NoExtract, PageBinding, PageHandler,
-    PageHandlerWith, QueryExtract, RouteBinding, RouteConflict, RouteConflicts, RouteHandler,
-    RouteHandlerWith, RouteTree, RouterBuilderExt, Scope, UnmountedEndpoint, UnmountedEndpoints,
-    verify_route_conflicts,
+    BodyExtract, CheckedRouter, CxExtract, Endpoint, FromCx, FromQuery, Mountable, NoExtract,
+    PageBinding, PageHandler, PageHandlerWith, QueryExtract, RouteBinding, RouteConflict,
+    RouteConflicts, RouteHandler, RouteHandlerWith, RouteTree, RouterBuilderExt, Scope,
+    TypedMountable, TypedRouteTree, UnmountedEndpoint, UnmountedEndpoints, verify_route_conflicts,
 };
 pub use url::{FormAction, FormAttrs, RouteUrl};

@@ -29,6 +29,7 @@
 //! ```
 
 mod clock;
+pub mod env;
 mod format;
 mod origin;
 mod profile;
@@ -39,6 +40,7 @@ mod signed_query;
 mod tx_tracker;
 
 pub use clock::{Clock, SharedClock, SystemClock, TestClock};
+pub use env::*;
 pub use format::Format;
 pub use jiff;
 pub use origin::{PublicOrigin, PublicOriginError};

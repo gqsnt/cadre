@@ -238,8 +238,8 @@ pub trait BindingPolicyExt: Sized {
     fn attach_format_strict(self, format: Format) -> Self;
 }
 
-impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> BindingPolicyExt
-    for RouteBinding<M, P, S>
+impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: cadre_core::List>
+    BindingPolicyExt for RouteBinding<M, P, S, N>
 {
     #[track_caller]
     fn protected(self, guard: Guard, access: Access) -> Self {
@@ -277,7 +277,9 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> BindingPolicy
     }
 }
 
-impl<P: Params, S: Clone + Send + Sync + 'static> BindingPolicyExt for PageBinding<P, S> {
+impl<P: Params, S: Clone + Send + Sync + 'static, N: cadre_core::List> BindingPolicyExt
+    for PageBinding<P, S, N>
+{
     #[track_caller]
     fn protected(self, guard: Guard, access: Access) -> Self {
         assert!(
@@ -572,8 +574,8 @@ pub trait GuestCsrfExt: Sized {
     #[must_use]
     fn csrf_exempt(self) -> Self;
 }
-impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> GuestCsrfExt
-    for RouteBinding<M, P, S>
+impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: cadre_core::List> GuestCsrfExt
+    for RouteBinding<M, P, S, N>
 {
     fn guest_csrf(self) -> Self {
         self.with(GuestCsrf)

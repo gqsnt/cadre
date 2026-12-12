@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use cadre_core::{Concat, List, Nil, Satisfies};
 use topcoat::{
     Error, Result,
     context::{ContextMap, Cx, try_context},
@@ -599,9 +600,26 @@ impl<M: MethodMarker, P: Params> Endpoint<M, P> {
     where
         H: RouteHandler<M::BodyMode, P, Ex>,
     {
+        self.bind_route(handler)
+    }
+
+    /// Like [`Self::route`], with a [`FromCx`] argument (possibly a tuple)
+    /// after any captures and before any final query or body extractor.
+    pub fn route_deps<D: FromCx, Ex, H>(&self, handler: H) -> RouteBinding<M, P, (), D::Needs>
+    where
+        H: RouteHandler<M::BodyMode, P, Ex, CxExtract<D>>,
+    {
+        self.bind_route(handler)
+    }
+
+    fn bind_route<N: List, Dep, Ex, H>(&self, handler: H) -> RouteBinding<M, P, (), N>
+    where
+        H: RouteHandler<M::BodyMode, P, Ex, Dep>,
+    {
         let endpoint = self.clone();
         let handler = Arc::new(handler);
         RouteBinding {
+            needs: PhantomData,
             endpoint,
             state: (),
             context: ContextMap::new(),
@@ -622,9 +640,36 @@ impl<M: MethodMarker, P: Params> Endpoint<M, P> {
         S: Clone + Send + Sync + 'static,
         H: RouteHandlerWith<M::BodyMode, P, S, Ex>,
     {
+        self.bind_route_with(state, handler)
+    }
+
+    /// Like [`Self::route_with`], with a [`FromCx`] argument (possibly a tuple)
+    /// after any captures and per-mount state, before any final query or body extractor.
+    pub fn route_with_deps<D: FromCx, S, Ex, H>(
+        &self,
+        state: S,
+        handler: H,
+    ) -> RouteBinding<M, P, S, D::Needs>
+    where
+        S: Clone + Send + Sync + 'static,
+        H: RouteHandlerWith<M::BodyMode, P, S, Ex, CxExtract<D>>,
+    {
+        self.bind_route_with(state, handler)
+    }
+
+    fn bind_route_with<N: List, Dep, S, Ex, H>(
+        &self,
+        state: S,
+        handler: H,
+    ) -> RouteBinding<M, P, S, N>
+    where
+        S: Clone + Send + Sync + 'static,
+        H: RouteHandlerWith<M::BodyMode, P, S, Ex, Dep>,
+    {
         let endpoint = self.clone();
         let handler = Arc::new(handler);
         RouteBinding {
+            needs: PhantomData,
             endpoint,
             state,
             context: ContextMap::new(),
@@ -642,11 +687,30 @@ impl<P: Params> Endpoint<Get, P> {
     /// - 0 captures: `fn(&Cx) -> BoxView<'_>`
     /// - 1 capture:  `fn(&Cx, A) -> BoxView<'_>`
     /// - 2+ captures: `fn(&Cx, (A, B, ...)) -> BoxView<'_>`
-    pub fn page<H>(&self, render: H) -> PageBinding<P, ()>
+    ///
+    /// A final [`FromQuery`] argument is optional.
+    pub fn page<Ex, H>(&self, render: H) -> PageBinding<P, ()>
     where
-        H: PageHandler<P>,
+        H: PageHandler<P, Ex>,
+    {
+        self.bind_page(render)
+    }
+
+    /// Like [`Self::page`], with a [`FromCx`] argument (possibly a tuple)
+    /// after any captures and before any final query extractor.
+    pub fn page_deps<D: FromCx, Ex, H>(&self, render: H) -> PageBinding<P, (), D::Needs>
+    where
+        H: PageHandler<P, Ex, CxExtract<D>>,
+    {
+        self.bind_page(render)
+    }
+
+    fn bind_page<N: List, Dep, Ex, H>(&self, render: H) -> PageBinding<P, (), N>
+    where
+        H: PageHandler<P, Ex, Dep>,
     {
         PageBinding {
+            needs: PhantomData,
             endpoint: self.clone(),
             state: (),
             context: ContextMap::new(),
@@ -660,12 +724,35 @@ impl<P: Params> Endpoint<Get, P> {
     /// - 0 captures: `fn(&Cx, S) -> BoxView<'_>`
     /// - 1 capture:  `fn(&Cx, A, S) -> BoxView<'_>`
     /// - 2+ captures: `fn(&Cx, (A, B, ...), S) -> BoxView<'_>`
-    pub fn page_with<S, H>(&self, state: S, render: H) -> PageBinding<P, S>
+    pub fn page_with<S, Ex, H>(&self, state: S, render: H) -> PageBinding<P, S>
     where
         S: Clone + Send + Sync + 'static,
-        H: PageHandlerWith<P, S>,
+        H: PageHandlerWith<P, S, Ex>,
+    {
+        self.bind_page_with(state, render)
+    }
+
+    /// Like [`Self::page_with`], with a [`FromCx`] argument (possibly a tuple)
+    /// after any captures and per-mount state, before any final query extractor.
+    pub fn page_with_deps<D: FromCx, S, Ex, H>(
+        &self,
+        state: S,
+        render: H,
+    ) -> PageBinding<P, S, D::Needs>
+    where
+        S: Clone + Send + Sync + 'static,
+        H: PageHandlerWith<P, S, Ex, CxExtract<D>>,
+    {
+        self.bind_page_with(state, render)
+    }
+
+    fn bind_page_with<N: List, Dep, S, Ex, H>(&self, state: S, render: H) -> PageBinding<P, S, N>
+    where
+        S: Clone + Send + Sync + 'static,
+        H: PageHandlerWith<P, S, Ex, Dep>,
     {
         PageBinding {
+            needs: PhantomData,
             endpoint: self.clone(),
             state,
             context: ContextMap::new(),
@@ -706,7 +793,9 @@ pub struct QueryExtract<Q>(PhantomData<fn() -> Q>);
     message = "`{Self}` does not match the expected `cadre-route` handler signature for `{P}` ({B})",
     label = "check parameter tuple `{P}`, optional final extractor (`FromRequest` on `POST`/`PUT`/`PATCH`/`DELETE`; `FromQuery` or none on `GET`/`HEAD`/`OPTIONS`), and return type `topcoat::Result<impl AsyncIntoResponse>`"
 )]
-pub trait RouteHandler<B: BodyMode, P: Params, Ex = NoExtract>: Send + Sync + 'static {
+pub trait RouteHandler<B: BodyMode, P: Params, Ex = NoExtract, Dep = NoExtract>:
+    Send + Sync + 'static
+{
     fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, params: P::Value, body: Body) -> RouteFuture<'cx>;
 }
 
@@ -717,7 +806,7 @@ pub trait RouteHandler<B: BodyMode, P: Params, Ex = NoExtract>: Send + Sync + 's
     message = "`{Self}` does not match the expected stateful `cadre-route` handler signature for `{P}`, state `{S}` ({B})",
     label = "expected `async fn(&Cx, [params], state, [extractor]) -> topcoat::Result<impl AsyncIntoResponse>` (`FromRequest` on unsafe methods; `FromQuery` or none on safe methods)"
 )]
-pub trait RouteHandlerWith<B: BodyMode, P: Params, S, Ex = NoExtract>:
+pub trait RouteHandlerWith<B: BodyMode, P: Params, S, Ex = NoExtract, Dep = NoExtract>:
     Send + Sync + 'static
 {
     fn call<'cx>(
@@ -734,7 +823,7 @@ pub trait RouteHandlerWith<B: BodyMode, P: Params, S, Ex = NoExtract>:
     message = "`{Self}` does not match the expected `cadre-route` page signature for `{P}`",
     label = "expected `fn(&Cx) -> BoxView<'_>` (0 params), `fn(&Cx, A) -> BoxView<'_>` (1 param), or `fn(&Cx, (A, B, ...)) -> BoxView<'_>` (pages take no `Body`)"
 )]
-pub trait PageHandler<P: Params>: Send + Sync + 'static {
+pub trait PageHandler<P: Params, Ex = NoExtract, Dep = NoExtract>: Send + Sync + 'static {
     fn render<'a>(&self, cx: &'a Cx, params: P::Value) -> BoxView<'a>;
 }
 
@@ -744,415 +833,235 @@ pub trait PageHandler<P: Params>: Send + Sync + 'static {
     message = "`{Self}` does not match the expected stateful `cadre-route` page signature for `{P}`, state `{S}`",
     label = "expected `fn(&Cx, [params], state) -> BoxView<'_>` (pages take no `Body`)"
 )]
-pub trait PageHandlerWith<P: Params, S>: Send + Sync + 'static {
+pub trait PageHandlerWith<P: Params, S, Ex = NoExtract, Dep = NoExtract>:
+    Send + Sync + 'static
+{
     fn render<'a>(&self, cx: &'a Cx, params: P::Value, state: S) -> BoxView<'a>;
 }
 
-// Helper traits bridging higher-ranked `async fn(&Cx, ...) -> Result<R>` into `RouteFuture`.
-pub trait AsyncFn1<'cx>: Send + Sync + 'static {
+// Bundle arguments so all handler shapes share the same lifetime and Send bounds.
+trait AsyncHandler<'cx, Args>: Send + Sync + 'static {
     type Output: AsyncIntoResponse + Send;
     type Future: Future<Output = Result<Self::Output>> + Send + 'cx;
-    fn invoke(&self, cx: &'cx Cx) -> Self::Future;
+    fn invoke(&self, cx: &'cx Cx, args: Args) -> Self::Future;
 }
 
-impl<'cx, F, Fut, R> AsyncFn1<'cx> for F
-where
-    F: Fn(&'cx Cx) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<R>> + Send + 'cx,
-    R: AsyncIntoResponse + Send,
-{
-    type Output = R;
-    type Future = Fut;
-    fn invoke(&self, cx: &'cx Cx) -> Self::Future {
-        (self)(cx)
-    }
-}
-
-pub trait AsyncFn2<'cx, B>: Send + Sync + 'static {
-    type Output: AsyncIntoResponse + Send;
-    type Future: Future<Output = Result<Self::Output>> + Send + 'cx;
-    fn invoke(&self, cx: &'cx Cx, b: B) -> Self::Future;
-}
-
-impl<'cx, F, Fut, B, R> AsyncFn2<'cx, B> for F
-where
-    F: Fn(&'cx Cx, B) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<R>> + Send + 'cx,
-    R: AsyncIntoResponse + Send,
-{
-    type Output = R;
-    type Future = Fut;
-    fn invoke(&self, cx: &'cx Cx, b: B) -> Self::Future {
-        (self)(cx, b)
-    }
-}
-
-pub trait AsyncFn3<'cx, B, C>: Send + Sync + 'static {
-    type Output: AsyncIntoResponse + Send;
-    type Future: Future<Output = Result<Self::Output>> + Send + 'cx;
-    fn invoke(&self, cx: &'cx Cx, b: B, c: C) -> Self::Future;
-}
-
-impl<'cx, F, Fut, B, C, R> AsyncFn3<'cx, B, C> for F
-where
-    F: Fn(&'cx Cx, B, C) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<R>> + Send + 'cx,
-    R: AsyncIntoResponse + Send,
-{
-    type Output = R;
-    type Future = Fut;
-    fn invoke(&self, cx: &'cx Cx, b: B, c: C) -> Self::Future {
-        (self)(cx, b, c)
-    }
-}
-
-pub trait AsyncFn4<'cx, B, C, D>: Send + Sync + 'static {
-    type Output: AsyncIntoResponse + Send;
-    type Future: Future<Output = Result<Self::Output>> + Send + 'cx;
-    fn invoke(&self, cx: &'cx Cx, b: B, c: C, d: D) -> Self::Future;
-}
-
-impl<'cx, F, Fut, B, C, D, R> AsyncFn4<'cx, B, C, D> for F
-where
-    F: Fn(&'cx Cx, B, C, D) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<R>> + Send + 'cx,
-    R: AsyncIntoResponse + Send,
-{
-    type Output = R;
-    type Future = Fut;
-    fn invoke(&self, cx: &'cx Cx, b: B, c: C, d: D) -> Self::Future {
-        (self)(cx, b, c, d)
-    }
-}
-
-// --- 0-capture handlers (omit `()`) ---
-
-impl<F> RouteHandler<NoBody, (), NoExtract> for F
-where
-    F: for<'cx> AsyncFn1<'cx>,
-{
-    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), _body: Body) -> RouteFuture<'cx> {
-        Box::pin(async move { self.invoke(cx).await?.async_into_response(cx).await })
-    }
-}
-
-impl<Q, F> RouteHandler<NoBody, (), QueryExtract<Q>> for F
-where
-    Q: FromQuery,
-    F: for<'cx> AsyncFn2<'cx, Q>,
-{
-    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), _body: Body) -> RouteFuture<'cx> {
-        Box::pin(async move {
-            let query = Q::from_query_cx(cx)?;
-            self.invoke(cx, query).await?.async_into_response(cx).await
-        })
-    }
-}
-
-impl<F> RouteHandler<WithBody, (), NoExtract> for F
-where
-    F: for<'cx> AsyncFn1<'cx>,
-{
-    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), _body: Body) -> RouteFuture<'cx> {
-        Box::pin(async move { self.invoke(cx).await?.async_into_response(cx).await })
-    }
-}
-
-impl<E, F> RouteHandler<WithBody, (), BodyExtract<E>> for F
-where
-    E: FromRequest + Send + 'static,
-    F: for<'cx> AsyncFn2<'cx, E>,
-{
-    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), body: Body) -> RouteFuture<'cx> {
-        Box::pin(async move {
-            let extracted = E::from_request(cx, body).await?;
-            self.invoke(cx, extracted)
-                .await?
-                .async_into_response(cx)
-                .await
-        })
-    }
-}
-
-impl<S, F> RouteHandlerWith<NoBody, (), S, NoExtract> for F
-where
-    S: Send + 'static,
-    F: for<'cx> AsyncFn2<'cx, S>,
-{
-    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), state: S, _body: Body) -> RouteFuture<'cx> {
-        Box::pin(async move { self.invoke(cx, state).await?.async_into_response(cx).await })
-    }
-}
-
-impl<S, Q, F> RouteHandlerWith<NoBody, (), S, QueryExtract<Q>> for F
-where
-    S: Send + 'static,
-    Q: FromQuery,
-    F: for<'cx> AsyncFn3<'cx, S, Q>,
-{
-    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), state: S, _body: Body) -> RouteFuture<'cx> {
-        Box::pin(async move {
-            let query = Q::from_query_cx(cx)?;
-            self.invoke(cx, state, query)
-                .await?
-                .async_into_response(cx)
-                .await
-        })
-    }
-}
-
-impl<S, F> RouteHandlerWith<WithBody, (), S, NoExtract> for F
-where
-    S: Send + 'static,
-    F: for<'cx> AsyncFn2<'cx, S>,
-{
-    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), state: S, _body: Body) -> RouteFuture<'cx> {
-        Box::pin(async move { self.invoke(cx, state).await?.async_into_response(cx).await })
-    }
-}
-
-impl<S, E, F> RouteHandlerWith<WithBody, (), S, BodyExtract<E>> for F
-where
-    S: Send + 'static,
-    E: FromRequest + Send + 'static,
-    F: for<'cx> AsyncFn3<'cx, S, E>,
-{
-    fn call<'cx>(self: Arc<Self>, cx: &'cx Cx, (): (), state: S, body: Body) -> RouteFuture<'cx> {
-        Box::pin(async move {
-            let extracted = E::from_request(cx, body).await?;
-            self.invoke(cx, state, extracted)
-                .await?
-                .async_into_response(cx)
-                .await
-        })
-    }
-}
-
-impl<F> PageHandler<()> for F
-where
-    F: for<'a> Fn(&'a Cx) -> BoxView<'a> + Send + Sync + 'static,
-{
-    fn render<'a>(&self, cx: &'a Cx, (): ()) -> BoxView<'a> {
-        (self)(cx)
-    }
-}
-
-impl<S, F> PageHandlerWith<(), S> for F
-where
-    F: for<'a> Fn(&'a Cx, S) -> BoxView<'a> + Send + Sync + 'static,
-{
-    fn render<'a>(&self, cx: &'a Cx, (): (), state: S) -> BoxView<'a> {
-        (self)(cx, state)
-    }
-}
-
-// --- 1..=6 capture handlers receive `P::Value` (bare `A` for 1 capture, flat tuple for 2..=6) ---
-
-macro_rules! impl_nonempty_handlers {
-    ($($T:ident),+) => {
-        impl<$($T: ParamSegment),+, F> RouteHandler<NoBody, ($($T,)+), NoExtract> for F
+macro_rules! async_handler {
+    ($($arg:ident: $ty:ident),*) => {
+        impl<'cx, F, Fut, R, $($ty,)*> AsyncHandler<'cx, ($($ty,)*)> for F
         where
-            F: for<'cx> AsyncFn2<'cx, <($($T,)+) as Params>::Value>,
+            F: Fn(&'cx Cx, $($ty),*) -> Fut + Send + Sync + 'static,
+            Fut: Future<Output = Result<R>> + Send + 'cx,
+            R: AsyncIntoResponse + Send,
         {
-            fn call<'cx>(
-                self: Arc<Self>,
-                cx: &'cx Cx,
-                params: <($($T,)+) as Params>::Value,
-                _body: Body,
-            ) -> RouteFuture<'cx> {
-                Box::pin(async move { self.invoke(cx, params).await?.async_into_response(cx).await })
+            type Output = R;
+            type Future = Fut;
+            fn invoke(&self, cx: &'cx Cx, ($($arg,)*): ($($ty,)*)) -> Fut {
+                (self)(cx, $($arg),*)
             }
         }
+    };
+}
+async_handler!();
+async_handler!(a: A);
+async_handler!(a: A, b: B);
+async_handler!(a: A, b: B, c: C);
+async_handler!(a: A, b: B, c: C, d: D);
 
-        impl<$($T: ParamSegment),+, Q, F> RouteHandler<NoBody, ($($T,)+), QueryExtract<Q>> for F
+/// Marker distinguishing a context dependency from a final query or body argument.
+#[doc(hidden)]
+pub struct CxExtract<D>(PhantomData<fn() -> D>);
+
+// The handler arguments are always captures, state, dependencies, then wire input.
+// Generate distinct impls for each shape so the function signature infers the marker.
+macro_rules! route_handler {
+    ($handler:ident, [$($T:ident),*], $params:ident $(, $capture:ident: $value:ty)?,
+     [$($state:ident: $S:ident)?], [$($dep:ident)?],
+     $mode:ty, $marker:ty, $cx:ident, $body:ident $(, $input:ident: $bound:ident = $extract:expr)?) => {
+        impl<F, $($T: ParamSegment,)* $($S: Send + 'static,)? $($dep: FromCx,)? $($input: $bound + Send + 'static,)?>
+            $handler<$mode, ($($T,)*), $($S,)? $marker $(, CxExtract<$dep>)?> for F
         where
-            Q: FromQuery,
-            F: for<'cx> AsyncFn3<'cx, <($($T,)+) as Params>::Value, Q>,
+            F: for<'cx> AsyncHandler<'cx, ($($value,)? $($S,)? $($dep,)? $($input,)?)>,
         {
-            fn call<'cx>(
-                self: Arc<Self>,
-                cx: &'cx Cx,
-                params: <($($T,)+) as Params>::Value,
-                _body: Body,
-            ) -> RouteFuture<'cx> {
+            fn call<'cx>(self: Arc<Self>, $cx: &'cx Cx, $params: <($($T,)*) as Params>::Value,
+                         $($state: $S,)? $body: Body) -> RouteFuture<'cx> {
                 Box::pin(async move {
-                    let query = Q::from_query_cx(cx)?;
-                    self.invoke(cx, params, query)
-                        .await?
-                        .async_into_response(cx)
-                        .await
+                    let args = ($( $capture, )? $($state,)? $($dep::from_cx($cx)?,)? $($extract,)?);
+                    self.invoke($cx, args).await?.async_into_response($cx).await
                 })
-            }
-        }
-
-        impl<$($T: ParamSegment),+, F> RouteHandler<WithBody, ($($T,)+), NoExtract> for F
-        where
-            F: for<'cx> AsyncFn2<'cx, <($($T,)+) as Params>::Value>,
-        {
-            fn call<'cx>(
-                self: Arc<Self>,
-                cx: &'cx Cx,
-                params: <($($T,)+) as Params>::Value,
-                _body: Body,
-            ) -> RouteFuture<'cx> {
-                Box::pin(async move { self.invoke(cx, params).await?.async_into_response(cx).await })
-            }
-        }
-
-        impl<$($T: ParamSegment),+, Ex, F> RouteHandler<WithBody, ($($T,)+), BodyExtract<Ex>> for F
-        where
-            Ex: FromRequest + Send + 'static,
-            F: for<'cx> AsyncFn3<'cx, <($($T,)+) as Params>::Value, Ex>,
-        {
-            fn call<'cx>(
-                self: Arc<Self>,
-                cx: &'cx Cx,
-                params: <($($T,)+) as Params>::Value,
-                body: Body,
-            ) -> RouteFuture<'cx> {
-                Box::pin(async move {
-                    let extracted = Ex::from_request(cx, body).await?;
-                    self.invoke(cx, params, extracted)
-                        .await?
-                        .async_into_response(cx)
-                        .await
-                })
-            }
-        }
-
-        impl<$($T: ParamSegment),+, S, F> RouteHandlerWith<NoBody, ($($T,)+), S, NoExtract> for F
-        where
-            S: Send + 'static,
-            F: for<'cx> AsyncFn3<'cx, <($($T,)+) as Params>::Value, S>,
-        {
-            fn call<'cx>(
-                self: Arc<Self>,
-                cx: &'cx Cx,
-                params: <($($T,)+) as Params>::Value,
-                state: S,
-                _body: Body,
-            ) -> RouteFuture<'cx> {
-                Box::pin(async move {
-                    self.invoke(cx, params, state)
-                        .await?
-                        .async_into_response(cx)
-                        .await
-                })
-            }
-        }
-
-        impl<$($T: ParamSegment),+, S, Q, F> RouteHandlerWith<NoBody, ($($T,)+), S, QueryExtract<Q>>
-            for F
-        where
-            S: Send + 'static,
-            Q: FromQuery,
-            F: for<'cx> AsyncFn4<'cx, <($($T,)+) as Params>::Value, S, Q>,
-        {
-            fn call<'cx>(
-                self: Arc<Self>,
-                cx: &'cx Cx,
-                params: <($($T,)+) as Params>::Value,
-                state: S,
-                _body: Body,
-            ) -> RouteFuture<'cx> {
-                Box::pin(async move {
-                    let query = Q::from_query_cx(cx)?;
-                    self.invoke(cx, params, state, query)
-                        .await?
-                        .async_into_response(cx)
-                        .await
-                })
-            }
-        }
-
-        impl<$($T: ParamSegment),+, S, F> RouteHandlerWith<WithBody, ($($T,)+), S, NoExtract> for F
-        where
-            S: Send + 'static,
-            F: for<'cx> AsyncFn3<'cx, <($($T,)+) as Params>::Value, S>,
-        {
-            fn call<'cx>(
-                self: Arc<Self>,
-                cx: &'cx Cx,
-                params: <($($T,)+) as Params>::Value,
-                state: S,
-                _body: Body,
-            ) -> RouteFuture<'cx> {
-                Box::pin(async move {
-                    self.invoke(cx, params, state)
-                        .await?
-                        .async_into_response(cx)
-                        .await
-                })
-            }
-        }
-
-        impl<$($T: ParamSegment),+, S, Ex, F>
-            RouteHandlerWith<WithBody, ($($T,)+), S, BodyExtract<Ex>> for F
-        where
-            S: Send + 'static,
-            Ex: FromRequest + Send + 'static,
-            F: for<'cx> AsyncFn4<'cx, <($($T,)+) as Params>::Value, S, Ex>,
-        {
-            fn call<'cx>(
-                self: Arc<Self>,
-                cx: &'cx Cx,
-                params: <($($T,)+) as Params>::Value,
-                state: S,
-                body: Body,
-            ) -> RouteFuture<'cx> {
-                Box::pin(async move {
-                    let extracted = Ex::from_request(cx, body).await?;
-                    self.invoke(cx, params, state, extracted)
-                        .await?
-                        .async_into_response(cx)
-                        .await
-                })
-            }
-        }
-
-        impl<$($T: ParamSegment),+, F> PageHandler<($($T,)+)> for F
-        where
-            F: for<'a> Fn(&'a Cx, <($($T,)+) as Params>::Value) -> BoxView<'a>
-                + Send
-                + Sync
-                + 'static,
-        {
-            fn render<'a>(
-                &self,
-                cx: &'a Cx,
-                params: <($($T,)+) as Params>::Value,
-            ) -> BoxView<'a> {
-                (self)(cx, params)
-            }
-        }
-
-        impl<$($T: ParamSegment),+, S, F> PageHandlerWith<($($T,)+), S> for F
-        where
-            F: for<'a> Fn(&'a Cx, <($($T,)+) as Params>::Value, S) -> BoxView<'a>
-                + Send
-                + Sync
-                + 'static,
-        {
-            fn render<'a>(
-                &self,
-                cx: &'a Cx,
-                params: <($($T,)+) as Params>::Value,
-                state: S,
-            ) -> BoxView<'a> {
-                (self)(cx, params, state)
             }
         }
     };
 }
 
-impl_nonempty_handlers!(A);
-impl_nonempty_handlers!(A, B);
-impl_nonempty_handlers!(A, B, C);
-impl_nonempty_handlers!(A, B, C, D);
-impl_nonempty_handlers!(A, B, C, D, E);
-impl_nonempty_handlers!(A, B, C, D, E, G);
+macro_rules! page_handler {
+    ($handler:ident, [$($T:ident),*], $params:ident $(, $capture:ident: $value:ty)?,
+     [$($state:ident: $S:ident)?], [$($dep:ident)?], $marker:ty $(, $query:ident)?) => {
+        impl<F, $($T: ParamSegment,)* $($S,)? $($dep: FromCx,)? $($query: FromQuery,)?>
+            $handler<($($T,)*), $($S,)? $marker $(, CxExtract<$dep>)?> for F
+        where
+            F: for<'a> Fn(&'a Cx, $($value,)? $($S,)? $($dep,)? $($query,)?) -> BoxView<'a>
+                + Send + Sync + 'static,
+        {
+            fn render<'a>(&self, cx: &'a Cx, $params: <($($T,)*) as Params>::Value, $($state: $S,)?) -> BoxView<'a> {
+                (self)(cx, $($capture,)? $($state,)?
+                    $(match $dep::from_cx(cx) { Ok(d) => d, Err(e) => return page_error(cx,e) },)?
+                    $(match $query::from_query_cx(cx) { Ok(q) => q, Err(e) => return page_error(cx,e) },)?)
+            }
+        }
+    };
+}
 
-// --- Fluent RouterBuilder extension trait & Mountable ---
+fn page_error(cx: &Cx, err: Error) -> BoxView<'_> {
+    topcoat::view::ViewExt::boxed(topcoat::view::view! {
+        let () = Result::<()>::Err(err)?;
+    })
+}
+
+macro_rules! handler_inputs {
+    ($route:ident, $page:ident, $($args:tt)*) => {
+        route_handler!($route, $($args)*, NoBody, NoExtract, cx, _body);
+        route_handler!($route, $($args)*, WithBody, NoExtract, cx, _body);
+        route_handler!($route, $($args)*, NoBody, QueryExtract<Q>, cx, _body, Q: FromQuery = Q::from_query_cx(cx)?);
+        route_handler!($route, $($args)*, WithBody, BodyExtract<X>, cx, body, X: FromRequest = X::from_request(cx, body).await?);
+        page_handler!($page, $($args)*, NoExtract);
+        page_handler!($page, $($args)*, QueryExtract<Q>, Q);
+    };
+}
+
+macro_rules! handlers {
+    ($($args:tt)*) => {
+        handler_inputs!(RouteHandler, PageHandler, $($args)*, [], []);
+        handler_inputs!(RouteHandler, PageHandler, $($args)*, [], [Dep]);
+        handler_inputs!(RouteHandlerWith, PageHandlerWith, $($args)*, [state: S], []);
+        handler_inputs!(RouteHandlerWith, PageHandlerWith, $($args)*, [state: S], [Dep]);
+    };
+}
+
+macro_rules! captures {
+    ($($T:ident),+) => {
+        handlers!([$($T),+], params, params: <($($T,)+) as Params>::Value);
+    };
+}
+
+handlers!([], _params);
+captures!(A);
+captures!(A, B);
+captures!(A, B, C);
+captures!(A, B, C, D);
+captures!(A, B, C, D, E);
+captures!(A, B, C, D, E, G);
+
+/// A request-local dependency resolved before the query or body is read.
+///
+/// Use [`Endpoint::route_deps`] or [`Endpoint::page_deps`] to take a dependency
+/// after path captures. With [`Endpoint::route_with_deps`] or
+/// [`Endpoint::page_with_deps`], state comes before the dependency.
+/// Tuples resolve from left to right and stop at the first error.
+pub trait FromCx: Sized + Send + 'static {
+    type Needs: List;
+    fn from_cx(cx: &Cx) -> Result<Self>;
+}
+
+impl FromCx for () {
+    type Needs = Nil;
+    fn from_cx(_: &Cx) -> Result<Self> {
+        Ok(())
+    }
+}
+
+macro_rules! needs {
+    ($only:ident) => { $only::Needs };
+    ($first:ident $(, $rest:ident)+) => { Concat<$first::Needs, needs!($($rest),*)> };
+}
+
+macro_rules! tuple_from_cx {
+    ($($t:ident),+) => {
+        impl<$($t: FromCx),+> FromCx for ($($t,)+) {
+            type Needs = needs!($($t),+);
+            fn from_cx(cx: &Cx) -> Result<Self> {
+                Ok(($($t::from_cx(cx)?,)+))
+            }
+        }
+    };
+}
+tuple_from_cx!(A);
+tuple_from_cx!(A, B);
+tuple_from_cx!(A, B, C);
+tuple_from_cx!(A, B, C, D);
+tuple_from_cx!(A, B, C, D, E);
+tuple_from_cx!(A, B, C, D, E, F);
+
+/// A mount whose required environment is visible to the compiler.
+pub trait TypedMountable {
+    type Needs: List;
+    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder;
+}
+
+/// A router with a fixed set of provided keys. Mounts do not grow its type.
+#[must_use]
+pub struct CheckedRouter<P: List> {
+    builder: RouterBuilder,
+    provided: PhantomData<fn() -> P>,
+}
+
+impl<P: List> CheckedRouter<P> {
+    pub fn new(builder: RouterBuilder) -> Self {
+        Self {
+            builder,
+            provided: PhantomData,
+        }
+    }
+
+    pub fn mount<M: TypedMountable, I>(self, item: M) -> Self
+    where
+        P: Satisfies<M::Needs, I>,
+    {
+        Self::new(item.mount_into_builder(self.builder))
+    }
+
+    pub fn mount_sub<M: TypedMountable, I>(self, sub: M) -> Self
+    where
+        P: Satisfies<M::Needs, I>,
+    {
+        self.mount(sub)
+    }
+
+    /// Mount a public item without checking its dependencies.
+    pub fn mount_public(self, item: impl Mountable) -> Self {
+        Self::new(item.mount_into(self.builder))
+    }
+
+    pub fn into_inner(self) -> RouterBuilder {
+        self.builder
+    }
+}
+
+/// A subtree checked against its declared requirements, independently of its parent.
+pub trait TypedRouteTree: Sized {
+    type Needs: List;
+    fn root_scope(&self) -> &Scope<()>;
+    fn mount_typed(self, router: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs>;
+}
+
+impl<T: TypedRouteTree> TypedMountable for T {
+    type Needs = T::Needs;
+    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
+        self.mount_typed(CheckedRouter::new(builder)).into_inner()
+    }
+}
+
+impl<T: TypedRouteTree> Mountable for T {
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
+        self.mount_into_builder(builder)
+    }
+}
+
+impl<T: TypedRouteTree> RouteTree for T {
+    fn root_scope(&self) -> &Scope<()> {
+        TypedRouteTree::root_scope(self)
+    }
+}
 
 /// Any route binding, page binding, or user subrouter group that mounts onto a Topcoat [`RouterBuilder`].
 pub trait Mountable {
@@ -1186,7 +1095,9 @@ type PreCheckFn = Arc<dyn Fn(&Cx) -> Result<()> + Send + Sync>;
 /// Attach route-level metadata with [`.with(value)`](Self::with) (readable from
 /// layers via `topcoat::context::try_context` and from `Router::routes()`), then
 /// mount with [`RouterBuilderExt::mount`].
-pub struct RouteBinding<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> {
+pub struct RouteBinding<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: List = Nil>
+{
+    needs: PhantomData<fn() -> N>,
     endpoint: Endpoint<M, P>,
     state: S,
     context: ContextMap,
@@ -1194,7 +1105,9 @@ pub struct RouteBinding<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'st
     handler: BoxedRouteHandler<P::Value, S>,
 }
 
-impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteBinding<M, P, S> {
+impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: List>
+    RouteBinding<M, P, S, N>
+{
     /// Borrows the [`Endpoint`] this binding targets (usable by policy/metadata extensions).
     #[must_use]
     pub fn endpoint(&self) -> &Endpoint<M, P> {
@@ -1226,8 +1139,17 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteBinding<
     }
 }
 
-impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> Mountable
-    for RouteBinding<M, P, S>
+impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: List> TypedMountable
+    for RouteBinding<M, P, S, N>
+{
+    type Needs = N;
+    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
+        self.mount_into(builder)
+    }
+}
+
+impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: List> Mountable
+    for RouteBinding<M, P, S, N>
 {
     fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
         builder.route(RouteAdapter {
@@ -1298,7 +1220,8 @@ struct ExtractedParams<P: Params> {
 /// Mounting installs a `RouteId`-gated layer at the page's path whenever `P::ARITY > 0`
 /// or pre-dispatch checks (such as fail-closed auth admission verification) are attached,
 /// so failures return **before** any Topcoat layout or page begins rendering.
-pub struct PageBinding<P: Params, S: Clone + Send + Sync + 'static> {
+pub struct PageBinding<P: Params, S: Clone + Send + Sync + 'static, N: List = Nil> {
+    needs: PhantomData<fn() -> N>,
     endpoint: Endpoint<Get, P>,
     state: S,
     context: ContextMap,
@@ -1306,7 +1229,7 @@ pub struct PageBinding<P: Params, S: Clone + Send + Sync + 'static> {
     render: BoxedPageRenderer<P::Value, S>,
 }
 
-impl<P: Params, S: Clone + Send + Sync + 'static> PageBinding<P, S> {
+impl<P: Params, S: Clone + Send + Sync + 'static, N: List> PageBinding<P, S, N> {
     /// Borrows the [`Endpoint`] this page binding targets (usable by policy/metadata extensions).
     #[must_use]
     pub fn endpoint(&self) -> &Endpoint<Get, P> {
@@ -1338,7 +1261,14 @@ impl<P: Params, S: Clone + Send + Sync + 'static> PageBinding<P, S> {
     }
 }
 
-impl<P: Params, S: Clone + Send + Sync + 'static> Mountable for PageBinding<P, S> {
+impl<P: Params, S: Clone + Send + Sync + 'static, N: List> TypedMountable for PageBinding<P, S, N> {
+    type Needs = N;
+    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
+        self.mount_into(builder)
+    }
+}
+
+impl<P: Params, S: Clone + Send + Sync + 'static, N: List> Mountable for PageBinding<P, S, N> {
     fn mount_into(self, mut builder: RouterBuilder) -> RouterBuilder {
         let is_root = self.endpoint.path().as_str().is_empty();
         // Non-root pages (path.len() > 0) always sort strictly inside root `Some("/")` layers
@@ -1427,9 +1357,7 @@ impl<P: Params, S: Clone + Send + Sync + 'static> Page for PageAdapter<P, S> {
         if !self.pre_checks.is_empty() {
             for check in &self.pre_checks {
                 if let Err(err) = check(cx) {
-                    return topcoat::view::ViewExt::boxed(topcoat::view::view! {
-                        let () = Result::<()>::Err(err)?;
-                    });
+                    return page_error(cx, err);
                 }
             }
         }

@@ -267,8 +267,8 @@ pub trait RouteLimitExt: Sized {
     fn pre_auth_rate_limited(self, bucket: &'static str, policy: RateLimit) -> Self;
 }
 
-impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteLimitExt
-    for RouteBinding<M, P, S>
+impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: cadre_core::List>
+    RouteLimitExt for RouteBinding<M, P, S, N>
 {
     fn rate_limited(self, bucket: &'static str, policy: RateLimit) -> Self {
         self.with(RouteRateLimit { bucket, policy })
@@ -279,7 +279,9 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> RouteLimitExt
     }
 }
 
-impl<P: Params, S: Clone + Send + Sync + 'static> RouteLimitExt for PageBinding<P, S> {
+impl<P: Params, S: Clone + Send + Sync + 'static, N: cadre_core::List> RouteLimitExt
+    for PageBinding<P, S, N>
+{
     fn rate_limited(self, bucket: &'static str, policy: RateLimit) -> Self {
         self.with(RouteRateLimit { bucket, policy })
     }

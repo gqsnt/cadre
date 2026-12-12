@@ -26,8 +26,8 @@ pub trait BindingFormatExt: Sized {
     fn format(self, format: Format) -> Self;
 }
 
-impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> BindingFormatExt
-    for RouteBinding<M, P, S>
+impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static, N: cadre_core::List>
+    BindingFormatExt for RouteBinding<M, P, S, N>
 {
     #[track_caller]
     fn format(self, format: Format) -> Self {
@@ -40,7 +40,9 @@ impl<M: MethodMarker, P: Params, S: Clone + Send + Sync + 'static> BindingFormat
     }
 }
 
-impl<P: Params, S: Clone + Send + Sync + 'static> BindingFormatExt for PageBinding<P, S> {
+impl<P: Params, S: Clone + Send + Sync + 'static, N: cadre_core::List> BindingFormatExt
+    for PageBinding<P, S, N>
+{
     #[track_caller]
     fn format(self, format: Format) -> Self {
         assert!(
@@ -187,5 +189,63 @@ fn negotiate_accept(cx: &Cx) -> Format {
         Format::Json
     } else {
         Format::Html
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ValidatedForm, ValidatedJson, ValidatedQuery};
+    use cadre_auth::{Access, BindingPolicyExt, Guard};
+    use cadre_core::{Cons, Nil, SvcKey};
+    use cadre_route::{FromCx, Scope, TypedMountable};
+    use topcoat::Result;
+
+    #[derive(serde::Deserialize, garde::Validate)]
+    struct Input {
+        #[garde(length(min = 1))]
+        value: String,
+    }
+
+    struct Client;
+    impl FromCx for Client {
+        type Needs = Cons<SvcKey<Client>, Nil>;
+        fn from_cx(_: &Cx) -> Result<Self> {
+            Ok(Self)
+        }
+    }
+
+    #[test]
+    fn validated_handlers_keep_requirements_through_format_and_policy() {
+        async fn form(_: &Cx, _: Client, _: ValidatedForm<Input>) -> Result<&'static str> {
+            Ok("form")
+        }
+        async fn json(
+            _: &Cx,
+            _: u32,
+            _: (Client, ()),
+            _: ValidatedJson<Input>,
+        ) -> Result<&'static str> {
+            Ok("json")
+        }
+        async fn query(_: &Cx, _: Client, _: ValidatedQuery<Input>) -> Result<&'static str> {
+            Ok("query")
+        }
+        fn requires_client(_: impl TypedMountable<Needs = Cons<SvcKey<Client>, Nil>>) {}
+
+        let root = Scope::root();
+        requires_client(root.post().route_deps(form).format(Format::Html));
+        requires_client(
+            root.lit("api")
+                .post()
+                .route_with_deps(1, json)
+                .format(Format::Json),
+        );
+        requires_client(
+            root.get()
+                .route_deps(query)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Html),
+        );
     }
 }
