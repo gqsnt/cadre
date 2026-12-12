@@ -6,6 +6,12 @@ When a dependency is missing, the point of failure tells you where to fix it.
 2. **At finalization**, rustc checks what the app provides. [AppBuilder](../crates/cadre/src/blueprint.rs) accumulates inputs from services, jobs (including group members), routines and HTTP extensions. Both `.routes::<R>()` and `.routes_typed_with(...)` add the root tree's needs. [Satisfies](../crates/cadre-core/src/env.rs) checks the combined list against registrations in any order. Diagnostics name the root or input owner and suggest a registration. The factory version accepts boot state instead of requiring `Default`.
 3. **At runtime**, Cadre builds or looks up the values. The typed checks cover declared keys only. At request time, `FromCx::from_cx` retrieves handles and services from the request context. Rust does not infer dependencies from function bodies, captured state or policy metadata.
 
+### How the builder checks large applications
+
+The builder stores each provider category and the sequence of requirements in separate pages of up to 16 entries. A provider proof identifies an older page and a slot within it. If lookup reaches the empty tail, rustc reports the missing type and its owner without listing every provider. Each requirement entry holds one declaration’s tagged inputs. The proof follows the same page structure and visits older pages first, preserving declaration order for `describe --tree`. A concurrency group appends its pages to the existing job and requirement stores.
+
+Paging reduces compiler recursion depth but lookup still scans pages and the compiler still has finite limits. Individual input tuples and route coverage continue to use short lists. The generated benchmark measures many registrations with small input lists, so its results do not predict the limit for a single deeply nested input or route declaration.
+
 ## Which registration satisfies a key?
 
 [Request extractors](../crates/cadre/src/extractors.rs) and [InputNeeds](../crates/cadre/src/env.rs) map these declarations to the same four kinds of keys.

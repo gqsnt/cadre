@@ -619,3 +619,41 @@ where
         ".job::<SyncShipment>() or inside .concurrency::<_>(...)",
     );
 }
+
+#[test]
+fn missing_service_across_provider_and_requirement_pages() {
+    let mut source = String::from(
+        r#"
+#[derive(Clone)]
+struct S0;
+#[derive(Clone)]
+struct S150;
+impl Service for S150 {
+    type Inputs = Shared<S0>;
+    fn boot(_: S0) -> Result<Self> { Ok(Self) }
+}
+#[derive(Clone)]
+struct Other<const N: usize>;
+impl<const N: usize> Service for Other<N> {
+    type Inputs = ();
+    fn boot(_: ()) -> Result<Self> { Ok(Self) }
+}
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
+    let app = cadre::app!()
+"#,
+    );
+    for n in 1..300 {
+        if n == 150 {
+            source.push_str("        .service::<S150>()\n");
+        } else {
+            source.push_str(&format!("        .service::<Other<{n}>>()\n"));
+        }
+    }
+    source.push_str("        ;\n    app.routes::<R>();\n}\n");
+    missing_dependency(
+        "missing_service_across_pages",
+        &source,
+        "missing service `S0` required by `S150`",
+        ".service::<S0>() or .provide(...)",
+    );
+}

@@ -35,6 +35,84 @@ pub trait Has<K, I> {
 impl<K, T> Has<K, Here> for Cons<K, T> {}
 impl<K, H, T: Has<K, I>, I> Has<K, There<I>> for Cons<H, T> {}
 
+/// Builder state grows by one page per sixteen registrations. Each requirement
+/// entry holds one owner's small tagged list, including empty lists.
+#[doc(hidden)]
+pub struct Page<Entries, Older>(PhantomData<(Entries, Older)>);
+
+#[doc(hidden)]
+pub trait Store {
+    type Push<X>: Store;
+    type AppendTo<Base: Store>: Store;
+}
+impl Store for Nil {
+    type Push<X> = Page<(X,), Nil>;
+    type AppendTo<Base: Store> = Base;
+}
+
+#[doc(hidden)]
+pub struct At<const INDEX: usize>;
+
+macro_rules! pages {
+    ([$($entry:tt)+] $next:tt $($rest:tt)*) => {
+        pages!(@page [$($entry)+] partial);
+        pages!([$($entry)+ $next] $($rest)*);
+    };
+    ([$($entry:tt)+]) => {
+        pages!(@page [$($entry)+] full);
+    };
+    (@push partial $($key:ident)+) => { Page<($($key,)* X,), T> };
+    (@push full $($key:ident)+) => { Page<(X,), Self> };
+
+    // Fold one group page at a time onto the builder's existing store.
+    (@append $base:ty;) => { $base };
+    (@append $base:ty; $head:ident $($rest:ident)*) => {
+        pages!(@append <$base as Store>::Push<$head>; $($rest)*)
+    };
+
+    (@page [$(($key:ident, $proof:ident, $index:literal))+] $state:ident) => {
+        impl<T: Store, $($key),*> Store for Page<($($key,)*), T> {
+            type Push<X> = pages!(@push $state $($key)+);
+            type AppendTo<Base: Store> = pages!(@append T::AppendTo<Base>; $($key)+);
+        }
+
+        pages!(@lookup [$($key),+] $(($key, $index))*);
+        impl<Dbs, Svcs, Jobs, Auths, T, W, $($key, $proof),*>
+            Has<Page<($($key,)*), T>, Page<($($proof,)*), W>>
+            for Env<Dbs, Svcs, Jobs, Auths>
+        where
+            Self: Has<T, W> $(+ Has<$key, $proof>)*,
+        {
+            fn visit_need(visit: &mut DependencyVisitor<'_>) {
+                <Self as Has<T, W>>::visit_need(visit);
+                $(<Self as Has<$key, $proof>>::visit_need(visit);)*
+            }
+        }
+    };
+    (@lookup $keys:tt $(($key:ident, $index:literal))*) => {
+        $(pages!(@slot $keys $key $index);)*
+    };
+    (@slot [$($all:ident),+] $key:ident $index:literal) => {
+        impl<T, Owner, $($all),*> Has<Need<$key, Owner>, At<$index>>
+            for Page<($($all,)*), T> {}
+    };
+}
+
+// Each triple names an entry, its proof and its zero-based slot.
+pages! {
+    [(A, IA, 0)] (B, IB, 1) (C, IC, 2) (D, ID, 3)
+    (E, IE, 4) (F, IF, 5) (G, IG, 6) (H, IH, 7)
+    (J, IJ, 8) (K, IK, 9) (L, IL, 10) (M, IM, 11)
+    (N, IN, 12) (O, IO, 13) (Q, IQ, 14) (R, IR, 15)
+}
+
+// A hit matches the slot directly. A miss can only advance to the older page.
+// At the end, report the key and owner without printing the entire store.
+impl<K, Owner, Entries, T, I> Has<Need<K, Owner>, There<I>> for Page<Entries, T> where
+    T: Has<Need<K, Owner>, I>
+{
+}
+
 /// Raw registrations, partitioned by dependency category.
 pub struct Env<Dbs = Nil, Svcs = Nil, Jobs = Nil, Auths = Nil>(
     PhantomData<(Dbs, Svcs, Jobs, Auths)>,
@@ -54,10 +132,12 @@ pub trait RegisteredDb<Dbs, Owner, I> {}
 #[diagnostic::do_not_recommend]
 impl<D, Dbs: Contains<D, I>, Owner, I> RegisteredDb<Dbs, Owner, I> for D {}
 
+impl<D, Owner, I> Has<Need<DbKey<D>, Owner>, I> for Nil where D: RegisteredDb<Nil, Owner, I> {}
+
 impl<Dbs, Svcs, Jobs, Auths, D, Owner, I> Has<Need<DbKey<D>, Owner>, I>
     for Env<Dbs, Svcs, Jobs, Auths>
 where
-    D: RegisteredDb<Dbs, Owner, I>,
+    Dbs: Has<Need<DbKey<D>, Owner>, I>,
 {
     fn visit_need(visit: &mut DependencyVisitor<'_>) {
         visit(
@@ -76,10 +156,12 @@ pub trait RegisteredSvc<Svcs, Owner, I> {}
 #[diagnostic::do_not_recommend]
 impl<S, Svcs: Contains<S, I>, Owner, I> RegisteredSvc<Svcs, Owner, I> for S {}
 
+impl<S, Owner, I> Has<Need<SvcKey<S>, Owner>, I> for Nil where S: RegisteredSvc<Nil, Owner, I> {}
+
 impl<Dbs, Svcs, Jobs, Auths, S, Owner, I> Has<Need<SvcKey<S>, Owner>, I>
     for Env<Dbs, Svcs, Jobs, Auths>
 where
-    S: RegisteredSvc<Svcs, Owner, I>,
+    Svcs: Has<Need<SvcKey<S>, Owner>, I>,
 {
     fn visit_need(visit: &mut DependencyVisitor<'_>) {
         visit(
@@ -98,10 +180,12 @@ pub trait RegisteredJob<Jobs, Owner, I> {}
 #[diagnostic::do_not_recommend]
 impl<J, Jobs: Contains<J, I>, Owner, I> RegisteredJob<Jobs, Owner, I> for J {}
 
+impl<J, Owner, I> Has<Need<JobKey<J>, Owner>, I> for Nil where J: RegisteredJob<Nil, Owner, I> {}
+
 impl<Dbs, Svcs, Jobs, Auths, J, Owner, I> Has<Need<JobKey<J>, Owner>, I>
     for Env<Dbs, Svcs, Jobs, Auths>
 where
-    J: RegisteredJob<Jobs, Owner, I>,
+    Jobs: Has<Need<JobKey<J>, Owner>, I>,
 {
     fn visit_need(visit: &mut DependencyVisitor<'_>) {
         visit(
@@ -120,10 +204,12 @@ pub trait RegisteredAuth<Auths, Owner, I> {}
 #[diagnostic::do_not_recommend]
 impl<B, Auths: Contains<B, I>, Owner, I> RegisteredAuth<Auths, Owner, I> for B {}
 
+impl<B, Owner, I> Has<Need<AuthKey<B>, Owner>, I> for Nil where B: RegisteredAuth<Nil, Owner, I> {}
+
 impl<Dbs, Svcs, Jobs, Auths, B, Owner, I> Has<Need<AuthKey<B>, Owner>, I>
     for Env<Dbs, Svcs, Jobs, Auths>
 where
-    B: RegisteredAuth<Auths, Owner, I>,
+    Auths: Has<Need<AuthKey<B>, Owner>, I>,
 {
     fn visit_need(visit: &mut DependencyVisitor<'_>) {
         visit(type_name::<Owner>(), DependencyKind::Auth, type_name::<B>());
@@ -142,6 +228,28 @@ where
     fn visit_needs(visit: &mut DependencyVisitor<'_>) {
         <P as Has<K, I>>::visit_need(visit);
         <P as Satisfies<T, J>>::visit_needs(visit);
+    }
+}
+
+// Keep the entire builder walk under Has so rustc collapses intermediate
+// pages and individual inputs into a single chain of redundant obligations.
+impl<Dbs, Svcs, Jobs, Auths> Has<Nil, Nil> for Env<Dbs, Svcs, Jobs, Auths> {}
+impl<Dbs, Svcs, Jobs, Auths, K, T, I, J> Has<Cons<K, T>, Cons<I, J>> for Env<Dbs, Svcs, Jobs, Auths>
+where
+    Self: Has<K, I> + Has<T, J>,
+{
+    fn visit_need(visit: &mut DependencyVisitor<'_>) {
+        <Self as Has<K, I>>::visit_need(visit);
+        <Self as Has<T, J>>::visit_need(visit);
+    }
+}
+
+impl<P, E, T, I> Satisfies<Page<E, T>, I> for P
+where
+    P: Has<Page<E, T>, I>,
+{
+    fn visit_needs(visit: &mut DependencyVisitor<'_>) {
+        P::visit_need(visit);
     }
 }
 

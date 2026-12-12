@@ -795,3 +795,56 @@ mod inventory {
         Ok(())
     }
 }
+
+#[tokio::test]
+async fn tree_preserves_input_order_across_pages_with_late_providers() -> Result<()> {
+    #[derive(Clone)]
+    struct Consumer<const N: usize>;
+    impl<const N: usize> Service for Consumer<N> {
+        type Inputs = (Shared<[u8; N]>, Shared<String>);
+        fn boot(_: ([u8; N], String)) -> Result<Self> {
+            panic!("describe must not boot services")
+        }
+    }
+
+    macro_rules! consumers {
+        ($($n:literal),+) => {{
+            let app = cadre::app!()
+                .database::<PrimaryDb>(EMPTY_SCHEMA)
+                .domain("Consumers", |app| app$(.service::<Consumer<$n>>())+)
+                $(.provide([0u8; $n]))+
+                .provide(String::new())
+                .routes_with(|_| Ok(Routes(Scope::root())));
+            (app, [$(std::any::type_name::<Consumer<$n>>()),+])
+        }};
+    }
+    let (app, owners) = consumers!(
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31, 32, 33
+    );
+    let dir = TestDir::new();
+    let config = dir.write("cadre.toml", TEST_CONFIG);
+    let mut output = Vec::new();
+    app.run_with(
+        [
+            "app",
+            "--config",
+            config.to_str().unwrap(),
+            "describe",
+            "--tree",
+            "--json",
+        ],
+        &mut output,
+    )
+    .await?;
+    let tree: serde_json::Value = serde_json::from_slice(&output)?;
+    let edges = tree["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), owners.len() * 2);
+    for (n, owner) in owners.into_iter().enumerate() {
+        assert_eq!(edges[2 * n]["owner"], owner);
+        assert_eq!(edges[2 * n]["target"], format!("[u8; {n}]"));
+        assert_eq!(edges[2 * n + 1]["owner"], owner);
+        assert_eq!(edges[2 * n + 1]["target"], std::any::type_name::<String>());
+    }
+    Ok(())
+}

@@ -27,7 +27,9 @@ use crate::{
 };
 
 use crate::composition::{Graph, Kind};
-use crate::env::{Concat, Cons, Env, InputNeeds, List, Nil, Satisfies, TagNeeds};
+use crate::env::{
+    AuthKey, DbKey, Env, InputNeeds, JobKey, Nil, Satisfies, Store, SvcKey, TagNeeds,
+};
 use cadre_jobs::{Limit, Priority, RoutineRegistry, WorkPlan};
 
 /// The third parameter is inferred from the final dependency proof and the
@@ -58,23 +60,26 @@ impl<I> AppBuilder<Env, Nil, I> {
         self
     }
 }
-type WithInputs<R, T, Owner> = <R as List>::Join<TagNeeds<<T as InputNeeds>::Needs, Owner>>;
+type WithRoutes<Q, R> = <Q as Store>::Push<TagNeeds<<R as TypedRouteTree>::Needs, R>>;
+type WithInputs<R, T, Owner> = <R as Store>::Push<TagNeeds<<T as InputNeeds>::Needs, Owner>>;
 type WithDatabase<Dbs, Svcs, Jobs, Auths, R, I, D> =
-    AppBuilder<Env<Cons<D, Dbs>, Svcs, Jobs, Auths>, R, I>;
+    AppBuilder<Env<<Dbs as Store>::Push<DbKey<D>>, Svcs, Jobs, Auths>, R, I>;
 type WithProvided<Dbs, Svcs, Jobs, Auths, R, I, S> =
-    AppBuilder<Env<Dbs, Cons<S, Svcs>, Jobs, Auths>, R, I>;
+    AppBuilder<Env<Dbs, <Svcs as Store>::Push<SvcKey<S>>, Jobs, Auths>, R, I>;
 type WithService<Dbs, Svcs, Jobs, Auths, R, I, S> =
     WithProvided<Dbs, Svcs, Jobs, Auths, WithInputs<R, <S as Service>::Inputs, S>, I, S>;
 type WithJob<Dbs, Svcs, Jobs, Auths, R, I, J> = AppBuilder<
-    Env<Dbs, Svcs, Cons<J, Jobs>, Auths>,
+    Env<Dbs, Svcs, <Jobs as Store>::Push<JobKey<J>>, Auths>,
     WithInputs<R, <J as Job>::Inputs, J>,
     I,
     JobSlot,
 >;
 type WithAuth<Dbs, Svcs, Jobs, Auths, R, I, L> =
-    AppBuilder<Env<Dbs, Svcs, Jobs, Cons<crate::ManagedAuth<L>, Auths>>, R, I>;
+    AppBuilder<Env<Dbs, Svcs, Jobs, <Auths as Store>::Push<AuthKey<crate::ManagedAuth<L>>>>, R, I>;
 
-impl<Dbs, Svcs, Jobs, Auths, R: List, I, Slot> AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot> {
+impl<Dbs: Store, Svcs: Store, Jobs: Store, Auths: Store, R: Store, I, Slot>
+    AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>
+{
     pub fn database<D: Database>(
         self,
         schema: crate::Schema,
@@ -111,7 +116,7 @@ impl<Dbs, Svcs, Jobs, Auths, R: List, I, Slot> AppBuilder<Env<Dbs, Svcs, Jobs, A
     }
 }
 
-impl<P, R: List, I> AppBuilder<P, R, I, JobSlot> {
+impl<P, R: Store, I> AppBuilder<P, R, I, JobSlot> {
     /// Override this job's per-process default of one. Zero pauses it.
     pub fn max_concurrent(mut self, max: usize) -> AppBuilder<P, R, I> {
         self.app.queues[self.slot.queue].jobs[self.slot.job].cap = Some(max);
@@ -119,7 +124,7 @@ impl<P, R: List, I> AppBuilder<P, R, I, JobSlot> {
     }
 }
 
-impl<P, R: List, I> AppBuilder<P, R, I> {
+impl<P, R: Store, I> AppBuilder<P, R, I> {
     fn wrap(app: App) -> Self {
         Self {
             app,
@@ -129,10 +134,10 @@ impl<P, R: List, I> AppBuilder<P, R, I> {
     }
 }
 
-impl<P, R: List, I, Slot> AppBuilder<P, R, I, Slot> {
+impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     /// Label a private registration fragment. Both boundaries consume any pending job slot.
     #[doc(hidden)]
-    pub fn domain<Q, N: List, J, End>(
+    pub fn domain<Q, N: Store, J, End>(
         mut self,
         name: &'static str,
         install: impl FnOnce(AppBuilder<P, R, I>) -> AppBuilder<Q, N, J, End>,
@@ -191,7 +196,7 @@ impl<P, R: List, I, Slot> AppBuilder<P, R, I, Slot> {
     }
 }
 
-impl<P, Req: List, I, Slot> AppBuilder<P, Req, I, Slot> {
+impl<P, Req: Store, I, Slot> AppBuilder<P, Req, I, Slot> {
     /// Check both application inputs and the route tree's dependencies.
     /// Legacy trees can still be built with [`Self::routes_with`].
     ///
@@ -204,24 +209,24 @@ impl<P, Req: List, I, Slot> AppBuilder<P, Req, I, Slot> {
     pub fn routes<R>(self) -> App
     where
         R: TypedRouteTree + Default + 'static,
-        P: Satisfies<Concat<Req, TagNeeds<R::Needs, R>>, I>,
+        P: Satisfies<WithRoutes<Req, R>, I>,
     {
-        self.finish::<R, Concat<Req, TagNeeds<R::Needs, R>>, I>(|_| Ok(R::default()), false)
+        self.finish::<R, WithRoutes<Req, R>, I>(|_| Ok(R::default()), false)
     }
 }
 
-impl<P, Req: List, Slot> AppBuilder<P, Req, Nil, Slot> {
+impl<P, Req: Store, Slot> AppBuilder<P, Req, Nil, Slot> {
     /// Build a checked route tree using boot-time state.
     pub fn routes_typed_with<R, I>(self, f: impl FnOnce(&Boot<'_>) -> Result<R> + 'static) -> App
     where
         R: TypedRouteTree + 'static,
-        P: Satisfies<Concat<Req, TagNeeds<R::Needs, R>>, I>,
+        P: Satisfies<WithRoutes<Req, R>, I>,
     {
-        self.finish::<R, Concat<Req, TagNeeds<R::Needs, R>>, I>(f, false)
+        self.finish::<R, WithRoutes<Req, R>, I>(f, false)
     }
 }
 
-impl<P, R: List, I, Slot> AppBuilder<P, R, I, Slot> {
+impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     pub fn routes_with<T: RouteTree + 'static>(
         self,
         make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,
@@ -244,7 +249,8 @@ struct GroupStep {
     priority: Priority,
     cap: Option<usize>,
 }
-type WithGroupJob<R, P, J> = JobGroup<WithInputs<R, <J as Job>::Inputs, J>, Cons<J, P>, usize>;
+type WithGroupJob<R, P, J> =
+    JobGroup<WithInputs<R, <J as Job>::Inputs, J>, <P as Store>::Push<JobKey<J>>, usize>;
 /// Return the completed group so both its inputs and registered jobs are checked.
 #[must_use]
 pub struct JobGroup<R, P = Nil, Slot = ()> {
@@ -252,7 +258,7 @@ pub struct JobGroup<R, P = Nil, Slot = ()> {
     slot: Slot,
     state: PhantomData<(R, P)>,
 }
-impl<R: List, P, Slot> JobGroup<R, P, Slot> {
+impl<R: Store, P: Store, Slot> JobGroup<R, P, Slot> {
     /// Register a job that inherits the group's concurrency limit.
     pub fn job<J: Job>(mut self, priority: Priority) -> WithGroupJob<R, P, J>
     where
@@ -282,19 +288,19 @@ impl<R, P> JobGroup<R, P, usize> {
         }
     }
 }
-impl<Dbs, Svcs, Jobs: List, Auths, R: List, N: List, G: List, I, Slot, End>
+impl<Dbs, Svcs, Jobs: Store, Auths, R: Store, N: Store, G: Store, I, Slot, End>
     AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, (N, G, End, I), Slot>
 {
     /// Share a per-process limit across jobs, with weighted priority within the group.
     #[expect(
         clippy::type_complexity,
-        reason = "show both list joins in the group proof"
+        reason = "show both stores in the group proof"
     )]
     pub fn concurrency<L: Limit>(
         mut self,
         max: usize,
         configure: impl FnOnce(JobGroup<Nil>) -> JobGroup<N, G, End>,
-    ) -> AppBuilder<Env<Dbs, Svcs, G::Join<Jobs>, Auths>, R::Join<N>, I> {
+    ) -> AppBuilder<Env<Dbs, Svcs, G::AppendTo<Jobs>, Auths>, N::AppendTo<R>, I> {
         let group = configure(JobGroup {
             steps: vec![],
             slot: (),
