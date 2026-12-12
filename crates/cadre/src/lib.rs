@@ -27,6 +27,7 @@ pub mod http {
 }
 /// Job registration, workers, scheduling, and housekeeping.
 pub mod jobs {
+    pub use crate::cx_ext::JobProducer;
     pub use cadre_data::purge_expired_idempotency;
     pub use cadre_jobs::*;
 }
@@ -46,8 +47,9 @@ pub use auth::{
 };
 pub use config::{
     AppConfig, AuthConfig, Config, ConfigDocument, ConfigError, ConfigErrorKind, ConfigLocation,
-    ConfigSection, CronSectionConfig, DatabaseConfig, DerivedKeys, FlashConfig, JobsConfig,
-    QueueConfig, SecretsConfig, ServerConfig,
+    ConfigSection, CronSectionConfig, DatabaseConfig, DerivedKeys, FlashConfig, JobPolicyConfig,
+    JobsConfig, LimitConfig, QueueConfig, RoutineConfig, RoutinesConfig, SecretsConfig,
+    ServerConfig,
 };
 pub use core::{
     AfterCommit, Clock, Format, Profile, PublicOrigin, RequestId, Secret, SharedClock, SystemClock,
@@ -71,8 +73,9 @@ pub use database::{
     verify_migrations_applied, verify_schema_matches_migrations,
 };
 pub use describe::{
-    AppDescription, AuthDescription, CronDescription, JobDescription, PolicyDescription,
-    QueueDescription, RouteDescription, ScheduleDescription, ServiceDescription,
+    AppDescription, AuthDescription, CronDescription, JobDescription, LimitDescription,
+    PolicyDescription, QueueDescription, RouteDescription, RoutineDescription, ScheduleDescription,
+    ServiceDescription,
 };
 pub use forms::{
     BindingFormatExt, ErrorMapper, ErrorObserver, Flash, FlashPayload, FlashView, Flashable,
@@ -86,16 +89,17 @@ pub use http::{
     WebhookError, WebhookResolver, WebhookVerifier, request_id, verify_webhook_body,
 };
 pub use jobs::{
-    ActorId, Background, BackgroundConfig, Cadence, CancellationToken, Catalog, ContainsJob,
-    ContainsQueue, CronConfig, CronSchedule, CronScheduleBuilder, CronScheduler, Cursor,
-    DeadFilter, DefaultQueue, Delegated, DelegatedAction, DelegatedAuthBackend, DelegatedFor,
-    Delivery, DrainOutcome, Execution, Housekeeping, Job, JobCx, JobEnqueueOptions, JobError,
-    JobId, JobInputs, JobNeeds, JobProducer, JobRegistry, JobRegistryBuilder, JobSchedules, Jobs,
-    Lease, LeaseLost, Limit, MissedTickPolicy, On, Priority, PurgeExpiredFlash,
-    PurgeExpiredIdempotency, Queue, RequeueReport, Routine, RoutineCx, RoutineInputs, ScheduleExpr,
-    SchedulePolicy, Scope as AdmissionScope, ShutdownReport, SpawnRejected, Supervisor,
-    SupervisorHandle, Tick, WorkerConfig, WorkerPool, enqueue_in, livez, readyz, requeue_dead,
-    shutdown_signal, shutdown_token, tracked_upgrade,
+    ActorId, AdmissionArbiter, AdmissionConfig, Background, BackgroundConfig, Cadence,
+    CancellationToken, Catalog, ContainsJob, ContainsQueue, CronConfig, CronSchedule,
+    CronScheduleBuilder, CronScheduler, Cursor, DeadFilter, DefaultQueue, Delegated,
+    DelegatedAction, DelegatedAuthBackend, DelegatedFor, Delivery, DrainOutcome, Execution,
+    Housekeeping, Job, JobCx, JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds, JobProducer,
+    JobRegistry, JobRegistryBuilder, JobSchedules, Jobs, Lease, LeaseLost, Limit, MissedTickPolicy,
+    On, Priority, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, RequeueReport, Routine,
+    RoutineCx, RoutineInputs, RoutineRegistry, RoutineRunner, ScheduleExpr, SchedulePolicy,
+    Scope as AdmissionScope, ShutdownReport, SpawnRejected, Supervisor, SupervisorHandle, Tick,
+    WorkPlan, WorkerConfig, WorkerPool, enqueue_in, livez, readyz, requeue_dead, shutdown_signal,
+    shutdown_token, tracked_upgrade,
 };
 pub use managed_auth::{IdentityRecentAuth, clear_stale_session_response};
 pub use route::{

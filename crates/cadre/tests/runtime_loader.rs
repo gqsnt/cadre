@@ -478,7 +478,7 @@ auto_schema = true
     assert_eq!(tx.now_utc(), clock.now_utc());
     rt.jobs()
         .unwrap()
-        .enqueue_in(&mut tx, ReportJob, JobEnqueueOptions::default())
+        .enqueue_with(&mut tx, ReportJob, JobEnqueueOptions::default())
         .await
         .unwrap();
     tx.commit().await.unwrap();

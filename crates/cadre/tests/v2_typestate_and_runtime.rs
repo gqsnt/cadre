@@ -1,3 +1,16 @@
+use cadre::{
+    ConfigDocument,
+    jobs::{JobAuthKind, ProcessOutcome},
+    topcoat::router::{Body, request::Request},
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
 use cadre::{MigrationSet, prelude::*, toasty::ModelSet, topcoat::router::RouterBuilder};
 use serde::{Deserialize, Serialize};
 
@@ -128,4 +141,282 @@ async fn standalone_and_catalog_jobs_share_the_default_queue() {
     assert_eq!(runtime.queue_names(), [DefaultQueue::NAME]);
     assert_eq!(runtime.jobs().registered_jobs().len(), 2);
     assert!(runtime.admission().is_some());
+}
+
+#[derive(Serialize, Deserialize)]
+struct Trace(String);
+impl Job for Trace {
+    type Inputs = ();
+    const NAME: &'static str = "trace";
+    async fn run(self, cx: &JobCx, _: Delivery, _: ()) -> Result<()> {
+        assert_eq!(cx.caused_by_request_id(), Some(self.0.as_str()));
+        assert_eq!(
+            cx.auth().kind(),
+            JobAuthKind::Delegated(&cadre::ActorId::new("42"))
+        );
+        Ok(())
+    }
+}
+
+async fn submit(cx: &Cx) -> Result<&'static str> {
+    let mut db = cx.db()?;
+    let mut tx = db.begin().await?;
+    cx.jobs()?
+        .delegated(cadre::ActorId::new("42"))
+        .enqueue_in(&mut tx, Trace(cx.request_id().unwrap().to_string()))
+        .await?;
+    tx.commit().await?;
+    let done = cx.service::<Arc<AtomicBool>>()?.clone();
+    let drain = cx.service::<cadre::SupervisorHandle>()?.drain_token();
+    cx.background()?.spawn("finish", async move {
+        drain.cancelled().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        done.store(true, Ordering::SeqCst);
+        Ok(())
+    })?;
+    Ok("ok")
+}
+
+#[tokio::test]
+async fn correlated_delegation_and_supervised_background() -> Result<()> {
+    let done = Arc::new(AtomicBool::new(false));
+    let runtime = cadre::app!()
+        .database::<PrimaryDb>(SCHEMA)
+        .provide(done.clone())
+        .job::<Trace>()
+        .routes::<SubmitRoutes>()
+        .test()
+        .open()
+        .await?;
+    let response = runtime
+        .router()
+        .handle(Request::get("/submit").body(Body::empty())?)
+        .await;
+    assert_eq!(response.status(), 200);
+    let outcome = runtime
+        .admission()
+        .unwrap()
+        .process_one(cadre::CancellationToken::new())
+        .await?;
+    assert!(
+        matches!(outcome, ProcessOutcome::Acked { .. }),
+        "{outcome:?}"
+    );
+    let background = runtime.background();
+    assert!(
+        runtime
+            .run_workers_until(None, async {})
+            .await?
+            .drained_cleanly()
+    );
+    assert!(done.load(Ordering::SeqCst));
+    assert_eq!(
+        background.spawn("late", async { Ok(()) }).unwrap_err(),
+        SpawnRejected::Draining
+    );
+    Ok(())
+}
+
+#[derive(Default)]
+struct SubmitRoutes(Routes);
+impl RouteTree for SubmitRoutes {
+    fn root_scope(&self) -> &Scope {
+        self.0.root_scope()
+    }
+}
+impl Mountable for SubmitRoutes {
+    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
+        builder.mount(
+            self.0
+                .0
+                .lit("submit")
+                .get()
+                .route(submit)
+                .format(Format::Html),
+        )
+    }
+}
+
+fn configured() -> App {
+    cadre::app!()
+        .database::<PrimaryDb>(SCHEMA)
+        .provide(Client("fake".into()))
+        .share::<Budget>(4, |g| {
+            g.job::<Message>(Priority::High).job::<Trace>(Priority::Low)
+        })
+        .routine::<Refresh>()
+        .housekeeping(Housekeeping::Disabled)
+        .routes::<Routes>()
+}
+
+fn document(body: &str) -> ConfigDocument<'static> {
+    ConfigDocument::from_toml_str_with_env(
+        &format!("[app]\nprofile='test'\n[databases.main]\nmemory=true\nauto_schema=true\n{body}"),
+        None,
+        |_| None,
+    )
+    .unwrap()
+}
+
+const OVERRIDES: &str = r#"
+[jobs]
+lease_duration_secs=21
+[jobs.policy.message]
+lease_duration_secs=6
+backoff_base_secs=2
+backoff_max_secs=12
+concurrency=2
+[limits.budget]
+max=1
+[routines]
+lease_duration_secs=25
+[routines.refresh]
+enabled=true
+lease_duration_secs=8
+"#;
+
+#[tokio::test]
+async fn work_config_and_description() -> Result<()> {
+    let runtime = configured()
+        .test()
+        .config_document(document(OVERRIDES))
+        .open()
+        .await?;
+    let desc = runtime.describe();
+    assert_eq!(desc.jobs[0].cap, Some(2));
+    assert_eq!(desc.jobs[0].priority, "high");
+    assert_eq!(desc.jobs[0].execution, "async");
+    assert_eq!(desc.jobs[0].limit, Some("budget"));
+    assert_eq!(desc.limits[0].max, 1);
+    assert_eq!(desc.limits[0].scope, "process");
+    assert_eq!(desc.routines[0].lease_duration_secs, 8);
+    assert_eq!(desc.routines[0].cursor, "memory");
+    assert_eq!(desc.routines[0].lease, "per_replica");
+    assert!(desc.routines[0].cadence.contains("Every"));
+    assert_eq!(runtime.admissions().len(), 2);
+    let disabled = configured()
+        .test()
+        .config_document(document("[routines.refresh]\nenabled=false"))
+        .open()
+        .await?;
+    assert!(disabled.routine_runner().is_none());
+    for bad in [
+        "[jobs.policy.unknown]\nconcurrency=1",
+        "[limits.unknown]\nmax=1",
+        "[routines.unknown]\nenabled=false",
+        "[jobs]\nlease_duration_secs=0",
+        "[jobs.policy.message]\nbackoff_base_secs=9\nbackoff_max_secs=2",
+        "[routines.refresh]\ntypo=3",
+        "[limits.budget]\nmax=1\ntypo=true",
+    ] {
+        assert!(
+            configured()
+                .test()
+                .config_document(document(bad))
+                .open()
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PaymentConfig {
+    key: cadre::Secret<String>,
+}
+impl cadre::ConfigSection for PaymentConfig {
+    const PATH: &'static str = "services.payment";
+}
+#[derive(Clone)]
+struct Payment;
+impl Service for Payment {
+    type Inputs = Section<PaymentConfig>;
+    fn boot(config: PaymentConfig) -> Result<Self> {
+        assert!(!config.key.expose().is_empty());
+        Ok(Self)
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct Charge;
+impl Job for Charge {
+    type Inputs = Shared<Payment>;
+    const NAME: &'static str = "charge";
+    async fn run(self, _: &JobCx, _: Delivery, _: Payment) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn narrow_workers_skip_unused_secrets() -> Result<()> {
+    let app = || {
+        cadre::app!()
+            .database::<PrimaryDb>(SCHEMA)
+            .service::<Payment>()
+            .provide(Client("fake".into()))
+            .share::<Budget>(1, |g| g.job::<Message>(Priority::Normal))
+            .job::<Charge>()
+            .routine::<Refresh>()
+            .routes::<Routes>()
+    };
+    let config = document("[services.payment]\nkey='${secret:missing_payment}'");
+    for name in ["message", "limit:budget", "routine:refresh"] {
+        app().run_selected_until(&config, &[name], async {}).await?;
+    }
+    assert!(
+        app()
+            .run_selected_until(&config, &["charge"], async {})
+            .await
+            .is_err()
+    );
+    assert!(
+        app()
+            .run_selected_until(&config, &["missing"], async {})
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_policy_limit_survives_transient_claim_failure() -> Result<()> {
+    let runtime = configured()
+        .test()
+        .config_document(document(OVERRIDES))
+        .open()
+        .await?;
+    let mut db = runtime.db();
+    let mut tx = db.begin().await?;
+    runtime
+        .jobs()
+        .enqueue_in(&mut tx, Message, Default::default())
+        .await?;
+    tx.commit().await?;
+    cadre::exec_sql_with_placeholders(
+        &mut db,
+        "CREATE TRIGGER busy BEFORE UPDATE ON cadre_outbox BEGIN SELECT RAISE(ABORT,'busy'); END",
+        [],
+    )
+    .await?;
+    let signal = async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cadre::exec_sql_with_placeholders(&mut db, "DROP TRIGGER busy", [])
+            .await
+            .unwrap();
+        loop {
+            let rows = cadre::data::OutboxEntry::all().exec(&mut db).await.unwrap();
+            if rows[0].state == cadre::data::OutboxState::Done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let report = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.run_workers_until(None, signal),
+    )
+    .await??;
+    assert!(report.drained_cleanly());
+    Ok(())
 }

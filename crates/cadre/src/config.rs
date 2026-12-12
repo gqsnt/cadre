@@ -254,7 +254,90 @@ impl QueueConfig {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JobsConfig {
+    pub lease_duration_secs: Option<u64>,
+    pub policy: BTreeMap<String, JobPolicyConfig>,
     pub queues: BTreeMap<String, QueueConfig>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JobPolicyConfig {
+    pub lease_duration_secs: Option<u64>,
+    pub backoff_base_secs: Option<u64>,
+    pub backoff_max_secs: Option<u64>,
+    pub concurrency: Option<usize>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitConfig {
+    pub max: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoutineConfig {
+    pub enabled: Option<bool>,
+    pub lease_duration_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RoutinesConfig {
+    pub lease_duration_secs: Option<u64>,
+    #[serde(flatten)]
+    pub entries: BTreeMap<String, RoutineConfig>,
+}
+
+impl JobsConfig {
+    pub(crate) fn validate_work(
+        &self,
+        limits: &BTreeMap<String, LimitConfig>,
+        routines: &RoutinesConfig,
+    ) -> Result<(), ConfigError> {
+        fn lease(path: &str, seconds: Option<u64>) -> Result<(), ConfigError> {
+            if seconds.is_some_and(|s| s == 0 || s > i64::MAX as u64) {
+                return Err(ConfigError::new(
+                    format!("{path}.lease_duration_secs"),
+                    "must be a positive signed duration",
+                ));
+            }
+            Ok(())
+        }
+        lease("jobs", self.lease_duration_secs)?;
+        lease("routines", routines.lease_duration_secs)?;
+        for (name, r) in &routines.entries {
+            lease(&child_path("routines", name), r.lease_duration_secs)?;
+        }
+        for (name, l) in limits {
+            if l.max > tokio::sync::Semaphore::MAX_PERMITS {
+                return Err(ConfigError::new(
+                    format!("limits.{name}.max"),
+                    "capacity out of range",
+                ));
+            }
+        }
+        for (name, p) in &self.policy {
+            let path = child_path("jobs.policy", name);
+            lease(&path, p.lease_duration_secs)?;
+            if p.concurrency
+                .is_some_and(|n| n > tokio::sync::Semaphore::MAX_PERMITS)
+            {
+                return Err(ConfigError::new(
+                    format!("{path}.concurrency"),
+                    "capacity out of range",
+                ));
+            }
+            let base = p.backoff_base_secs.unwrap_or(1);
+            let max = p.backoff_max_secs.unwrap_or(300);
+            if base == 0 || base > max || max > i64::MAX as u64 {
+                return Err(ConfigError::new(
+                    format!("{path}.backoff_base_secs"),
+                    "backoff must be positive and no greater than backoff_max_secs",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Built-in application settings. Other fields under `app` remain available to typed sections.
@@ -485,6 +568,8 @@ struct FileConfig {
     databases: BTreeMap<String, DatabaseConfig>,
     queue: Option<QueueConfig>,
     jobs: JobsConfig,
+    limits: BTreeMap<String, LimitConfig>,
+    routines: RoutinesConfig,
     server: ServerConfig,
     auth: AuthConfig,
     flash: FlashConfig,
@@ -514,6 +599,8 @@ pub struct Config {
     pub(crate) databases: BTreeMap<String, DatabaseConfig>,
     pub(crate) queue: QueueConfig,
     pub(crate) jobs: JobsConfig,
+    pub(crate) limits: BTreeMap<String, LimitConfig>,
+    pub(crate) routines: RoutinesConfig,
     pub(crate) server: ServerConfig,
     pub(crate) auth: AuthConfig,
     pub(crate) flash: FlashConfig,
@@ -550,6 +637,12 @@ impl Config {
     }
     pub fn queue(&self) -> &QueueConfig {
         &self.queue
+    }
+    pub fn limits(&self) -> &BTreeMap<String, LimitConfig> {
+        &self.limits
+    }
+    pub fn routines(&self) -> &RoutinesConfig {
+        &self.routines
     }
     pub fn jobs(&self) -> &JobsConfig {
         &self.jobs
@@ -703,6 +796,9 @@ memory = true
             secret_paths: &secret_paths,
         }
         .decode()?;
+        config
+            .jobs
+            .validate_work(&config.limits, &config.routines)?;
         if config.database.is_some() && !config.databases.is_empty() {
             return Err(ConfigError::new(
                 "database",
@@ -749,6 +845,8 @@ memory = true
             databases: config.databases,
             queue: config.queue.unwrap_or_default(),
             jobs: config.jobs,
+            limits: config.limits,
+            routines: config.routines,
             server: config.server,
             auth: config.auth,
             flash: config.flash,

@@ -2,7 +2,7 @@
 
 use std::{
     any::{TypeId, type_name},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     marker::PhantomData,
     path::Path,
     sync::Arc,
@@ -103,23 +103,21 @@ impl<P, R: List, I> AppBuilder<P, R, I> {
     where
         J::Inputs: InputNeeds,
     {
-        self.app.record_job::<J>();
-        self.app.work_plan = self.app.work_plan.job::<J>();
+        self.app.record_job::<J>(None, Priority::Normal, None);
         AppBuilder::wrap(self.app)
     }
     pub fn job_max<J: Job>(mut self, max: usize) -> AppBuilder<P, WithInputs<R, J::Inputs>, I>
     where
         J::Inputs: InputNeeds,
     {
-        self.app.record_job::<J>();
-        self.app.work_plan = self.app.work_plan.job_max::<J>(max);
+        self.app.record_job::<J>(None, Priority::Normal, Some(max));
         AppBuilder::wrap(self.app)
     }
     pub fn routine<T: cadre_jobs::Routine>(mut self) -> AppBuilder<P, WithInputs<R, T::Inputs>, I>
     where
         T::Inputs: InputNeeds,
     {
-        self.app.routines = self.app.routines.register::<T>();
+        self.app.add_routine::<T>(false);
         AppBuilder::wrap(self.app)
     }
 }
@@ -135,11 +133,8 @@ where
         make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,
     ) -> App {
         if self.app.routine_housekeeping != Some(Housekeeping::Disabled) {
-            self.app.routines = self
-                .app
-                .routines
-                .register_default::<PurgeExpiredFlash>()
-                .register_default::<PurgeExpiredIdempotency>();
+            self.app.add_routine::<PurgeExpiredFlash>(true);
+            self.app.add_routine::<PurgeExpiredIdempotency>(true);
         }
         self.app.routes_with(make)
     }
@@ -148,7 +143,7 @@ where
     }
 }
 
-type GroupStep = Box<dyn FnOnce(&mut App, &mut cadre_jobs::ShareGroup<'_>)>;
+type GroupStep = Box<dyn FnOnce(&mut App, &'static str)>;
 /// Return the completed group from the closure so its inputs are checked.
 #[must_use]
 pub struct JobGroup<R> {
@@ -180,12 +175,8 @@ impl<R: List> JobGroup<R> {
     where
         J::Inputs: InputNeeds,
     {
-        self.steps.push(Box::new(move |app, group| {
-            app.record_job::<J>();
-            match max {
-                Some(max) => group.job_max::<J>(priority, max),
-                None => group.job::<J>(priority),
-            };
+        self.steps.push(Box::new(move |app, limit| {
+            app.record_job::<J>(Some(limit), priority, max)
         }));
         JobGroup {
             steps: self.steps,
@@ -203,12 +194,20 @@ impl<P, R: List, N: List, I> AppBuilder<P, R, (N, I)> {
             steps: vec![],
             state: PhantomData,
         });
-        let plan = std::mem::take(&mut self.app.work_plan);
-        self.app.work_plan = plan.share::<L>(max, |g| {
-            for step in group.steps {
-                step(&mut self.app, g);
-            }
+        self.app.limits.push(LimitDecl {
+            name: L::NAME,
+            max,
+            install: |plan, max, jobs| {
+                plan.share::<L>(max, |group| {
+                    for job in jobs {
+                        (job.shared)(group, job.priority, job.cap);
+                    }
+                })
+            },
         });
+        for step in group.steps {
+            step(&mut self.app, L::NAME);
+        }
         AppBuilder::wrap(self.app)
     }
 }
@@ -258,8 +257,12 @@ pub struct App {
     debug_fallback_dir: Option<&'static str>,
     pub(crate) databases: Vec<DatabaseDeclaration>,
     pub(crate) services: ServiceGraph,
-    work_plan: WorkPlan,
-    routines: RoutineRegistry,
+    registry: JobRegistryBuilder,
+    limits: Vec<LimitDecl>,
+    routine_decls: Vec<RoutineDecl>,
+    routines: BTreeMap<u64, RoutineRegistry>,
+    plans: Vec<AdmissionPlan>,
+    inventory: crate::describe::Metadata,
     routine_housekeeping: Option<Housekeeping>,
     queues: Vec<QueueDeclaration>,
     housekeeping: bool,
@@ -311,7 +314,41 @@ impl App {
         self
     }
 
-    fn record_job<J: Job>(&mut self) {
+    fn add_routine<T: crate::Routine>(&mut self, default: bool) {
+        if default
+            && self
+                .routine_decls
+                .iter()
+                .any(|r| r.marker == TypeId::of::<T>())
+        {
+            return;
+        }
+        self.routine_decls.push(RoutineDecl {
+            marker: TypeId::of::<T>(),
+            name: T::NAME,
+            lease: T::LEASE,
+            cursor: T::CURSOR,
+            cadence: T::cadence,
+            install: RoutineRegistry::register::<T>,
+        });
+    }
+
+    fn record_job<J: Job>(
+        &mut self,
+        limit: Option<&'static str>,
+        priority: Priority,
+        cap: Option<usize>,
+    ) {
+        let mut job = JobDeclaration::new::<J>();
+        job.v2 = true;
+        job.limit = limit;
+        job.priority = priority;
+        job.cap = cap;
+        self.register_default::<J>(job);
+    }
+
+    fn register_default<J: Job>(&mut self, job: JobDeclaration) {
+        self.registry = std::mem::take(&mut self.registry).register_on::<DefaultQueue, J>();
         if !self
             .queues
             .iter()
@@ -321,14 +358,42 @@ impl App {
             queue.implicit = true;
             self.queues.push(queue);
         }
-        WorkVisitor(self).job::<DefaultQueue, J>();
+        self.queues
+            .iter_mut()
+            .find(|q| q.marker == TypeId::of::<DefaultQueue>())
+            .unwrap()
+            .jobs
+            .push(job);
+        let (entries, errors) = JobSchedules::<J>::collect();
+        self.schedules.extend(entries);
+        self.schedule_errors.extend(errors);
+    }
+
+    fn legacy_housekeeping(&mut self, flash: bool) {
+        fn add<J: Job>(app: &mut App) {
+            if !app
+                .queues
+                .iter()
+                .filter(|q| q.marker == TypeId::of::<DefaultQueue>())
+                .flat_map(|q| &q.jobs)
+                .any(|job| job.marker == TypeId::of::<J>())
+            {
+                app.register_default::<J>(JobDeclaration::new::<J>());
+            }
+        }
+        if self.housekeeping {
+            if flash {
+                add::<PurgeExpiredFlash>(self);
+            }
+            add::<PurgeExpiredIdempotency>(self);
+        }
     }
 
     /// Registers the queues, handlers, producers and schedules of a work catalog.
     pub fn work<C: Catalog>(mut self, housekeeping: Housekeeping) -> Self {
-        let registry = std::mem::take(self.work_plan.registry_mut());
+        let registry = std::mem::take(&mut self.registry);
         let jobs = registry.register_catalog::<C>(&mut WorkVisitor(&mut self));
-        *self.work_plan.registry_mut() = jobs;
+        self.registry = jobs;
         if housekeeping == Housekeeping::Enabled {
             self.housekeeping = true;
         }
@@ -490,40 +555,188 @@ impl App {
         }
     }
 
+    fn configure_limits(&mut self, limits: &BTreeMap<String, crate::LimitConfig>) -> Result<()> {
+        let mut known = BTreeSet::new();
+        for l in &mut self.limits {
+            if l.name.trim().is_empty() || !known.insert(l.name) {
+                return Err(Error::msg(format!(
+                    "empty or duplicate limit name: {}",
+                    l.name
+                )));
+            }
+            if let Some(cfg) = limits.get(l.name) {
+                l.max = cfg.max;
+            }
+            self.inventory.limits.push(crate::LimitDescription {
+                name: l.name,
+                max: l.max,
+                scope: "process",
+            });
+        }
+        for name in limits.keys() {
+            if !known.contains(name.as_str()) {
+                return Err(Error::msg(format!("unknown limit in limits.{name}")));
+            }
+        }
+        self.inventory.limits.sort_by_key(|l| l.name);
+        Ok(())
+    }
+
+    fn configure_routines(
+        &mut self,
+        routines: &crate::RoutinesConfig,
+        only: &[String],
+    ) -> Result<()> {
+        let mut known = BTreeSet::new();
+        for r in &self.routine_decls {
+            if r.name.trim().is_empty() || !known.insert(r.name) {
+                return Err(Error::msg(format!(
+                    "empty or duplicate routine name: {}",
+                    r.name
+                )));
+            }
+            let cfg = routines.entries.get(r.name);
+            let enabled = cfg.and_then(|c| c.enabled).unwrap_or(true);
+            let lease = cfg
+                .and_then(|c| c.lease_duration_secs)
+                .or(routines.lease_duration_secs)
+                .unwrap_or_else(|| crate::CronSectionConfig::default().lease_duration_secs);
+            if enabled && matches_only(only, "routine", r.name) {
+                let registry = self.routines.entry(lease).or_default();
+                *registry = (r.install)(std::mem::take(registry));
+            }
+            self.inventory.routines.push(crate::RoutineDescription {
+                name: r.name,
+                lease: match r.lease {
+                    crate::Lease::PerReplica => "per_replica",
+                    crate::Lease::Exclusive => "exclusive",
+                },
+                cursor: format!("{:?}", r.cursor).to_lowercase(),
+                cadence: format!("{:?}", (r.cadence)()),
+                lease_duration_secs: lease,
+                enabled,
+            });
+        }
+        for name in routines.entries.keys() {
+            if !known.contains(name.as_str()) {
+                return Err(Error::msg(format!("unknown routine in routines.{name}")));
+            }
+        }
+        self.inventory.routines.sort_by_key(|r| r.name);
+        Ok(())
+    }
+
+    fn configure_work(
+        &mut self,
+        settings: &crate::JobsConfig,
+        limits: &BTreeMap<String, crate::LimitConfig>,
+        routines: &crate::RoutinesConfig,
+        only: &[String],
+        select_default: bool,
+    ) -> Result<()> {
+        settings.validate_work(limits, routines)?;
+        self.configure_limits(limits)?;
+        self.configure_routines(routines, only)?;
+        let mut known = BTreeSet::new();
+        let jobs = self
+            .queues
+            .iter_mut()
+            .filter(|q| q.name == DefaultQueue::NAME)
+            .flat_map(|q| &mut q.jobs)
+            .collect::<Vec<_>>();
+        for name in settings.policy.keys() {
+            if !jobs.iter().any(|j| j.name == name) {
+                return Err(Error::msg(format!("unknown job in jobs.policy.{name}")));
+            }
+        }
+        for selector in only {
+            let one = std::slice::from_ref(selector);
+            if !jobs.iter().any(|j| j.selected(one))
+                && !self
+                    .routine_decls
+                    .iter()
+                    .any(|r| matches_only(one, "routine", r.name))
+            {
+                return Err(Error::msg(format!(
+                    "unknown job, limit or routine `{selector}`"
+                )));
+            }
+        }
+        if !select_default {
+            return Ok(());
+        }
+        if !jobs.iter().any(|j| j.v2)
+            && only.is_empty()
+            && settings.policy.is_empty()
+            && settings.lease_duration_secs.is_none()
+        {
+            return Ok(());
+        }
+        let base = settings
+            .queues
+            .get(DefaultQueue::NAME)
+            .cloned()
+            .unwrap_or_default();
+        let mut timed = Vec::new();
+        for job in jobs {
+            if !known.insert(job.name) {
+                return Err(Error::msg(format!(
+                    "duplicate admission job name: {}",
+                    job.name
+                )));
+            }
+            let policy = settings.policy.get(job.name).cloned().unwrap_or_default();
+            job.cap = policy.concurrency.or(job.cap);
+            let mut queue = base.clone();
+            let lease = policy.lease_duration_secs.or(settings.lease_duration_secs);
+            if let Some(lease) = lease {
+                queue.lease_duration_secs = lease;
+            }
+            queue.backoff_base_secs = policy.backoff_base_secs.or(queue.backoff_base_secs);
+            queue.backoff_max_secs = policy.backoff_max_secs.or(queue.backoff_max_secs);
+            let mut worker = queue.to_worker_config(DefaultQueue::NAME)?;
+            if lease.is_some() {
+                worker.renew_interval =
+                    std::time::Duration::from_secs(queue.lease_duration_secs) / 3;
+            }
+            worker.validate()?;
+            let default_cap = job.limit.map_or(worker.concurrency, |name| {
+                self.limits.iter().find(|l| l.name == name).unwrap().max
+            });
+            job.cap = Some(job.cap.unwrap_or(default_cap));
+            self.inventory.jobs.push(crate::JobDescription {
+                name: job.name.into(),
+                version: job.version,
+                queue: DefaultQueue::NAME.into(),
+                cap: job.cap,
+                limit: job.limit,
+                priority: match job.priority {
+                    Priority::High => "high",
+                    Priority::Normal => "normal",
+                    Priority::Low => "low",
+                },
+                execution: match job.execution {
+                    crate::Execution::Async => "async",
+                    crate::Execution::Blocking => "blocking",
+                },
+            });
+            timed.push((&*job, worker));
+        }
+        self.plans = AdmissionPlan::partition(&timed, &self.limits, only);
+        Ok(())
+    }
+
     fn prepare_jobs(
         &mut self,
         settings: &mut crate::JobsConfig,
         flash_enabled: bool,
         selected: impl Fn(&str) -> bool,
+        only: &[String],
     ) -> std::result::Result<PreparedJobs, StartupErrors> {
         let mut errors = Vec::new();
         let housekeeping = self.housekeeping;
-        if housekeeping {
-            if !self
-                .queues
-                .iter()
-                .any(|queue| queue.name == DefaultQueue::NAME)
-            {
-                self.queues.push(QueueDeclaration::new::<DefaultQueue>());
-            } else if !self
-                .queues
-                .iter()
-                .any(|queue| queue.marker == TypeId::of::<DefaultQueue>())
-            {
-                errors.push(format!(
-                    "housekeeping requires queue `{}` to use DefaultQueue",
-                    DefaultQueue::NAME
-                ));
-            }
-        }
-
         let flash = housekeeping && flash_enabled;
-        let jobs = register_jobs(
-            std::mem::take(self.work_plan.registry_mut()),
-            &self.queues,
-            housekeeping,
-            flash,
-        );
+        let jobs = std::mem::take(&mut self.registry);
         let mut entries = std::mem::take(&mut self.schedules);
         let mut schedule_errors = std::mem::take(&mut self.schedule_errors);
         let interval =
@@ -561,7 +774,9 @@ impl App {
                 continue;
             }
             for job in &queue.jobs {
-                (job.needs)(&mut needs);
+                if job.selected(only) {
+                    (job.needs)(&mut needs);
+                }
             }
             let settings = settings.queues.entry(queue.name.to_owned()).or_default();
             match settings.to_worker_config(queue.name) {
@@ -624,6 +839,7 @@ impl App {
                     .is_some_and(|auth| auth.delegated_backend().is_some()),
             },
             extensions,
+            ..self.inventory.clone()
         }
     }
 
@@ -631,9 +847,19 @@ impl App {
         &mut self,
         document: &ConfigDocument<'_>,
         selected: impl Fn(&str) -> bool,
+        only: &[String],
     ) -> Result<PreparedJobs> {
         let flash = self.housekeeping && document.flash_enabled()?;
-        Ok(self.prepare_jobs(&mut document.jobs_config(&selected)?, flash, selected)?)
+        self.legacy_housekeeping(flash);
+        let mut settings = document.jobs_config(&selected)?;
+        self.configure_work(
+            &settings,
+            &document.setting("limits", BTreeMap::new())?,
+            &document.setting("routines", crate::RoutinesConfig::default())?,
+            only,
+            selected(DefaultQueue::NAME),
+        )?;
+        Ok(self.prepare_jobs(&mut settings, flash, selected, only)?)
     }
 
     pub(crate) fn describe_plan(
@@ -642,7 +868,7 @@ impl App {
     ) -> Result<crate::AppDescription> {
         self.validate_inputs(&ServiceOverrides::new())?;
         self.validate_database_declarations()?;
-        let plan = self.document_jobs(document, |_| true)?;
+        let plan = self.document_jobs(document, |_| true, &[])?;
         let metadata = self.metadata();
         let boot = Boot {
             profile: document.profile(),
@@ -690,16 +916,26 @@ impl App {
         mut self,
         document: &ConfigDocument<'_>,
         queues: Option<&[String]>,
+        only: &[String],
+        signal: impl Future<Output = ()>,
     ) -> Result<()> {
         use std::{collections::HashMap, time::Duration};
         let selected = |name: &str| {
-            queues
-                .is_some_and(|filter| filter.is_empty() || filter.iter().any(|queue| queue == name))
+            (only.is_empty() || name == DefaultQueue::NAME)
+                && queues.is_some_and(|filter| {
+                    filter.is_empty() || filter.iter().any(|queue| queue == name)
+                })
         };
-        let plan = self.document_jobs(document, selected)?;
+        let plan = self.document_jobs(document, selected, only)?;
         let mut needs = plan.needs;
-        if queues.is_none() {
-            self.routines.describe_inputs(&mut needs);
+        let run_routines = queues.is_none() || !only.is_empty();
+        if run_routines {
+            for registry in self.routines.values() {
+                registry.describe_inputs(&mut needs);
+            }
+        }
+        if !only.is_empty() && self.plans.is_empty() && self.routines.is_empty() {
+            return Err(Error::msg("no enabled work matches --only"));
         }
         needs.database::<PrimaryDb>();
         if let Some(filter) = queues {
@@ -708,7 +944,7 @@ impl App {
                     return Err(Error::msg(format!("undeclared queue `{name}`")));
                 }
             }
-            if self.queues.is_empty() {
+            if self.queues.is_empty() && only.is_empty() {
                 return Err(Error::msg("no worker queues configured"));
             }
         }
@@ -764,19 +1000,12 @@ impl App {
         )?;
         let mut supervisor = crate::Supervisor::background_only(crate::SupervisorHandle::new())
             .drain(Duration::from_secs(drain));
+        let mut admissions = crate::app::Admissions::default();
         if queues.is_some() {
+            let has_admission = !self.plans.is_empty();
+            (admissions, _) = crate::app::Admissions::bind(self.plans, &db, &clock, &registry)?;
             for (_, worker) in plan.workers {
-                if worker.queue == DefaultQueue::NAME && !self.work_plan.is_empty() {
-                    supervisor = supervisor.admission(cadre_jobs::AdmissionArbiter::bind(
-                        db.clone(),
-                        clock.clone(),
-                        std::mem::take(&mut self.work_plan),
-                        registry.clone(),
-                        cadre_jobs::AdmissionConfig {
-                            worker,
-                            ..Default::default()
-                        },
-                    )?);
+                if !only.is_empty() || (worker.queue == DefaultQueue::NAME && has_admission) {
                     continue;
                 }
                 supervisor = supervisor.workers(crate::WorkerPool::from_shared_clock(
@@ -786,11 +1015,16 @@ impl App {
                     worker,
                 )?);
             }
-        } else {
+        }
+        if queues.is_none() || !self.routines.is_empty() && run_routines {
             let config = document.setting("cron", crate::CronSectionConfig::default())?;
-            if !config.enabled || (schedules.is_empty() && self.routines.is_empty()) {
+            if only.is_empty()
+                && (!config.enabled || schedules.is_empty())
+                && self.routines.is_empty()
+            {
                 return Err(Error::msg("no cron schedules configured"));
             }
+            let run_cron = config.enabled && only.is_empty();
             let lease = i64::try_from(config.lease_duration_secs)
                 .map_err(|_| Error::msg("cron lease duration out of range"))?;
             let config = crate::CronConfig {
@@ -798,22 +1032,25 @@ impl App {
                 poll_interval: Duration::from_millis(config.poll_interval_ms),
                 ..Default::default()
             };
-            if !self.routines.is_empty() {
+            for (lease, routines) in self.routines {
                 supervisor = supervisor.routines(cadre_jobs::RoutineRunner::from_shared_clock(
                     db.clone(),
                     clock.clone(),
                     registry.clone(),
-                    self.routines,
-                    config.clone(),
+                    routines,
+                    crate::CronConfig {
+                        lease_duration: SignedDuration::from_secs(lease as i64),
+                        ..config.clone()
+                    },
                 )?);
             }
-            if !schedules.is_empty() {
+            if run_cron && !schedules.is_empty() {
                 supervisor = supervisor.cron(crate::CronScheduler::from_shared_clock(
                     db, clock, registry, schedules, config,
                 )?);
             }
         }
-        supervisor.run_until(crate::shutdown_signal()).await;
+        admissions.install(supervisor)?.run_until(signal).await;
         Ok(())
     }
 
@@ -821,7 +1058,7 @@ impl App {
         &mut self,
         document: &ConfigDocument<'_>,
     ) -> Result<JobRegistryBuilder> {
-        Ok(self.document_jobs(document, |_| true)?.jobs)
+        Ok(self.document_jobs(document, |_| true, &[])?.jobs)
     }
 
     async fn build(
@@ -840,7 +1077,10 @@ impl App {
         overrides: &ServiceOverrides,
     ) -> std::result::Result<PreparedJobs, StartupErrors> {
         self.validate_inputs(overrides)?;
-        self.prepare_jobs(&mut config.jobs, config.flash.enabled, |_| true)
+        self.legacy_housekeeping(config.flash.enabled);
+        self.configure_work(&config.jobs, &config.limits, &config.routines, &[], true)
+            .map_err(startup_error)?;
+        self.prepare_jobs(&mut config.jobs, config.flash.enabled, |_| true, &[])
     }
 
     pub(crate) async fn build_prepared(
@@ -868,7 +1108,7 @@ impl App {
         for (install, worker) in plan.workers {
             builder = install(builder, worker);
         }
-        builder.work_plan = self.work_plan;
+        builder.work_plans = Some(self.plans);
         builder.routines = self.routines;
         builder = builder.jobs(|_| plan.jobs).cron(|_| plan.cron);
         let mut runtime = builder
@@ -969,28 +1209,6 @@ impl Boot<'_> {
     }
 }
 
-fn register_jobs(
-    mut registry: JobRegistryBuilder,
-    queues: &[QueueDeclaration],
-    housekeeping: bool,
-    flash: bool,
-) -> JobRegistryBuilder {
-    let on_default = |id| {
-        queues
-            .iter()
-            .filter(|queue| queue.marker == TypeId::of::<DefaultQueue>())
-            .flat_map(|queue| &queue.jobs)
-            .any(|job| job.marker == id)
-    };
-    if flash && !on_default(TypeId::of::<PurgeExpiredFlash>()) {
-        registry = registry.register_on::<DefaultQueue, PurgeExpiredFlash>();
-    }
-    if housekeeping && !on_default(TypeId::of::<PurgeExpiredIdempotency>()) {
-        registry = registry.register_on::<DefaultQueue, PurgeExpiredIdempotency>();
-    }
-    registry
-}
-
 struct WorkVisitor<'a>(&'a mut App);
 
 impl CatalogVisitor for WorkVisitor<'_> {
@@ -1015,10 +1233,7 @@ impl CatalogVisitor for WorkVisitor<'_> {
             .iter_mut()
             .rfind(|q| q.marker == TypeId::of::<Q>())
             .expect("queue visited before its members");
-        queue.jobs.push(JobDeclaration {
-            marker: TypeId::of::<J>(),
-            needs: J::Inputs::describe,
-        });
+        queue.jobs.push(JobDeclaration::new::<J>());
         let (entries, errors) = JobSchedules::<J>::collect();
         self.0.schedules.extend(entries);
         self.0.schedule_errors.extend(errors);
@@ -1042,7 +1257,148 @@ struct QueueDeclaration {
     jobs: Vec<JobDeclaration>,
 }
 
+fn matches_only(only: &[String], kind: &str, name: &str) -> bool {
+    only.is_empty()
+        || only
+            .iter()
+            .any(|s| s == name || s.split_once(':') == Some((kind, name)))
+}
+impl JobDeclaration {
+    fn new<J: Job>() -> Self {
+        Self {
+            name: J::NAME,
+            version: J::VERSION,
+            execution: J::EXECUTION,
+            priority: Priority::Normal,
+            cap: None,
+            limit: None,
+            v2: false,
+            standalone: WorkPlan::job_max::<J>,
+            shared: |g, p, c| {
+                if let Some(max) = c {
+                    g.job_max::<J>(p, max);
+                } else {
+                    g.job::<J>(p);
+                }
+            },
+            marker: TypeId::of::<J>(),
+            needs: J::Inputs::describe,
+        }
+    }
+    fn selected(&self, only: &[String]) -> bool {
+        matches_only(only, "job", self.name)
+            || self.limit.is_some_and(|l| matches_only(only, "limit", l))
+    }
+}
+struct RoutineDecl {
+    marker: TypeId,
+    name: &'static str,
+    lease: crate::Lease,
+    cursor: crate::Cursor,
+    cadence: fn() -> crate::Cadence,
+    install: fn(RoutineRegistry) -> RoutineRegistry,
+}
+struct LimitDecl {
+    name: &'static str,
+    max: usize,
+    install: fn(WorkPlan, usize, &[&JobDeclaration]) -> WorkPlan,
+}
+pub(crate) struct AdmissionPlan {
+    pub work: WorkPlan,
+    pub worker: crate::WorkerConfig,
+    pub names: Vec<&'static str>,
+    pub shared: Option<(&'static str, usize, Priority)>,
+}
+impl AdmissionPlan {
+    fn partition(
+        timed: &[(&JobDeclaration, crate::WorkerConfig)],
+        limits: &[LimitDecl],
+        only: &[String],
+    ) -> Vec<Self> {
+        let mut plans = Vec::new();
+        // bind() adds all default-queue names. Explicit zero-cap lanes keep
+        // each arbiter confined to the names assigned to its timing policy.
+        let same = |a: &crate::WorkerConfig, b: &crate::WorkerConfig| {
+            a.lease_duration == b.lease_duration
+                && a.backoff == b.backoff
+                && a.renew_interval == b.renew_interval
+        };
+        // A limit that spans timing policies needs one coordinator. Give
+        // each member its own lane so the coordinator can weight priorities.
+        let mut first_policy = BTreeMap::new();
+        let mut mixed = BTreeSet::new();
+        for (job, worker) in timed {
+            if let Some(limit) = job.limit
+                && job.selected(only)
+                && let Some(previous) = first_policy.insert(limit, worker)
+                && !same(previous, worker)
+            {
+                mixed.insert(limit);
+            }
+        }
+        let mut assigned = BTreeSet::new();
+        for &(first, ref worker) in timed {
+            if !first.selected(only) || assigned.contains(first.name) {
+                continue;
+            }
+            let mut work = WorkPlan::new();
+            let mut names = Vec::new();
+            let mut grouped = Vec::new();
+            let shared = first.limit.filter(|name| mixed.contains(name)).map(|name| {
+                (
+                    name,
+                    limits.iter().find(|l| l.name == name).unwrap().max,
+                    first.priority,
+                )
+            });
+            for &(j, ref other) in timed {
+                if j.name == first.name
+                    || (shared.is_none()
+                        && j.selected(only)
+                        && same(worker, other)
+                        && !j.limit.is_some_and(|name| mixed.contains(name)))
+                {
+                    assigned.insert(j.name);
+                    names.push(j.name);
+                    if j.limit.is_some() {
+                        grouped.push(j);
+                    } else {
+                        work = (j.standalone)(work, j.cap.unwrap());
+                    }
+                } else {
+                    work = (j.standalone)(work, 0);
+                }
+            }
+            for l in limits {
+                let members = grouped
+                    .iter()
+                    .copied()
+                    .filter(|j| j.limit == Some(l.name))
+                    .collect::<Vec<_>>();
+                if !members.is_empty() {
+                    work = (l.install)(work, l.max, &members);
+                }
+            }
+            plans.push(AdmissionPlan {
+                work,
+                worker: worker.clone(),
+                names,
+                shared,
+            });
+        }
+        plans
+    }
+}
 struct JobDeclaration {
+    name: &'static str,
+    version: u32,
+    execution: crate::Execution,
+    priority: Priority,
+    cap: Option<usize>,
+    limit: Option<&'static str>,
+    v2: bool,
+    standalone: fn(WorkPlan, usize) -> WorkPlan,
+    shared: fn(&mut cadre_jobs::ShareGroup<'_>, Priority, Option<usize>),
     marker: TypeId,
     needs: fn(&mut crate::JobNeeds),
 }

@@ -88,9 +88,10 @@ impl RuntimeScope {
         self.jobs()?.jobs_for::<C>()
     }
 
-    pub fn jobs(&self) -> Result<&JobRegistry> {
+    pub fn jobs(&self) -> Result<crate::JobProducer> {
         self.jobs
-            .as_ref()
+            .clone()
+            .map(crate::JobProducer::new)
             .ok_or_else(|| Error::msg("jobs were not requested (call .jobs() on RuntimeLoader)"))
     }
 
@@ -526,9 +527,15 @@ enum Mode {
         /// Comma-separated queue names. Defaults to all configured queues.
         #[arg(long, value_delimiter = ',')]
         queues: Vec<String>,
+        /// Job, limit or routine names, optionally qualified with job:, limit: or routine:.
+        #[arg(long, value_delimiter = ',', conflicts_with = "queues")]
+        only: Vec<String>,
     },
     /// Run the cron scheduler.
-    Cron,
+    Cron {
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+    },
     /// Apply database migrations.
     Migrate {
         /// Apply migrations to only this database.
@@ -556,6 +563,20 @@ where
 }
 
 impl App {
+    /// Run only the named jobs, limits or routines, resolving their inputs on demand.
+    pub async fn run_selected_until(
+        self,
+        document: &ConfigDocument<'_>,
+        only: &[&str],
+        signal: impl Future<Output = ()>,
+    ) -> Result<()> {
+        if only.is_empty() {
+            return Err(Error::msg("expected a job, limit or routine selector"));
+        }
+        let names = only.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        self.background(document, Some(&[]), &names, signal).await
+    }
+
     pub fn runtime(self) -> RuntimeLoader<'static> {
         RuntimeLoader {
             blueprint: self,
@@ -608,15 +629,23 @@ impl App {
         let path = app.config_path(args.config)?;
         let document = match mode {
             Mode::Describe { .. } => ConfigDocument::load_plan(&path)?,
-            Mode::Worker { .. } | Mode::Cron => {
+            Mode::Worker { .. } | Mode::Cron { .. } => {
                 ConfigDocument::load_scoped(&path, args.secrets.as_deref())?
             }
             _ => ConfigDocument::load_files(&path, args.secrets.as_deref())?,
         };
         match &mode {
             Mode::Describe { json } => return app.describe_plan(&document)?.write_to(*json, out),
-            Mode::Worker { queues } => return app.background(&document, Some(queues)).await,
-            Mode::Cron => return app.background(&document, None).await,
+            Mode::Worker { queues, only } => {
+                return app
+                    .background(&document, Some(queues), only, shutdown_signal())
+                    .await;
+            }
+            Mode::Cron { only } => {
+                return app
+                    .background(&document, None, only, shutdown_signal())
+                    .await;
+            }
             Mode::Check => app.read_only = true,
             _ => {}
         }
@@ -760,7 +789,7 @@ impl Runtime {
         if self.supervisor_handle().is_draining()
             && matches!(
                 &mode,
-                Mode::Serve | Mode::ServeHttp | Mode::Worker { .. } | Mode::Cron
+                Mode::Serve | Mode::ServeHttp | Mode::Worker { .. } | Mode::Cron { .. }
             )
         {
             return Err(Error::msg("application is already draining"));
@@ -768,8 +797,8 @@ impl Runtime {
         match mode {
             Mode::Serve => self.serve_configured(true).await?,
             Mode::ServeHttp => self.serve_configured(false).await?,
-            Mode::Worker { queues } => self.run_configured_workers(&queues).await?,
-            Mode::Cron => {
+            Mode::Worker { queues, .. } => self.run_configured_workers(&queues).await?,
+            Mode::Cron { .. } => {
                 self.run_cron_until_ref(shutdown_signal()).await?;
             }
             Mode::Check => {
@@ -871,7 +900,8 @@ mod tests {
         assert_eq!(
             mode,
             Mode::Worker {
-                queues: vec!["a".into(), "b".into()]
+                queues: vec!["a".into(), "b".into()],
+                only: vec![]
             }
         );
     }

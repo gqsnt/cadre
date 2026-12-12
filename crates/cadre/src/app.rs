@@ -23,7 +23,7 @@ use cadre_jobs::{
     AdmissionArbiter, AdmissionConfig, CronConfig, CronSchedule, CronScheduleBuilder,
     CronScheduler, DEFAULT_DRAIN_TIMEOUT, DefaultQueue, DelegatedAuthBackend, JobRegistry,
     JobRegistryBuilder, Queue, RoutineRegistry, RoutineRunner, ShutdownReport, Supervisor,
-    SupervisorHandle, WorkPlan, WorkerConfig, WorkerPool,
+    SupervisorHandle, WorkerConfig, WorkerPool,
 };
 use cadre_route::{Get, Mountable, Params, RouteTree, RouteUrl, Scope};
 use jiff::SignedDuration;
@@ -163,8 +163,8 @@ pub struct RuntimeBuilder<const OPEN_DATABASES: bool = false> {
     databases: Vec<DatabaseDeclaration>,
     config: Option<Config>,
     configured_signed_urls: Option<SignedUrlConfig>,
-    pub(crate) work_plan: WorkPlan,
-    pub(crate) routines: RoutineRegistry,
+    pub(crate) work_plans: Option<Vec<crate::blueprint::AdmissionPlan>>,
+    pub(crate) routines: BTreeMap<u64, RoutineRegistry>,
     jobs: JobRegistryBuilder,
     db_job_steps: Vec<DbJobStep>,
     services: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
@@ -190,8 +190,8 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
             databases: Vec::new(),
             config: None,
             configured_signed_urls: None,
-            work_plan: WorkPlan::new(),
-            routines: RoutineRegistry::new(),
+            work_plans: None,
+            routines: BTreeMap::new(),
             jobs: JobRegistry::builder(),
             db_job_steps: Vec::new(),
             services: HashMap::new(),
@@ -647,7 +647,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
             config,
             configured_signed_urls: _,
             mut jobs,
-            mut work_plan,
+            work_plans,
             routines,
             db_job_steps,
             services,
@@ -661,6 +661,19 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
         } = self;
         let primary_name = PrimaryDb::NAME;
         if let Some(config) = &config {
+            // Only a blueprint has the typed declarations needed to resolve
+            // named v2 settings. Low-level builders must not ignore them.
+            if work_plans.is_none() {
+                for name in config.jobs.policy.keys() {
+                    errors.push(format!("unknown job in jobs.policy.{name}"));
+                }
+                for name in config.limits.keys() {
+                    errors.push(format!("unknown limit in limits.{name}"));
+                }
+                for name in config.routines.entries.keys() {
+                    errors.push(format!("unknown routine in routines.{name}"));
+                }
+            }
             for name in config.jobs.queues.keys() {
                 if !queues.contains_key(name.as_str()) {
                     errors.push(format!(
@@ -686,8 +699,8 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
         let handle = SupervisorHandle::new();
         let mut pools = BTreeMap::new();
         let mut scheduler = None;
-        let mut admission = None;
-        let mut runner = None;
+        let mut admission = Admissions::default();
+        let mut runners = Vec::new();
         let mut cron_schedules = Vec::new();
         let mut queue_descriptions = Vec::new();
         let service_ids: BTreeSet<_> = services.keys().copied().collect();
@@ -728,24 +741,6 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
                         name: queue.to_owned(),
                         concurrency: config.concurrency,
                     });
-                    if queue == DefaultQueue::NAME && !work_plan.is_empty() {
-                        match AdmissionArbiter::bind(
-                            db.clone(),
-                            clock.clone(),
-                            std::mem::take(&mut work_plan),
-                            registry.clone(),
-                            AdmissionConfig {
-                                worker: config.clone(),
-                                ..Default::default()
-                            },
-                        ) {
-                            Ok(arbiter) => {
-                                http = http.with(arbiter.producer());
-                                admission = Some(arbiter);
-                            }
-                            Err(err) => errors.push(format!("admission: {err}")),
-                        }
-                    }
                     match WorkerPool::from_shared_clock(
                         db.clone(),
                         clock.clone(),
@@ -758,15 +753,24 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
                         Err(err) => errors.push(format!("queue `{queue}`: {err}")),
                     }
                 }
-                if cron_enabled && !routines.is_empty() {
+                match Admissions::bind(work_plans.unwrap_or_default(), &db, &clock, &registry) {
+                    Ok((bound, producer)) => {
+                        admission = bound;
+                        http = http.with(producer);
+                    }
+                    Err(e) => errors.push(format!("admission: {e}")),
+                }
+                for (lease, routines) in routines {
+                    let mut routine_config = cron_config.clone();
+                    routine_config.lease_duration = SignedDuration::from_secs(lease as i64);
                     match RoutineRunner::from_shared_clock(
                         db.clone(),
                         clock.clone(),
                         registry.clone(),
                         routines,
-                        cron_config.clone(),
+                        routine_config,
                     ) {
-                        Ok(r) => runner = Some(r),
+                        Ok(r) => runners.push(r),
                         Err(err) => errors.push(format!("routine configuration: {err}")),
                     }
                 }
@@ -793,10 +797,14 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
         };
         // Feed runtime errors into the existing startup checks so callers receive them together
         // with HTTP errors through the same StartupErrors type.
+        let slot = crate::cx_ext::BackgroundSlot::default();
         let router = http
+            .with(slot.clone())
             .with(handle.clone())
             .with_startup_check(move |_, startup_errors| startup_errors.extend(errors))
             .build()?;
+        let supervisor = Supervisor::with_handle(router.clone(), handle.clone());
+        let background = slot.get_or_init(|| supervisor.background()).clone();
         metadata.services.sort_by_key(|s| s.name);
         Ok(Runtime {
             test_schemas: Vec::new(),
@@ -810,7 +818,9 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
             handle,
             pools,
             admission,
-            runner,
+            runners,
+            supervisor: std::sync::Mutex::new(Some(supervisor)),
+            background,
             queue_descriptions,
             scheduler,
             cron_schedules,
@@ -996,6 +1006,149 @@ impl ConfigRuntimeBuilder {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Admissions {
+    all: Vec<AdmissionArbiter>,
+    native: Vec<AdmissionArbiter>,
+    budgets: BTreeMap<&'static str, SharedBudget>,
+}
+
+impl Admissions {
+    pub(crate) fn bind(
+        plans: Vec<crate::blueprint::AdmissionPlan>,
+        db: &Db,
+        clock: &Arc<dyn Clock>,
+        registry: &JobRegistry,
+    ) -> crate::Result<(Self, crate::JobProducer)> {
+        let mut result = Self::default();
+        let mut producer = crate::JobProducer::new(registry.clone());
+        for plan in plans {
+            let poll = plan.worker.poll_interval;
+            let arbiter = AdmissionArbiter::bind(
+                db.clone(),
+                clock.clone(),
+                plan.work,
+                registry.clone(),
+                AdmissionConfig {
+                    worker: plan.worker,
+                    ..Default::default()
+                },
+            )?;
+            let wake = if let Some((name, max, priority)) = plan.shared {
+                let budget = result.budgets.entry(name).or_insert_with(|| SharedBudget {
+                    max,
+                    poll,
+                    lanes: Vec::new(),
+                    wake: Default::default(),
+                });
+                for _ in 0..priority.weight() {
+                    budget.lanes.push(arbiter.clone());
+                }
+                Some(budget.wake.clone())
+            } else {
+                result.native.push(arbiter.clone());
+                None
+            };
+            for name in plan.names {
+                Arc::make_mut(&mut producer.routes).insert(
+                    name,
+                    crate::cx_ext::ProducerRoute {
+                        producer: arbiter.producer(),
+                        wake: wake.clone(),
+                    },
+                );
+            }
+            result.all.push(arbiter);
+        }
+        Ok((result, producer))
+    }
+
+    pub(crate) fn install(&self, mut supervisor: Supervisor) -> io::Result<Supervisor> {
+        for a in &self.native {
+            supervisor = supervisor.admission(a.clone());
+        }
+        if !self.budgets.is_empty() {
+            let handle = supervisor.handle();
+            let budgets = self.budgets.clone();
+            supervisor
+                .background()
+                .spawn("shared admission", async move {
+                    let mut tasks = tokio::task::JoinSet::new();
+                    for (name, budget) in budgets {
+                        tasks.spawn(budget.run(name, handle.clone()));
+                    }
+                    while let Some(join) = tasks.join_next().await {
+                        if join.is_err() {
+                            eprintln!("shared admission coordinator failed");
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(io::Error::other)?;
+        }
+        Ok(supervisor)
+    }
+}
+
+// A native arbiter owns one timing policy. Across policies, count each
+// outstanding process_one (claim through persistence) against the same limit.
+#[derive(Clone)]
+struct SharedBudget {
+    max: usize,
+    poll: Duration,
+    lanes: Vec<AdmissionArbiter>,
+    wake: Arc<tokio::sync::Notify>,
+}
+impl SharedBudget {
+    async fn run(self, name: &'static str, handle: SupervisorHandle) {
+        let stop = handle.drain_token();
+        let cutoff = handle.cutoff_token();
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut next = 0;
+        let mut misses = 0;
+        let config = AdmissionConfig::default();
+        let mut sweep = tokio::time::interval(config.reconcile_interval);
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            // Bound speculative claims even when a configured limit is huge.
+            while tasks.len() < self.max
+                && misses < self.lanes.len()
+                && !stop.is_cancelled()
+                && !cutoff.is_cancelled()
+            {
+                let lane = self.lanes[next].clone();
+                next = (next + 1) % self.lanes.len();
+                misses += 1;
+                let token = cutoff.clone();
+                tasks.spawn(async move { lane.process_one(token).await });
+            }
+            tokio::select! {
+                biased;
+                ()=stop.cancelled()=>break,
+                ()=cutoff.cancelled()=>break,
+                _=sweep.tick()=>{
+                    if self.lanes[0].engine().reconcile_expired(config.reconcile_limit).await.is_err(){
+                        eprintln!("shared admission {name} sweep failed, will retry");
+                    }
+                }
+                Some(join)=tasks.join_next()=>match join{
+                    Ok(Ok(cadre_jobs::ProcessOutcome::Idle))=>{},
+                    Ok(Ok(_))=>misses=0,
+                    Ok(Err(_))=>eprintln!("shared admission {name} claim or execution failed, will retry"),
+                    Err(_)=>eprintln!("shared admission {name} task failed, will retry"),
+                },
+                ()=self.wake.notified()=>misses=0,
+                ()=tokio::time::sleep(self.poll)=>misses=0,
+            }
+        }
+        while let Some(join) = tasks.join_next().await {
+            if !matches!(join, Ok(Ok(_))) {
+                eprintln!("shared admission {name} task failed during drain");
+            }
+        }
+    }
+}
+
 /// A built Cadre application with a shared HTTP router, job registry, and shutdown handle.
 ///
 /// Each serving mode consumes the application because supervisor shutdown is one-shot.
@@ -1009,8 +1162,10 @@ pub struct Runtime {
     clock: Arc<dyn Clock>,
     jobs: JobRegistry,
     handle: SupervisorHandle,
-    admission: Option<AdmissionArbiter>,
-    runner: Option<RoutineRunner>,
+    admission: Admissions,
+    runners: Vec<RoutineRunner>,
+    supervisor: std::sync::Mutex<Option<Supervisor>>,
+    background: crate::Background,
     pools: BTreeMap<&'static str, WorkerPool>,
     pub(crate) queue_descriptions: Vec<QueueDescription>,
     scheduler: Option<CronScheduler>,
@@ -1155,11 +1310,11 @@ impl Runtime {
     }
 
     pub fn routine_runner(&self) -> Option<&RoutineRunner> {
-        self.runner.as_ref()
+        self.runners.first()
     }
 
     pub fn admission(&self) -> Option<&AdmissionArbiter> {
-        self.admission.as_ref()
+        self.admission.all.first()
     }
 
     pub fn cron_scheduler(&self) -> Option<&CronScheduler> {
@@ -1180,11 +1335,8 @@ impl Runtime {
         listener: impl Listener,
         signal: impl Future<Output = ()>,
     ) -> io::Result<ShutdownReport> {
-        let supervisor = self.configure_supervisor(Supervisor::with_handle(
-            self.router.clone(),
-            self.handle.clone(),
-        ));
-        let supervisor = self.with_workers(supervisor, None);
+        let supervisor = self.configure_supervisor(self.take_supervisor()?);
+        let supervisor = self.with_workers(supervisor, None)?;
         let supervisor = self.with_routines(supervisor);
         let supervisor = match &self.scheduler {
             Some(cron) => supervisor.cron(cron.clone()),
@@ -1207,12 +1359,9 @@ impl Runtime {
         listener: impl Listener,
         signal: impl Future<Output = ()>,
     ) -> io::Result<ShutdownReport> {
-        self.configure_supervisor(Supervisor::with_handle(
-            self.router.clone(),
-            self.handle.clone(),
-        ))
-        .serve_until(listener, signal)
-        .await
+        self.configure_supervisor(self.take_supervisor()?)
+            .serve_until(listener, signal)
+            .await
     }
 
     /// Runs all configured queues with `None`, or only the named queues with `Some`.
@@ -1241,37 +1390,53 @@ impl Runtime {
                 }
             }
         }
-        let supervisor =
-            self.configure_supervisor(Supervisor::background_only(self.handle.clone()));
+        let supervisor = self.configure_supervisor(self.take_supervisor()?);
         Ok(self
-            .with_workers(supervisor, queues_filter)
+            .with_workers(supervisor, queues_filter)?
             .run_until(signal)
             .await)
     }
 
     fn with_routines(&self, supervisor: Supervisor) -> Supervisor {
-        match &self.runner {
-            Some(runner) => supervisor.routines(runner.clone()),
-            None => supervisor,
-        }
+        self.runners
+            .iter()
+            .cloned()
+            .fold(supervisor, Supervisor::routines)
     }
+
+    pub fn background(&self) -> crate::Background {
+        self.background.clone()
+    }
+    pub fn admissions(&self) -> &[AdmissionArbiter] {
+        &self.admission.all
+    }
+    pub fn routine_runners(&self) -> &[RoutineRunner] {
+        &self.runners
+    }
+
+    fn take_supervisor(&self) -> io::Result<Supervisor> {
+        self.supervisor
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| io::Error::other("supervisor already started"))
+    }
+
     fn with_workers(
         &self,
         mut supervisor: Supervisor,
         queues_filter: Option<&[&str]>,
-    ) -> Supervisor {
-        if let Some(arbiter) = &self.admission
-            && queues_filter.is_none_or(|names| names.contains(&DefaultQueue::NAME))
-        {
-            supervisor = supervisor.admission(arbiter.clone());
+    ) -> io::Result<Supervisor> {
+        if queues_filter.is_none_or(|names| names.contains(&DefaultQueue::NAME)) {
+            supervisor = self.admission.install(supervisor)?;
         }
         let pools = self
             .pools
             .iter()
-            .filter(|(name, _)| self.admission.is_none() || **name != DefaultQueue::NAME)
+            .filter(|(name, _)| self.admission.all.is_empty() || **name != DefaultQueue::NAME)
             .filter(|(name, _)| queues_filter.is_none_or(|names| names.contains(name)))
             .map(|(_, pool)| pool.clone());
-        supervisor.worker_pools(pools)
+        Ok(supervisor.worker_pools(pools))
     }
 
     /// Runs only the declared queue named by `Q`.
@@ -1294,10 +1459,9 @@ impl Runtime {
         &self,
         signal: impl Future<Output = ()>,
     ) -> io::Result<ShutdownReport> {
-        let supervisor =
-            self.configure_supervisor(Supervisor::background_only(self.handle.clone()));
+        let supervisor = self.configure_supervisor(self.take_supervisor()?);
         let supervisor = self.with_routines(supervisor);
-        if self.scheduler.is_none() && self.runner.is_some() {
+        if self.scheduler.is_none() && !self.runners.is_empty() {
             return Ok(supervisor.run_until(signal).await);
         }
         let cron = self.scheduler.clone().ok_or_else(|| {

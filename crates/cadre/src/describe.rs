@@ -36,7 +36,10 @@ impl Default for AuthDescription {
 
 #[derive(Clone, Default)]
 pub(crate) struct Metadata {
+    pub jobs: Vec<JobDescription>,
     pub services: Vec<ServiceDescription>,
+    pub limits: Vec<LimitDescription>,
+    pub routines: Vec<RoutineDescription>,
     pub auth: AuthDescription,
     pub extensions: Vec<&'static str>,
 }
@@ -47,6 +50,8 @@ pub struct AppDescription {
     pub profile: &'static str,
     pub primary_database: &'static str,
     pub services: Vec<ServiceDescription>,
+    pub limits: Vec<LimitDescription>,
+    pub routines: Vec<RoutineDescription>,
     pub auth: AuthDescription,
     pub extensions: Vec<&'static str>,
     /// Route trees whose factory needs a service and can only run during application startup.
@@ -88,6 +93,27 @@ pub struct JobDescription {
     pub name: String,
     pub version: u32,
     pub queue: String,
+    pub cap: Option<usize>,
+    pub limit: Option<&'static str>,
+    pub priority: &'static str,
+    pub execution: &'static str,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct LimitDescription {
+    pub name: &'static str,
+    pub max: usize,
+    pub scope: &'static str,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct RoutineDescription {
+    pub name: &'static str,
+    pub lease: &'static str,
+    pub cursor: String,
+    pub cadence: String,
+    pub lease_duration_secs: u64,
+    pub enabled: bool,
 }
 
 /// A registered durable schedule and its missed-tick policy.
@@ -199,6 +225,8 @@ impl AppDescription {
             auth: metadata.auth,
             extensions: metadata.extensions,
             services: metadata.services,
+            limits: metadata.limits,
+            routines: metadata.routines,
             runtime_route_trees: Vec::new(),
             routes,
             databases,
@@ -207,10 +235,21 @@ impl AppDescription {
             jobs: jobs
                 .registered_jobs()
                 .into_iter()
-                .map(|(name, version, queue)| JobDescription {
-                    name: name.into(),
-                    version,
-                    queue: queue.into(),
+                .map(|(name, version, queue)| {
+                    metadata
+                        .jobs
+                        .iter()
+                        .find(|j| j.name == name && j.version == version)
+                        .cloned()
+                        .unwrap_or(JobDescription {
+                            name: name.into(),
+                            version,
+                            queue: queue.into(),
+                            cap: None,
+                            limit: None,
+                            priority: "normal",
+                            execution: "async",
+                        })
                 })
                 .collect(),
         }
@@ -399,7 +438,29 @@ impl fmt::Display for AppDescription {
         }
         writeln!(f, "\nJobs ({})", self.jobs.len())?;
         for job in &self.jobs {
-            writeln!(f, "  {}@v{} ({})", job.name, job.version, job.queue)?;
+            writeln!(
+                f,
+                "  {}@v{} ({}) cap {:?} limit {} priority {} execution {}",
+                job.name,
+                job.version,
+                job.queue,
+                job.cap,
+                job.limit.unwrap_or("-"),
+                job.priority,
+                job.execution
+            )?;
+        }
+        writeln!(f, "\nLimits ({})", self.limits.len())?;
+        for l in &self.limits {
+            writeln!(f, "  {} max {} scope {}", l.name, l.max, l.scope)?;
+        }
+        writeln!(f, "\nRoutines ({})", self.routines.len())?;
+        for r in &self.routines {
+            writeln!(
+                f,
+                "  {} lease {} cursor {} cadence {} enabled {}",
+                r.name, r.lease, r.cursor, r.cadence, r.enabled
+            )?;
         }
         writeln!(f, "\nCrons ({})", self.crons.len())?;
         for cron in &self.crons {
