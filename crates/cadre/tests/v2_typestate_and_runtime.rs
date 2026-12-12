@@ -59,12 +59,12 @@ impl Job for Message {
 
 struct Refresh;
 impl Routine for Refresh {
-    type Inputs = Shared<Client>;
+    type Inputs = (Shared<Client>, Enqueue<Message>);
     const NAME: &'static str = "refresh";
     fn cadence() -> Cadence {
         Cadence::every_hours(1)
     }
-    fn boot(client: Client) -> Result<Self> {
+    fn boot((client, _): (Client, Enqueue<Message>)) -> Result<Self> {
         assert_eq!(client.0, "fake");
         Ok(Self)
     }
@@ -442,11 +442,22 @@ impl Job for Charge {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct SubmitCharge;
+impl Job for SubmitCharge {
+    type Inputs = (Enqueue<Charge>, Enqueue<Message>);
+    const NAME: &'static str = "submit_charge";
+    async fn run(self, _: &JobCx, _: Delivery, _: Self::Inputs) -> Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn narrow_workers_skip_unused_secrets() -> Result<()> {
     let app = || {
         cadre::app!()
             .database::<PrimaryDb>(SCHEMA)
+            .job::<SubmitCharge>()
             .service::<Payment>()
             .provide(Client("fake".into()))
             .concurrency::<Budget>(1, |g| g.job::<Message>(Priority::Normal))
@@ -455,7 +466,12 @@ async fn narrow_workers_skip_unused_secrets() -> Result<()> {
             .routes::<Routes>()
     };
     let config = document("[services.payment]\nkey='${secret:missing_payment}'");
-    for name in ["message", "limit:budget", "routine:refresh"] {
+    for name in [
+        "submit_charge",
+        "message",
+        "limit:budget",
+        "routine:refresh",
+    ] {
         app().run_selected_until(&config, &[name], async {}).await?;
     }
     assert!(

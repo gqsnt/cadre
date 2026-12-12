@@ -148,9 +148,9 @@ async fn exclusive_fences_peer_and_prevents_local_overlap() {
     assert_eq!(events.calls.load(SeqCst), 2);
 }
 
-struct Fanout(Arc<Events>);
+struct Fanout(Arc<Events>, Enqueue<PurgeExpiredFlash>);
 impl Routine for Fanout {
-    type Inputs = Shared<Arc<Events>>;
+    type Inputs = (Shared<Arc<Events>>, Enqueue<PurgeExpiredFlash>);
     const NAME: &'static str = "fanout";
     const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::CatchUp {
         max: NonZeroU32::new(2).unwrap(),
@@ -158,15 +158,13 @@ impl Routine for Fanout {
     fn cadence() -> Cadence {
         Cadence::every_minutes(1)
     }
-    fn boot(events: Arc<Events>) -> Result<Self> {
-        Ok(Self(events))
+    fn boot((events, jobs): (Arc<Events>, Enqueue<PurgeExpiredFlash>)) -> Result<Self> {
+        Ok(Self(events, jobs))
     }
-    async fn tick(&self, cx: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
+    async fn tick(&self, _: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
         tick.atomic(async |tx| {
             for _ in 0..2 {
-                cx.jobs()
-                    .enqueue_in(tx, PurgeExpiredFlash, Default::default())
-                    .await?;
+                self.1.in_tx(tx, PurgeExpiredFlash).await?;
             }
             if self.0.calls.fetch_add(1, SeqCst) == 0 {
                 return Err(Error::msg("rollback"));
@@ -335,26 +333,24 @@ async fn blocking_permit_survives_aborted_waiter_and_shutdown_waits() {
     assert_eq!(shutdown.await.unwrap().outcome, DrainOutcome::Drained);
 }
 
-struct Stale(Arc<Events>);
+struct Stale(Arc<Events>, Enqueue<PurgeExpiredFlash>);
 impl Routine for Stale {
-    type Inputs = Shared<Arc<Events>>;
+    type Inputs = (Shared<Arc<Events>>, Enqueue<PurgeExpiredFlash>);
     const NAME: &'static str = "stale";
     const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::RunLatest);
     fn cadence() -> Cadence {
         Cadence::every_hours(1)
     }
-    fn boot(events: Arc<Events>) -> Result<Self> {
-        Ok(Self(events))
+    fn boot((events, jobs): (Arc<Events>, Enqueue<PurgeExpiredFlash>)) -> Result<Self> {
+        Ok(Self(events, jobs))
     }
-    async fn tick(&self, cx: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
+    async fn tick(&self, _: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
         if self.0.calls.fetch_add(1, SeqCst) == 0 {
             self.0.entered.notify_one();
             self.0.finished.notified().await;
         }
         tick.atomic(async |tx| {
-            cx.jobs()
-                .enqueue_in(tx, PurgeExpiredFlash, Default::default())
-                .await?;
+            self.1.in_tx(tx, PurgeExpiredFlash).await?;
             Ok(())
         })
         .await

@@ -1,6 +1,19 @@
 //! Common imports for authoring Cadre applications and request handlers.
 //!
-//! Low-level lookups require an explicit import of [`crate::CxUntypedExt`].
+//! Low-level lookups require an explicit import of [`crate::CxUntypedExt`],
+//! [`crate::JobCxUntypedExt`] or [`crate::RoutineCxUntypedExt`].
+//!
+//! ```compile_fail,E0599
+//! use cadre::prelude::*;
+//! fn lookup(cx: &RoutineCx) { let _ = cx.jobs(); }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use cadre::prelude::*;
+//! async fn follow<J: Job>(cx: &JobCx, tx: &mut Tx<'_>, job: J) {
+//!     cx.enqueue_in(tx, job, Default::default()).await.unwrap();
+//! }
+//! ```
 //!
 //! ```compile_fail,E0599
 //! use cadre::prelude::*;

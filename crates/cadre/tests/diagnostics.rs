@@ -452,3 +452,39 @@ fn max_concurrent_requires_an_adjacent_uncapped_job() {
         );
     }
 }
+
+#[test]
+fn job_missing_enqueue_target() {
+    missing_dependency(
+        "job_missing_enqueue_target",
+        r#"
+fn build<Producer, R>()
+where
+    Producer: Job<Inputs = ((), Enqueue<cadre::PurgeExpiredFlash>)>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    cadre::app!().job::<Producer>().routes::<R>();
+}
+"#,
+        "unregistered job `PurgeExpiredFlash` required by `Producer`",
+        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...)",
+    );
+}
+
+#[test]
+fn routine_missing_enqueue_target() {
+    missing_dependency(
+        "routine_missing_enqueue_target",
+        r#"
+fn build<Producer, R>()
+where
+    Producer: Routine<Inputs = Enqueue<cadre::PurgeExpiredFlash>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    cadre::app!().routine::<Producer>().routes::<R>();
+}
+"#,
+        "unregistered job `PurgeExpiredFlash` required by `Producer`",
+        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...)",
+    );
+}

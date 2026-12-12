@@ -18,85 +18,7 @@ use crate::{
 
 pub(crate) type BackgroundSlot = std::sync::Arc<std::sync::OnceLock<crate::Background>>;
 
-/// Transactional producer with optional request correlation and local admission wakeups.
-#[derive(Clone)]
-pub struct JobProducer {
-    pub(crate) registry: crate::JobRegistry,
-    pub(crate) routes: std::sync::Arc<std::collections::HashMap<&'static str, ProducerRoute>>,
-    request: Option<RequestId>,
-    actor: Option<crate::ActorId>,
-}
-
-#[derive(Clone)]
-pub(crate) struct ProducerRoute {
-    pub producer: cadre_jobs::JobProducer,
-    pub wake: Option<std::sync::Arc<tokio::sync::Notify>>,
-}
-
-impl JobProducer {
-    pub(crate) fn new(registry: crate::JobRegistry) -> Self {
-        Self {
-            registry,
-            routes: Default::default(),
-            request: None,
-            actor: None,
-        }
-    }
-
-    #[must_use]
-    pub fn delegated(&self, actor: crate::ActorId) -> Self {
-        Self {
-            actor: Some(actor),
-            ..self.clone()
-        }
-    }
-
-    pub async fn enqueue_in<J: crate::Job>(
-        &self,
-        tx: &mut crate::Tx<'_>,
-        job: J,
-    ) -> Result<crate::JobId> {
-        self.enqueue_with(tx, job, Default::default()).await
-    }
-
-    pub async fn enqueue_with<J: crate::Job>(
-        &self,
-        tx: &mut crate::Tx<'_>,
-        job: J,
-        mut options: crate::JobEnqueueOptions,
-    ) -> Result<crate::JobId> {
-        if let Some(actor) = &self.actor {
-            options = options.delegated(actor.clone());
-        }
-        let route = self.routes.get(J::NAME);
-        let id = match route {
-            Some(route) => route.producer.enqueue_with(tx, job, options).await?,
-            None => self.registry.enqueue_in(tx, job, options).await?,
-        };
-        // The native producer wakes its arbiter but has no correlation parameter.
-        // Persist the request ID before the caller can commit the outbox row.
-        if let Some(request) = &self.request {
-            crate::exec_sql_with_placeholders(
-                tx,
-                "UPDATE cadre_outbox SET caused_by_request_id = {1} WHERE id = {2}",
-                [request.as_str().to_owned().into(), id.get().into()],
-            )
-            .await?;
-        }
-        if let Some(wake) = route.and_then(|r| r.wake.as_ref()) {
-            wake.notify_one();
-        }
-        Ok(id)
-    }
-}
-
-// Preserve registry inspection and catalog access for existing script callers.
-impl std::ops::Deref for JobProducer {
-    type Target = crate::JobRegistry;
-    fn deref(&self) -> &Self::Target {
-        &self.registry
-    }
-}
+pub use cadre_jobs::RequestJobProducer as JobProducer;
 
 /// Low-level lookups that bypass route dependency checks.
 /// Prefer [`crate::Conn`], [`crate::Svc`], [`crate::Enqueue`] and [`crate::AuthCx`] in handlers.
@@ -169,9 +91,7 @@ pub trait CxExt {
 
 impl CxUntypedExt for Cx {
     fn jobs(&self) -> Result<JobProducer> {
-        let mut producer = self.service::<JobProducer>()?.clone();
-        producer.request = self.request_id().cloned();
-        Ok(producer)
+        JobProducer::from_request(self)
     }
 
     #[track_caller]

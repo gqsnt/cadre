@@ -89,6 +89,9 @@ impl Cadence {
     }
 }
 
+/// Opaque context supplied only during routine boot.
+pub struct RoutineInputsContext<'a>(&'a RoutineCx);
+
 /// Routine dependencies exclude request and delegated authority.
 ///
 /// ```compile_fail,E0277
@@ -101,16 +104,26 @@ impl Cadence {
 /// fn check<T: RoutineInputs>() {}
 /// fn bad<B: cadre_auth::AuthBackend>() { check::<(Shared<String>,((),Delegated<B>))>(); }
 /// ```
+/// ```compile_fail,E0308
+/// use cadre_jobs::{RoutineCx, RoutineInputs};
+/// fn undeclared<I: RoutineInputs>(cx: &RoutineCx) { let _ = I::resolve(cx); }
+/// ```
 pub trait RoutineInputs {
     /// Resources needed by a standalone scheduler.
     fn describe(_needs: &mut crate::JobNeeds) {}
     type Values: Send;
     #[doc(hidden)]
-    fn resolve(cx: &RoutineCx) -> Result<Self::Values>;
+    fn resolve(cx: &RoutineInputsContext<'_>) -> Result<Self::Values>;
+}
+impl<J: crate::Job> RoutineInputs for crate::Enqueue<J> {
+    type Values = Self;
+    fn resolve(cx: &RoutineInputsContext<'_>) -> Result<Self> {
+        Ok(Self::for_worker(&cx.0.jobs, None))
+    }
 }
 impl RoutineInputs for () {
     type Values = ();
-    fn resolve(_: &RoutineCx) -> Result<()> {
+    fn resolve(_: &RoutineInputsContext<'_>) -> Result<()> {
         Ok(())
     }
 }
@@ -119,8 +132,8 @@ impl<S: Clone + Send + Sync + 'static> RoutineInputs for Shared<S> {
         needs.service::<S>();
     }
     type Values = S;
-    fn resolve(cx: &RoutineCx) -> Result<S> {
-        cx.jobs
+    fn resolve(cx: &RoutineInputsContext<'_>) -> Result<S> {
+        cx.0.jobs
             .services()
             .get(&TypeId::of::<S>())
             .and_then(|s| s.downcast_ref())
@@ -133,10 +146,10 @@ impl<D: Database> RoutineInputs for DatabaseInput<D> {
         needs.database::<D>();
     }
     type Values = DatabaseHandle<D>;
-    fn resolve(cx: &RoutineCx) -> Result<Self::Values> {
-        cx.jobs
-            .databases(cx.primary.clone())
-            .handle::<D>(SharedClock(cx.clock.clone()))
+    fn resolve(cx: &RoutineInputsContext<'_>) -> Result<Self::Values> {
+        cx.0.jobs
+            .databases(cx.0.primary.clone())
+            .handle::<D>(SharedClock(cx.0.clock.clone()))
             .ok_or_else(|| Error::msg(format!("missing routine database {}", D::NAME)))
     }
 }
@@ -145,7 +158,7 @@ macro_rules! inputs {
         impl<$($t:RoutineInputs),+> RoutineInputs for ($($t,)+){
             fn describe(needs:&mut crate::JobNeeds){$($t::describe(needs);)+}
             type Values=($($t::Values,)+);
-            fn resolve(cx:&RoutineCx)->Result<Self::Values>{Ok(($($t::resolve(cx)?,)+))}
+            fn resolve(cx:&RoutineInputsContext<'_>)->Result<Self::Values>{Ok(($($t::resolve(cx)?,)+))}
         }
     }
 }
@@ -186,11 +199,18 @@ impl RoutineCx {
     pub fn db(&self) -> DatabaseHandle<PrimaryDb> {
         DatabaseHandle::new(self.primary.clone(), SharedClock(self.clock.clone()))
     }
-    pub fn jobs(&self) -> &JobRegistry {
-        &self.jobs
-    }
     pub async fn cancelled(&self) {
         self.stop.cancelled().await
+    }
+}
+
+/// Unchecked registry access. Prefer [`crate::Enqueue<J>`] in [`Routine::Inputs`].
+pub trait RoutineCxUntypedExt {
+    fn jobs(&self) -> &JobRegistry;
+}
+impl RoutineCxUntypedExt for RoutineCx {
+    fn jobs(&self) -> &JobRegistry {
+        &self.jobs
     }
 }
 
@@ -346,7 +366,10 @@ impl RoutineRegistry {
             lease: R::LEASE,
             cursor: R::CURSOR,
             cadence: R::cadence(),
-            boot: |cx| Ok(Box::new(R::boot(R::Inputs::resolve(cx)?)?)),
+            boot: |cx| {
+                let values = R::Inputs::resolve(&RoutineInputsContext(cx))?;
+                Ok(Box::new(R::boot(values)?))
+            },
         });
         self
     }

@@ -9,10 +9,10 @@ use jiff::SignedDuration;
 use topcoat::{cookie::Cookie, router::response::Response, view::BoxView};
 
 use crate::{
-    Action, ActorId, Auth, AuthBackend, AuthKey, AuthRecheck, AuthSessionTx, Cons, CredentialGrant,
-    Cx, CxUntypedExt, Database, DatabaseHandle, DbKey, FromCx, Get, Head, Identity, IdentityLoader,
-    Job, JobEnqueueOptions, JobId, JobKey, JobProducer, ManagedAuth, Nil, PrimaryDb, Proof, Read,
-    ReadProof, Resource, Result, RouteUrl, SessionCookie, SignedHref, SvcKey, Tx, Write,
+    Action, Auth, AuthBackend, AuthKey, AuthRecheck, AuthSessionTx, Cons, CredentialGrant, Cx,
+    CxUntypedExt, Database, DatabaseHandle, DbKey, FromCx, Get, Head, Identity, IdentityLoader,
+    ManagedAuth, Nil, PrimaryDb, Proof, Read, ReadProof, Resource, Result, RouteUrl, SessionCookie,
+    SignedHref, SvcKey, Tx, Write,
     auth::{LoginOptions, TenantAction, TenantProof, TenantReadProof},
 };
 
@@ -152,35 +152,7 @@ impl<S: Clone + Send + Sync + 'static> Svc<S> {
 ///         .routes::<R>();
 /// }
 /// ```
-pub struct Enqueue<J: Job>(JobProducer, PhantomData<fn() -> J>);
-
-impl<J: Job> FromCx for Enqueue<J> {
-    type Needs = Cons<JobKey<J>, Nil>;
-
-    fn from_cx(cx: &Cx) -> Result<Self> {
-        Ok(Self(cx.jobs()?, PhantomData))
-    }
-}
-
-impl<J: Job> Enqueue<J> {
-    #[must_use]
-    pub fn delegated(&self, actor: ActorId) -> Self {
-        Self(self.0.delegated(actor), PhantomData)
-    }
-
-    pub async fn in_tx(&self, tx: &mut Tx<'_, PrimaryDb>, job: J) -> Result<JobId> {
-        self.0.enqueue_in(tx, job).await
-    }
-
-    pub async fn in_tx_with(
-        &self,
-        tx: &mut Tx<'_, PrimaryDb>,
-        job: J,
-        opts: JobEnqueueOptions,
-    ) -> Result<JobId> {
-        self.0.enqueue_with(tx, job, opts).await
-    }
-}
+pub use cadre_jobs::Enqueue;
 
 /// Request access to a registered auth backend. Guests can extract this handle
 /// too. Use [`Self::identity`] when the handler requires a signed-in user.

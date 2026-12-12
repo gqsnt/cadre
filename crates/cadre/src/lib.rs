@@ -97,13 +97,14 @@ pub use jobs::{
     CancellationToken, Catalog, ContainsJob, ContainsQueue, CronConfig, CronSchedule,
     CronScheduleBuilder, CronScheduler, Cursor, DeadFilter, DefaultQueue, Delegated,
     DelegatedAction, DelegatedAuthBackend, DelegatedFor, Delivery, DrainOutcome, Execution,
-    Housekeeping, Job, JobCx, JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds, JobProducer,
-    JobRegistry, JobRegistryBuilder, JobSchedules, Jobs, Lease, LeaseLost, Limit, MissedTickPolicy,
-    On, Priority, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, RequeueReport, Routine,
-    RoutineCx, RoutineInputs, RoutineRegistry, RoutineRunner, ScheduleExpr, SchedulePolicy,
-    Scope as AdmissionScope, ShutdownReport, SpawnRejected, Supervisor, SupervisorHandle, Tick,
-    WorkPlan, WorkerConfig, WorkerPool, enqueue_in, livez, readyz, requeue_dead, shutdown_signal,
-    shutdown_token, tracked_upgrade,
+    Housekeeping, Job, JobCx, JobCxUntypedExt, JobEnqueueOptions, JobError, JobId, JobInputs,
+    JobNeeds, JobProducer, JobRegistry, JobRegistryBuilder, JobSchedules, Jobs, Lease, LeaseLost,
+    Limit, MissedTickPolicy, On, Priority, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
+    RequeueReport, Routine, RoutineCx, RoutineCxUntypedExt, RoutineInputs, RoutineInputsContext,
+    RoutineRegistry, RoutineRunner, ScheduleExpr, SchedulePolicy, Scope as AdmissionScope,
+    ShutdownReport, SpawnRejected, Supervisor, SupervisorHandle, Tick, WorkPlan, WorkerConfig,
+    WorkerPool, enqueue_in, livez, readyz, requeue_dead, shutdown_signal, shutdown_token,
+    tracked_upgrade,
 };
 pub use managed_auth::{IdentityRecentAuth, clear_stale_session_response};
 pub use route::{

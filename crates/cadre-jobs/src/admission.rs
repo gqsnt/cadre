@@ -194,12 +194,25 @@ impl JobProducer {
         &self,
         tx: &mut Tx<'_>,
         job: J,
+        opts: JobEnqueueOptions,
+    ) -> Result<JobId> {
+        self.enqueue_correlated_in(tx, job, opts, None).await
+    }
+
+    pub(crate) async fn enqueue_correlated_in<J: Job>(
+        &self,
+        tx: &mut Tx<'_>,
+        job: J,
         mut opts: JobEnqueueOptions,
+        request: Option<&str>,
     ) -> Result<JobId> {
         if let Some(actor) = &self.actor {
             opts = opts.delegated(actor.clone());
         }
-        let id = self.registry.enqueue_in(tx, job, opts).await?;
+        let id = self
+            .registry
+            .enqueue_correlated_in(tx, job, opts, request)
+            .await?;
         // A hint only. Polling also covers commits that race this notification.
         self.wake.notify_one();
         Ok(id)

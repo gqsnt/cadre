@@ -55,6 +55,8 @@ The prelude keeps HTTP request helpers and `cx.background()` available through `
 - Use a `Routine` for recurring work. Register it with `.routine::<R>()`. The routine defines its cadence, lease and cursor policy. For example, [Dispatch’s TrackingSweep](examples/dispatch/src/jobs.rs) runs every five minutes and enqueues a `SyncShipment` job for each labeled shipment in an atomic tick.
 - Use `cx.background()?.spawn("refresh", async move { refresh().await })?` for supervised, process-local work that can be lost on restart. The runtime can reject a spawn when capacity is full or shutdown has begun.
 
+The same `Enqueue<J>` works in HTTP handlers, `Job::Inputs` and `Routine::Inputs`, including tuples. Receive it in `run` or store it at routine boot and call `in_tx` inside `Tick::atomic`. Finalizing the builder checks that each declared target is registered, including jobs in shared limit groups. Follow-ups carry the request ID when available. Delegation is explicit. See [dependency checks](docs/dependency-checks.md) for migration from unchecked context methods and the limits of these checks.
+
 Auto-housekeeping registers routines to purge expired flash and idempotency records by default. Use `.housekeeping(Housekeeping::Disabled)` to opt out.
 
 ### Job concurrency

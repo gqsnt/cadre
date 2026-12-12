@@ -6,7 +6,7 @@ use cadre::{
     data::OutboxEntry,
     enqueue_in,
     forms::ProblemBody,
-    jobs::ProcessOutcome,
+    jobs::{JobAuthKind, ProcessOutcome},
     prelude::*,
     topcoat::router::{
         Body, Router, StatusCode,
@@ -180,24 +180,32 @@ struct RecordRequest {
 }
 
 impl Job for RecordRequest {
-    type Inputs = ();
+    type Inputs = Enqueue<Self>;
     const NAME: &'static str = "test.record_request";
 
-    async fn run(self, cx: &JobCx, _: Delivery, _: ()) -> Result<()> {
+    async fn run(self, cx: &JobCx, delivery: Delivery, follow_up: Enqueue<Self>) -> Result<()> {
         assert_eq!(cx.caused_by_request_id(), Some(self.expected_id.as_str()));
         if self.enqueue_follow_up {
+            assert_eq!(
+                cx.auth().kind(),
+                JobAuthKind::Delegated(&cadre::ActorId::new("42"))
+            );
             let mut db = cx.db();
             let mut tx = db.begin().await?;
-            cx.enqueue_in(
-                &mut tx,
-                Self {
-                    enqueue_follow_up: false,
-                    ..self
-                },
-                Default::default(),
-            )
-            .await?;
+            follow_up
+                .in_tx_with(
+                    &mut tx,
+                    Self {
+                        enqueue_follow_up: false,
+                        ..self
+                    },
+                    JobEnqueueOptions::default().max_attempts(2),
+                )
+                .await?;
             tx.commit().await?;
+        } else {
+            assert_eq!(cx.auth().kind(), JobAuthKind::Service);
+            assert_eq!(delivery.max_attempts(), 2);
         }
         Ok(())
     }
@@ -213,7 +221,7 @@ async fn queue_job(cx: &Cx) -> Result<&'static str> {
             expected_id: request_id(cx).unwrap().to_string(),
             enqueue_follow_up: true,
         },
-        Default::default(),
+        JobEnqueueOptions::default().delegated(cadre::ActorId::new("42")),
     )
     .await?;
     tx.commit().await?;

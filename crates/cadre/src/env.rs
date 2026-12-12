@@ -86,6 +86,9 @@ impl<S> InputNeeds for Shared<S> {
 impl<D> InputNeeds for DatabaseInput<D> {
     type Needs = Cons<DbKey<D>, Nil>;
 }
+impl<J: crate::Job> InputNeeds for crate::Enqueue<J> {
+    type Needs = crate::RouteNeeds<Self>;
+}
 impl<B> InputNeeds for Delegated<B> {
     type Needs = Cons<AuthKey<B>, Nil>;
 }

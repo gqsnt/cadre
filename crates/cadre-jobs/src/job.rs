@@ -480,6 +480,20 @@ pub trait JobInputs: Resolve<Output = Self::Values> {
     fn describe(needs: &mut JobNeeds);
 }
 
+impl<J: Job> Resolve for crate::Enqueue<J> {
+    type Output = Self;
+    fn resolve(cx: &InputsContext<'_>) -> Result<Self> {
+        Ok(Self::for_worker(
+            &cx.0.registry,
+            cx.0.caused_by_request_id(),
+        ))
+    }
+}
+impl<J: Job> JobInputs for crate::Enqueue<J> {
+    type Values = Self;
+    fn describe(_: &mut JobNeeds) {}
+}
+
 impl Resolve for () {
     type Output = ();
     fn resolve(_: &InputsContext<'_>) -> Result<()> {
@@ -612,7 +626,7 @@ pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
 /// let options = JobEnqueueOptions::default().queue("different");
 /// ```
 ///
-/// Options supplied to [`enqueue_in`] / [`JobCx::enqueue_in`] / [`JobRegistry::enqueue_in`].
+/// Options supplied to [`enqueue_in`] / [`JobCxUntypedExt::enqueue_in`] / [`JobRegistry::enqueue_in`].
 #[derive(Debug, Clone, Default)]
 pub struct JobEnqueueOptions {
     /// Earliest UTC timestamp at which the job becomes eligible for claiming (default: `tx.now_utc()`).
@@ -775,9 +789,20 @@ impl JobCx {
             .get(&TypeId::of::<T>())
             .and_then(|arc| arc.downcast_ref::<T>())
     }
+}
 
-    /// Enqueues a follow-up registered [`Job`] atomically inside the caller's open transaction `tx`.
-    pub async fn enqueue_in<J: Job>(
+/// Unchecked follow-ups. Prefer declaring [`crate::Enqueue<J>`] in [`Job::Inputs`].
+pub trait JobCxUntypedExt {
+    fn enqueue_in<J: Job>(
+        &self,
+        tx: &mut Tx<'_, PrimaryDb>,
+        job: J,
+        options: JobEnqueueOptions,
+    ) -> impl Future<Output = Result<JobId>> + Send;
+}
+
+impl JobCxUntypedExt for JobCx {
+    async fn enqueue_in<J: Job>(
         &self,
         tx: &mut Tx<'_, PrimaryDb>,
         job: J,

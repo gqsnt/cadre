@@ -1050,13 +1050,7 @@ impl Admissions {
                 None
             };
             for name in plan.names {
-                Arc::make_mut(&mut producer.routes).insert(
-                    name,
-                    crate::cx_ext::ProducerRoute {
-                        producer: arbiter.producer(),
-                        wake: wake.clone(),
-                    },
-                );
+                producer.bind_route(name, arbiter.producer(), wake.clone());
             }
             result.all.push(arbiter);
         }

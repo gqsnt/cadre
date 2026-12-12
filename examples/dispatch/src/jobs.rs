@@ -2,8 +2,8 @@
 
 use crate::DispatchIdentity;
 use cadre::{
-    Cadence, Cursor, Delivery, Job, JobCx, JobError, Lease, Limit, MissedTickPolicy, Result,
-    Routine, RoutineCx, Tick,
+    Cadence, Cursor, Delivery, Enqueue, Job, JobCx, JobError, Lease, Limit, MissedTickPolicy,
+    Result, Routine, RoutineCx, Tick,
 };
 use cadre::{
     DatabaseHandle, DatabaseInput, Delegated, DelegatedFor, ManagedAuth, Shared, TenantOwned,
@@ -193,10 +193,10 @@ pub struct SyncShipment {
     pub shipment_id: ShipmentId,
 }
 
-pub struct TrackingSweep;
+pub struct TrackingSweep(Enqueue<SyncShipment>);
 
 impl Routine for TrackingSweep {
-    type Inputs = ();
+    type Inputs = Enqueue<SyncShipment>;
     const NAME: &'static str = "dispatch.tracking_sweep";
     const LEASE: Lease = Lease::Exclusive;
     const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::Skip);
@@ -204,11 +204,11 @@ impl Routine for TrackingSweep {
     fn cadence() -> Cadence {
         Cadence::every_minutes(5)
     }
-    fn boot((): ()) -> Result<Self> {
-        Ok(Self)
+    fn boot(jobs: Self::Inputs) -> Result<Self> {
+        Ok(Self(jobs))
     }
 
-    async fn tick(&self, cx: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
+    async fn tick(&self, _: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
         tick.atomic(async |tx| {
             let fields = Shipment::fields();
             let shipments = Shipment::filter(fields.status().eq(ShipmentStatus::Labeled))
@@ -216,14 +216,13 @@ impl Routine for TrackingSweep {
                 .exec(tx)
                 .await?;
             for (tenant_id, shipment_id) in shipments {
-                cx.jobs()
-                    .enqueue_in(
+                self.0
+                    .in_tx(
                         tx,
                         SyncShipment {
                             tenant_id,
                             shipment_id,
                         },
-                        Default::default(),
                     )
                     .await?;
             }
@@ -379,10 +378,10 @@ mod timestamp {
     }
 }
 
-pub struct DailyRollupTrigger;
+pub struct DailyRollupTrigger(Enqueue<RollupDayMetrics>);
 
 impl Routine for DailyRollupTrigger {
-    type Inputs = ();
+    type Inputs = Enqueue<RollupDayMetrics>;
     const NAME: &'static str = "dispatch.daily_rollup_trigger";
     const LEASE: Lease = Lease::Exclusive;
     const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::CatchUp {
@@ -392,16 +391,14 @@ impl Routine for DailyRollupTrigger {
     fn cadence() -> Cadence {
         Cadence::cron("0 2 * * *", "America/New_York")
     }
-    fn boot((): ()) -> Result<Self> {
-        Ok(Self)
+    fn boot(jobs: Self::Inputs) -> Result<Self> {
+        Ok(Self(jobs))
     }
 
-    async fn tick(&self, cx: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
+    async fn tick(&self, _: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
         let end = utc_midnight(tick.scheduled_for())?;
         tick.atomic(async |tx| {
-            cx.jobs()
-                .enqueue_in(tx, RollupDayMetrics { end }, Default::default())
-                .await?;
+            self.0.in_tx(tx, RollupDayMetrics { end }).await?;
             Ok(())
         })
         .await

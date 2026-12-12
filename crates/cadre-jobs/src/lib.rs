@@ -115,6 +115,8 @@ mod schedules;
 pub use catalog::{Catalog, CatalogVisitor, ContainsJob, ContainsQueue, Housekeeping, Jobs, On};
 pub use schedules::{JobSchedules, SchedulePolicy};
 mod engine;
+mod enqueue;
+pub use enqueue::{Enqueue, RequestJobProducer};
 mod flash;
 mod idempotency;
 mod job;
@@ -138,8 +140,8 @@ pub use flash::PurgeExpiredFlash;
 pub use idempotency::PurgeExpiredIdempotency;
 pub use job::{
     DatabaseInput, DefaultQueue, Delegated, DelegatedFor, Delivery, EnqueueAuthority, Execution,
-    Job, JobAuth, JobAuthKind, JobCx, JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds,
-    JobRegistry, JobRegistryBuilder, Queue, Shared, enqueue_in,
+    Job, JobAuth, JobAuthKind, JobCx, JobCxUntypedExt, JobEnqueueOptions, JobError, JobId,
+    JobInputs, JobNeeds, JobRegistry, JobRegistryBuilder, Queue, Shared, enqueue_in,
 };
 pub use supervisor::{
     DEFAULT_DRAIN_TIMEOUT, DEFAULT_READINESS_PROBE_TIMEOUT, DrainOutcome, ResponseFinalizer,
@@ -152,7 +154,8 @@ mod background;
 mod routine;
 pub use background::{Background, BackgroundConfig, SpawnRejected, Spawned};
 pub use routine::{
-    Cadence, Cursor, Lease, Routine, RoutineCx, RoutineInputs, RoutineRegistry, RoutineRunner, Tick,
+    Cadence, Cursor, Lease, Routine, RoutineCx, RoutineCxUntypedExt, RoutineInputs,
+    RoutineInputsContext, RoutineRegistry, RoutineRunner, Tick,
 };
 
 // Job and Routine share these names. Keep glob imports unambiguous.
