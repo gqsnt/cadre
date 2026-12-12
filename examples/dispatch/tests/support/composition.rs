@@ -59,10 +59,10 @@ fn compact_plan_accepts_audit_before_shipping_with_a_route_factory() {
 
 #[test]
 fn shipping_accepts_a_provided_sink() -> Result<()> {
-    let sink = AuditSink::boot(AuditConfig {
+    let sink = AuditSink::boot(Config(AuditConfig {
         retention_days: 1,
         environment: "test".into(),
-    })?;
+    }))?;
     let _ = cadre::app!()
         .provide(sink)
         .module::<Shipping>()

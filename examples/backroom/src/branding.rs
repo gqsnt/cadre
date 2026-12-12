@@ -1,4 +1,4 @@
-use cadre::{OptionalSection, Result, define};
+use cadre::{Config, Result, define};
 use serde::Deserialize;
 
 /// Settings for the branding shown in pages and emails.
@@ -18,10 +18,10 @@ impl define::Config for BrandConfig {
 pub struct BrandService(BrandConfig);
 
 impl define::Service for BrandService {
-    type Inputs = OptionalSection<BrandConfig>;
+    type Inputs = Option<Config<BrandConfig>>;
 
-    fn boot(config: Option<BrandConfig>) -> Result<Self> {
-        Ok(config.map(Self).unwrap_or_default())
+    fn boot(config: Self::Inputs) -> Result<Self> {
+        Ok(config.map(|Config(brand)| Self(brand)).unwrap_or_default())
     }
 }
 

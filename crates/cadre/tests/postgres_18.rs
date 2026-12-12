@@ -9,10 +9,11 @@ use std::{
 };
 
 use cadre::{
-    Access, Auth, AuthBackend, AuthRecheck, CancellationToken, Clock, Config, CredentialGrant,
-    CronConfig, CronSchedule, CronScheduler, Database, DatabaseConfig, Decision, Driver, Guard,
+    Access, Auth, AuthBackend, AuthRecheck, CancellationToken, Clock, CredentialGrant, CronConfig,
+    CronSchedule, CronScheduler, Database, DatabaseConfig, Decision, Driver, Guard,
     JobEnqueueOptions, JobRegistry, MigrationFile, MigrationSet, Profile, PurgeExpiredFlash,
-    Router, Runtime, ScheduleExpr, SharedClock, TestClock, WorkerConfig, WorkerPool, Write,
+    ResolvedConfig, Router, Runtime, ScheduleExpr, SharedClock, TestClock, WorkerConfig,
+    WorkerPool, Write,
     auth::{
         BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, TenantAction,
         TenantScope,
@@ -289,10 +290,13 @@ async fn multidb(main: DatabaseConfig, analytics: DatabaseConfig) -> Result<()> 
         Ok(Visit::get_by_id(&mut analytics, 7).await?.id.to_string())
     }
 
-    let config =
-        Config::from_toml_str_with_env("[app]\nname = 'pg18'\nprofile = 'test'", None, |_| None)?
-            .with_database("main", main)
-            .with_database("analytics", analytics);
+    let config = ResolvedConfig::from_toml_str_with_env(
+        "[app]\nname = 'pg18'\nprofile = 'test'",
+        None,
+        |_| None,
+    )?
+    .with_database("main", main)
+    .with_database("analytics", analytics);
     let endpoint = Scope::root().lit("visit").get();
     let app = Runtime::from_config(config)
         .database::<PrimaryDb>(PRIMARY_SCHEMA)

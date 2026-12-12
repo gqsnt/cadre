@@ -9,9 +9,9 @@ use cadre::{
     CredentialGrant, Cx, CxUntypedExt, Database, Db, Decision, DefaultQueue, DelegatedAction,
     Delivery, Error, Format, Guard, Housekeeping, HttpExtension, HttpPolicies, IdentityLoader, Job,
     JobCx, JobEnqueueOptions, JobError, JobSchedules, ManagedAuth, MissedTickPolicy, Mountable, On,
-    OptionalSection, PrimaryDb, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
-    QueueConfig, Read, Resource, Result, RouteTree, RouterBuilderExt, ScheduleExpr, Scope, Secret,
-    Section, Service, ServiceOverrides, TestClock, app, define,
+    PrimaryDb, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, QueueConfig, Read,
+    ResolvedConfig, Resource, Result, RouteTree, RouterBuilderExt, ScheduleExpr, Scope, Secret,
+    Service, ServiceOverrides, TestClock, app, define,
     jiff::{SignedDuration, Timestamp},
     jobs::ProcessOutcome,
     toasty::Db as RawDb,
@@ -71,9 +71,9 @@ struct Audit {
 }
 
 impl define::Service for Audit {
-    type Inputs = (Section<AuditConfig>, AppClock);
+    type Inputs = (Config<AuditConfig>, AppClock);
 
-    fn boot((config, clock): (AuditConfig, Arc<dyn Clock>)) -> Result<Self> {
+    fn boot((Config(config), clock): (Config<AuditConfig>, Arc<dyn Clock>)) -> Result<Self> {
         Ok(Self {
             label: config.label.into_inner().into(),
             clock,
@@ -94,9 +94,9 @@ impl ConfigSection for MailConfig {
 struct Mailer(Arc<str>);
 
 impl define::Service for Mailer {
-    type Inputs = Section<MailConfig>;
+    type Inputs = Config<MailConfig>;
 
-    fn boot(config: MailConfig) -> Result<Self> {
+    fn boot(config: Self::Inputs) -> Result<Self> {
         Ok(Self(config.key.expose().as_str().into()))
     }
 }
@@ -126,19 +126,12 @@ struct Report {
 impl define::Service for Report {
     type Inputs = (
         Service<Audit>,
-        OptionalSection<Options>,
+        Option<Config<Options>>,
         Db<ReportingDb>,
         Service<Mailer>,
     );
 
-    fn boot(
-        (audit, options, db, mailer): (
-            Service<Audit>,
-            Option<Options>,
-            Db<ReportingDb>,
-            Service<Mailer>,
-        ),
-    ) -> Result<Self> {
+    fn boot((audit, options, db, mailer): Self::Inputs) -> Result<Self> {
         Ok(Self {
             audit: audit.into_inner(),
             mailer: mailer.into_inner(),
@@ -236,6 +229,18 @@ key = '${{secret:unavailable}}'
             )
             .await
             .unwrap();
+        let description = app.describe();
+        for (name, section) in [
+            (std::any::type_name::<Audit>(), "services.audit"),
+            (std::any::type_name::<Report>(), "services.options"),
+        ] {
+            let service = description
+                .services
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap();
+            assert!(service.dependencies.contains(&section));
+        }
         let config = app.config().unwrap();
         assert_eq!(
             config.require::<AuditConfig>().unwrap().label.expose(),
@@ -292,7 +297,7 @@ async fn reports_duplicate_services_and_deterministic_cycles() {
         .service::<Left>()
         .service::<Right>()
         .service::<Left>()
-        .build_with_config(Config::test(), ServiceOverrides::new())
+        .build_with_config(ResolvedConfig::test(), ServiceOverrides::new())
         .await
         .unwrap_err();
     assert_eq!(
@@ -455,7 +460,8 @@ async fn lowers_typed_queues_and_applies_retry_backoff() {
 
 #[tokio::test]
 async fn rejects_unknown_toml_queue() {
-    let config = Config::from_toml_str(&format!("{CONFIG}\n[jobs.queues.unknown]"), None).unwrap();
+    let config =
+        ResolvedConfig::from_toml_str(&format!("{CONFIG}\n[jobs.queues.unknown]"), None).unwrap();
     let error = App::new()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
         .build_with_config(config, ServiceOverrides::new())
@@ -482,7 +488,7 @@ async fn rejects_undeclared_databases_before_resolving_their_secrets() {
 
 #[tokio::test]
 async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
-    let config = Config::from_toml_str(CONFIG, None).unwrap();
+    let config = ResolvedConfig::from_toml_str(CONFIG, None).unwrap();
     let app = App::new()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
         .work::<(cadre::On<DefaultQueue, (PurgeExpiredIdempotency,)>,)>(
@@ -523,7 +529,8 @@ async fn housekeeping_merges_with_default_queue_and_checked_schedules() {
     }
 
     let config =
-        Config::from_toml_str(&format!("{CONFIG}\n[flash]\nenabled = false"), None).unwrap();
+        ResolvedConfig::from_toml_str(&format!("{CONFIG}\n[flash]\nenabled = false"), None)
+            .unwrap();
     let app = App::new()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
         .work::<()>(cadre::Housekeeping::Enabled)
@@ -556,7 +563,7 @@ impl Job for InvalidSchedules {
 
 #[tokio::test]
 async fn invalid_schedules_report_all_errors_without_panicking() {
-    let config = Config::from_toml_str(CONFIG, None).unwrap();
+    let config = ResolvedConfig::from_toml_str(CONFIG, None).unwrap();
     let error = App::new()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
         .work::<(On<MailQueue, (InvalidSchedules,)>,)>(Housekeeping::Disabled)
@@ -673,10 +680,10 @@ impl Job for Review {
 struct Extension;
 
 impl HttpExtension for Extension {
-    type Inputs = (AppClock, Service<Audit>, OptionalSection<Options>);
+    type Inputs = (AppClock, Service<Audit>, Option<Config<Options>>);
 
     fn install(
-        (clock, audit, options): (Arc<dyn Clock>, Service<Audit>, Option<Options>),
+        (clock, audit, options): (Arc<dyn Clock>, Service<Audit>, Option<Config<Options>>),
         policies: &mut HttpPolicies,
     ) -> Result<()> {
         if !Arc::ptr_eq(&clock, &audit.clock) || !options.is_some_and(|options| options.enabled) {
@@ -783,7 +790,7 @@ async fn both_full_builds_require_inputs_for_unreferenced_services() {
             .database::<PrimaryDb>(EMPTY_SCHEMA)
             .service::<Mailer>()
     };
-    let config = Config::from_toml_str(CONFIG, None).unwrap();
+    let config = ResolvedConfig::from_toml_str(CONFIG, None).unwrap();
     let document = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None).unwrap();
     let from_config = blueprint()
         .build_with_config(config, ServiceOverrides::new())
@@ -1005,7 +1012,7 @@ async fn script_and_worker_housekeeping_follow_flash_configuration() {
             .unwrap();
         let worker = blueprint()
             .build_with_config(
-                Config::from_toml_str(&source, None).unwrap(),
+                ResolvedConfig::from_toml_str(&source, None).unwrap(),
                 ServiceOverrides::new(),
             )
             .await

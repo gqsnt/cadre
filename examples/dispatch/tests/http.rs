@@ -61,8 +61,8 @@ impl RouteTree for CarrierProbe {
 
 async fn fixture(url: &str, clock: TestClock) -> Result<(Runtime, PaymentGateway, AuditSink)> {
     let config = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None)?;
-    let payments = PaymentGateway::boot(config.require()?)?;
-    let audit = AuditSink::boot(config.require()?)?;
+    let payments = PaymentGateway::boot(cadre::Config(config.require()?))?;
+    let audit = AuditSink::boot(cadre::Config(config.require()?))?;
     let app = app()
         .routes_with(|_| Ok(CarrierProbe(Scope::root())))
         .test()

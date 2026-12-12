@@ -583,16 +583,16 @@ struct FileConfig {
 /// Loaded configuration and its derived keys.
 ///
 /// ```compile_fail
-/// let mut config = cadre::Config::test();
+/// let mut config = cadre::ResolvedConfig::test();
 /// config.profile = cadre::Profile::Production;
 /// ```
 ///
 /// ```compile_fail
-/// let mut config = cadre::Config::test();
-/// config.derived_keys = cadre::Config::test().derived_keys().clone();
+/// let mut config = cadre::ResolvedConfig::test();
+/// config.derived_keys = cadre::ResolvedConfig::test().derived_keys().clone();
 /// ```
 #[derive(Clone)]
-pub struct Config {
+pub struct ResolvedConfig {
     profile: Profile,
     app: AppConfig,
     pub(crate) database: DatabaseConfig,
@@ -611,15 +611,15 @@ pub struct Config {
     secret_paths: HashSet<String>,
 }
 
-impl fmt::Debug for Config {
+impl fmt::Debug for ResolvedConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Config")
+        f.debug_struct("ResolvedConfig")
             .field("profile", &self.profile)
             .finish_non_exhaustive()
     }
 }
 
-impl Config {
+impl ResolvedConfig {
     pub fn profile(&self) -> Profile {
         self.profile
     }
@@ -765,12 +765,12 @@ memory = true
 
     /// Loads a typed section when present, with the same secret policy as the built-in sections.
     pub fn optional<S: ConfigSection>(&self) -> Result<Option<S>, ConfigError> {
-        find_value(
+        find_section(
             self.values
                 .as_table()
                 .expect("configuration root is a table"),
             S::PATH,
-        )
+        )?
         .map(|value| {
             CheckedValueDeserializer {
                 value,
@@ -1066,7 +1066,7 @@ impl<'env> ConfigDocument<'env> {
 
     /// Resolves a typed section when present.
     pub fn optional<S: ConfigSection>(&self) -> Result<Option<S>, ConfigError> {
-        find_value(&self.values, S::PATH)
+        find_section(&self.values, S::PATH)?
             .map(|value| {
                 let segments: Vec<_> = S::PATH.split('.').collect();
                 let path = section_path(S::PATH);
@@ -1135,10 +1135,10 @@ impl<'env> ConfigDocument<'env> {
     }
 
     /// Resolves the full document and validates all built-in configuration.
-    pub fn into_config(mut self) -> Result<Config, ConfigError> {
+    pub fn into_config(mut self) -> Result<ResolvedConfig, ConfigError> {
         let values = Value::Table(std::mem::take(&mut self.values));
         let (values, secret_paths) = self.resolve(values, "")?;
-        Config::from_resolved(
+        ResolvedConfig::from_resolved(
             values,
             self.profile,
             secret_paths,
@@ -1150,7 +1150,7 @@ impl<'env> ConfigDocument<'env> {
         &self,
         active: &[&str],
         skipped: &[&str],
-    ) -> Result<Config, ConfigError> {
+    ) -> Result<ResolvedConfig, ConfigError> {
         let mut values = self.values.clone();
         let mut secret_paths = HashSet::new();
         let active: Vec<_> = active.iter().map(|path| section_path(path)).collect();
@@ -1180,7 +1180,7 @@ impl<'env> ConfigDocument<'env> {
                 )?;
             }
         }
-        let mut config = Config::from_resolved(
+        let mut config = ResolvedConfig::from_resolved(
             Value::Table(values),
             self.profile,
             secret_paths,
@@ -1474,6 +1474,20 @@ fn child_path(parent: &str, key: &str) -> String {
 fn section_path(path: &str) -> String {
     path.split('.')
         .fold(String::new(), |parent, key| child_path(&parent, key))
+}
+
+fn find_section<'a>(mut table: &'a Table, path: &str) -> Result<Option<&'a Value>, ConfigError> {
+    let mut remaining = path;
+    while let Some((parent, rest)) = remaining.split_once('.') {
+        let Some(value) = table.get(parent) else {
+            return Ok(None);
+        };
+        table = value.as_table().ok_or_else(|| {
+            ConfigError::new(section_path(path), "section parent must be a table")
+        })?;
+        remaining = rest;
+    }
+    Ok(table.get(remaining))
 }
 
 fn find_value<'a>(table: &'a Table, path: &str) -> Option<&'a Value> {

@@ -4,13 +4,13 @@ use std::{
     any::{Any, TypeId, type_name},
     cell::RefCell,
     collections::{HashMap, HashSet, hash_map::Entry},
-    marker::PhantomData,
     sync::Arc,
 };
 
 use crate::{
-    Clock, Config, ConfigDocument, ConfigRuntimeBuilder, ConfigSection, Database, DatabaseMap, Db,
-    Error, Result, SharedClock, StartupErrors, app::DatabaseDeclaration, toasty::Db as RawDb,
+    Clock, ConfigDocument, ConfigRuntimeBuilder, ConfigSection, Database, DatabaseMap, Db, Error,
+    ResolvedConfig, Result, SharedClock, StartupErrors, app::DatabaseDeclaration,
+    toasty::Db as RawDb,
 };
 
 /// An application service constructed from typed startup inputs.
@@ -50,10 +50,33 @@ pub trait ServiceInputs {
     }
 }
 
-/// A required configuration section.
-pub struct Section<C: ConfigSection>(PhantomData<C>);
-/// A configuration section that can be absent.
-pub struct OptionalSection<C: ConfigSection>(PhantomData<C>);
+/// A required typed configuration section for a service or HTTP extension.
+/// Use `Option<Config<C>>` to allow an absent section. Present sections
+/// must still decode successfully, including all required secrets.
+#[derive(Clone)]
+pub struct Config<C: ConfigSection>(pub C);
+
+impl<C: ConfigSection> Config<C> {
+    /// Takes ownership of the decoded section.
+    pub fn into_inner(self) -> C {
+        self.0
+    }
+}
+
+impl<C: ConfigSection> From<C> for Config<C> {
+    fn from(value: C) -> Self {
+        Self(value)
+    }
+}
+
+impl<C: ConfigSection> std::ops::Deref for Config<C> {
+    type Target = C;
+
+    fn deref(&self) -> &C {
+        &self.0
+    }
+}
+
 /// The clock shared by the runtime.
 pub struct AppClock;
 
@@ -65,31 +88,33 @@ impl ServiceInputs for () {
     }
 }
 
-impl<C: ConfigSection> ServiceInputs for Section<C> {
-    type Values = C;
+impl<C: ConfigSection> ServiceInputs for Config<C> {
+    type Values = Self;
     fn sections() -> Vec<&'static str> {
         vec![C::PATH]
     }
 
-    fn resolve(resolver: &ServiceResolver<'_>) -> Result<C> {
-        Ok(match resolver.config {
+    fn resolve(resolver: &ServiceResolver<'_>) -> Result<Self> {
+        let section = match resolver.config {
             ServiceConfig::Document(config) => config.require()?,
             ServiceConfig::Resolved(config) => config.require()?,
-        })
+        };
+        Ok(Config(section))
     }
 }
 
-impl<C: ConfigSection> ServiceInputs for OptionalSection<C> {
-    type Values = Option<C>;
+impl<C: ConfigSection> ServiceInputs for Option<Config<C>> {
+    type Values = Self;
     fn sections() -> Vec<&'static str> {
         vec![C::PATH]
     }
 
-    fn resolve(resolver: &ServiceResolver<'_>) -> Result<Option<C>> {
-        Ok(match resolver.config {
+    fn resolve(resolver: &ServiceResolver<'_>) -> Result<Self> {
+        let section = match resolver.config {
             ServiceConfig::Document(config) => config.optional()?,
             ServiceConfig::Resolved(config) => config.optional()?,
-        })
+        };
+        Ok(section.map(Config))
     }
 }
 
@@ -412,7 +437,7 @@ impl ServiceOverrides {
 #[derive(Clone, Copy)]
 pub(crate) enum ServiceConfig<'a> {
     Document(&'a ConfigDocument<'a>),
-    Resolved(&'a Config),
+    Resolved(&'a ResolvedConfig),
 }
 
 // A partial runtime can request only secondaries. Build a full DatabaseMap

@@ -45,11 +45,11 @@ pub struct MailProvider {
 }
 
 impl define::Service for MailProvider {
-    type Inputs = Section<MailConfig>;
+    type Inputs = Config<MailConfig>;
 
-    fn boot(config: MailConfig) -> Result<Self> {
+    fn boot(config: Self::Inputs) -> Result<Self> {
         Ok(Self {
-            sender: Some(config.from),
+            sender: Some(config.into_inner().from),
             ..Self::default()
         })
     }

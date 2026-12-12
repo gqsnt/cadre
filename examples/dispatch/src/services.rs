@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use cadre::{Delivery, Error, JobCx, Result, Secret, Section, WebhookVerifier, define};
+use cadre::{Config, Delivery, Error, JobCx, Result, Secret, WebhookVerifier, define};
 use jiff::Timestamp;
 use serde::Deserialize;
 
@@ -37,11 +37,11 @@ pub struct MailerService {
 }
 
 impl define::Service for MailerService {
-    type Inputs = Section<MailerConfig>;
+    type Inputs = Config<MailerConfig>;
 
-    fn boot(config: MailerConfig) -> Result<Self> {
+    fn boot(config: Self::Inputs) -> Result<Self> {
         Ok(Self {
-            sender: config.from,
+            sender: config.into_inner().from,
             sent: Arc::default(),
         })
     }
@@ -118,11 +118,13 @@ pub struct PaymentGateway {
 }
 
 impl define::Service for PaymentGateway {
-    type Inputs = Section<PaymentsConfig>;
+    type Inputs = Config<PaymentsConfig>;
 
-    fn boot(config: PaymentsConfig) -> Result<Self> {
+    fn boot(config: Self::Inputs) -> Result<Self> {
         Ok(Self {
-            verifier: WebhookVerifier::new(config.webhook_secret.expose().as_bytes().to_vec())?,
+            verifier: WebhookVerifier::new(
+                config.into_inner().webhook_secret.into_inner().into_bytes(),
+            )?,
             #[cfg(test)]
             on_refund: None,
             receipts: Arc::default(),
@@ -227,9 +229,9 @@ pub struct CarrierClient {
 }
 
 impl define::Service for CarrierClient {
-    type Inputs = Section<CarrierConfig>;
+    type Inputs = Config<CarrierConfig>;
 
-    fn boot(_: CarrierConfig) -> Result<Self> {
+    fn boot(_: Self::Inputs) -> Result<Self> {
         Ok(Self {
             state: Arc::default(),
         })
@@ -312,9 +314,9 @@ pub struct FraudScorer {
 }
 
 impl define::Service for FraudScorer {
-    type Inputs = Section<FraudConfig>;
+    type Inputs = Config<FraudConfig>;
 
-    fn boot(config: FraudConfig) -> Result<Self> {
+    fn boot(config: Self::Inputs) -> Result<Self> {
         Ok(Self {
             max_risk_score: config.max_risk_score,
             strict_mode: config.strict_mode,
@@ -357,9 +359,9 @@ pub struct AuditSink {
 }
 
 impl define::Service for AuditSink {
-    type Inputs = Section<AuditConfig>;
+    type Inputs = Config<AuditConfig>;
 
-    fn boot(config: AuditConfig) -> Result<Self> {
+    fn boot(Config(config): Self::Inputs) -> Result<Self> {
         Ok(Self {
             retention_days: config.retention_days,
             environment: config.environment,
@@ -413,7 +415,7 @@ mod tests {
         let probe_db = Arc::new(std::sync::OnceLock::<toasty::Db>::new());
         let probe = probe_db.clone();
         let handle = tokio::runtime::Handle::current();
-        let mut gateway = PaymentGateway::boot(config.require()?)?;
+        let mut gateway = PaymentGateway::boot(Config(config.require()?))?;
         gateway.on_refund = Some(Arc::new(move || {
             // Any still-open transaction that read invoices would conflict with this lock.
             tokio::task::block_in_place(|| {

@@ -32,7 +32,7 @@ use topcoat::router::{Listener, Router, RouterBuilder, TrustedProxies};
 
 use crate::{
     Error, Schema,
-    config::{Config, DEFAULT_BIND_ADDR, DatabaseConfig},
+    config::{DEFAULT_BIND_ADDR, DatabaseConfig, ResolvedConfig},
     database::{
         MigrationReport, MigrationSet, migrate_database_locked, migrate_primary_database_locked,
         prepare_database_handle, prepare_database_schema, prepare_primary_database_schema,
@@ -161,7 +161,7 @@ pub struct RuntimeBuilder<const OPEN_DATABASES: bool = false> {
     metadata: crate::describe::Metadata,
     http: HttpAssembly,
     databases: Vec<DatabaseDeclaration>,
-    config: Option<Config>,
+    config: Option<ResolvedConfig>,
     configured_signed_urls: Option<SignedUrlConfig>,
     pub(crate) work_plans: Option<Vec<crate::blueprint::AdmissionPlan>>,
     pub(crate) routines: BTreeMap<u64, RoutineRegistry>,
@@ -553,7 +553,7 @@ impl<const OPEN_DATABASES: bool> RuntimeBuilder<OPEN_DATABASES> {
         self.configure_http(move |http| http.with_startup_check(check))
     }
 
-    fn configure(self, config: Config) -> Self {
+    fn configure(self, config: ResolvedConfig) -> Self {
         let mut builder = self
             .cursor_key(*config.derived_keys().cursor_key.expose())
             .flash_key(*config.derived_keys().flash_key.expose())
@@ -1149,7 +1149,7 @@ impl SharedBudget {
 pub struct Runtime {
     pub(crate) metadata: crate::describe::Metadata,
     router: Router,
-    config: Option<Config>,
+    config: Option<ResolvedConfig>,
     handles: DatabaseMap,
     databases: BTreeMap<&'static str, OpenDatabase>,
     profile: Profile,
@@ -1190,17 +1190,17 @@ impl Runtime {
 
     /// Starts an application that opens its databases from typed settings at build time.
     /// The primary database uses Cadre's fixed framework table names.
-    pub fn from_config(config: Config) -> ConfigRuntimeBuilder {
+    pub fn from_config(config: ResolvedConfig) -> ConfigRuntimeBuilder {
         ConfigRuntimeBuilder::new(HttpAssembly::Deferred(Vec::new())).configure(config)
     }
 
     /// Starts an application from typed settings and an already connected database.
-    pub fn from_config_with_db(config: Config, db: RawDb) -> RuntimeBuilder {
+    pub fn from_config_with_db(config: ResolvedConfig, db: RawDb) -> RuntimeBuilder {
         Self::builder(db, config.profile()).configure(config)
     }
 
     /// Returns the loaded settings for applications assembled from configuration.
-    pub fn config(&self) -> Option<&Config> {
+    pub fn config(&self) -> Option<&ResolvedConfig> {
         self.config.as_ref()
     }
 

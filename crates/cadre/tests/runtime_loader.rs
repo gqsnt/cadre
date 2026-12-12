@@ -9,10 +9,10 @@ use std::{
 };
 
 use cadre::{
-    App, AppClock, Clock, ConfigDocument, ConfigSection, Database, Db, DefaultQueue, Delivery, Job,
-    JobCx, JobEnqueueOptions, MigrationFile, MigrationSet, Mountable, PrimaryDb, Profile, Result,
-    RouteTree, RuntimeLoader, RuntimeScope, Scope, Secret, Section, Service, TestClock, TestLoader,
-    define,
+    App, AppClock, Clock, Config, ConfigDocument, ConfigSection, Database, Db, DefaultQueue,
+    Delivery, Job, JobCx, JobEnqueueOptions, MigrationFile, MigrationSet, Mountable, PrimaryDb,
+    Profile, Result, RouteTree, RuntimeLoader, RuntimeScope, Scope, Secret, Service, TestClock,
+    TestLoader, define,
     toasty::{ModelSet, sql},
     topcoat::router::RouterBuilder,
     verify_framework_migrations_applied,
@@ -59,10 +59,10 @@ impl ConfigSection for MailConfig {
 struct Mailer(Secret<String>);
 
 impl define::Service for Mailer {
-    type Inputs = Section<MailConfig>;
+    type Inputs = Config<MailConfig>;
 
-    fn boot(config: MailConfig) -> Result<Self> {
-        Ok(Self(config.key))
+    fn boot(config: Self::Inputs) -> Result<Self> {
+        Ok(Self(config.into_inner().key))
     }
 }
 
@@ -361,6 +361,121 @@ key = '${secret:mailer_key}'
 [services.payment]
 key = '${secret:missing_payment}'
 "#;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelayConfig {
+    host: String,
+    token: Secret<String>,
+}
+
+impl define::Config for RelayConfig {
+    const PATH: &'static str = "services.notifications.relay";
+}
+
+#[derive(Clone)]
+struct Relay(Option<(String, Secret<String>)>);
+
+impl define::Service for Relay {
+    type Inputs = Option<Config<RelayConfig>>;
+
+    fn boot(config: Self::Inputs) -> Result<Self> {
+        Ok(Self(config.map(|Config(relay)| (relay.host, relay.token))))
+    }
+}
+
+#[tokio::test]
+async fn full_boot_rejects_unknown_fields_in_an_optional_section() {
+    let source = r#"
+[app]
+profile = "test"
+[databases.main]
+memory = true
+auto_schema = true
+[services.notifications.relay]
+host = "smtp"
+token = "test"
+typo = true
+"#;
+    let config = cadre::ResolvedConfig::from_toml_str_with_env(source, None, |_| None).unwrap();
+    let error = App::new()
+        .database::<PrimaryDb>(PRIMARY_SCHEMA)
+        .service::<Relay>()
+        .build_with_config(config, cadre::ServiceOverrides::new())
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("services.notifications.relay.typo"),
+        "{message}"
+    );
+    assert!(message.contains("unknown field"), "{message}");
+}
+
+#[tokio::test]
+async fn optional_config_only_skips_absent_sections_in_scoped_boot() {
+    use cadre::ServiceInputs;
+
+    fn check_input<T: ServiceInputs<Values = T> + cadre::env::InputNeeds<Needs = cadre::Nil>>() {
+        assert_eq!(T::sections(), ["services.notifications.relay"]);
+    }
+    check_input::<Config<RelayConfig>>();
+    check_input::<Option<Config<RelayConfig>>>();
+
+    async fn boot(settings: &str) -> Result<RuntimeScope> {
+        let source = format!("{SELECTIVE_CONFIG}\n{settings}");
+        let doc = ConfigDocument::from_toml_str_with_env(&source, None, |name| match name {
+            "CADRE_SECRET_RELAY" => Some("resolved".into()),
+            "CADRE_SECRET_UNAVAILABLE" => None,
+            name if name.starts_with("CADRE_SECRET_") => panic!("unexpected lookup {name}"),
+            _ => None,
+        })?;
+        blueprint()
+            .service::<Relay>()
+            .runtime()
+            .config_document(doc)
+            .service::<Relay>()
+            .clock(clock())
+            .open()
+            .await
+    }
+
+    let absent = boot("[services.notifications.other]").await.unwrap();
+    assert!(absent.service::<Relay>().unwrap().0.is_none());
+    let present = boot("[services.notifications.relay]\nhost = 'smtp'\ntoken = '${secret:relay}'")
+        .await
+        .unwrap();
+    let (host, token) = present.service::<Relay>().unwrap().0.as_ref().unwrap();
+    assert_eq!(host, "smtp");
+    assert_eq!(token.expose(), "resolved");
+
+    for (body, path) in [
+        ("host = 'smtp'", "services.notifications.relay.token"),
+        (
+            "host = 1\ntoken = 'test'",
+            "services.notifications.relay.host",
+        ),
+        (
+            "host = 'smtp'\ntoken = '${secret:unavailable}'",
+            "services.notifications.relay.token",
+        ),
+        (
+            "host = 'smtp'\ntoken = 'test'\nextra = true",
+            "services.notifications.relay.extra",
+        ),
+    ] {
+        let error = boot(&format!("[services.notifications.relay]\n{body}"))
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(path), "{error}");
+    }
+    let error = boot("[services]\nnotifications = false")
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains(RelayConfig::PATH), "{error}");
+}
 
 #[tokio::test]
 async fn selective_scope_does_not_open_or_resolve_unrequested_resources() {

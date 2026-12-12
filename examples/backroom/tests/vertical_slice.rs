@@ -19,10 +19,10 @@ use backroom::{
 };
 use cadre::toasty_core::driver::operation::TransactionMode;
 use cadre::{
-    Access, ActorId, AuthBackend, BindingPolicyExt, CancellationToken, Clock, Config,
-    ConfigDocument, Cx, Data, DatabaseConfig, DefaultQueue, Driver, Guard, IdempotencyEntry, Job,
-    JobEnqueueOptions, Limit, ManagedAuth, PasswordHasher, Profile, PurgeExpiredFlash,
-    PurgeExpiredIdempotency, Queue, Result, Router, RouterBuilderExt, Scope, TestClock,
+    Access, ActorId, AuthBackend, BindingPolicyExt, CancellationToken, Clock, ConfigDocument, Cx,
+    Data, DatabaseConfig, DefaultQueue, Driver, Guard, IdempotencyEntry, Job, JobEnqueueOptions,
+    Limit, ManagedAuth, PasswordHasher, Profile, PurgeExpiredFlash, PurgeExpiredIdempotency, Queue,
+    ResolvedConfig, Result, Router, RouterBuilderExt, Scope, TestClock,
     auth::{
         NewSession, PasswordHasherConfig, RotateOutcome, TenantScope, VerifyOutcome, token_hash_hex,
     },
@@ -2457,7 +2457,7 @@ master_key = "${secret:master}"
 #[tokio::test]
 async fn committed_backroom_config_loads_and_builds_the_app() {
     let directory = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let config = Config::load_from_dir(&directory).unwrap();
+    let config = ResolvedConfig::load_from_dir(&directory).unwrap();
     let source = directory.join("cadre.toml");
     assert_eq!(config.app().name, "backroom");
     assert_eq!(config.profile(), Profile::Development);
@@ -2475,7 +2475,7 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
     let mail_config = config.require::<MailConfig>().unwrap();
     assert_eq!(mail_config.from, "receipts@backroom.example");
     assert_eq!(mail_config.api_key.expose(), "dev-local-mail-key");
-    let mail = MailProvider::boot(mail_config).unwrap();
+    let mail = MailProvider::boot(mail_config.into()).unwrap();
     assert_eq!(mail.sender(), Some("receipts@backroom.example"));
     let directory = tempfile::tempdir().unwrap();
     let build = || {
@@ -2516,13 +2516,44 @@ async fn committed_backroom_config_loads_and_builds_the_app() {
 #[tokio::test]
 async fn committed_branding_config_renders_on_the_home_page() {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let config = Config::load_from_dir(&manifest).unwrap();
+    let config = ResolvedConfig::load_from_dir(&manifest).unwrap();
+    let document = ConfigDocument::load_files(manifest.join("cadre.toml"), None).unwrap();
+    let html = branding_home(document, config.public_origin().unwrap()).await;
+    assert!(html.contains("<h1>Backroom</h1>"));
+    assert!(html.contains("href=\"mailto:support@backroom.example\""));
+}
+
+#[tokio::test]
+async fn branding_defaults_only_when_absent_and_renders_custom_settings() {
+    let source = r#"
+[app]
+profile = "test"
+public_origin = "https://shop.example"
+[services.mail]
+from = "shop@example.com"
+api_key = "test"
+"#;
+    let document =
+        |source: &str| ConfigDocument::from_toml_str_with_env(source, None, |_| None).unwrap();
+    let html = branding_home(document(source), "https://shop.example").await;
+    assert!(html.contains("<h1>Backroom</h1>"));
+    assert!(html.contains("href=\"mailto:support@backroom.example\""));
+
+    let custom = format!(
+        "{source}\n[services.branding]\ncompany_name = 'North Shop'\nsupport_email = 'help@north.example'"
+    );
+    let html = branding_home(document(&custom), "https://shop.example").await;
+    assert!(html.contains("<h1>North Shop</h1>"));
+    assert!(html.contains("href=\"mailto:help@north.example\""));
+    assert!(!html.contains("support@backroom.example"));
+}
+
+async fn branding_home(document: ConfigDocument<'_>, origin: &str) -> String {
     let directory = tempfile::tempdir().unwrap();
-    let origin = config.public_origin().unwrap().to_owned();
     let app = backroom::app()
         .test()
         .database_at::<PrimaryDb>(directory.path().join("backroom.db"))
-        .config_document(ConfigDocument::load_files(manifest.join("cadre.toml"), None).unwrap())
+        .config_document(document)
         .open()
         .await
         .unwrap();
@@ -2533,15 +2564,13 @@ async fn committed_branding_config_renders_on_the_home_page() {
             AppRoutes::new()
                 .home
                 .url_static()
-                .request(&origin)
+                .request(origin)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let html = body_string(response).await;
-    assert!(html.contains("<h1>Backroom</h1>"));
-    assert!(html.contains("href=\"mailto:support@backroom.example\""));
+    body_string(response).await
 }
 
 #[tokio::test]

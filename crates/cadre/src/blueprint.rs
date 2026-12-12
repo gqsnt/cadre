@@ -17,11 +17,12 @@ use jiff::SignedDuration;
 use topcoat::router::TrustedProxies;
 
 use crate::{
-    AuthBackend, Clock, Config, ConfigDocument, ConfigRuntimeBuilder, Database, DefaultQueue,
+    AuthBackend, Clock, ConfigDocument, ConfigRuntimeBuilder, Database, DefaultQueue,
     DelegatedAuthBackend, Error, ErrorMapper, ErrorObserver, Get, HtmlErrorRenderer,
     IdentityLoader, IntoProblem, Job, JobRegistryBuilder, PrimaryDb, Profile, PurgeExpiredFlash,
-    PurgeExpiredIdempotency, Queue, RateLimiter, Result, RouteTree, RouteUrl, Router, Runtime,
-    ServiceGraph, ServiceInputs, ServiceOverrides, ServiceResolver, StartupErrors, SystemClock,
+    PurgeExpiredIdempotency, Queue, RateLimiter, ResolvedConfig, Result, RouteTree, RouteUrl,
+    Router, Runtime, ServiceGraph, ServiceInputs, ServiceOverrides, ServiceResolver, StartupErrors,
+    SystemClock,
     app::DatabaseDeclaration,
     define,
     forms::FlashErrorObserver,
@@ -626,7 +627,7 @@ impl App {
     /// Assembles a runtime from already resolved configuration.
     pub async fn build_with_config(
         self,
-        config: Config,
+        config: ResolvedConfig,
         overrides: ServiceOverrides,
     ) -> std::result::Result<Runtime, StartupErrors> {
         self.build(config, overrides, Arc::new(SystemClock)).await
@@ -658,7 +659,7 @@ impl App {
         &self,
         document: &ConfigDocument<'_>,
         overrides: &ServiceOverrides,
-    ) -> std::result::Result<Config, crate::ConfigError> {
+    ) -> std::result::Result<ResolvedConfig, crate::ConfigError> {
         let (active, skipped) = self.services.section_usage(overrides, &self.http_sections);
         document.framework_config(&active, &skipped)
     }
@@ -1225,7 +1226,7 @@ impl App {
 
     async fn build(
         mut self,
-        mut config: Config,
+        mut config: ResolvedConfig,
         overrides: ServiceOverrides,
         clock: Arc<dyn Clock>,
     ) -> std::result::Result<Runtime, StartupErrors> {
@@ -1235,7 +1236,7 @@ impl App {
 
     pub(crate) fn prepare_build(
         &mut self,
-        config: &mut Config,
+        config: &mut ResolvedConfig,
         overrides: &ServiceOverrides,
     ) -> std::result::Result<PreparedJobs, StartupErrors> {
         self.validate_inputs(overrides)?;
@@ -1254,7 +1255,7 @@ impl App {
 
     pub(crate) async fn build_prepared(
         self,
-        config: Config,
+        config: ResolvedConfig,
         overrides: ServiceOverrides,
         clock: Arc<dyn Clock>,
         plan: PreparedJobs,
@@ -1324,7 +1325,7 @@ impl App {
         Ok(runtime)
     }
 
-    pub(crate) fn default_queue_configs(&self, config: &mut Config) {
+    pub(crate) fn default_queue_configs(&self, config: &mut ResolvedConfig) {
         for queue in &self.queues {
             config.jobs.queues.entry(queue.name.into()).or_default();
         }

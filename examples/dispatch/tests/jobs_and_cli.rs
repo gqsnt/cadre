@@ -12,9 +12,10 @@ use std::{
 };
 
 use cadre::{
-    ActorId, BearerLabel, Cadence, CancellationToken, Clock, Config, ConfigDocument, Cursor, Job,
+    ActorId, BearerLabel, Cadence, CancellationToken, Clock, ConfigDocument, Cursor, Job,
     JobEnqueueOptions, JobId, ManagedAuth, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash,
-    PurgeExpiredIdempotency, Result, Routine, Runtime, RuntimeScope, TestClock, TestLoader,
+    PurgeExpiredIdempotency, ResolvedConfig, Result, Routine, Runtime, RuntimeScope, TestClock,
+    TestLoader,
     auth::BearerHash,
     data::{CadreBearerToken, OutboxEntry, OutboxState},
     define::Service as _,
@@ -36,8 +37,12 @@ fn now() -> Timestamp {
 
 const CONFIG: &str = include_str!("../cadre.toml");
 
-fn config() -> Result<Config> {
-    Ok(Config::from_toml_str_with_env(CONFIG, None, |_| None)?)
+fn config() -> Result<ResolvedConfig> {
+    Ok(ResolvedConfig::from_toml_str_with_env(
+        CONFIG,
+        None,
+        |_| None,
+    )?)
 }
 
 fn fixture(url: &str, clock: impl Clock) -> Result<TestLoader<'static>> {
@@ -254,10 +259,10 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
         return Ok(());
     };
     let config = config()?;
-    let payments = PaymentGateway::boot(config.require()?)?;
-    let carrier = CarrierClient::boot(config.require()?)?;
-    let mailer = MailerService::boot(config.require()?)?;
-    let audit = AuditSink::boot(config.require()?)?;
+    let payments = PaymentGateway::boot(cadre::Config(config.require()?))?;
+    let carrier = CarrierClient::boot(cadre::Config(config.require()?))?;
+    let mailer = MailerService::boot(cadre::Config(config.require()?))?;
+    let audit = AuditSink::boot(cadre::Config(config.require()?))?;
     let app = fixture(&pg.url, TestClock::new(now()))?
         .replace(payments.clone())
         .replace(carrier.clone())
@@ -525,8 +530,8 @@ async fn jobs_crossing_delivery_deadline_do_not_call_providers() -> Result<()> {
     };
     let clock = DeadlineClock::default();
     let config = config()?;
-    let payments = PaymentGateway::boot(config.require()?)?;
-    let mailer = MailerService::boot(config.require()?)?;
+    let payments = PaymentGateway::boot(cadre::Config(config.require()?))?;
+    let mailer = MailerService::boot(cadre::Config(config.require()?))?;
     let app = fixture(&pg.url, clock)?
         .replace(payments.clone())
         .replace(mailer.clone())

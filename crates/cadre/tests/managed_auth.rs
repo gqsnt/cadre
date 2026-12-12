@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use cadre::{
-    Access, Action, ActorId, Auth, CancellationToken, Config, CredentialGrant, Decision,
-    DefaultQueue, DelegatedAction, Guard, GuestCsrfExt, IdentityRecentAuth, JobEnqueueOptions,
-    Profile, PublicOrigin, Read, Resource, Runtime, RuntimeBuilder, TestClock,
+    Access, Action, ActorId, Auth, CancellationToken, CredentialGrant, Decision, DefaultQueue,
+    DelegatedAction, Guard, GuestCsrfExt, IdentityRecentAuth, JobEnqueueOptions, Profile,
+    PublicOrigin, Read, ResolvedConfig, Resource, Runtime, RuntimeBuilder, TestClock,
     auth::{PasswordHasher, PasswordHasherConfig, VerifyOutcome, generate_token},
     clear_stale_session_response, db, enqueue_in, guest_csrf_token,
     jiff::SignedDuration,
@@ -374,7 +374,7 @@ async fn sign_in(app: &Runtime) -> Response {
 
 #[tokio::test]
 async fn managed_config_wires_http_identity_and_delegated_job() {
-    let config = Config::from_toml_str_with_env(
+    let config = ResolvedConfig::from_toml_str_with_env(
         r#"
 [app]
 profile = "test"

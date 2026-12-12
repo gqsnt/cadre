@@ -246,22 +246,22 @@ fn providers_boot_from_typed_settings() -> Result<()> {
     let mail = config.require::<MailerConfig>()?;
     assert_eq!(mail.api_key.expose(), "dev-mailer-key");
     assert_eq!(
-        MailerService::boot(mail)?.sender(),
+        MailerService::boot(cadre::Config(mail))?.sender(),
         "dispatch@dispatch.example"
     );
 
-    let audit = AuditSink::boot(config.require()?)?;
+    let audit = AuditSink::boot(cadre::Config(config.require()?))?;
     assert_eq!(audit.retention_days(), 30);
     assert_eq!(audit.environment(), "development");
 
-    let fraud = FraudScorer::boot(config.require()?)?;
+    let fraud = FraudScorer::boot(cadre::Config(config.require()?))?;
     assert!(fraud.allows(None));
     assert!(fraud.allows(Some(70)));
     assert!(!fraud.allows(Some(71)));
 
     let mut payments = config.require::<PaymentsConfig>()?;
     payments.webhook_secret = String::from("short").into();
-    assert!(PaymentGateway::boot(payments).is_err());
+    assert!(PaymentGateway::boot(cadre::Config(payments)).is_err());
     Ok(())
 }
 

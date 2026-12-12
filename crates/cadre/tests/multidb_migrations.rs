@@ -4,9 +4,10 @@ use std::{
 };
 
 use cadre::{
-    Config, CronConfig, CronSchedule, CronScheduler, Database, DatabaseConfig, DefaultQueue,
-    Driver, JobEnqueueOptions, JobRegistry, MigrationFile, MigrationReport, MigrationSet, Profile,
-    PurgeExpiredFlash, QueueConfig, Runtime, ScheduleExpr, TestClock, connect_database,
+    CronConfig, CronSchedule, CronScheduler, Database, DatabaseConfig, DefaultQueue, Driver,
+    JobEnqueueOptions, JobRegistry, MigrationFile, MigrationReport, MigrationSet, Profile,
+    PurgeExpiredFlash, QueueConfig, ResolvedConfig, Runtime, ScheduleExpr, TestClock,
+    connect_database,
     data::{CronTick, OutboxEntry, ToastyFlashStore},
     db, db_for,
     forms::{FlashStore, NewFlashEntry},
@@ -52,8 +53,8 @@ impl Database for AnalyticsDb {
     const NAME: &'static str = "analytics";
 }
 
-fn config() -> Config {
-    Config::from_toml_str_with_env(
+fn config() -> ResolvedConfig {
+    ResolvedConfig::from_toml_str_with_env(
         r#"
 [app]
 name = "multidb"
@@ -439,7 +440,7 @@ async fn startup_rejects_missing_migration_history_and_pending_migrations() {
         path: Some(file.0.clone()),
         ..DatabaseConfig::default()
     };
-    let settings = Config::from_toml_str_with_env(
+    let settings = ResolvedConfig::from_toml_str_with_env(
         "[app]\npublic_origin = 'https://app.test'\n[secrets]\nmaster_key = '${secret:master}'",
         "master = '0123456789abcdef0123456789abcdef'",
         |_| None,
@@ -637,7 +638,7 @@ path = '{}'
         "secrets.toml",
         "master = '0123456789abcdef0123456789abcdef'",
     );
-    let config = Config::load_files(&config_file, Some(&secrets_file))?;
+    let config = ResolvedConfig::load_files(&config_file, Some(&secrets_file))?;
     let builder = || {
         Runtime::from_config(config.clone()).database::<PrimaryDb>(cadre::Schema::sqlite(
             toasty::ModelSet::new,

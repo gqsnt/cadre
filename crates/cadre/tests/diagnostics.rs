@@ -131,6 +131,30 @@ fn compile_fail(case: &str, source: &str, markers: &[&str]) {
 }
 
 #[test]
+fn optional_service_inputs_are_limited_to_config() {
+    for input in ["Service<String>", "Db", "Enqueue<cadre::PurgeExpiredFlash>"] {
+        compile_fail(
+            input,
+            &format!(
+                "use cadre::ServiceInputs;\nfn check() {{ let _ = Option::<{input}>::resolve; }}"
+            ),
+            &["E0599", "resolve", "Option", input],
+        );
+    }
+}
+
+#[test]
+fn job_inputs_cannot_be_optional() {
+    for input in ["Service<String>", "Db", "Enqueue<cadre::PurgeExpiredFlash>"] {
+        compile_fail(
+            input,
+            &format!("fn check() {{ let _ = Option::<{input}>::describe; }}"),
+            &["E0599", "describe", "Option", input],
+        );
+    }
+}
+
+#[test]
 fn route_missing_database() {
     missing_dependency(
         "route_missing_database",

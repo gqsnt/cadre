@@ -61,10 +61,10 @@ pub use auth::{
     SignedUrlConfig, Write, guest_csrf_token, verify_guest_csrf, verify_guest_csrf_routes,
 };
 pub use config::{
-    AppConfig, AuthConfig, Config, ConfigDocument, ConfigError, ConfigErrorKind, ConfigLocation,
+    AppConfig, AuthConfig, ConfigDocument, ConfigError, ConfigErrorKind, ConfigLocation,
     ConfigSection, CronSectionConfig, DatabaseConfig, DerivedKeys, FlashConfig, JobPolicyConfig,
-    JobsConfig, LimitConfig, QueueConfig, RoutineConfig, RoutinesConfig, SecretsConfig,
-    ServerConfig,
+    JobsConfig, LimitConfig, QueueConfig, ResolvedConfig, RoutineConfig, RoutinesConfig,
+    SecretsConfig, ServerConfig,
 };
 pub use core::{
     AfterCommit, Clock, Format, Profile, PublicOrigin, RequestId, Secret, SharedClock, SystemClock,
@@ -125,8 +125,7 @@ pub use route::{
 };
 pub use runtime::{RuntimeLoader, RuntimeScope, TestLoader};
 pub use service::{
-    AppClock, OptionalSection, Section, ServiceGraph, ServiceInputs, ServiceOverrides,
-    ServiceResolver,
+    AppClock, Config, ServiceGraph, ServiceInputs, ServiceOverrides, ServiceResolver,
 };
 pub use topcoat::{Error, Result, context::Cx, router::Router};
 

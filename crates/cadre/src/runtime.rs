@@ -15,8 +15,9 @@ use clap::{Parser, Subcommand, error::ErrorKind};
 use tokio::net::TcpListener;
 
 use crate::{
-    App, Clock, Config, ConfigDocument, Database, DatabaseConfig, Db, Driver, Error, JobRegistry,
-    PrimaryDb, Profile, Result, Runtime, ServiceOverrides, SharedClock, SystemClock, define,
+    App, Clock, ConfigDocument, Database, DatabaseConfig, Db, Driver, Error, JobRegistry,
+    PrimaryDb, Profile, ResolvedConfig, Result, Runtime, ServiceOverrides, SharedClock,
+    SystemClock, define,
     jobs::shutdown_signal,
     service::{ScopedDatabases, ServiceConfig, ServiceResolver, ServiceValues},
     toasty::Db as RawDb,
@@ -278,7 +279,7 @@ pub struct TestLoader<'configure> {
     paths: HashMap<TypeId, (&'static str, PathBuf)>,
 }
 
-type ConfigureTest<'configure> = Box<dyn FnOnce(&mut Config) + 'configure>;
+type ConfigureTest<'configure> = Box<dyn FnOnce(&mut ResolvedConfig) + 'configure>;
 
 impl<'configure> TestLoader<'configure> {
     pub fn clock(mut self, clock: impl Clock) -> Self {
@@ -315,7 +316,7 @@ impl<'configure> TestLoader<'configure> {
     }
 
     /// Applies changes after the default database and queue settings are synthesized.
-    pub fn config(mut self, configure: impl FnOnce(&mut Config) + 'configure) -> Self {
+    pub fn config(mut self, configure: impl FnOnce(&mut ResolvedConfig) + 'configure) -> Self {
         self.configure.push(Box::new(configure));
         self
     }

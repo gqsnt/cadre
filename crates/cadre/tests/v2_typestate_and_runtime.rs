@@ -899,8 +899,8 @@ impl cadre::ConfigSection for PaymentConfig {
 #[derive(Clone)]
 struct Payment;
 impl define::Service for Payment {
-    type Inputs = Section<PaymentConfig>;
-    fn boot(config: PaymentConfig) -> Result<Self> {
+    type Inputs = Config<PaymentConfig>;
+    fn boot(config: Self::Inputs) -> Result<Self> {
         assert!(!config.key.expose().is_empty());
         Ok(Self)
     }

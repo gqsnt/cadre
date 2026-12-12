@@ -50,7 +50,11 @@ Use `define::Service` or `cadre::service::Service` for implementations and trait
 
 Implement `define::Database` for each named database marker. Register its schema once with `.database::<D>(schema)`. Use `Db` for primary and `Db<D>` for a named database in HTTP handlers, jobs, routines and service boot inputs. Each resolves to the same typed handle, so a job with `type Inputs = (Service<AuditSink>, Db<AnalyticsDb>)` can accept `(audit, mut analytics): Self::Inputs`.
 
-The raw Toasty handle is available at `cadre::toasty::Db`. Loaded configuration and the auth handle remain available at `cadre::Config` and `cadre::Auth`.
+The raw Toasty handle is available at `cadre::toasty::Db` and the auth handle at `cadre::Auth`.
+
+Implement `define::Config` on a deserializable settings type and set `PATH` to its exact TOML path, such as `"services.mail"`. In a service or HTTP extension, use `Config<MailConfig>` for required settings or `Option<Config<BrandConfig>>` for optional settings. Only an absent section yields `None`. Invalid fields and missing secrets still fail startup.
+
+For example, [Backroom’s mail provider](examples/backroom/src/jobs.rs) takes `config: Self::Inputs` in `boot`. Read fields through dereferencing or move them with `config.into_inner().from`. For the complete runtime configuration, migrate `cadre::Config` to `cadre::ResolvedConfig`. Its `app()` method returns the application settings, `AppConfig`. Use `ConfigDocument` for scoped loading.
 
 ### Compile-checked HTTP handlers
 
@@ -95,7 +99,7 @@ impl DelegatedAction<BackroomAuth, Order> for ArchiveOrderAction {}
 
 Opt in separately for each backend and resource pair that may run on behalf of an actor. Generic callers now need `A: DelegatedAction<B, R>`, including callers of `cadre_auth::authorize_delegated` that previously needed only `Action<B, R>`. Calls such as `auth.authorize_action(ArchiveOrderAction, &order).await?` still infer the types. Workers still reload current grants and evaluate the same policy.
 
-In Dispatch tests, import `cadre::define::Service as _` for `MailerService::boot(config.require()?)?`. Use `mailer.sender()` for the sender and `config.require::<MailerConfig>()?` to test settings. Backroom uses `MailProvider::boot` for configured mail, `MailProvider::default()` for the fake and `BrandService::boot(None)?` for default branding.
+In Dispatch tests, import `cadre::define::Service as _` for `MailerService::boot(Config(config.require()?))?`. Use `mailer.sender()` for the sender and `config.require::<MailerConfig>()?` to test settings. Backroom uses `MailProvider::boot` for configured mail, `MailProvider::default()` for the fake and `BrandService::boot(None)?` for default branding.
 
 ### Job concurrency
 

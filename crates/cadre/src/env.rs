@@ -60,7 +60,7 @@
 //!     let _ = cadre::app!().concurrency::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
 //! }
 //! ```
-use crate::{AppClock, ConfigSection, Db, Delegated, OptionalSection, Section, Service};
+use crate::{AppClock, Config, ConfigSection, Db, Delegated, Service};
 pub use cadre_core::env::*;
 
 /// Common mapping for service, HTTP, job and routine inputs. Custom input
@@ -74,10 +74,10 @@ impl InputNeeds for () {
 impl InputNeeds for AppClock {
     type Needs = Nil;
 }
-impl<C: ConfigSection> InputNeeds for Section<C> {
+impl<C: ConfigSection> InputNeeds for Config<C> {
     type Needs = Nil;
 }
-impl<C: ConfigSection> InputNeeds for OptionalSection<C> {
+impl<C: ConfigSection> InputNeeds for Option<Config<C>> {
     type Needs = Nil;
 }
 impl<S: Clone + Send + Sync + 'static> InputNeeds for Service<S> {

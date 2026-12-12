@@ -1,9 +1,9 @@
 use std::{cell::RefCell, fs, path::PathBuf, time::Duration};
 
 use cadre::{
-    Access, Auth, AuthBackend, BindingFormatExt, BindingPolicyExt, Config, ConfigDocument,
-    ConfigSection, Cx, DatabaseConfig, DefaultQueue, Format, Get, Guard, GuestCsrfExt, HstsPolicy,
-    Profile, Queue, QueueConfig, Result, RouteUrl, Runtime, Scope, Secret, SignedUrlConfig,
+    Access, Auth, AuthBackend, BindingFormatExt, BindingPolicyExt, ConfigDocument, ConfigSection,
+    Cx, DatabaseConfig, DefaultQueue, Format, Get, Guard, GuestCsrfExt, HstsPolicy, Profile, Queue,
+    QueueConfig, ResolvedConfig, Result, RouteUrl, Runtime, Scope, Secret, SignedUrlConfig,
     SystemClock, TestClock, WorkerConfig,
     auth::{
         BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, sign_url,
@@ -25,8 +25,8 @@ const PRODUCTION: &str = r#"
 master_key = "${secret:master}"
 "#;
 
-fn load(base: &str, secrets: &str) -> Config {
-    Config::from_toml_str_with_env(base, secrets, |_| None).unwrap()
+fn load(base: &str, secrets: &str) -> ResolvedConfig {
+    ResolvedConfig::from_toml_str_with_env(base, secrets, |_| None).unwrap()
 }
 
 #[test]
@@ -75,7 +75,7 @@ url = "${secret:connections.main}"
         "[connections]\nmain = 'database-from-file'",
     )
     .unwrap();
-    let config = Config::load_from_dir(&dir.0).unwrap();
+    let config = ResolvedConfig::load_from_dir(&dir.0).unwrap();
     assert_eq!(config.profile(), Profile::Development);
     assert_eq!(config.server().bind, "127.0.0.1:9090");
     assert_eq!(
@@ -94,7 +94,7 @@ url = "${secret:connections.main}"
         "[connections]\nmain = 'database-from-override'",
     )
     .unwrap();
-    let config = Config::load_files(&base, Some(&override_path)).unwrap();
+    let config = ResolvedConfig::load_files(&base, Some(&override_path)).unwrap();
     assert_eq!(
         config.database().url.as_ref().unwrap().expose(),
         "database-from-override"
@@ -109,15 +109,16 @@ fn environment_fallback_and_file_precedence() {
 url = "${{secret:db.main-password}}"
 "#
     );
-    let config =
-        Config::from_toml_str_with_env(&base, format!("master = '{MASTER}'").as_str(), |name| {
-            match name {
-                "CADRE_SECRET_DB__MAIN_PASSWORD" => Some("database-from-ci".into()),
-                "CADRE_SECRET_MASTER" => panic!("a file value takes precedence"),
-                _ => None,
-            }
-        })
-        .unwrap();
+    let config = ResolvedConfig::from_toml_str_with_env(
+        &base,
+        format!("master = '{MASTER}'").as_str(),
+        |name| match name {
+            "CADRE_SECRET_DB__MAIN_PASSWORD" => Some("database-from-ci".into()),
+            "CADRE_SECRET_MASTER" => panic!("a file value takes precedence"),
+            _ => None,
+        },
+    )
+    .unwrap();
     assert_eq!(
         config.database().url.as_ref().unwrap().expose(),
         "database-from-ci"
@@ -132,7 +133,7 @@ fn missing_and_malformed_references_name_the_destination() {
         ("prefix:${secret:db.password}", "malformed secret reference"),
     ] {
         let config = format!("profile = 'test'\n[database]\nurl = '{reference}'");
-        let error = Config::from_toml_str_with_env(&config, None, |_| None).unwrap_err();
+        let error = ResolvedConfig::from_toml_str_with_env(&config, None, |_| None).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("database.url"), "{message}");
         assert!(message.contains(problem), "{message}");
@@ -141,7 +142,7 @@ fn missing_and_malformed_references_name_the_destination() {
 
 #[test]
 fn production_rejects_literal_built_in_secrets() {
-    let error = Config::from_toml_str_with_env(
+    let error = ResolvedConfig::from_toml_str_with_env(
         &format!("{PRODUCTION}\n[database]\nurl = 'sensitive-database-url'"),
         format!("master = '{MASTER}'").as_str(),
         |_| None,
@@ -222,7 +223,7 @@ fn singular_and_named_database_or_queue_settings_conflict() {
         ("queue", "jobs.queues.default"),
     ] {
         let source = format!("profile = 'test'\n[{singular}]\n[{plural}]");
-        let error = Config::from_toml_str_with_env(&source, None, |_| None)
+        let error = ResolvedConfig::from_toml_str_with_env(&source, None, |_| None)
             .unwrap_err()
             .to_string();
         assert!(
@@ -269,13 +270,16 @@ fn production_sections_deserialize_unit_enums_and_check_secrets() {
 #[test]
 fn unknown_fields_and_production_auto_schema_are_rejected() {
     for source in ["typo = true", "[database]\nauto_shema = true"] {
-        let error =
-            Config::from_toml_str_with_env(&format!("profile = 'test'\n{source}"), None, |_| None)
-                .unwrap_err();
+        let error = ResolvedConfig::from_toml_str_with_env(
+            &format!("profile = 'test'\n{source}"),
+            None,
+            |_| None,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("unknown field"));
     }
 
-    let error = Config::from_toml_str_with_env(
+    let error = ResolvedConfig::from_toml_str_with_env(
         &format!("{PRODUCTION}\n[database]\nauto_schema = true"),
         format!("master = '{MASTER}'").as_str(),
         |_| None,
@@ -283,7 +287,7 @@ fn unknown_fields_and_production_auto_schema_are_rejected() {
     .unwrap_err();
     assert!(error.to_string().contains("database.auto_schema"));
 
-    let missing = Config::from_toml_str_with_env("", None, |_| None).unwrap_err();
+    let missing = ResolvedConfig::from_toml_str_with_env("", None, |_| None).unwrap_err();
     assert!(missing.to_string().contains("secrets.master_key"));
 }
 
@@ -396,7 +400,7 @@ url = "literal-url"
 
 #[test]
 fn unknown_field_diagnostics_include_the_path_without_the_value() {
-    let error = Config::from_toml_str_with_env(
+    let error = ResolvedConfig::from_toml_str_with_env(
         "profile = 'test'\n[databases.analytics]\nauto_shema = 'private-value'",
         None,
         |_| None,
@@ -478,8 +482,8 @@ fn hkdf_key_separation_and_signed_url_rotation() {
         .cursor_key,
     );
     assert_ne!(
-        Config::test().derived_keys().cursor_key,
-        Config::test().derived_keys().cursor_key,
+        ResolvedConfig::test().derived_keys().cursor_key,
+        ResolvedConfig::test().derived_keys().cursor_key,
     );
 
     let ttl = SignedDuration::from_secs(30);
@@ -579,7 +583,7 @@ poll_interval_ms = 80
     assert_eq!(mail.renew_interval, Duration::from_secs(15));
     assert_eq!(mail.poll_interval, Duration::from_millis(80));
 
-    let error = Config::from_toml_str_with_env(
+    let error = ResolvedConfig::from_toml_str_with_env(
         &format!("{base}\n{PRODUCTION}"),
         format!("master = '{MASTER}'").as_str(),
         |name| (name == "CADRE_PROFILE").then(|| "production".into()),
@@ -591,14 +595,14 @@ poll_interval_ms = 80
             .contains("databases.analytics.auto_schema")
     );
 
-    let config = Config::from_toml_str_with_env("[app]\nname = 'reports'", None, |name| {
+    let config = ResolvedConfig::from_toml_str_with_env("[app]\nname = 'reports'", None, |name| {
         (name == "CADRE_PROFILE").then(|| "test".into())
     })
     .unwrap();
     assert_eq!(config.profile(), Profile::Test);
     assert_eq!(config.app().profile, Some(Profile::Test));
 
-    let config = Config::test().with_database("analytics", DatabaseConfig::default());
+    let config = ResolvedConfig::test().with_database("analytics", DatabaseConfig::default());
     assert_eq!(config.profile(), Profile::Test);
     assert_eq!(config.app().name, "test");
     assert_eq!(config.public_origin(), Some("https://app.test"));
@@ -669,7 +673,7 @@ async fn queue_mirror_requires_declarations_in_both_config_and_rust() {
             .contains("queue `mail` in jobs.queues has no matching Rust declaration")
     );
 
-    let error = Runtime::from_config_with_db(Config::test(), db)
+    let error = Runtime::from_config_with_db(ResolvedConfig::test(), db)
         .queue::<DefaultQueue>()
         .queue_with::<MailQueue>(WorkerConfig::default())
         .build()
@@ -684,7 +688,7 @@ async fn queue_mirror_requires_declarations_in_both_config_and_rust() {
 #[tokio::test]
 async fn queue_uses_config_unless_overridden_in_rust() {
     let db = test_db().await;
-    let config = Config::test().with_queue(
+    let config = ResolvedConfig::test().with_queue(
         "mail",
         QueueConfig {
             renew_interval_secs: 40,
@@ -883,15 +887,16 @@ enabled = false
 #[test]
 fn profile_and_parse_diagnostics_are_structured_and_redacted() {
     for profile in ["", " ", "unknown-profile"] {
-        let error = Config::from_toml_str_with_env("profile = 'test'", None, |name| {
+        let error = ResolvedConfig::from_toml_str_with_env("profile = 'test'", None, |name| {
             (name == "CADRE_PROFILE").then(|| profile.into())
         })
         .unwrap_err();
         assert_eq!(error.kind(), cadre::ConfigErrorKind::InvalidProfile);
         assert_eq!(error.path(), "CADRE_PROFILE");
     }
-    let error = Config::from_toml_str_with_env("# settings\nkey = sensitive-value", None, |_| None)
-        .unwrap_err();
+    let error =
+        ResolvedConfig::from_toml_str_with_env("# settings\nkey = sensitive-value", None, |_| None)
+            .unwrap_err();
     assert_eq!(error.kind(), cadre::ConfigErrorKind::InvalidToml);
     let location = error.source_location().unwrap();
     assert_eq!(location.origin, "base configuration");
@@ -936,7 +941,8 @@ fn secret_slots_only_decode_through_secret_fields() {
             assert!(!format!("{error:?}").contains("Private"));
         }
         let blank = secrets.replace("Private", "   ");
-        let error = Config::from_toml_str_with_env(&base, blank.as_str(), |_| None).unwrap_err();
+        let error =
+            ResolvedConfig::from_toml_str_with_env(&base, blank.as_str(), |_| None).unwrap_err();
         assert_eq!(error.path(), "services.slot.token");
     }
 }
@@ -964,8 +970,11 @@ fn enum_payloads_preserve_nested_secret_provenance() {
 fn zero_poll_interval_is_rejected_by_config_loader() {
     for section in ["cron", "jobs.queues.default"] {
         let input = format!("profile = 'test'\n[{section}]\npoll_interval_ms = 0");
-        assert!(Config::from_toml_str_with_env(&input, "", |_| None).is_err());
-        assert!(Config::from_toml_str_with_env(&input.replace("= 0", "= 1"), "", |_| None).is_ok());
+        assert!(ResolvedConfig::from_toml_str_with_env(&input, "", |_| None).is_err());
+        assert!(
+            ResolvedConfig::from_toml_str_with_env(&input.replace("= 0", "= 1"), "", |_| None)
+                .is_ok()
+        );
     }
 }
 
@@ -994,7 +1003,7 @@ async fn unsafe_guest_html_route_requires_a_csrf_declaration_at_boot() {
 fn rejects_driver_keys_in_named_and_legacy_database_tables() {
     for table in ["database", "databases.analytics"] {
         let source = format!("profile = 'test'\n[{table}]\ndriver = 'sqlite'");
-        let err = Config::from_toml_str_with_env(&source, None, |_| None)
+        let err = ResolvedConfig::from_toml_str_with_env(&source, None, |_| None)
             .unwrap_err()
             .to_string();
         for detail in [

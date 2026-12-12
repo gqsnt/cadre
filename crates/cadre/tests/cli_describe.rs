@@ -1,8 +1,8 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use cadre::{
-    Access, AuthUser, Config, ConfigDocument, CorsPolicy, Database, DatabaseConfig, DefaultQueue,
-    Guard, MigrationFile, MigrationSet, On, PurgeExpiredFlash, Queue, RateLimit, Runtime,
+    Access, AuthUser, ConfigDocument, CorsPolicy, Database, DatabaseConfig, DefaultQueue, Guard,
+    MigrationFile, MigrationSet, On, PurgeExpiredFlash, Queue, RateLimit, ResolvedConfig, Runtime,
     ScheduleExpr, Secret, SystemClock, WebhookVerifier,
     jiff::SignedDuration,
     prelude::*,
@@ -343,7 +343,7 @@ async fn removed_commands_are_rejected_before_loading_config() {
 
 #[tokio::test]
 async fn describe_omits_disabled_cron_schedules() {
-    let mut config = Config::test();
+    let mut config = ResolvedConfig::test();
     config.cron_mut().enabled = false;
     let app = Runtime::from_config_with_db(config, db_fixture().await)
         .queue::<DefaultQueue>()
@@ -392,7 +392,7 @@ async fn queue_must_use_the_primary_database() {
         const NAME: &'static str = "default";
     }
 
-    let mut config = Config::test();
+    let mut config = ResolvedConfig::test();
     config.databases_mut().get_mut("main").unwrap().auto_schema = true;
     let config = config.with_database(
         ReportsDb::NAME,
