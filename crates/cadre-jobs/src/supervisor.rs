@@ -476,6 +476,7 @@ pub struct Supervisor {
     router: Option<Arc<Router>>,
     handle: SupervisorHandle,
     worker_pools: Vec<WorkerPool>,
+    arbiters: Vec<crate::AdmissionArbiter>,
     background: Background,
     routines: Vec<RoutineRunner>,
     cron: Option<CronScheduler>,
@@ -515,6 +516,7 @@ impl Supervisor {
             routines: Vec::new(),
             handle,
             worker_pools: Vec::new(),
+            arbiters: Vec::new(),
             cron: None,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             readiness_grace: Duration::ZERO,
@@ -533,6 +535,7 @@ impl Supervisor {
             routines: Vec::new(),
             handle,
             worker_pools: Vec::new(),
+            arbiters: Vec::new(),
             cron: None,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             readiness_grace: Duration::ZERO,
@@ -562,6 +565,13 @@ impl Supervisor {
     #[must_use]
     pub fn routines(mut self, runner: RoutineRunner) -> Self {
         self.routines.push(runner);
+        self
+    }
+
+    /// Runs admission under the same drain and cutoff tokens as worker pools.
+    #[must_use]
+    pub fn admission(mut self, arbiter: crate::AdmissionArbiter) -> Self {
+        self.arbiters.push(arbiter);
         self
     }
 
@@ -661,6 +671,7 @@ impl Supervisor {
         let mut background = spawn_background(
             &self.handle,
             self.worker_pools,
+            self.arbiters,
             self.cron,
             self.routines,
             self.background,
@@ -805,6 +816,7 @@ impl Supervisor {
         let mut background = spawn_background(
             &self.handle,
             self.worker_pools,
+            self.arbiters,
             self.cron,
             self.routines,
             self.background,
@@ -891,6 +903,7 @@ fn accept_resources_exhausted(err: &io::Error) -> bool {
 fn spawn_background(
     handle: &SupervisorHandle,
     pools: Vec<WorkerPool>,
+    arbiters: Vec<crate::AdmissionArbiter>,
     cron: Option<CronScheduler>,
     routines: Vec<RoutineRunner>,
     background: Background,
@@ -912,6 +925,11 @@ fn spawn_background(
             }
             0
         });
+    }
+    for arbiter in arbiters {
+        let stop = handle.drain_token();
+        let cutoff = handle.cutoff_token();
+        tasks.spawn(async move { arbiter.run_supervised(stop, cutoff).await });
     }
     for pool in pools {
         let stop = handle.drain_token();

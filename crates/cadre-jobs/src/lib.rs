@@ -105,6 +105,10 @@
 //! }
 //! ```
 
+mod admission;
+pub use admission::{
+    AdmissionArbiter, AdmissionConfig, JobProducer, Limit, Priority, Scope, ShareGroup, WorkPlan,
+};
 mod catalog;
 mod cron;
 mod schedules;
@@ -133,9 +137,9 @@ pub use engine::{
 pub use flash::PurgeExpiredFlash;
 pub use idempotency::PurgeExpiredIdempotency;
 pub use job::{
-    DatabaseInput, DefaultQueue, Delegated, DelegatedFor, Delivery, EnqueueAuthority, Job, JobAuth,
-    JobAuthKind, JobCx, JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds, JobRegistry,
-    JobRegistryBuilder, Queue, Shared, enqueue_in,
+    DatabaseInput, DefaultQueue, Delegated, DelegatedFor, Delivery, EnqueueAuthority, Execution,
+    Job, JobAuth, JobAuthKind, JobCx, JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds,
+    JobRegistry, JobRegistryBuilder, Queue, Shared, enqueue_in,
 };
 pub use supervisor::{
     DEFAULT_DRAIN_TIMEOUT, DEFAULT_READINESS_PROBE_TIMEOUT, DrainOutcome, ResponseFinalizer,

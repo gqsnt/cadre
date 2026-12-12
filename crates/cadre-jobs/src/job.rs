@@ -558,8 +558,19 @@ tuple_inputs!(A, B);
 tuple_inputs!(A, B, C);
 tuple_inputs!(A, B, C, D);
 
+/// Where the admission arbiter runs a job handler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Execution {
+    #[default]
+    Async,
+    Blocking,
+}
+
 /// Frozen typed background job contract (`docs/5-system.md` §5.4, K24).
 pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
+    /// Blocking handlers run on the bounded blocking pool under admission.
+    const EXECUTION: Execution = Execution::Async;
+
     /// Declares resources needed to execute this job.
     type Inputs: JobInputs;
 

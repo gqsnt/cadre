@@ -291,48 +291,118 @@ impl OutboxEngine {
         queue: &str,
         lease_duration: SignedDuration,
     ) -> Result<ClaimOutcome> {
+        self.claim_matching("queue", queue, lease_duration).await
+    }
+
+    /// Claim the oldest eligible row for this name across all queues.
+    pub async fn claim_next_for_job(
+        &self,
+        job_name: &str,
+        lease_duration: SignedDuration,
+    ) -> Result<ClaimOutcome> {
+        self.claim_matching("job_name", job_name, lease_duration)
+            .await
+    }
+
+    /// Fence expired rows even when no handler has capacity. A recoverable
+    /// lease consumes one attempt and returns to ready without a new owner.
+    pub async fn reconcile_expired(&self, limit: usize) -> Result<usize> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let mut db = self.db.clone();
+        let cap = SqlDialect::from_capability(db.capability());
+        let lock = if cap.is_postgres {
+            " FOR UPDATE SKIP LOCKED"
+        } else {
+            ""
+        };
+        let now = timestamp_bind_value(cap.native_timestamp, self.now_utc());
+        // One atomic statement. All SET expressions see the original row.
+        let sql = render_sql(&cap, &format!(
+            "UPDATE {OUTBOX_TABLE_NAME} SET
+             generation = generation + 1, lease_until = NULL,
+             state = CASE WHEN attempt < max_attempts AND (deadline_utc IS NULL OR deadline_utc > {{1}})
+                          THEN {{s2}} ELSE {{s3}} END,
+             attempt = CASE WHEN attempt < max_attempts AND (deadline_utc IS NULL OR deadline_utc > {{4}})
+                            THEN attempt + 1 ELSE attempt END,
+             last_error = CASE WHEN state = 'ready' THEN 'deadline_expired_before_claim'
+                               WHEN deadline_utc <= {{5}} THEN 'deadline_expired_on_reclaim'
+                               WHEN attempt >= max_attempts THEN 'attempts_exhausted_on_reclaim'
+                               ELSE last_error END
+             WHERE id IN (SELECT id FROM {OUTBOX_TABLE_NAME}
+               WHERE (state = 'ready' AND deadline_utc <= {{6}})
+                  OR (state = 'running' AND lease_until <= {{7}})
+               ORDER BY id LIMIT {{8}}{lock})"
+        ))?;
+        let count = toasty::sql::statement(sql)
+            .bind(now.clone())
+            .bind(OutboxState::Ready.label())
+            .bind(OutboxState::Dead.label())
+            .bind(now.clone())
+            .bind(now.clone())
+            .bind(now.clone())
+            .bind(now)
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .exec(&mut db)
+            .await?;
+        Ok(usize::try_from(count)?)
+    }
+
+    async fn claim_matching(
+        &self,
+        column: &'static str,
+        key: &str,
+        lease_duration: SignedDuration,
+    ) -> Result<ClaimOutcome> {
         if lease_duration <= SignedDuration::ZERO {
             return Err(Error::msg("lease_duration must be strictly positive"));
         }
 
         let mut db = self.db.clone();
-        let mut tx = cadre_data::begin_write_raw(&mut db).await?;
-
-        let capability = tx.capability();
+        let capability = db.capability();
         let cap = SqlDialect::from_capability(capability);
         let row_lock = if capability.select_for_update {
             " FOR UPDATE SKIP LOCKED"
         } else {
             ""
         };
-        let now = self.clock.now_utc();
-        let claimed_monotonic = self.clock.monotonic();
-        let now_val = timestamp_bind_value(cap.native_timestamp, now);
-
-        // Select the oldest candidate row in `queue` that is either:
-        // (a) `ready` and due (`run_at <= now`) or past `deadline_utc` (`deadline_utc <= now`), or
-        // (b) `running` with an expired lease (`lease_until <= now`).
         let select_sql = render_sql(
             &cap,
             &format!(
-                "SELECT id FROM {OUTBOX_TABLE_NAME} \
-                 WHERE queue = {{1}} AND (\
-                   (state = {{s2}} AND (run_at <= {{3}} OR (deadline_utc IS NOT NULL AND deadline_utc <= {{4}}))) \
-                   OR (state = {{s5}} AND lease_until IS NOT NULL AND lease_until <= {{6}})\
-                 ) \
-                 ORDER BY id ASC LIMIT 1{row_lock}"
+                "SELECT id FROM {OUTBOX_TABLE_NAME}
+             WHERE {column} = {{1}} AND (
+               (state = {{s2}} AND (run_at <= {{3}} OR deadline_utc <= {{4}}))
+               OR (state = {{s5}} AND lease_until <= {{6}})
+             ) ORDER BY id ASC LIMIT 1{row_lock}"
             ),
         )?;
+        let select = |now: Value| {
+            toasty::sql::query(select_sql.clone())
+                .bind(key.to_owned())
+                .bind(OutboxState::Ready.label())
+                .bind(now.clone())
+                .bind(now.clone())
+                .bind(OutboxState::Running.label())
+                .bind(now)
+        };
 
-        let rows = toasty::sql::query(select_sql)
-            .bind(queue.to_owned())
-            .bind(OutboxState::Ready.label())
-            .bind(now_val.clone())
-            .bind(now_val.clone())
-            .bind(OutboxState::Running.label())
-            .bind(now_val.clone())
-            .exec(&mut tx)
-            .await?;
+        // Avoid taking SQLite's writer lock on every idle lane. Re-select
+        // inside BEGIN IMMEDIATE because the read is only a hint.
+        if column == "job_name"
+            && !cap.is_postgres
+            && select(timestamp_bind_value(cap.native_timestamp, self.now_utc()))
+                .exec(&mut db)
+                .await?
+                .is_empty()
+        {
+            return Ok(ClaimOutcome::Empty);
+        }
+        let mut tx = cadre_data::begin_write_raw(&mut db).await?;
+        let now = self.clock.now_utc();
+        let claimed_monotonic = self.clock.monotonic();
+        let now_val = timestamp_bind_value(cap.native_timestamp, now);
+        let rows = select(now_val.clone()).exec(&mut tx).await?;
 
         let Some(candidate_id) = extract_single_outbox_id(rows)? else {
             tx.rollback().await?;
@@ -1141,7 +1211,9 @@ impl WorkerPool {
             ClaimOutcome::DeadLetteredAtClaim { id, .. } => {
                 Ok(ProcessOutcome::DeadLetteredAtClaim { id })
             }
-            ClaimOutcome::Claimed(claimed) => self.execute_claimed(*claimed, force_cancel).await,
+            ClaimOutcome::Claimed(claimed) => {
+                self.execute_claimed(*claimed, force_cancel, None).await
+            }
         }
     }
 
@@ -1234,7 +1306,7 @@ impl WorkerPool {
                     warn!(worker_idx, job_id = %id, reason, "dead-lettered expired/exhausted job at claim");
                 }
                 ClaimOutcome::Claimed(job) => {
-                    if let Err(err) = self.execute_claimed(*job, force_cancel.clone()).await {
+                    if let Err(err) = self.execute_claimed(*job, force_cancel.clone(), None).await {
                         warn!(
                             worker_idx,
                             "worker transition persistence error: {}",
@@ -1251,10 +1323,11 @@ impl WorkerPool {
         skip_all,
         fields(job_id = %claimed.id, request_id = claimed.caused_by_request_id.as_deref())
     )]
-    async fn execute_claimed(
+    pub(crate) async fn execute_claimed(
         &self,
         claimed: ClaimedJob,
         force_cancel: CancellationToken,
+        blocking: Option<Arc<crate::admission::Reservation>>,
     ) -> Result<ProcessOutcome> {
         let job_id = claimed.id;
         let generation = claimed.generation;
@@ -1357,15 +1430,22 @@ impl WorkerPool {
             })
         };
 
-        let run_handle = tokio::spawn(
-            async move {
-                if job_cx.shutdown().is_cancelled() {
-                    return Ok(());
-                }
-                (spec.dispatch)(claimed.payload_json, job_cx, delivery).await
+        let handler = async move {
+            if job_cx.shutdown().is_cancelled() {
+                return Ok(());
             }
-            .in_current_span(),
-        );
+            (spec.dispatch)(claimed.payload_json, job_cx, delivery).await
+        }
+        .in_current_span();
+        let run_handle = if let Some(permit) = blocking {
+            tokio::task::spawn_blocking(move || {
+                // A started blocking task survives abort. Keep its budget until it exits.
+                let _permit = permit;
+                tokio::runtime::Handle::current().block_on(handler)
+            })
+        } else {
+            tokio::spawn(handler)
+        };
         let mut tasks = ClaimedJobTasks {
             job_done,
             renew_handle,
