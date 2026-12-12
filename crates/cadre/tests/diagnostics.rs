@@ -296,3 +296,39 @@ fn mount<R: TypedRouteTree<Needs = RouteNeeds<Svc<Client>>>>(router: CheckedRout
         ],
     );
 }
+
+#[test]
+fn route_missing_auth() {
+    missing_dependency(
+        "route_missing_auth",
+        r#"
+fn build<L: IdentityLoader, R>()
+where
+    R: TypedRouteTree<Needs = RouteNeeds<AuthCx<ManagedAuth<L>>>> + Default + 'static,
+{
+    cadre::app!().routes::<R>();
+}
+"#,
+        "missing auth backend `cadre::ManagedAuth<L>` required by `R`",
+        ".auth_managed::<...>()",
+    );
+}
+
+#[test]
+fn handler_uses_undeclared_auth() {
+    compile_fail(
+        "handler_uses_undeclared_auth",
+        r#"
+async fn index<L: IdentityLoader>(_: &Cx, _: AuthCx<ManagedAuth<L>>) -> Result<String> {
+    Ok(String::new())
+}
+fn mount<L: IdentityLoader>(router: CheckedRouter<RouteNeeds<Conn>>, scope: Scope) {
+    router.mount(scope.get().route_deps(index::<L>));
+}
+"#,
+        &[
+            "error[E0277]: auth backend `cadre::ManagedAuth<L>` is used by this route but not declared in `type Needs`",
+            "note: add `AuthCx<cadre::ManagedAuth<L>>` to `type Needs = RouteNeeds<(...)>`",
+        ],
+    );
+}

@@ -9,8 +9,8 @@ use cadre::{
     jiff::SignedDuration,
     jobs::ProcessOutcome,
     prelude::{
-        BindingFormatExt, BindingPolicyExt, Cx, Delivery, Format, IdentityLoader, Job, JobCx,
-        ManagedAuth, Result, Scope,
+        AuthCx, BindingFormatExt, BindingPolicyExt, Cx, Delivery, Format, FromCx, IdentityLoader,
+        Job, JobCx, ManagedAuth, Result, RouterBuilderExt, Scope,
     },
     toasty::{self, Executor},
     topcoat::{
@@ -23,6 +23,7 @@ use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 
 const ORIGIN: &str = "https://app.test";
+type TestAuthCx = AuthCx<ManagedAuth<TestIdentity>>;
 type TestAuth = Auth<ManagedAuth<TestIdentity>>;
 
 #[derive(Clone, Debug, toasty::Model)]
@@ -138,11 +139,12 @@ async fn login_form(cx: &Cx) -> Result<String> {
     guest_csrf_token(cx)
 }
 
-async fn login(cx: &Cx) -> Result<String> {
+async fn login(cx: &Cx, auth: TestAuthCx) -> Result<String> {
+    assert!(auth.try_identity(cx)?.is_none());
     let mut db = db(cx)?;
     let user = Account::get_by_id(&mut db, 1).await?;
     let mut tx = db.begin().await?;
-    let cookie = TestAuth::login_in_tx(cx, &mut tx, &user).await?;
+    let cookie = auth.login_in_tx(cx, &mut tx, &user).await?;
     enqueue_in(
         cx,
         &mut tx,
@@ -162,6 +164,38 @@ async fn account(cx: &Cx) -> Result<String> {
         identity.user().id,
         identity.recent_auth(Duration::from_secs(10)).await?
     ))
+}
+
+#[derive(Clone, Copy)]
+struct Edit;
+
+impl Action<ManagedAuth<TestIdentity>, Record> for Edit {
+    type Kind = cadre::Write;
+
+    fn decide(
+        self,
+        user: &Account,
+        _: Option<&u64>,
+        _: CredentialGrant<'_, ()>,
+        record: &Record,
+    ) -> Decision {
+        if user.id == record.0 {
+            Decision::Allow
+        } else {
+            Decision::Deny
+        }
+    }
+}
+
+async fn edit_account(cx: &Cx, auth: TestAuthCx) -> Result<String> {
+    let identity = auth.identity(cx)?;
+    let record = Record(identity.user().id);
+    let mut db = db(cx)?;
+    let mut tx = db.begin().await?;
+    let proof = auth.authorize_in_tx(cx, &mut tx, Edit, &record).await?;
+    let id = proof.user().id;
+    tx.commit().await?;
+    Ok(id.to_string())
 }
 
 async fn session_change(cx: &Cx, rotate: bool) -> Result<String> {
@@ -212,7 +246,7 @@ fn routes<const CONFIGURED: bool>(
         .mount(
             root.lit("login")
                 .post()
-                .route(login)
+                .route_deps(login)
                 .guest_csrf()
                 .protected(Guard::None, Access::Public)
                 .format(Format::Html),
@@ -221,6 +255,13 @@ fn routes<const CONFIGURED: bool>(
             root.lit("account")
                 .get()
                 .route(account)
+                .protected(Guard::Session, Access::Authenticated)
+                .format(Format::Html),
+        )
+        .mount(
+            root.lit("account")
+                .post()
+                .route_deps(edit_account)
                 .protected(Guard::Session, Access::Authenticated)
                 .format(Format::Html),
         )
@@ -591,4 +632,26 @@ async fn verifies_and_upgrades_only_a_matching_outdated_password() {
             None
         )
     );
+}
+
+#[tokio::test]
+async fn auth_cx_accepts_guests_and_authenticated_requests_but_requires_the_layer() {
+    let app = ready_app().await;
+    let login = sign_in(&app).await;
+    let cookie = cookie_pair(&login);
+    let csrf = body(login).await;
+    let response = change_session(&app, "/account", &cookie, &csrf).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await, "1");
+
+    async fn without_layer(cx: &Cx) -> Result<String> {
+        assert!(TestAuthCx::from_cx(cx).is_err());
+        Ok(String::new())
+    }
+
+    let router = cadre::Router::builder()
+        .mount(Scope::root().get().route(without_layer))
+        .build();
+    let response = router.handle(Request::new(Body::empty())).await;
+    assert_eq!(response.status(), StatusCode::OK);
 }

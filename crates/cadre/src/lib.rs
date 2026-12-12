@@ -9,7 +9,7 @@ pub mod describe;
 pub mod env;
 pub mod extractors;
 pub use env::*;
-pub use extractors::{Conn, Enqueue, Svc};
+pub use extractors::{AuthCx, Conn, Enqueue, Svc};
 mod health;
 mod managed_auth;
 pub mod prelude;

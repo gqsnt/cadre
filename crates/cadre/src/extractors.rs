@@ -5,9 +5,15 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
+use jiff::SignedDuration;
+use topcoat::{cookie::Cookie, router::response::Response, view::BoxView};
+
 use crate::{
-    ActorId, Cons, Cx, CxUntypedExt, Database, DatabaseHandle, DbKey, FromCx, Job,
-    JobEnqueueOptions, JobId, JobKey, JobProducer, Nil, PrimaryDb, Result, SvcKey, Tx,
+    Action, ActorId, Auth, AuthBackend, AuthKey, AuthRecheck, AuthSessionTx, Cons, CredentialGrant,
+    Cx, CxUntypedExt, Database, DatabaseHandle, DbKey, FromCx, Get, Head, Identity, IdentityLoader,
+    Job, JobEnqueueOptions, JobId, JobKey, JobProducer, ManagedAuth, Nil, PrimaryDb, Proof, Read,
+    ReadProof, Resource, Result, RouteUrl, SessionCookie, SignedHref, SvcKey, Tx, Write,
+    auth::{LoginOptions, TenantAction, TenantProof, TenantReadProof},
 };
 
 /// A database handle carrying the request's transaction guard.
@@ -173,5 +179,330 @@ impl<J: Job> Enqueue<J> {
         opts: JobEnqueueOptions,
     ) -> Result<JobId> {
         self.0.enqueue_with(tx, job, opts).await
+    }
+}
+
+/// Request access to a registered auth backend. Guests can extract this handle
+/// too. Use [`Self::identity`] when the handler requires a signed-in user.
+///
+/// Register the backend with `.auth_managed::<L>()` before finalizing routes.
+///
+/// ```compile_fail,E0277
+/// use cadre::prelude::*;
+/// fn missing<L: IdentityLoader, R>()
+/// where
+///     R: TypedRouteTree<Needs = RouteNeeds<AuthCx<ManagedAuth<L>>>> + Default + 'static,
+/// {
+///     cadre::app!().routes::<R>();
+/// }
+/// ```
+///
+/// The route tree must also include the handler's backend in `RouteNeeds`.
+///
+/// ```compile_fail,E0277
+/// use cadre::prelude::*;
+/// async fn index<L: IdentityLoader>(_: &Cx, _: AuthCx<ManagedAuth<L>>) -> Result<String> {
+///     Ok(String::new())
+/// }
+/// fn mount<L: IdentityLoader>(router: CheckedRouter<RouteNeeds<Conn>>, scope: Scope) {
+///     router.mount(scope.get().route_deps(index::<L>));
+/// }
+/// ```
+pub struct AuthCx<B: AuthBackend>(PhantomData<fn() -> B>);
+
+impl<B: AuthBackend> Copy for AuthCx<B> {}
+
+impl<B: AuthBackend> Clone for AuthCx<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: AuthBackend> FromCx for AuthCx<B> {
+    type Needs = Cons<AuthKey<B>, Nil>;
+
+    fn from_cx(cx: &Cx) -> Result<Self> {
+        Auth::<B>::backend(cx)?;
+        Ok(Self(PhantomData))
+    }
+}
+
+impl<B: AuthBackend> AuthCx<B> {
+    pub fn backend<'cx>(&self, cx: &'cx Cx) -> Result<&'cx B> {
+        Auth::<B>::backend(cx)
+    }
+
+    pub fn identity<'cx>(&self, cx: &'cx Cx) -> Result<Identity<'cx, B>> {
+        Auth::<B>::identity(cx)
+    }
+
+    pub fn try_identity<'cx>(&self, cx: &'cx Cx) -> Result<Option<Identity<'cx, B>>> {
+        Auth::<B>::try_identity(cx)
+    }
+
+    pub fn raw_session_cookies<'cx>(
+        &self,
+        cx: &'cx Cx,
+    ) -> Result<impl Iterator<Item = &'cx [u8]> + use<'cx, B>> {
+        Auth::<B>::raw_session_cookies(cx)
+    }
+
+    pub fn expired_session_cookie(&self, cx: &Cx) -> Result<Cookie<'static>> {
+        Auth::<B>::expired_session_cookie(cx)
+    }
+
+    pub fn user<'cx>(&self, cx: &'cx Cx) -> Result<&'cx B::User> {
+        Auth::<B>::user(cx)
+    }
+
+    /// For display only. Use `identity` for access checks.
+    #[must_use]
+    pub fn try_user<'cx>(&self, cx: &'cx Cx) -> Option<&'cx B::User> {
+        Auth::<B>::try_user(cx)
+    }
+
+    pub fn grant<'cx>(&self, cx: &'cx Cx) -> Result<CredentialGrant<'cx, B::BearerGrant>> {
+        Auth::<B>::grant(cx)
+    }
+
+    pub fn membership<'cx>(&self, cx: &'cx Cx) -> Result<&'cx B::Membership> {
+        Auth::<B>::membership(cx)
+    }
+
+    pub fn csrf_token<'cx>(&self, cx: &'cx Cx) -> Result<&'cx str> {
+        Auth::<B>::csrf_token(cx)
+    }
+
+    pub fn csrf_field<'cx>(&self, cx: &'cx Cx) -> Result<BoxView<'cx>> {
+        Auth::<B>::csrf_field(cx)
+    }
+
+    pub fn authorize_read<'r, R, A>(
+        &self,
+        cx: &'r Cx,
+        action: A,
+        resource: &'r R,
+    ) -> Result<ReadProof<'r, B, R, A>>
+    where
+        R: Resource<TenantId = B::TenantId>,
+        A: Action<B, R, Kind = Read>,
+    {
+        Auth::<B>::authorize_read(cx, action, resource)
+    }
+
+    pub async fn authorize_in_tx<'r, Tx, R, A>(
+        &self,
+        cx: &'r Cx,
+        tx: &mut Tx,
+        action: A,
+        resource: &'r R,
+    ) -> Result<Proof<'r, B, R, A>>
+    where
+        Tx: ?Sized,
+        B: AuthRecheck<Tx>,
+        R: Resource<TenantId = B::TenantId>,
+        A: Action<B, R, Kind = Write>,
+    {
+        Auth::<B>::authorize_in_tx(cx, tx, action, resource).await
+    }
+
+    pub fn authorize_tenant_read<'r, A>(
+        &self,
+        cx: &'r Cx,
+        action: A,
+    ) -> Result<TenantReadProof<'r, B, A>>
+    where
+        A: TenantAction<B, Kind = Read>,
+    {
+        Auth::<B>::authorize_tenant_read(cx, action)
+    }
+
+    pub async fn authorize_tenant_in_tx<'r, Tx, A>(
+        &self,
+        cx: &'r Cx,
+        tx: &mut Tx,
+        action: A,
+    ) -> Result<TenantProof<'r, B, A>>
+    where
+        Tx: ?Sized,
+        B: AuthRecheck<Tx>,
+        A: TenantAction<B, Kind = Write>,
+    {
+        Auth::<B>::authorize_tenant_in_tx(cx, tx, action).await
+    }
+
+    pub fn can<R, A>(&self, cx: &Cx, action: A, resource: &R) -> Result<bool>
+    where
+        R: Resource<TenantId = B::TenantId>,
+        A: Action<B, R>,
+    {
+        Auth::<B>::can(cx, action, resource)
+    }
+
+    pub fn can_tenant<A>(&self, cx: &Cx, action: A) -> Result<bool>
+    where
+        A: TenantAction<B>,
+    {
+        Auth::<B>::can_tenant(cx, action)
+    }
+
+    #[track_caller]
+    pub fn login<'a>(
+        &self,
+        cx: &'a Cx,
+        user: &'a B::User,
+    ) -> impl Future<Output = Result<()>> + Send + 'a + use<'a, B>
+    where
+        B::SessionMeta: Default,
+    {
+        Auth::<B>::login(cx, user)
+    }
+
+    #[track_caller]
+    pub fn login_with<'a>(
+        &self,
+        cx: &'a Cx,
+        user: &'a B::User,
+        options: LoginOptions<B::SessionMeta>,
+    ) -> impl Future<Output = Result<()>> + Send + 'a + use<'a, B> {
+        Auth::<B>::login_with(cx, user, options)
+    }
+
+    pub async fn login_in_tx<'cx, Tx: ?Sized>(
+        &self,
+        cx: &'cx Cx,
+        tx: &mut Tx,
+        user: &B::User,
+    ) -> Result<SessionCookie<'cx, B>>
+    where
+        B: AuthSessionTx<Tx>,
+        B::SessionMeta: Default,
+    {
+        Auth::<B>::login_in_tx(cx, tx, user).await
+    }
+
+    pub async fn login_in_tx_with<'cx, Tx: ?Sized>(
+        &self,
+        cx: &'cx Cx,
+        tx: &mut Tx,
+        user: &B::User,
+        options: LoginOptions<B::SessionMeta>,
+    ) -> Result<SessionCookie<'cx, B>>
+    where
+        B: AuthSessionTx<Tx>,
+    {
+        Auth::<B>::login_in_tx_with(cx, tx, user, options).await
+    }
+
+    #[track_caller]
+    pub fn rotate<'a>(
+        &self,
+        cx: &'a Cx,
+    ) -> impl Future<Output = Result<()>> + Send + 'a + use<'a, B>
+    where
+        B::SessionMeta: Default,
+    {
+        Auth::<B>::rotate(cx)
+    }
+
+    #[track_caller]
+    pub fn rotate_with<'a>(
+        &self,
+        cx: &'a Cx,
+        options: LoginOptions<B::SessionMeta>,
+    ) -> impl Future<Output = Result<()>> + Send + 'a + use<'a, B> {
+        Auth::<B>::rotate_with(cx, options)
+    }
+
+    pub async fn rotate_in_tx<'cx, Tx: ?Sized>(
+        &self,
+        cx: &'cx Cx,
+        tx: &mut Tx,
+    ) -> Result<SessionCookie<'cx, B>>
+    where
+        B: AuthSessionTx<Tx>,
+        B::SessionMeta: Default,
+    {
+        Auth::<B>::rotate_in_tx(cx, tx).await
+    }
+
+    pub async fn rotate_in_tx_with<'cx, Tx: ?Sized>(
+        &self,
+        cx: &'cx Cx,
+        tx: &mut Tx,
+        options: LoginOptions<B::SessionMeta>,
+    ) -> Result<SessionCookie<'cx, B>>
+    where
+        B: AuthSessionTx<Tx>,
+    {
+        Auth::<B>::rotate_in_tx_with(cx, tx, options).await
+    }
+
+    #[track_caller]
+    pub fn logout<'a>(
+        &self,
+        cx: &'a Cx,
+    ) -> impl Future<Output = Result<()>> + Send + 'a + use<'a, B> {
+        Auth::<B>::logout(cx)
+    }
+
+    pub async fn logout_in_tx<'cx, Tx: ?Sized>(
+        &self,
+        cx: &'cx Cx,
+        tx: &mut Tx,
+    ) -> Result<SessionCookie<'cx, B>>
+    where
+        B: AuthSessionTx<Tx>,
+    {
+        Auth::<B>::logout_in_tx(cx, tx).await
+    }
+
+    pub fn sign_url(
+        &self,
+        cx: &Cx,
+        url: &RouteUrl<Get>,
+        leaf_name: &'static str,
+        ttl: SignedDuration,
+    ) -> Result<SignedHref> {
+        Auth::<B>::sign_url(cx, url, leaf_name, ttl)
+    }
+
+    pub fn sign_head_url(
+        &self,
+        cx: &Cx,
+        url: &RouteUrl<Head>,
+        leaf_name: &'static str,
+        ttl: SignedDuration,
+    ) -> Result<SignedHref> {
+        Auth::<B>::sign_head_url(cx, url, leaf_name, ttl)
+    }
+
+    pub fn sign_route_auto(
+        &self,
+        cx: &Cx,
+        url: &RouteUrl<Get>,
+        ttl: SignedDuration,
+    ) -> Result<SignedHref> {
+        Auth::<B>::sign_route_auto(cx, url, ttl)
+    }
+
+    pub fn sign_head_route_auto(
+        &self,
+        cx: &Cx,
+        url: &RouteUrl<Head>,
+        ttl: SignedDuration,
+    ) -> Result<SignedHref> {
+        Auth::<B>::sign_head_route_auto(cx, url, ttl)
+    }
+}
+
+impl<L: IdentityLoader> AuthCx<ManagedAuth<L>> {
+    /// Clears a stale managed session on a same-origin recovery request.
+    pub async fn clear_stale_session_response(
+        &self,
+        cx: &Cx,
+        redirect_to: RouteUrl<Get>,
+    ) -> Result<Response> {
+        crate::clear_stale_session_response::<L>(cx, redirect_to).await
     }
 }

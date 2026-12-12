@@ -18,6 +18,12 @@
 //! fn lookup(cx: &Cx) { let _ = cx.jobs(); }
 //! ```
 //!
+//! Use the checked extractor for authentication.
+//!
+//! ```compile_fail,E0432
+//! use cadre::prelude::Auth;
+//! ```
+//!
 //! Import migration helpers explicitly from `cadre::database`.
 //!
 //! ```compile_fail,E0432
@@ -39,15 +45,15 @@
 //! ```
 
 pub use crate::{
-    AdmissionScope, App, AppBuilder, AuthSpec, Background, BackgroundConfig, BindingFormatExt,
-    BindingPolicyExt, Cadence, CheckedRouter, Conn, Cursor, Cx, CxExt, Database, DatabaseHandle,
-    DatabaseInput, Delegated, DelegatedFor, Delivery, Driver, Endpoint, Enqueue, Error, Execution,
-    Flash, FlashView, Flashable, Format, FromCx, Get, HealthRoutes, Housekeeping, HttpExtension,
-    Identity, IdentityLoader, IntoProblem, Job, JobCx, JobEnqueueOptions, JobInputs, JobNeeds,
-    JobProducer, Lease, Limit, ManagedAuth, Mountable, Post, PrimaryDb, Priority, Problem, Result,
-    RouteBodyLimitExt, RouteCorsExt, RouteLimitExt, RouteNeeds, RouteTree, RouteUrl,
-    RouteWebhookExt, RouterBuilderExt, Routine, RoutineCx, RoutineInputs, SafeRedirect, Schema,
-    Scope, Section, Service, Shared, SpawnRejected, Svc, TenantOwned, Tick, Tx, TypedMountable,
-    TypedRouteTree, Validated, ValidatedForm, ValidatedJson, ValidatedQuery, flash_fields,
-    id_types, load_in_tenant, now_utc, request_id,
+    AdmissionScope, App, AppBuilder, AuthCx, AuthSpec, Background, BackgroundConfig,
+    BindingFormatExt, BindingPolicyExt, Cadence, CheckedRouter, Conn, Cursor, Cx, CxExt, Database,
+    DatabaseHandle, DatabaseInput, Delegated, DelegatedFor, Delivery, Driver, Endpoint, Enqueue,
+    Error, Execution, Flash, FlashView, Flashable, Format, FromCx, Get, HealthRoutes, Housekeeping,
+    HttpExtension, Identity, IdentityLoader, IntoProblem, Job, JobCx, JobEnqueueOptions, JobInputs,
+    JobNeeds, JobProducer, Lease, Limit, ManagedAuth, Mountable, Post, PrimaryDb, Priority,
+    Problem, Result, RouteBodyLimitExt, RouteCorsExt, RouteLimitExt, RouteNeeds, RouteTree,
+    RouteUrl, RouteWebhookExt, RouterBuilderExt, Routine, RoutineCx, RoutineInputs, SafeRedirect,
+    Schema, Scope, Section, Service, Shared, SpawnRejected, Svc, TenantOwned, Tick, Tx,
+    TypedMountable, TypedRouteTree, Validated, ValidatedForm, ValidatedJson, ValidatedQuery,
+    flash_fields, id_types, load_in_tenant, now_utc, request_id,
 };
