@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use cadre_core::{Concat, List, Nil, Satisfies};
+use cadre_core::{Concat, Covers, List, Nil};
 use topcoat::{
     Error, Result,
     context::{ContextMap, Cx, try_context},
@@ -1024,14 +1024,14 @@ impl<P: List> CheckedRouter<P> {
 
     pub fn mount<M: TypedMountable, I>(self, item: M) -> Self
     where
-        P: Satisfies<M::Needs, I>,
+        P: Covers<M::Needs, I>,
     {
         Self::new(item.mount_into_builder(self.builder))
     }
 
     pub fn mount_sub<M: TypedMountable, I>(self, sub: M) -> Self
     where
-        P: Satisfies<M::Needs, I>,
+        P: Covers<M::Needs, I>,
     {
         self.mount(sub)
     }

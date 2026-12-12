@@ -116,3 +116,55 @@ impl<L: List, T: List> Append<T> for L {
     type Output = L::Join<T>;
 }
 pub type Concat<L, T> = <L as Append<T>>::Output;
+
+/// Check a route dependency against the tree's declared keys, reporting the inner type.
+pub trait DeclaresKey<K, I> {}
+
+#[diagnostic::on_unimplemented(
+    message = "database `{Self}` is used by this route but not declared in `type Needs`",
+    note = "add `Conn<{Self}>` to `type Needs = RouteNeeds<(...)>`"
+)]
+pub trait DeclaredDb<Declared, I> {}
+#[diagnostic::do_not_recommend]
+impl<D, Declared: Contains<DbKey<D>, I>, I> DeclaredDb<Declared, I> for D {}
+
+impl<Declared: List, D, I> DeclaresKey<DbKey<D>, I> for Declared where D: DeclaredDb<Declared, I> {}
+
+#[diagnostic::on_unimplemented(
+    message = "service `{Self}` is used by this route but not declared in `type Needs`",
+    note = "add `Svc<{Self}>` to `type Needs = RouteNeeds<(...)>`"
+)]
+pub trait DeclaredSvc<Declared, I> {}
+#[diagnostic::do_not_recommend]
+impl<S, Declared: Contains<SvcKey<S>, I>, I> DeclaredSvc<Declared, I> for S {}
+
+impl<Declared: List, S, I> DeclaresKey<SvcKey<S>, I> for Declared where S: DeclaredSvc<Declared, I> {}
+
+#[diagnostic::on_unimplemented(
+    message = "job `{Self}` is used by this route but not declared in `type Needs`",
+    note = "add `Enqueue<{Self}>` to `type Needs = RouteNeeds<(...)>`"
+)]
+pub trait DeclaredJob<Declared, I> {}
+#[diagnostic::do_not_recommend]
+impl<J, Declared: Contains<JobKey<J>, I>, I> DeclaredJob<Declared, I> for J {}
+
+impl<Declared: List, J, I> DeclaresKey<JobKey<J>, I> for Declared where J: DeclaredJob<Declared, I> {}
+
+#[diagnostic::on_unimplemented(
+    message = "auth backend `{Self}` is used by this route but not declared in `type Needs`",
+    note = "add `AuthCx<{Self}>` to `type Needs = RouteNeeds<(...)>`"
+)]
+pub trait DeclaredAuth<Declared, I> {}
+#[diagnostic::do_not_recommend]
+impl<B, Declared: Contains<AuthKey<B>, I>, I> DeclaredAuth<Declared, I> for B {}
+
+impl<Declared: List, B, I> DeclaresKey<AuthKey<B>, I> for Declared where B: DeclaredAuth<Declared, I>
+{}
+
+/// Every dependency of a mounted handler or subtree is declared by the route tree.
+pub trait Covers<Req, I> {}
+impl<P: List> Covers<Nil, Nil> for P {}
+impl<P: List, K, T, I, J> Covers<Cons<K, T>, Cons<I, J>> for P where
+    P: DeclaresKey<K, I> + Covers<T, J>
+{
+}

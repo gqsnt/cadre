@@ -65,7 +65,7 @@ fn report_metrics(case: &str, stderr: &str) {
 }
 
 fn missing_dependency(case: &str, source: &str, headline: &str, fix: &str) {
-    let stderr = compile_fail(
+    compile_fail(
         case,
         source,
         &[
@@ -73,18 +73,9 @@ fn missing_dependency(case: &str, source: &str, headline: &str, fix: &str) {
             &format!("note: register it with {fix} before finalizing routes"),
         ],
     );
-    for unwanted in [
-        "not implemented for `Nil`",
-        "help: the following other types implement",
-    ] {
-        assert!(
-            !stderr.contains(unwanted),
-            "{case}: unexpected {unwanted:?}\n{stderr}"
-        );
-    }
 }
 
-fn compile_fail(case: &str, source: &str, markers: &[&str]) -> String {
+fn compile_fail(case: &str, source: &str, markers: &[&str]) {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -132,7 +123,15 @@ fn compile_fail(case: &str, source: &str, markers: &[&str]) -> String {
             "{case}: missing {marker:?}\n{stderr}"
         );
     }
-    stderr
+    for unwanted in [
+        "not implemented for `Nil`",
+        "help: the following other types implement",
+    ] {
+        assert!(
+            !stderr.contains(unwanted),
+            "{case}: unexpected {unwanted:?}\n{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -252,6 +251,48 @@ impl TypedRouteTree for AppRoutes {
     }
 }
 "#,
-        &["error[E0271]", "SvcKey<String>", "expected `Nil`"],
+        &[
+            "error[E0277]: service `std::string::String` is used by this route but not declared in `type Needs`",
+            "note: add `Svc<std::string::String>` to `type Needs = RouteNeeds<(...)>`",
+        ],
+    );
+}
+
+#[test]
+fn handler_uses_undeclared_database() {
+    compile_fail(
+        "handler_uses_undeclared_database",
+        r#"
+struct AnalyticsDb;
+impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
+async fn report(_: &Cx, _: Conn<AnalyticsDb>) -> Result<String> {
+    Ok(String::new())
+}
+fn mount(router: CheckedRouter<RouteNeeds<Conn>>, scope: Scope) {
+    router.mount(scope.get().route_deps(report));
+}
+"#,
+        &[
+            "error[E0277]: database `AnalyticsDb` is used by this route but not declared in `type Needs`",
+            "note: add `Conn<AnalyticsDb>` to `type Needs = RouteNeeds<(...)>`",
+        ],
+    );
+}
+
+#[test]
+fn subtree_uses_undeclared_service() {
+    compile_fail(
+        "subtree_uses_undeclared_service",
+        r#"
+#[derive(Clone)]
+struct Client;
+fn mount<R: TypedRouteTree<Needs = RouteNeeds<Svc<Client>>>>(router: CheckedRouter<cadre::Nil>, sub: R) {
+    router.mount_sub(sub);
+}
+"#,
+        &[
+            "error[E0277]: service `Client` is used by this route but not declared in `type Needs`",
+            "note: add `Svc<Client>` to `type Needs = RouteNeeds<(...)>`",
+        ],
     );
 }
