@@ -26,42 +26,43 @@ use crate::{
     service::{ScopedDatabases, ServiceConfig},
 };
 
-use crate::env::{AuthKey, Concat, Cons, DbKey, InputNeeds, JobKey, List, Nil, Satisfies, SvcKey};
+use crate::env::{Concat, Cons, Env, InputNeeds, List, Nil, Satisfies, TagNeeds};
 use cadre_jobs::{Limit, Priority, RoutineRegistry, WorkPlan};
 
 /// The third parameter is inferred from the final dependency proof and the
 /// result of each shared group. This keeps the turbofish free for user types.
 #[must_use]
-pub struct AppBuilder<Provided = Nil, Required = Nil, Proof = Nil> {
+pub struct AppBuilder<Provided = Env, Required = Nil, Proof = Nil> {
     app: App,
     state: PhantomData<(Provided, Required, Proof)>,
 }
 
-impl<I> AppBuilder<Nil, Nil, I> {
+impl<I> AppBuilder<Env, Nil, I> {
     #[doc(hidden)]
     pub fn with_debug_fallback_dir(dir: Option<&'static str>) -> Self {
         Self::wrap(App::with_debug_fallback_dir(dir))
     }
 }
-type WithService<P, R, I, S> =
-    AppBuilder<Cons<SvcKey<S>, P>, WithInputs<R, <S as Service>::Inputs>, I>;
-type WithJob<P, R, I, J> = AppBuilder<Cons<JobKey<J>, P>, WithInputs<R, <J as Job>::Inputs>, I>;
-type WithInputs<R, T> = <R as List>::Join<<T as InputNeeds>::Needs>;
-impl<P, R: List, I> AppBuilder<P, R, I> {
-    fn wrap(app: App) -> Self {
-        Self {
-            app,
-            state: PhantomData,
-        }
-    }
+type WithInputs<R, T, Owner> = <R as List>::Join<TagNeeds<<T as InputNeeds>::Needs, Owner>>;
+type WithDatabase<Dbs, Svcs, Jobs, Auths, R, I, D> =
+    AppBuilder<Env<Cons<D, Dbs>, Svcs, Jobs, Auths>, R, I>;
+type WithProvided<Dbs, Svcs, Jobs, Auths, R, I, S> =
+    AppBuilder<Env<Dbs, Cons<S, Svcs>, Jobs, Auths>, R, I>;
+type WithService<Dbs, Svcs, Jobs, Auths, R, I, S> =
+    WithProvided<Dbs, Svcs, Jobs, Auths, WithInputs<R, <S as Service>::Inputs, S>, I, S>;
+type WithJob<Dbs, Svcs, Jobs, Auths, R, I, J> =
+    AppBuilder<Env<Dbs, Svcs, Cons<J, Jobs>, Auths>, WithInputs<R, <J as Job>::Inputs, J>, I>;
+type WithAuth<Dbs, Svcs, Jobs, Auths, R, I, L> =
+    AppBuilder<Env<Dbs, Svcs, Jobs, Cons<crate::ManagedAuth<L>, Auths>>, R, I>;
 
+impl<Dbs, Svcs, Jobs, Auths, R: List, I> AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I> {
     pub fn database<D: Database>(
         self,
         schema: crate::Schema,
-    ) -> AppBuilder<Cons<DbKey<D>, P>, R, I> {
+    ) -> WithDatabase<Dbs, Svcs, Jobs, Auths, R, I, D> {
         AppBuilder::wrap(self.app.database::<D>(schema))
     }
-    pub fn service<S: Service>(self) -> WithService<P, R, I, S>
+    pub fn service<S: Service>(self) -> WithService<Dbs, Svcs, Jobs, Auths, R, I, S>
     where
         S::Inputs: InputNeeds,
     {
@@ -70,16 +71,38 @@ impl<P, R: List, I> AppBuilder<P, R, I> {
     pub fn provide<S: Clone + Send + Sync + 'static>(
         mut self,
         fake: S,
-    ) -> AppBuilder<Cons<SvcKey<S>, P>, R, I> {
+    ) -> WithProvided<Dbs, Svcs, Jobs, Auths, R, I, S> {
         self.app.services.provide(fake);
         AppBuilder::wrap(self.app)
     }
-    pub fn auth_managed<L: IdentityLoader>(
-        self,
-    ) -> AppBuilder<Cons<AuthKey<crate::ManagedAuth<L>>, P>, R, I> {
+    pub fn auth_managed<L: IdentityLoader>(self) -> WithAuth<Dbs, Svcs, Jobs, Auths, R, I, L> {
         AppBuilder::wrap(self.app.auth_managed::<L>())
     }
-    pub fn extend<E: HttpExtension>(self) -> AppBuilder<P, WithInputs<R, E::Inputs>, I>
+    pub fn job<J: Job>(mut self) -> WithJob<Dbs, Svcs, Jobs, Auths, R, I, J>
+    where
+        J::Inputs: InputNeeds,
+    {
+        self.app.record_job::<J>(None, Priority::Normal, None);
+        AppBuilder::wrap(self.app)
+    }
+    pub fn job_max<J: Job>(mut self, max: usize) -> WithJob<Dbs, Svcs, Jobs, Auths, R, I, J>
+    where
+        J::Inputs: InputNeeds,
+    {
+        self.app.record_job::<J>(None, Priority::Normal, Some(max));
+        AppBuilder::wrap(self.app)
+    }
+}
+
+impl<P, R: List, I> AppBuilder<P, R, I> {
+    fn wrap(app: App) -> Self {
+        Self {
+            app,
+            state: PhantomData,
+        }
+    }
+
+    pub fn extend<E: HttpExtension>(self) -> AppBuilder<P, WithInputs<R, E::Inputs, E>, I>
     where
         E::Inputs: InputNeeds,
     {
@@ -100,21 +123,9 @@ impl<P, R: List, I> AppBuilder<P, R, I> {
         self.app.routine_housekeeping = Some(setting);
         self
     }
-    pub fn job<J: Job>(mut self) -> WithJob<P, R, I, J>
-    where
-        J::Inputs: InputNeeds,
-    {
-        self.app.record_job::<J>(None, Priority::Normal, None);
-        AppBuilder::wrap(self.app)
-    }
-    pub fn job_max<J: Job>(mut self, max: usize) -> WithJob<P, R, I, J>
-    where
-        J::Inputs: InputNeeds,
-    {
-        self.app.record_job::<J>(None, Priority::Normal, Some(max));
-        AppBuilder::wrap(self.app)
-    }
-    pub fn routine<T: cadre_jobs::Routine>(mut self) -> AppBuilder<P, WithInputs<R, T::Inputs>, I>
+    pub fn routine<T: cadre_jobs::Routine>(
+        mut self,
+    ) -> AppBuilder<P, WithInputs<R, T::Inputs, T>, I>
     where
         T::Inputs: InputNeeds,
     {
@@ -146,7 +157,7 @@ impl<P, Req: List, I> AppBuilder<P, Req, I> {
     pub fn routes<R>(self) -> App
     where
         R: TypedRouteTree + Default + 'static,
-        P: Satisfies<Concat<Req, R::Needs>, I>,
+        P: Satisfies<Concat<Req, TagNeeds<R::Needs, R>>, I>,
     {
         self.finish(|_| Ok(R::default()))
     }
@@ -157,29 +168,32 @@ impl<P, Req: List> AppBuilder<P, Req, Nil> {
     pub fn routes_typed_with<R, I>(self, f: impl FnOnce(&Boot<'_>) -> Result<R> + 'static) -> App
     where
         R: TypedRouteTree + 'static,
-        P: Satisfies<Concat<Req, R::Needs>, I>,
+        P: Satisfies<Concat<Req, TagNeeds<R::Needs, R>>, I>,
     {
         self.finish(f)
     }
 }
 
-impl<P, R: List, I> AppBuilder<P, R, I>
-where
-    P: Satisfies<R, I>,
-{
+impl<P, R: List, I> AppBuilder<P, R, I> {
     pub fn routes_with<T: RouteTree + 'static>(
         self,
         make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,
-    ) -> App {
+    ) -> App
+    where
+        P: Satisfies<R, I>,
+    {
         self.finish(make)
     }
-    pub fn debug_fallback_dir(&self) -> Option<&Path> {
+    pub fn debug_fallback_dir(&self) -> Option<&Path>
+    where
+        P: Satisfies<R, I>,
+    {
         self.app.debug_fallback_dir()
     }
 }
 
 type GroupStep = Box<dyn FnOnce(&mut App, &'static str)>;
-type WithGroupJob<R, P, J> = JobGroup<WithInputs<R, <J as Job>::Inputs>, Cons<JobKey<J>, P>>;
+type WithGroupJob<R, P, J> = JobGroup<WithInputs<R, <J as Job>::Inputs, J>, Cons<J, P>>;
 /// Return the completed group so both its inputs and registered jobs are checked.
 #[must_use]
 pub struct JobGroup<R, P = Nil> {
@@ -212,12 +226,18 @@ impl<R: List, P> JobGroup<R, P> {
         }
     }
 }
-impl<P: List, R: List, N: List, G: List, I> AppBuilder<P, R, (N, G, I)> {
+impl<Dbs, Svcs, Jobs: List, Auths, R: List, N: List, G: List, I>
+    AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, (N, G, I)>
+{
+    #[expect(
+        clippy::type_complexity,
+        reason = "show both list joins in the group proof"
+    )]
     pub fn share<L: Limit>(
         mut self,
         max: usize,
         configure: impl FnOnce(JobGroup<Nil>) -> JobGroup<N, G>,
-    ) -> AppBuilder<G::Join<P>, R::Join<N>, I> {
+    ) -> AppBuilder<Env<Dbs, Svcs, G::Join<Jobs>, Auths>, R::Join<N>, I> {
         let group = configure(JobGroup {
             steps: vec![],
             state: PhantomData,

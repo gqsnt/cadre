@@ -64,7 +64,27 @@ fn report_metrics(case: &str, stderr: &str) {
     );
 }
 
-fn compile_fail(case: &str, source: &str, markers: &[&str]) {
+fn missing_dependency(case: &str, source: &str, headline: &str, fix: &str) {
+    let stderr = compile_fail(
+        case,
+        source,
+        &[
+            &format!("error[E0277]: {headline}"),
+            &format!("note: register it with {fix} before finalizing routes"),
+        ],
+    );
+    for unwanted in [
+        "not implemented for `Nil`",
+        "help: the following other types implement",
+    ] {
+        assert!(
+            !stderr.contains(unwanted),
+            "{case}: unexpected {unwanted:?}\n{stderr}"
+        );
+    }
+}
+
+fn compile_fail(case: &str, source: &str, markers: &[&str]) -> String {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -112,58 +132,54 @@ fn compile_fail(case: &str, source: &str, markers: &[&str]) {
             "{case}: missing {marker:?}\n{stderr}"
         );
     }
+    stderr
 }
 
 #[test]
 fn route_missing_database() {
-    compile_fail(
+    missing_dependency(
         "route_missing_database",
         r#"
 fn build<R: TypedRouteTree<Needs = RouteNeeds<Conn>> + Default + 'static>() {
     cadre::app!().routes::<R>();
 }
 "#,
-        &[
-            "error[E0277]",
-            "DbKey<PrimaryDb>",
-            "not implemented for `Nil`",
-        ],
+        "missing database `PrimaryDb` required by `R`",
+        ".database::<PrimaryDb>(...)",
     );
 }
 
 #[test]
 fn route_missing_service() {
-    compile_fail(
+    missing_dependency(
         "route_missing_service",
         r#"
 fn build<R: TypedRouteTree<Needs = RouteNeeds<Svc<String>>> + Default + 'static>() {
     cadre::app!().routes::<R>();
 }
 "#,
-        &["error[E0277]", "SvcKey", "not implemented for `Nil`"],
+        "missing service `std::string::String` required by `R`",
+        ".service::<std::string::String>() or .provide(...)",
     );
 }
 
 #[test]
 fn route_missing_job() {
-    compile_fail(
+    missing_dependency(
         "route_missing_job",
         r#"
 fn build<R: TypedRouteTree<Needs = RouteNeeds<Enqueue<cadre::PurgeExpiredFlash>>> + Default + 'static>() {
     cadre::app!().routes::<R>();
 }
 "#,
-        &[
-            "error[E0277]",
-            "JobKey<PurgeExpiredFlash>",
-            "not implemented for `Nil`",
-        ],
+        "unregistered job `PurgeExpiredFlash` required by `R`",
+        ".job::<PurgeExpiredFlash>() or inside .share::<_>(...)",
     );
 }
 
 #[test]
 fn delegated_job_missing_auth() {
-    compile_fail(
+    missing_dependency(
         "delegated_job_missing_auth",
         r#"
 fn build<B, J, R>()
@@ -175,13 +191,14 @@ where
     cadre::app!().job::<J>().routes::<R>();
 }
 "#,
-        &["error[E0277]", "AuthKey<B>", "not implemented for `Nil`"],
+        "missing auth backend `B` required by `J`",
+        ".auth_managed::<...>()",
     );
 }
 
 #[test]
 fn service_missing_input() {
-    compile_fail(
+    missing_dependency(
         "service_missing_input",
         r#"
 #[derive(Clone)]
@@ -194,13 +211,14 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
     cadre::app!().service::<Client>().routes::<R>();
 }
 "#,
-        &["error[E0277]", "SvcKey", "not implemented for `Nil`"],
+        "missing service `std::string::String` required by `Client`",
+        ".service::<std::string::String>() or .provide(...)",
     );
 }
 
 #[test]
 fn shared_job_missing_service() {
-    compile_fail(
+    missing_dependency(
         "shared_job_missing_service",
         r#"
 fn build<J, L, R>()
@@ -212,7 +230,8 @@ where
     cadre::app!().share::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
 }
 "#,
-        &["error[E0277]", "SvcKey", "not implemented for `Nil`"],
+        "missing service `std::string::String` required by `J`",
+        ".service::<std::string::String>() or .provide(...)",
     );
 }
 

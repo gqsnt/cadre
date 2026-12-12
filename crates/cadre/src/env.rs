@@ -11,7 +11,7 @@
 //! }
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! use cadre::prelude::*;
 //! #[derive(Clone)]
 //! struct Client;
@@ -24,7 +24,7 @@
 //! }
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! use cadre::prelude::*;
 //! #[derive(Clone)]
 //! struct Client;
@@ -46,7 +46,7 @@
 //! }
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! use cadre::prelude::*;
 //! fn invalid<B: cadre::AuthBackend>() {
 //!     fn routine_inputs<I: RoutineInputs>() {}
@@ -54,7 +54,7 @@
 //! }
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! use cadre::prelude::*;
 //! fn missing<J: Job<Inputs = Shared<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
 //!     let _ = cadre::app!().share::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
