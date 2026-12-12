@@ -1,0 +1,40 @@
+# Dependency checks
+
+When a dependency is missing, the point of failure tells you where to fix it.
+
+1. **At mount**, rustc checks what the tree declares. In [scope.rs](../crates/cadre-route/src/scope.rs), `route_deps`, `page_deps`, `route_with_deps` and `page_with_deps` carry the dependency argument's `FromCx::Needs`. Tuples combine needs. Both `CheckedRouter::mount` and `mount_sub` require the enclosing list to cover the item's `TypedMountable::Needs`. Add missing keys to `type Needs = RouteNeeds<...>` in the child and each enclosing tree. Mounting never grows that list.
+2. **At finalization**, rustc checks what the app provides. [AppBuilder](../crates/cadre/src/blueprint.rs) accumulates inputs from services, jobs (including group members), routines and HTTP extensions. Both `.routes::<R>()` and `.routes_typed_with(...)` add the root tree's needs. [Satisfies](../crates/cadre-core/src/env.rs) checks the combined list against registrations in any order. Diagnostics name the root or input owner and suggest a registration. The factory version accepts boot state instead of requiring `Default`.
+3. **At runtime**, Cadre builds or looks up the values. The typed checks cover declared keys only. At request time, `FromCx::from_cx` retrieves handles and services from the request context. Rust does not infer dependencies from function bodies, captured state or policy metadata.
+
+## Which registration satisfies a key?
+
+[Request extractors](../crates/cadre/src/extractors.rs) and [InputNeeds](../crates/cadre/src/env.rs) map these declarations to the same four kinds of keys.
+
+| Request argument | Other declared input | Registration on `cadre::app!()` |
+| --- | --- | --- |
+| `Svc<S>` | `Shared<S>` | `.service::<S>()` or `.provide(value_of_type_s)` |
+| `Conn<D>` (`Conn` defaults to `PrimaryDb`) | `DatabaseInput<D>` | `.database::<D>(schema)` for that marker |
+| `AuthCx<ManagedAuth<L>>` | `Delegated<ManagedAuth<L>>` in jobs | `.auth_managed::<L>()` for that loader |
+| `Enqueue<J>` | No built-in job or routine input for an enqueue target | `.job::<J>()` or add that job inside `.concurrency::<L>(...)` |
+
+### Full application startup
+
+- **Services and providers.** [ServiceGraph and ServiceResolver](../crates/cadre/src/service.rs) validate declarations for duplicates, missing dependencies and cycles, then resolve and cache values. A service adds its own `Service::Inputs` and runs `boot`. A provided value supplies the exact type with no boot inputs. Registering both for one type is a duplicate. [TestLoader::replace](../crates/cadre/src/runtime.rs) applies a runtime override after finalization. It can skip the replaced service's construction and sections used only by it, but cannot satisfy a missing builder key.
+- **Configuration and HTTP extensions.** `Section<C>`, `OptionalSection<C>`, `AppClock` and `()` add no keys. [Config](../crates/cadre/src/config.rs) checks required sections and decodes present values, including optional ones. The runtime supplies the clock. [App::extend and validate_inputs](../crates/cadre/src/blueprint.rs) record and check extension dependencies. HTTP startup resolves `ServiceInputs` and calls `HttpExtension::install`. For example, [DispatchHttp](../examples/dispatch/src/extensions.rs) needs a registered `AuditSink` and the runtime clock.
+- **Databases.** Explicit inputs require their marker even for primary. Full startup also requires `PrimaryDb` (`main`) without a `Conn` declaration. Managed auth and the outbox use it implicitly. [app.rs](../crates/cadre/src/app.rs) checks declarations and configuration, opens databases and adds framework models to primary. [database.rs](../crates/cadre/src/database.rs) handles targets and migration policy. A [typed handle](../crates/cadre-data/src/database.rs) identifies the database. Its marker does not prove a Toasty model belongs to the selected schema. Check the model set and exercise queries against the intended database.
+- **Managed auth.** [Auth setup](../crates/cadre/src/blueprint.rs) rejects duplicate auth declarations and wires HTTP and delegated backends. At request time `AuthCx` checks backend availability. Guests can extract it. Identity, access policies and authorization still require runtime checks.
+
+### Background work
+
+[JobInputs](../crates/cadre-jobs/src/job.rs) describe worker needs and resolve values at delivery before `Job::run`. [RoutineInputs](../crates/cadre-jobs/src/routine.rs) resolve for `Routine::boot` before ticks. Both support shared services, database inputs, unit and tuples. Only jobs support delegated auth. Backend registration cannot guarantee a valid actor or permission at execution.
+
+[App::background](../crates/cadre/src/blueprint.rs) plans selected work at startup. A narrow worker (`--only`) still comes from the fully checked builder. It checks selectors and work settings, collects selected job and routine needs, checks delegated backend compatibility and follows transitive service dependencies. It opens primary plus needed databases and resolves requested services without booting the HTTP tree. Success here does not validate unrelated service configuration.
+
+Both contexts expose `db()` without an explicit primary input. In [Dispatch jobs](../examples/dispatch/src/jobs.rs), `RollupDayMetrics` reads primary through `JobCx::db()` and declares `DatabaseInput<AnalyticsDb>` for its writes.
+
+## Where the typed checks stop
+
+- **Raw mounting.** [Dispatch's TenantsRoutes](../examples/dispatch/src/routes.rs) checks its own children with a fresh `CheckedRouter`. A handwritten `TypedMountable` is responsible for that internal check. `mount_public`, `into_inner()` and raw `RouterBuilderExt::mount` bypass coverage. `AppBuilder::routes_with` checks accumulated inputs alone, even for a typed tree. Direct `App` and runtime builders lack that typestate proof.
+- **Direct lookups.** `Boot::service`, [RuntimeScope](../crates/cadre/src/runtime.rs) and explicit [CxUntypedExt](../crates/cadre/src/cx_ext.rs) lookups such as `cx.service::<S>()`, `cx.db_for::<D>()`, `cx.identity::<L>()` and `cx.jobs()` can fail when called. The resulting raw `JobProducer` adds no `Enqueue<J>` requirement. Custom extractors and inputs are checked only as declared.
+- **Dispatch webhook.** [The handler](../examples/dispatch/src/handlers.rs) declares `Conn` and `Enqueue<ProcessPaymentWebhook>`. [The route](../examples/dispatch/src/routes.rs) adds `webhook_from::<PaymentGateway>`. This stores [resolver metadata](../crates/cadre-http/src/webhook.rs) without adding a service key. The root lists `Svc<PaymentGateway>` manually and other jobs independently require it. [HTTP startup](../crates/cadre/src/app.rs) checks the resolver's service against installed services. `verify_webhook_body` resolves the verifier and checks the request at invocation.
+- **Follow-up jobs.** [TrackingSweep and DailyRollupTrigger](../examples/dispatch/src/jobs.rs) both declare `Inputs = ()`. Inside `Tick::atomic`, `RoutineCx::jobs().enqueue_in` targets `SyncShipment` and `RollupDayMetrics` respectively. [Dispatch registers both](../examples/dispatch/src/lib.rs), but neither call adds a job key. The same gap applies to raw [JobCx::enqueue_in](../crates/cadre-jobs/src/job.rs) follow-ups. Rust checks the job type and primary transaction. At enqueue, the registry checks name, version and Rust type. If nothing else requires the target, a missing registration can go unnoticed until that path runs. Separately, [Jobs<C>](../crates/cadre-jobs/src/catalog.rs) checks catalog membership at compile time and obtaining the catalog handle checks the registry at runtime.

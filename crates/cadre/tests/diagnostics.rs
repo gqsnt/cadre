@@ -232,6 +232,96 @@ where
 }
 
 #[test]
+fn routine_missing_service() {
+    missing_dependency(
+        "routine_missing_service",
+        r#"
+fn build<T, R>()
+where
+    T: Routine<Inputs = Shared<String>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    cadre::app!().routine::<T>().routes::<R>();
+}
+"#,
+        "missing service `std::string::String` required by `T`",
+        ".service::<std::string::String>() or .provide(...)",
+    );
+}
+
+#[test]
+fn routine_missing_named_database() {
+    missing_dependency(
+        "routine_missing_named_database",
+        r#"
+struct AnalyticsDb;
+impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
+fn build<T, R>()
+where
+    T: Routine<Inputs = DatabaseInput<AnalyticsDb>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    cadre::app!().routine::<T>().routes::<R>();
+}
+"#,
+        "missing database `AnalyticsDb` required by `T`",
+        ".database::<AnalyticsDb>(...)",
+    );
+}
+
+#[test]
+fn job_missing_named_database() {
+    missing_dependency(
+        "job_missing_named_database",
+        r#"
+struct AnalyticsDb;
+impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
+fn build<J, R>()
+where
+    J: Job<Inputs = DatabaseInput<AnalyticsDb>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    cadre::app!().job::<J>().routes::<R>();
+}
+"#,
+        "missing database `AnalyticsDb` required by `J`",
+        ".database::<AnalyticsDb>(...)",
+    );
+}
+
+#[test]
+fn http_extension_missing_service() {
+    missing_dependency(
+        "http_extension_missing_service",
+        r#"
+fn build<E, R>()
+where
+    E: HttpExtension<Inputs = Shared<String>>,
+    R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    cadre::app!().extend::<E>().routes::<R>();
+}
+"#,
+        "missing service `std::string::String` required by `E`",
+        ".service::<std::string::String>() or .provide(...)",
+    );
+}
+
+#[test]
+fn routes_typed_with_missing_service() {
+    missing_dependency(
+        "routes_typed_with_missing_service",
+        r#"
+fn build<R: TypedRouteTree<Needs = RouteNeeds<Svc<String>>> + 'static>(routes: R) {
+    cadre::app!().routes_typed_with(move |_| Ok(routes));
+}
+"#,
+        "missing service `std::string::String` required by `R`",
+        ".service::<std::string::String>() or .provide(...)",
+    );
+}
+
+#[test]
 fn handler_uses_undeclared_service() {
     compile_fail(
         "handler_uses_undeclared_service",

@@ -43,6 +43,8 @@ In Starter, Backroom and Dispatch, all HTTP handler database, service, job and a
 
 For example, [Backroom’s orders subtree](examples/backroom/src/routes.rs) declares `type Needs = RouteNeeds<(AuthCx<BackroomAuth>, Conn, Enqueue<NotifyRefund>)>;` in its `TypedMountable` implementation. The parent `AppRoutes` implements `TypedRouteTree` and mounts the subtree through a `CheckedRouter<Self::Needs>` in `mount_typed`. Mounting a handler or subtree that needs an undeclared dependency fails to compile. At the application boundary, `.routes::<AppRoutes>()` checks the root tree’s needs together with the builder’s other inputs. Removing the refund job registration breaks the build even if no request ever reaches that handler.
 
+See [Dependency checks](docs/dependency-checks.md) for what Rust checks at each step, what Cadre validates at startup, and which lookups can fail during execution.
+
 For a missing database, service, job or auth backend, the compiler names both the missing type and the owner that requires it. Cadre uses the dependency key as `Self` in the registration trait so the diagnostic identifies the exact type.
 
 The prelude keeps HTTP request helpers and `cx.background()` available through `CxExt`. Low-level code can explicitly import `cadre::CxUntypedExt` for direct database, service, job and identity lookups (`cx.identity::<L>()` and `cx.try_identity::<L>()`) that bypass these compile-time checks.
