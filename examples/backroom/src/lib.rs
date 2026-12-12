@@ -49,5 +49,5 @@ pub fn app() -> cadre::App {
         })
         .auth_managed::<BackroomIdentity>()
         .error_type::<BackroomError>()
-        .routes::<AppRoutes>()
+        .routes_typed::<AppRoutes, _>()
 }

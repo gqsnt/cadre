@@ -1,5 +1,4 @@
 use cadre::prelude::*;
-use topcoat::router::RouterBuilder;
 
 use crate::handlers;
 
@@ -31,28 +30,28 @@ impl Default for AppRoutes {
     }
 }
 
-impl RouteTree for AppRoutes {
+impl TypedRouteTree for AppRoutes {
+    type Needs = RouteNeeds<Conn>;
+
     fn root_scope(&self) -> &Scope {
         &self.root
     }
-}
 
-impl Mountable for AppRoutes {
-    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
+    fn mount_typed(self, builder: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
         builder
             .mount(
                 self.home
-                    .page_with(self.clone(), handlers::home)
+                    .page_with_deps(self.clone(), handlers::home)
                     .format(Format::Html),
             )
             .mount(
                 self.create_note
-                    .route_with(self.clone(), handlers::create_note)
+                    .route_with_deps(self.clone(), handlers::create_note)
                     .format(Format::Html),
             )
             .mount(
                 self.api_notes
-                    .route(handlers::api_notes)
+                    .route_deps(handlers::api_notes)
                     .format(Format::Json),
             )
             .mount(self.health)

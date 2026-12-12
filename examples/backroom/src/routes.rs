@@ -8,7 +8,7 @@
 use std::num::NonZeroU32;
 
 use cadre::{
-    Guard, GuestCsrfExt, PolicyGroup, RateLimit,
+    Guard, GuestCsrfExt, RateLimit,
     auth::{Access, TenantScope},
     http::LimitKey,
     prelude::*,
@@ -17,7 +17,8 @@ use cadre::{
 use topcoat::router::{Router, RouterBuilder};
 
 use crate::{
-    handlers,
+    BrandService, handlers,
+    jobs::{NotifyRefund, SendWelcomeEmail},
     models::{OrderId, OrgId},
 };
 
@@ -63,25 +64,44 @@ impl OrdersRoutes {
     }
 }
 
-impl Mountable for &OrdersRoutes {
-    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
-        builder
+impl TypedMountable for OrdersRoutes {
+    type Needs = RouteNeeds<(Conn, Enqueue<NotifyRefund>)>;
+
+    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
+        (&self).mount_into_builder(builder)
+    }
+}
+
+impl TypedMountable for &OrdersRoutes {
+    type Needs = <OrdersRoutes as TypedMountable>::Needs;
+
+    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
+        CheckedRouter::<Self::Needs>::new(builder)
             .mount(
-                PolicyGroup::new(Guard::Session, Access::tenant(&self.tenant))
-                    .format(Format::Html)
-                    .mount(self.index.page_with(self.clone(), handlers::orders_index))
-                    .mount(self.show.page_with(self.clone(), handlers::order_show))
-                    .mount(
-                        self.refund_form
-                            .route_with(self.clone(), handlers::order_refund_form),
-                    ),
+                self.index
+                    .page_with_deps(self.clone(), handlers::orders_index)
+                    .protected(Guard::Session, Access::tenant(&self.tenant))
+                    .format(Format::Html),
+            )
+            .mount(
+                self.show
+                    .page_with_deps(self.clone(), handlers::order_show)
+                    .protected(Guard::Session, Access::tenant(&self.tenant))
+                    .format(Format::Html),
+            )
+            .mount(
+                self.refund_form
+                    .route_with_deps(self.clone(), handlers::order_refund_form)
+                    .protected(Guard::Session, Access::tenant(&self.tenant))
+                    .format(Format::Html),
             )
             .mount(
                 self.receipt
-                    .page(handlers::order_receipt)
+                    .page_deps(handlers::order_receipt)
                     .protected(Guard::None, Access::signed_url(self.receipt_leaf_name))
                     .format(Format::Html),
             )
+            .into_inner()
     }
 }
 
@@ -152,31 +172,41 @@ impl AppRoutes {
     }
 }
 
-impl Mountable for AppRoutes {
-    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
-        (&self).mount_into(builder)
+// The default HealthRoutes mount omits the policy required by managed auth.
+struct PublicHealth(HealthRoutes);
+
+impl TypedMountable for PublicHealth {
+    type Needs = <HealthRoutes as TypedMountable>::Needs;
+
+    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
+        self.0.mount_public(builder)
     }
 }
 
-impl RouteTree for AppRoutes {
+impl TypedRouteTree for AppRoutes {
+    type Needs = RouteNeeds<(
+        Conn,
+        Svc<BrandService>,
+        Enqueue<SendWelcomeEmail>,
+        Enqueue<NotifyRefund>,
+    )>;
+
     fn root_scope(&self) -> &Scope<()> {
         &self.root
     }
-}
 
-impl Mountable for &AppRoutes {
-    fn mount_into(self, builder: RouterBuilder) -> RouterBuilder {
-        self.health
-            .mount_public(builder)
+    fn mount_typed(self, router: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
+        router
+            .mount(PublicHealth(self.health.clone()))
             .mount(
                 self.home
-                    .page_with(self.clone(), handlers::home)
+                    .page_with_deps(self.clone(), handlers::home)
                     .protected(Guard::Session, Access::Public)
                     .format(Format::Html),
             )
             .mount(
                 self.signup
-                    .route_with(self.clone(), handlers::signup)
+                    .route_with_deps(self.clone(), handlers::signup)
                     .guest_csrf()
                     .protected(Guard::None, Access::Public)
                     .format(Format::Html)
@@ -202,7 +232,7 @@ impl Mountable for &AppRoutes {
             )
             .mount(
                 self.login_submit
-                    .route_with(self.clone(), handlers::login)
+                    .route_with_deps(self.clone(), handlers::login)
                     .guest_csrf()
                     .protected(Guard::None, Access::Public)
                     .format(Format::Html)
@@ -215,7 +245,7 @@ impl Mountable for &AppRoutes {
             )
             .mount(
                 self.logout
-                    .route_with(self.clone(), handlers::logout)
+                    .route_with_deps(self.clone(), handlers::logout)
                     .protected(Guard::Session, Access::Authenticated)
                     .format(Format::Html),
             )
@@ -223,7 +253,7 @@ impl Mountable for &AppRoutes {
             .mount(&self.legacy_orders)
             .mount(
                 self.api_refund_json
-                    .route(handlers::api_refund_json)
+                    .route_deps(handlers::api_refund_json)
                     .body_limit(16 * 1024)
                     .protected(Guard::Bearer, Access::tenant(&self.api_tenant))
                     .format(Format::Json),

@@ -146,9 +146,8 @@ pub fn hash_secret(raw: &str) -> String {
     BearerHash::from_raw(raw).to_hex()
 }
 
-pub fn home(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
+pub fn home(cx: &Cx, routes: AppRoutes, branding: Svc<BrandService>) -> BoxView<'_> {
     view! {
-        let branding = cx.service::<BrandService>()?;
         let identity = cx.try_identity::<BackroomIdentity>()?;
         <html>
             <body>
@@ -218,6 +217,7 @@ fn request_user_agent(cx: &Cx) -> String {
 pub async fn signup(
     cx: &Cx,
     routes: AppRoutes,
+    (mut db, welcome): (Conn, Enqueue<SendWelcomeEmail>),
     ValidatedForm(input): ValidatedForm<SignupForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
@@ -228,7 +228,6 @@ pub async fn signup(
         .await
         .map_err(PasswordHashError::into_topcoat_error)?;
 
-    let mut db = cx.db()?;
     let mut tx = db.begin().await?;
     let now = tx.now_utc();
 
@@ -272,8 +271,8 @@ pub async fn signup(
         .exec(&mut tx)
         .await?;
 
-    cx.jobs()?
-        .enqueue_in(
+    welcome
+        .in_tx(
             &mut tx,
             SendWelcomeEmail {
                 user_id: user.id,
@@ -298,15 +297,15 @@ pub async fn signup(
 pub async fn login(
     cx: &Cx,
     routes: AppRoutes,
+    mut db: Conn,
     ValidatedForm(input): ValidatedForm<LoginForm>,
 ) -> Result<SeeOther> {
     let input = input.into_inner();
     let user_agent = request_user_agent(cx);
 
-    let mut db = cx.db()?;
     let user = User::filter(User::fields().email().eq(input.email))
         .first()
-        .exec(&mut db)
+        .exec(&mut *db)
         .await?;
     let hasher = cx.password_hasher()?;
     let (outcome, upgraded_hash) = hasher
@@ -367,10 +366,9 @@ pub async fn login(
 /// Realistic atomic logout: revokes the active session via `Identity::logout_in` and records
 /// an `AuditEvent` inside ONE transaction, staging the expired cookie ONLY after commit confirms
 /// revocation via `tx.commit_and(cookie)`.
-pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
+pub async fn logout(cx: &Cx, routes: AppRoutes, mut db: Conn) -> Result<SeeOther> {
     let identity = cx.identity::<BackroomIdentity>()?;
     let user_id = identity.user().id;
-    let mut db = cx.db()?;
     let mut tx = db.begin().await?;
     let now = tx.now_utc();
 
@@ -390,20 +388,19 @@ pub async fn logout(cx: &Cx, routes: AppRoutes) -> Result<SeeOther> {
     Ok(routes.home.url_static().see_other())
 }
 
-pub fn orders_index(cx: &Cx, org_id: OrgId, routes: OrdersRoutes) -> BoxView<'_> {
+pub fn orders_index(cx: &Cx, org_id: OrgId, routes: OrdersRoutes, mut db: Conn) -> BoxView<'_> {
     view! {
         let q: Validated<Paged<OrderFilter>> = Validated::from_query(cx)?;
         let q = q.into_inner();
         let binding = (org_id, "active-orders-v1", &q.filter, "id", "desc");
 
-        let mut db = cx.db()?;
         let query = Order::filter(Order::fields().org_id().eq(org_id))
             .filter(Order::fields().status().ne(OrderStatus::Archived))
             .order_by(Order::fields().id().desc())
             .paginate(q.filter.per_page.as_usize());
         let page = match q.cursor.as_deref() {
-            Some(token) => query.after(cx.open_cursor(&binding, token)?).exec(&mut db).await?,
-            None => query.exec(&mut db).await?,
+            Some(token) => query.after(cx.open_cursor(&binding, token)?).exec(&mut *db).await?,
+            None => query.exec(&mut *db).await?,
         };
         let next = cx.next_cursor(&page, &binding)?;
         let flash = cx.flash();
@@ -443,12 +440,12 @@ pub fn order_show(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
+    mut db: Conn,
 ) -> BoxView<'_> {
     view! {
-        let mut db = cx.db()?;
         let order = Order::in_tenant(org_id, order_id)
             .first()
-            .exec(&mut db)
+            .exec(&mut *db)
             .await?
             .ok_or_else(not_found)?;
 
@@ -489,12 +486,11 @@ pub fn order_show(
 }
 
 /// Renders the order details granted by this signed receipt URL.
-pub fn order_receipt(cx: &Cx, (org_id, order_id): (OrgId, OrderId)) -> BoxView<'_> {
+pub fn order_receipt(cx: &Cx, (org_id, order_id): (OrgId, OrderId), mut db: Conn) -> BoxView<'_> {
     view! {
-        let mut db = cx.db()?;
         let order = Order::in_tenant(org_id, order_id)
             .first()
-            .exec(&mut db)
+            .exec(&mut *db)
             .await?
             .ok_or_else(not_found)?;
 
@@ -513,10 +509,10 @@ async fn refund_order(
     cx: &Cx,
     org_id: OrgId,
     order_id: OrderId,
+    (mut db, notify): (Conn, Enqueue<NotifyRefund>),
     input: ApiRefundInput,
     key: Option<IdempotencyKey>,
 ) -> Result<RefundDto> {
-    let mut db = cx.db()?;
     let mut tx = db.begin().await?;
     let live_order = Order::in_tenant(org_id, order_id)
         .first()
@@ -537,11 +533,11 @@ async fn refund_order(
             let order = cadre::load_in_tenant::<Order>(&access, order_id, tx)
                 .await?
                 .ok_or_else(not_found)?;
-            apply_refund(cx, tx, &order, amount_cents, reason).await
+            apply_refund(cx, notify, tx, &order, amount_cents, reason).await
         })
         .await?
     } else {
-        apply_refund(cx, &mut tx, &live_order, amount_cents, reason).await?
+        apply_refund(cx, notify, &mut tx, &live_order, amount_cents, reason).await?
     };
     tx.commit().await?;
     Ok(dto)
@@ -549,6 +545,7 @@ async fn refund_order(
 
 async fn apply_refund(
     cx: &Cx,
+    notify: Enqueue<NotifyRefund>,
     tx: &mut Tx<'_>,
     live_order: &Order,
     amount_cents: i64,
@@ -615,8 +612,8 @@ async fn apply_refund(
         .exec(tx)
         .await?;
 
-    cx.jobs()?
-        .enqueue_in(
+    notify
+        .in_tx(
             tx,
             NotifyRefund {
                 refund_id: refund.id,
@@ -636,6 +633,7 @@ pub async fn order_refund_form(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
     routes: OrdersRoutes,
+    deps: (Conn, Enqueue<NotifyRefund>),
     ValidatedForm(input): ValidatedForm<RefundFormInput>,
 ) -> Result<SeeOther> {
     let RefundFormInput {
@@ -646,7 +644,7 @@ pub async fn order_refund_form(
         amount_cents,
         reason,
     };
-    refund_order(cx, org_id, order_id, input, None).await?;
+    refund_order(cx, org_id, order_id, deps, input, None).await?;
     Flash::put_redirect(
         cx,
         routes.show.url((org_id, order_id))?,
@@ -658,9 +656,10 @@ pub async fn order_refund_form(
 pub async fn api_refund_json(
     cx: &Cx,
     (org_id, order_id): (OrgId, OrderId),
+    deps: (Conn, Enqueue<NotifyRefund>),
     ValidatedJson(input): ValidatedJson<ApiRefundInput>,
 ) -> Result<Json<RefundDto>> {
     let key = cx.idempotency_key()?;
-    let dto = refund_order(cx, org_id, order_id, input.into_inner(), Some(key)).await?;
+    let dto = refund_order(cx, org_id, order_id, deps, input.into_inner(), Some(key)).await?;
     Ok(Json(dto))
 }

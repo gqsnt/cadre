@@ -130,10 +130,18 @@ fn check_sources(dir: &Path, example: &str) {
             "const OPEN_DATABASES",
         ]);
         if path.ends_with("src/lib.rs") {
+            let finalize = if example == "dispatch" {
+                ".routes::<AppRoutes>()"
+            } else {
+                ".routes_typed::<AppRoutes,_>()"
+            };
             assert!(
-                code.contains(".routes::<AppRoutes>()"),
-                "{example} must finalize with .routes::<AppRoutes>()"
+                code.contains(finalize),
+                "{example} must finalize with {finalize}"
             );
+        }
+        if example != "dispatch" && path.ends_with("src/handlers.rs") {
+            forbid(&["cx.db()", "cx.service::<", "cx.jobs()"]);
         }
         if path.ends_with("main.rs") {
             forbid(&["#[rustfmt::skip]", "env::var"]);
@@ -182,7 +190,7 @@ fn check_sources(dir: &Path, example: &str) {
                 "JobEnqueueOptions",
             ]);
             if path.ends_with("src/handlers.rs") {
-                assert_eq!(code.matches("cx.jobs()?.enqueue_in(").count(), 2);
+                assert_eq!(code.matches(".in_tx(").count(), 2);
             }
             if path.ends_with("src/lib.rs") {
                 forbid(&["connect_memory", "build_app_with"]);
