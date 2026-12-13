@@ -172,7 +172,14 @@ def client_source(size, mode, omit=False, edit=False):
     if mode == "plan":
         lines.append("use cadre::prelude::*;")
     start = "cadre::app!()" if mode == "plan" else "cadre::app!().into_builder()"
-    lines.extend(["pub fn build() -> cadre::App {", f"    let app = {start};"])
+    lines.extend([
+        "pub fn build() -> cadre::App {",
+        f"    let app = {start};",
+        "    let app = app.database::<cadre::PrimaryDb>(cadre::Schema::sqlite(",
+        "        cadre::toasty::ModelSet::new,",
+        "        cadre::MigrationSet::new(&[]),",
+        "    ));",
+    ])
     if mode == "flat":
         lines.append("    let app = app")
         for i in range(int(omit), size):

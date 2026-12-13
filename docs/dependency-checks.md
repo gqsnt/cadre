@@ -175,6 +175,8 @@ The second command uses the default sizes, repeats and seconds per Cargo command
 
 The domain library defines distinct services. Each service in the second half takes a different first-half provider via `Service<S>`. Four clients register the same services in order and finalize with typed routes. The flat, grouped and named controls start with `cadre::app!().into_builder()`. The flat control uses direct calls. The grouped control invokes declarative macros that wrap those calls in `.domain("Group…", |app| …)`. Named mode calls `.module::<domains::Group0>()`, then `.module::<domains::Group10>()` and so on. Plan mode imports the prelude, starts with `cadre::app!()` and installs the same named modules. All three grouped modes use ten services per group with a shorter final group when needed. The synthetic clients exercise shared services only. They do not measure Dispatch's databases or mixed job groups. The compiler uses its normal recursion limit and diagnostics.
 
+Every client registers the same empty SQLite schema once as `PrimaryDb` before registering services. The benchmark only compiles the clients, so no database starts.
+
 For each size the tool warms the domain library and its dependencies. Each repeat cleans only the client package. JSON includes individual wall seconds and medians for three offline `cargo check` samples, including Cargo startup.
 
 - `fresh` builds the client against the warm library.
