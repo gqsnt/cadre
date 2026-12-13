@@ -92,6 +92,7 @@ impl Drop for QueryGuard {
 /// RAII guard tracking an active nested savepoint inside the outer request transaction.
 #[must_use = "dropping SavepointGuard immediately decrements the active savepoint depth"]
 pub struct SavepointGuard {
+    tx_id: Option<u64>,
     state: Arc<Mutex<TxTrackerState>>,
 }
 
@@ -101,7 +102,9 @@ impl Drop for SavepointGuard {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.savepoint_depth = guard.savepoint_depth.saturating_sub(1);
+        if guard.active.map(|(id, _)| id) == self.tx_id {
+            guard.savepoint_depth = guard.savepoint_depth.saturating_sub(1);
+        }
     }
 }
 
@@ -202,7 +205,8 @@ impl TxTracker {
         })
     }
 
-    /// Increments the active savepoint depth, returning an RAII guard that decrements it on drop.
+    /// Increments the savepoint depth and returns an RAII guard that decrements it on drop
+    /// while the transaction owner remains the same.
     pub fn enter_savepoint(&self) -> SavepointGuard {
         let mut guard = self
             .state
@@ -210,6 +214,7 @@ impl TxTracker {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.savepoint_depth += 1;
         SavepointGuard {
+            tx_id: guard.active.map(|(id, _)| id),
             state: Arc::clone(&self.state),
         }
     }
