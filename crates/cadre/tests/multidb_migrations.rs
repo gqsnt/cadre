@@ -94,25 +94,43 @@ async fn postgresql_requires_a_url() {
 }
 
 async fn get_visit(cx: &Cx, (mut main_db, mut stats): (Db, Db<AnalyticsDb>)) -> Result<String> {
-    let tx: Tx<'_, AnalyticsDb> = stats.begin().await?;
-    assert_eq!(tx.now_utc(), Timestamp::UNIX_EPOCH);
+    let mut stats_peer = db_for::<AnalyticsDb>(cx)?;
+    let analytics_tx: Tx<'_, AnalyticsDb> = stats.begin().await?;
+    assert_eq!(analytics_tx.now_utc(), Timestamp::UNIX_EPOCH);
     assert!(
-        Db::<PrimaryDb>::from_cx(cx)
+        Db::<AnalyticsDb>::from_cx(cx)
             .unwrap_err()
             .to_string()
             .contains("while transaction")
     );
     assert!(
-        main_db
+        stats_peer
+            .begin_read()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("nested")
+    );
+    assert!(Visit::get_by_id(&mut stats_peer, 7).await.is_err());
+
+    let mut main_peer = Db::<PrimaryDb>::from_cx(cx)?;
+    assert_eq!(Account::get_by_id(&mut main_peer, 13).await?.id, 13);
+    let mut tx: Tx<'_> = main_db.begin().await?;
+    assert!(db(cx).is_err());
+    assert!(
+        main_peer
             .begin()
             .await
             .unwrap_err()
             .to_string()
             .contains("nested")
     );
-    tx.rollback().await?;
-    let mut tx: Tx<'_> = main_db.begin().await?;
-    assert!(Db::<AnalyticsDb>::from_cx(cx).is_err());
+    assert!(Account::get_by_id(&mut main_peer, 13).await.is_err());
+
+    analytics_tx.rollback().await?;
+    let mut fresh_stats = Db::<AnalyticsDb>::from_cx(cx)?;
+    assert_eq!(Visit::get_by_id(&mut fresh_stats, 7).await?.id, 7);
+    stats_peer.begin_read().await?.commit().await?;
     assert_eq!(Account::get_by_id(&mut tx, 13).await?.id, 13);
     tx.commit().await?;
     assert_eq!(Visit::get_by_id(&mut stats, 7).await?.id, 7);

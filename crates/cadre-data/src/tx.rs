@@ -2,17 +2,14 @@
 //! and guarded `Tx<'a>` handle implementing `toasty::Executor`.
 
 use std::{
-    future::Future,
-    marker::PhantomData,
-    ops::{Deref, DerefMut},
-    panic::Location,
+    any::TypeId, collections::HashMap, future::Future, marker::PhantomData, panic::Location,
     sync::Arc,
 };
 
 use async_trait::async_trait;
 use cadre_core::{
-    AfterCommit, Clock, CommitWitness, Profile, SavepointGuard, SharedClock, SystemClock,
-    TxTracker, TxTrackerGuard,
+    AfterCommit, Clock, CommitWitness, Profile, QueryGuard, SavepointGuard, SharedClock,
+    SystemClock, TxTracker, TxTrackerGuard,
 };
 use cadre_route::Mountable;
 use jiff::Timestamp;
@@ -20,7 +17,7 @@ use toasty::{Executor, Transaction};
 use toasty_core::{
     Schema,
     driver::{
-        Capability, Dialect, ExecResponse,
+        Capability, Dialect, ExecResponse, Rows,
         operation::{RawSql, TransactionMode},
     },
     stmt,
@@ -49,12 +46,12 @@ struct DataConfig {
 
 /// Per-dispatch request frame installed by [`Data`]'s pathless layer.
 ///
-/// Tracks whether a [`Tx`] is currently open for this request so any accidental
+/// Tracks whether a [`Tx`] is currently open for each marker so any accidental
 /// `db(cx)` or nested transaction fails fast with a `500` naming both call sites.
 #[derive(Clone)]
 pub(crate) struct DataFrame {
     config: Arc<DataConfig>,
-    tx_tracker: TxTracker,
+    trackers: Arc<HashMap<TypeId, TxTracker>>,
 }
 
 impl DataFrame {
@@ -203,7 +200,7 @@ impl Layer for DataLayer {
         let tx_tracker = TxTracker::new();
         let frame = DataFrame {
             config: Arc::clone(&self.config),
-            tx_tracker: tx_tracker.clone(),
+            trackers: Arc::new(self.config.databases.request_trackers(&tx_tracker)),
         };
         Box::pin(async move {
             let scoped = cx.with(frame).with(tx_tracker);
@@ -232,14 +229,17 @@ fn enter_tracker(
     tracker: &TxTracker,
     caller: &'static Location<'static>,
 ) -> Result<TxTrackerGuard> {
-    tracker.enter(caller).map_err(|started_at| Error::msg(format!(
-        "nested `cadre_data::begin*` at {caller} while transaction started at {started_at} is still active; use `tx.savepoint()` or pass `&mut tx` instead"
-    )))
+    tracker.try_enter(caller).map_err(|conflict| match conflict {
+        None => Error::msg(format!("cannot begin transaction at {caller} while a query is in flight on this database; finish or drop the query first")),
+        Some(started_at) => Error::msg(format!(
+            "nested `cadre_data::begin*` at {caller} while transaction started at {started_at} is still active; use `tx.savepoint()` or pass `&mut tx` instead"
+        )),
+    })
 }
 
 /// Returns an owned [`Db`] handle for the primary database.
 ///
-/// Fails fast with `500` naming both call sites if a [`Tx`] is currently active on `cx`,
+/// Fails fast with `500` naming both call sites if a primary [`Tx`] is currently active on `cx`,
 /// preventing helpers from silently escaping an open transaction onto a second connection
 /// (or deadlocking against an active SQLite write lock).
 #[track_caller]
@@ -266,17 +266,18 @@ impl<D: Database> cadre_route::FromCx for Db<D> {
 pub fn database<D: Database>(cx: &Cx) -> Result<Db<D>> {
     let caller = Location::caller();
     let frame = data_frame(cx)?;
-    if let Some(started_at) = frame.tx_tracker.active_location() {
-        return Err(Error::msg(format!(
-            "cannot call `cadre_data::db(cx)` or `cadre_data::db_for(cx)` at {caller} while transaction started at {started_at} is active; pass `&mut tx` instead"
-        )));
-    }
     let mut handle = frame
         .config
         .databases
         .handle::<D>(SharedClock(frame.config.clock.clone()))
         .ok_or_else(|| Error::msg(format!("database `{}` is not registered on Data", D::NAME)))?;
-    handle.tracker = Some(frame.tx_tracker.clone());
+    let tracker = &frame.trackers[&TypeId::of::<D>()];
+    if let Some(started_at) = tracker.active_location() {
+        return Err(Error::msg(format!(
+            "cannot call `cadre_data::db(cx)` or `cadre_data::db_for(cx)` at {caller} while transaction started at {started_at} is active; pass `&mut tx` instead"
+        )));
+    }
+    handle.tracker = Some(tracker.clone());
     Ok(handle)
 }
 
@@ -294,8 +295,6 @@ pub fn now_utc(cx: &Cx) -> Result<Timestamp> {
 ///
 /// - Implements [`toasty::Executor`], so model queries (`Order::filter(...).exec(&mut tx)`),
 ///   inserts (`Refund::create()...exec(&mut tx)`), and raw SQL work directly with `&mut tx`.
-/// - Implements `Deref`/`DerefMut<Target = toasty::Transaction<'a>>` for explicit access
-///   to the underlying Toasty transaction.
 /// - Dropping an uncommitted `Tx` automatically rolls back the inner transaction and releases
 ///   the request frame's active-transaction guard.
 /// - Has private fields — application code cannot forge a `Tx` outside a [`Db`].
@@ -407,23 +406,14 @@ impl<'a, D: Database> Tx<'a, D> {
     }
 }
 
-impl<'a, D: Database> Deref for Tx<'a, D> {
-    type Target = Transaction<'a>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl<D: Database> DerefMut for Tx<'_, D> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
 #[async_trait]
 impl<D: Database> Executor for Tx<'_, D> {
     async fn transaction(&mut self) -> toasty::Result<Transaction<'_>> {
+        if self.tracker.is_some() {
+            return Err(toasty::Error::invalid_statement(
+                "tracked transactions require `tx.savepoint()` instead of Executor::transaction",
+            ));
+        }
         self.inner.transaction().await
     }
 
@@ -444,18 +434,56 @@ impl<D: Database> Executor for Tx<'_, D> {
     }
 }
 
+async fn guarded_query(
+    tracker: Option<&TxTracker>,
+    query: impl Future<Output = toasty::Result<ExecResponse>> + Send,
+) -> toasty::Result<ExecResponse> {
+    let Some(tracker) = tracker else {
+        return query.await;
+    };
+    let guard = tracker.enter_query().map_err(|started_at| toasty::Error::invalid_statement(
+        format!("cannot query Db while transaction started at {started_at} is active; pass `&mut tx` instead")
+    ))?;
+    let response = query.await?;
+    Ok(guard_stream(response, guard))
+}
+
+fn guard_stream(mut response: ExecResponse, guard: QueryGuard) -> ExecResponse {
+    if let Rows::Stream(rows) = &mut response.values
+        && !rows.is_buffered()
+    {
+        let stream = futures_util::stream::try_unfold(
+            (std::mem::take(rows), guard),
+            |(mut rows, guard)| async move {
+                Ok(rows
+                    .next()
+                    .await
+                    .transpose()?
+                    .map(|value| (value, (rows, guard))))
+            },
+        );
+        *rows = stmt::ValueStream::from_stream(stream);
+    }
+    response
+}
+
 #[async_trait]
 impl<D: Database> Executor for Db<D> {
     async fn transaction(&mut self) -> toasty::Result<Transaction<'_>> {
+        if self.tracker.is_some() {
+            return Err(toasty::Error::invalid_statement(
+                "tracked databases require `db.begin()` or `db.begin_read()` instead of Executor::transaction",
+            ));
+        }
         self.db.transaction().await
     }
 
     async fn exec_untyped(&mut self, stmt: stmt::Statement) -> toasty::Result<ExecResponse> {
-        self.db.exec_untyped(stmt).await
+        guarded_query(self.tracker.as_ref(), self.db.exec_untyped(stmt)).await
     }
 
     async fn exec_raw_sql(&mut self, raw: RawSql) -> toasty::Result<ExecResponse> {
-        self.db.exec_raw_sql(raw).await
+        guarded_query(self.tracker.as_ref(), self.db.exec_raw_sql(raw)).await
     }
 
     fn capability(&mut self) -> &Capability {
@@ -535,4 +563,56 @@ async fn start_transaction<'a, D: Database>(
         _guard: guard,
         _savepoint_guard: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn live_stream_blocks_transactions_until_eof_error_or_drop() {
+        let tracker = TxTracker::new();
+        let live = || {
+            let rows = stmt::ValueStream::from_iter([Ok(1_i64)].into_iter());
+            let mut response = ExecResponse::value_stream(rows);
+            response.next_cursor = Some(Box::new(1_i64.into()));
+            let response = guard_stream(response, tracker.enter_query().unwrap());
+            assert!(response.next_cursor.is_some());
+            let Rows::Stream(rows) = response.values else {
+                panic!("expected stream")
+            };
+            rows
+        };
+        let mut rows = live();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap(),
+            stmt::Value::from(1_i64)
+        );
+        assert!(tracker.enter(Location::caller()).is_err());
+        assert!(rows.next().await.is_none());
+        assert!(tracker.enter(Location::caller()).is_ok());
+
+        let rows = live();
+        assert!(tracker.enter(Location::caller()).is_err());
+        drop(rows);
+        assert!(tracker.enter(Location::caller()).is_ok());
+
+        let error = Err::<i64, _>(toasty::Error::invalid_statement("stream failed"));
+        let response =
+            ExecResponse::value_stream(stmt::ValueStream::from_iter(std::iter::once(error)));
+        let Rows::Stream(mut rows) = guard_stream(response, tracker.enter_query().unwrap()).values
+        else {
+            panic!("expected stream")
+        };
+        assert!(rows.next().await.unwrap().is_err());
+        assert!(tracker.enter(Location::caller()).is_ok());
+
+        let response = ExecResponse::value_stream(stmt::ValueStream::from_value(1_i64));
+        let Rows::Stream(rows) = guard_stream(response, tracker.enter_query().unwrap()).values
+        else {
+            panic!("expected stream")
+        };
+        assert!(rows.is_buffered());
+        assert!(tracker.enter(Location::caller()).is_ok());
+    }
 }

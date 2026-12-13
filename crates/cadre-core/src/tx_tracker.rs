@@ -10,20 +10,24 @@
 use std::{
     fmt,
     panic::Location,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[derive(Default)]
 struct TxTrackerState {
-    next_tx_id: u64,
+    queries: usize,
     active: Option<(u64, &'static Location<'static>)>,
     savepoint_depth: usize,
 }
 
-/// Shared per-request slot recording the active guarded database transaction (`tx_id` + source
+/// Shared per-marker, per-request slot recording the active guarded database transaction (`tx_id` + source
 /// location) and savepoint depth.
 #[derive(Clone, Default)]
 pub struct TxTracker {
+    next_tx_id: Arc<AtomicU64>,
     state: Arc<Mutex<TxTrackerState>>,
 }
 
@@ -70,6 +74,21 @@ impl Drop for TxTrackerGuard {
     }
 }
 
+/// Keeps the marker unavailable to transactions while a standalone query is running.
+#[must_use]
+pub struct QueryGuard {
+    state: Arc<Mutex<TxTrackerState>>,
+}
+
+impl Drop for QueryGuard {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .queries -= 1;
+    }
+}
+
 /// RAII guard tracking an active nested savepoint inside the outer request transaction.
 #[must_use = "dropping SavepointGuard immediately decrements the active savepoint depth"]
 pub struct SavepointGuard {
@@ -91,6 +110,30 @@ impl TxTracker {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an independent database slot sharing this request's commit ID sequence.
+    #[must_use]
+    pub fn sibling(&self) -> Self {
+        Self {
+            next_tx_id: self.next_tx_id.clone(),
+            state: Arc::default(),
+        }
+    }
+
+    /// Admits concurrent standalone queries unless a transaction owns this marker.
+    pub fn enter_query(&self) -> Result<QueryGuard, &'static Location<'static>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, location)) = state.active {
+            return Err(location);
+        }
+        state.queries += 1;
+        Ok(QueryGuard {
+            state: self.state.clone(),
+        })
     }
 
     /// Returns the source location where the active transaction began, if one is currently open.
@@ -124,20 +167,33 @@ impl TxTracker {
     }
 
     /// Marks a transaction active at `caller`, returning an RAII guard carrying its unique
-    /// `tx_id`, or `Err(existing_caller)` if a transaction is already active on this request.
+    /// `tx_id`, or the conflicting transaction location. A standalone query conflict returns
+    /// the attempted entry location. Use [`Self::try_enter`] to distinguish conflicts.
     pub fn enter(
         &self,
         caller: &'static Location<'static>,
     ) -> Result<TxTrackerGuard, &'static Location<'static>> {
+        self.try_enter(caller)
+            .map_err(|existing| existing.unwrap_or(caller))
+    }
+
+    /// Atomically reserves the marker before opening a transaction. A conflict reports
+    /// the active transaction's location, or `None` for in-flight standalone queries.
+    pub fn try_enter(
+        &self,
+        caller: &'static Location<'static>,
+    ) -> Result<TxTrackerGuard, Option<&'static Location<'static>>> {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((_, existing)) = guard.active {
-            return Err(existing);
+            return Err(Some(existing));
         }
-        guard.next_tx_id = guard.next_tx_id.wrapping_add(1).max(1);
-        let tx_id = guard.next_tx_id;
+        if guard.queries != 0 {
+            return Err(None);
+        }
+        let tx_id = self.next_tx_id.fetch_add(1, Ordering::Relaxed) + 1;
         guard.active = Some((tx_id, caller));
         guard.savepoint_depth = 0;
         Ok(TxTrackerGuard {

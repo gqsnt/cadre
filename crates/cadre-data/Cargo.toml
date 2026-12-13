@@ -17,6 +17,7 @@ cadre-core = { path = "../cadre-core" }
 cadre-forms = { path = "../cadre-forms" }
 cadre-http = { path = "../cadre-http" }
 cadre-route = { path = "../cadre-route" }
+futures-util = { version = "0.3", default-features = false }
 garde = { workspace = true }
 getrandom = { workspace = true }
 hmac = { workspace = true }

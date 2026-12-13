@@ -541,6 +541,7 @@ dependencies = [
  "cadre-forms",
  "cadre-http",
  "cadre-route",
+ "futures-util",
  "garde",
  "getrandom 0.4.4",
  "hmac 0.12.1",

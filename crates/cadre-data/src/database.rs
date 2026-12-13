@@ -128,6 +128,20 @@ impl DatabaseMap {
         Arc::make_mut(&mut self.databases).insert(TypeId::of::<D>(), db);
     }
 
+    pub(crate) fn request_trackers(&self, primary: &TxTracker) -> HashMap<TypeId, TxTracker> {
+        self.databases
+            .keys()
+            .map(|&id| {
+                let tracker = if id == TypeId::of::<PrimaryDb>() {
+                    primary.clone()
+                } else {
+                    primary.sibling()
+                };
+                (id, tracker)
+            })
+            .collect()
+    }
+
     /// Returns a handle to the primary database.
     #[must_use]
     pub fn primary(&self) -> RawDb {

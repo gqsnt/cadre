@@ -50,7 +50,8 @@ pub use request_id::RequestId;
 pub use secret::{SECRET_SERDE_NEWTYPE, Secret, redact_diagnostic, with_secret_serde_check};
 pub use signed_query::{SignedQueryDecodeError, VerifiedSignedQuery};
 pub use tx_tracker::{
-    AfterCommit, AfterCommitError, CommitWitness, SavepointGuard, TxTracker, TxTrackerGuard,
+    AfterCommit, AfterCommitError, CommitWitness, QueryGuard, SavepointGuard, TxTracker,
+    TxTrackerGuard,
 };
 
 /// Security classification used by response policy for a route leaf.

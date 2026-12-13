@@ -1438,7 +1438,7 @@ impl std::fmt::Display for LeaseLost {
 impl std::error::Error for LeaseLost {}
 
 pub(crate) async fn upsert_cursor(
-    tx: &mut toasty::Transaction<'_>,
+    tx: &mut dyn Executor,
     schedule_id: &str,
     last_scheduled_for_utc: impl Into<Option<Timestamp>>,
     owner_id: &str,

@@ -325,14 +325,49 @@ async fn database_markers_select_registered_handles() {
 
         let mut typed = db_for::<AnalyticsDb>(cx)?;
         let mut other = db(cx)?;
-        let tx: Tx<'_, AnalyticsDb> = typed.begin().await?;
+        use toasty::Executor;
+        let mut peer = db_for::<AnalyticsDb>(cx)?;
+        let err = peer
+            .transaction()
+            .await
+            .err()
+            .expect("raw transaction as first operation");
+        assert!(err.to_string().contains("db.begin()"));
+        let mut tx: Tx<'_, AnalyticsDb> = typed.begin().await?;
         assert_eq!(tx.now_utc(), now_utc(cx)?);
-        assert!(other.begin_read().await.is_err());
+        assert!(peer.begin_read().await.is_err());
+        assert!(db_for::<AnalyticsDb>(cx).is_err());
+        let err = tx.transaction().await.err().expect("raw savepoint");
+        assert!(err.to_string().contains("tx.savepoint()"));
+        assert!(
+            toasty::sql::query("SELECT 1")
+                .exec(&mut peer)
+                .await
+                .is_err()
+        );
+        assert!(
+            toasty::sql::statement("DELETE FROM test_items")
+                .exec(&mut peer)
+                .await
+                .is_err()
+        );
+        assert_eq!(toasty::sql::query("SELECT 1").exec(&mut tx).await?.len(), 1);
+        let mut fresh = db(cx)?;
+        assert_eq!(
+            toasty::sql::query("SELECT 1").exec(&mut fresh).await?.len(),
+            1
+        );
+        let primary = other.begin_read().await?;
         assert!(db(cx).is_err());
+        assert!(fresh.begin().await.is_err());
         tx.rollback().await?;
+        assert!(db(cx).is_err());
 
-        let mut read = typed.begin_read().await?;
-        assert!(other.begin().await.is_err());
+        let mut read = db_for::<AnalyticsDb>(cx)?;
+        let mut read = read.begin_read().await?;
+        assert!(typed.begin().await.is_err());
+        primary.commit().await?;
+        other.begin().await?.rollback().await?;
         assert!(
             Item::filter(Item::fields().version().eq(1))
                 .exec(&mut read)
@@ -349,7 +384,8 @@ async fn database_markers_select_registered_handles() {
 
         let mut analytics = db_for::<AnalyticsDb>(cx)?;
         let mut tx: Tx<'_, AnalyticsDb> = analytics.begin().await?;
-        assert!(db_for::<PrimaryDb>(cx).is_err());
+        let mut primary = db_for::<PrimaryDb>(cx)?;
+        let primary_tx = primary.begin().await?;
         let mut savepoint: Tx<'_, AnalyticsDb> = tx.savepoint().await?;
         Item::create()
             .tenant_id(TenantId(1))
@@ -359,6 +395,8 @@ async fn database_markers_select_registered_handles() {
             .exec(&mut savepoint)
             .await?;
         savepoint.commit().await?;
+        assert!(typed.begin().await.is_err());
+        primary_tx.rollback().await?;
         tx.commit().await?;
 
         let mut analytics = db_for::<AnalyticsDb>(cx)?;
@@ -397,6 +435,64 @@ async fn database_markers_select_registered_handles() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_string(response).await, "ok");
+}
+
+#[tokio::test]
+async fn request_queries_overlap_and_exclude_transactions_until_cancelled() {
+    async fn handler(cx: &Cx) -> Result<&'static str> {
+        use futures_util::FutureExt;
+
+        let mut first = db(cx)?;
+        let mut second = db(cx)?;
+        let mut third = db(cx)?;
+        let mut raw = Box::pin(toasty::sql::query("SELECT 1").exec(&mut first));
+        assert!(raw.as_mut().now_or_never().is_none());
+        let mut typed = Box::pin(Item::filter(Item::fields().version().eq(1)).exec(&mut second));
+        assert!(typed.as_mut().now_or_never().is_none());
+        assert!(matches!(third.begin().now_or_never(), Some(Err(_))));
+        db_for::<AnalyticsDb>(cx)?.begin().await?.commit().await?;
+        drop(raw);
+        assert!(matches!(third.begin_read().now_or_never(), Some(Err(_))));
+        drop(typed);
+
+        // A pending begin already owns the marker, even before pool checkout.
+        let mut begin = Box::pin(third.begin_read());
+        assert!(begin.as_mut().now_or_never().is_none());
+        assert!(db(cx).is_err());
+        assert!(matches!(
+            toasty::sql::query("SELECT 1")
+                .exec(&mut first)
+                .now_or_never(),
+            Some(Err(_))
+        ));
+        drop(begin);
+        assert!(db(cx).is_ok());
+        assert!(third.begin().now_or_never().is_none());
+        assert!(db(cx).is_ok());
+        Ok("ok")
+    }
+
+    // In-memory SQLite has one connection. Hold it outside the request to
+    // deterministically suspend both query and transaction futures.
+    let mut conn = connect_memory().await;
+    let data = Data::new(conn.clone()).with_database::<AnalyticsDb>(connect_memory().await);
+    let held = conn.transaction().await.unwrap();
+    let endpoint = Scope::root().lit("overlap").get();
+    let router = Router::builder()
+        .mount(&data)
+        .mount(endpoint.route(handler))
+        .build();
+    let response = router
+        .handle(
+            endpoint
+                .url_static()
+                .request("https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    held.rollback().await.unwrap();
 }
 
 #[tokio::test]
@@ -906,12 +1002,15 @@ async fn real_sqlite_unique_violation_two_conn_busy_and_outbox_fenced_claim_spik
 async fn tx_tracker_blocks_non_tx_login_inside_tx_and_blocks_stage_before_commit() {
     let conn = connect_memory().await;
     let clock = TestClock::new(Timestamp::new(1_750_000_000, 0).unwrap());
-    let data = Data::new(conn).with_clock(clock.clone());
+    let data = Data::new(conn)
+        .with_clock(clock.clone())
+        .with_database::<AnalyticsDb>(connect_memory().await);
     let errors = ErrorLayer::new(Profile::Development);
     let auth = Auth::new(FakeAuthBackend, Profile::Test, "test_session").with_clock(clock);
 
     let root = Scope::root();
     let ep_non_tx_login = root.lit("non-tx-login-inside-tx").post();
+    let ep_wrong_db = root.lit("wrong-database").post();
     let ep_stage_early = root.lit("stage-before-commit").post();
 
     async fn handle_non_tx_login(cx: &Cx) -> Result<&'static str> {
@@ -919,6 +1018,16 @@ async fn tx_tracker_blocks_non_tx_login_inside_tx_and_blocks_stage_before_commit
         let _tx = handle.begin().await?;
         // Calling 1-line `Auth::login` inside an open `Tx` MUST fail fast 500!
         Auth::<FakeAuthBackend>::login(cx, &1).await?;
+        Ok("unreachable")
+    }
+
+    async fn handle_wrong_db(cx: &Cx) -> Result<&'static str> {
+        let mut primary = db(cx)?;
+        let mut tx = primary.begin().await?;
+        let cookie = Auth::<FakeAuthBackend>::login_in_tx(cx, &mut tx, &1).await?;
+        tx.rollback().await?;
+        let mut analytics = db_for::<AnalyticsDb>(cx)?;
+        analytics.begin().await?.commit_and(cookie).await?;
         Ok("unreachable")
     }
 
@@ -944,6 +1053,12 @@ async fn tx_tracker_blocks_non_tx_login_inside_tx_and_blocks_stage_before_commit
                 .format(Format::Json),
         )
         .mount(
+            ep_wrong_db
+                .route(handle_wrong_db)
+                .protected(Guard::None, Access::Public)
+                .format(Format::Json),
+        )
+        .mount(
             ep_stage_early
                 .route(handle_stage_early)
                 .protected(Guard::None, Access::Public)
@@ -965,6 +1080,21 @@ async fn tx_tracker_blocks_non_tx_login_inside_tx_and_blocks_stage_before_commit
     assert!(res1.headers().get_all(header::SET_COOKIE).iter().count() == 0);
     let body1 = body_string(res1).await;
     assert!(body1.contains("Auth::login_in_tx"), "got: {body1}");
+
+    let wrong_db = router
+        .handle(
+            ep_wrong_db
+                .url_static()
+                .request("https://app.test")
+                .header(header::ORIGIN, "https://app.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(wrong_db.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!wrong_db.headers().contains_key(header::SET_COOKIE));
+    let body = body_string(wrong_db).await;
+    assert!(body.contains("commit witness mismatch"), "got: {body}");
 
     let res2 = router
         .handle(
