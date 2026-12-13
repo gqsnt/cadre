@@ -333,7 +333,7 @@ fn build<R: TypedRouteTree<Needs = RouteNeeds<Service<String>>> + Default + 'sta
 }
 "#,
         "missing service `std::string::String` required by `R`",
-        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in .register",
     );
 }
 
@@ -348,7 +348,7 @@ fn build<R: TypedRouteTree<Needs = RouteNeeds<Job<cadre::PurgeExpiredFlash>>> + 
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `R`",
-        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or Job<PurgeExpiredFlash> in a module",
+        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or Job<PurgeExpiredFlash> in .register",
     );
 }
 
@@ -389,7 +389,7 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Sche
 }
 "#,
         "missing service `std::string::String` required by `Client`",
-        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in .register",
     );
 }
 
@@ -409,7 +409,7 @@ where
 }
 "#,
         "missing service `std::string::String` required by `J`",
-        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in .register",
     );
 }
 
@@ -428,7 +428,7 @@ where
 }
 "#,
         "missing service `std::string::String` required by `T`",
-        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in .register",
     );
 }
 
@@ -489,7 +489,7 @@ where
 }
 "#,
         "missing service `std::string::String` required by `E`",
-        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in .register",
     );
 }
 
@@ -504,7 +504,7 @@ fn build<R: TypedRouteTree<Needs = RouteNeeds<Service<String>>> + 'static>(schem
 }
 "#,
         "missing service `std::string::String` required by `R`",
-        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in .register",
     );
 }
 
@@ -666,7 +666,7 @@ where
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `Producer`",
-        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or Job<PurgeExpiredFlash> in a module",
+        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or Job<PurgeExpiredFlash> in .register",
     );
 }
 
@@ -685,7 +685,7 @@ where
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `Producer`",
-        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or Job<PurgeExpiredFlash> in a module",
+        ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or Job<PurgeExpiredFlash> in .register",
     );
 }
 
@@ -732,7 +732,7 @@ fn build(schema: Schema) {{
 }}"#
         ),
         "missing service `Gateway` required by `Hooks`",
-        ".service::<Gateway>() or .provide(...) or Service<Gateway> in a module",
+        ".service::<Gateway>() or .provide(...) or Service<Gateway> in .register",
     );
 }
 
@@ -787,16 +787,15 @@ where
 }
 "#,
         "missing service `AuditSink` required by `SyncShipment`",
-        ".service::<AuditSink>() or .provide(...) or Service<AuditSink> in a module",
+        ".service::<AuditSink>() or .provide(...) or Service<AuditSink> in .register",
     );
 }
 
 #[test]
-fn named_shipping_module_without_audit_names_the_grouped_job() {
+fn registered_shipping_without_audit_names_the_grouped_job() {
     missing_dependency(
-        "named_shipping_module_without_audit",
+        "registered_shipping_without_audit",
         r#"
-use cadre::blueprint::modules::{Capped, Concurrency, Low, Module};
 use cadre::serde::{Deserialize, Serialize};
 
 #[derive(Clone)]
@@ -821,17 +820,14 @@ impl define::Job for SyncShipment {
         Ok(())
     }
 }
-struct Shipping;
-impl Module for Shipping {
-    type Registrations = (Service<CarrierClient>, Concurrency<Carrier, 4, (Capped<Low<SyncShipment>, 2>,)>);
-}
+type Shipping = (Service<CarrierClient>, Concurrency<Carrier, 4, (Capped<Low<SyncShipment>, 2>,)>);
 fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) {
     let app = cadre::app!().database::<PrimaryDb>(schema);
-    app.module::<Shipping>().routes::<R>();
+    app.register::<Shipping>().routes::<R>();
 }
 "#,
         "missing service `AuditSink` required by `SyncShipment`",
-        ".service::<AuditSink>() or .provide(...) or Service<AuditSink> in a module",
+        ".service::<AuditSink>() or .provide(...) or Service<AuditSink> in .register",
     );
 }
 
@@ -857,7 +853,7 @@ where
 }
 "#,
         "unregistered job `SyncShipment` required by `TrackingSweep`",
-        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or Job<SyncShipment> in a module",
+        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or Job<SyncShipment> in .register",
     );
 }
 
@@ -895,7 +891,7 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Sche
         "missing_service_across_pages",
         &source,
         "missing service `S0` required by `S150`",
-        ".service::<S0>() or .provide(...) or Service<S0> in a module",
+        ".service::<S0>() or .provide(...) or Service<S0> in .register",
     );
 }
 
@@ -904,22 +900,19 @@ fn named_shipping_missing_sync_names_tracking_sweep() {
     missing_dependency(
         "named_shipping_missing_sync",
         r#"
-struct Shipping;
-impl define::Module for Shipping {
-    type Registrations = Job<cadre::PurgeExpiredFlash>;
-}
+type Shipping = (Job<cadre::PurgeExpiredFlash>,);
 fn build<SyncShipment, TrackingSweep, R>(schema: Schema, routes: R)
 where
     SyncShipment: define::Job<Inputs = ()>,
     TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + 'static,
 {
-    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().module::<Shipping>().routine::<TrackingSweep>(cadre::Cadence::every_minutes(5));
+    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().register::<Shipping>().routine::<TrackingSweep>(cadre::Cadence::every_minutes(5));
     app.routes_typed_with(move |_| Ok(routes));
 }
 "#,
         "unregistered job `SyncShipment` required by `TrackingSweep`",
-        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or Job<SyncShipment> in a module",
+        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or Job<SyncShipment> in .register",
     );
 }
 
@@ -928,46 +921,38 @@ fn named_shipping_missing_carrier_client() {
     missing_dependency(
         "named_shipping_missing_carrier_client",
         r#"
-use cadre::blueprint::modules::{Capped, Concurrency, Low, Module};
 #[derive(Clone)]
 struct CarrierClient;
-struct Shipping<L, J>(std::marker::PhantomData<(L, J)>);
-impl<L: Limit, J: define::Job<Inputs: cadre::InputNeeds>> Module for Shipping<L, J> {
-    type Registrations = Concurrency<L, 4, Capped<Low<J>, 2>>;
-}
+type Shipping<L, J> = (Concurrency<L, 4, Capped<Low<J>, 2>>,);
 fn build<Carrier, SyncShipment, R>(schema: Schema)
 where
     Carrier: Limit,
     SyncShipment: define::Job<Inputs = Service<CarrierClient>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().module::<Shipping<Carrier, SyncShipment>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().register::<Shipping<Carrier, SyncShipment>>();
     app.routes::<R>();
 }
 "#,
         "missing service `CarrierClient` required by `SyncShipment`",
-        ".service::<CarrierClient>() or .provide(...) or Service<CarrierClient> in a module",
+        ".service::<CarrierClient>() or .provide(...) or Service<CarrierClient> in .register",
     );
 }
 
 #[test]
-fn named_module_missing_database() {
+fn builder_register_missing_database() {
     missing_dependency(
-        "named_module_missing_database",
+        "builder_register_missing_database",
         r#"
-use cadre::blueprint::modules::{Capped, Job, Module};
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
-struct Metrics<J>(std::marker::PhantomData<J>);
-impl<J: define::Job<Inputs: cadre::InputNeeds>> Module for Metrics<J> {
-    type Registrations = Capped<Job<J>, 3>;
-}
+type Metrics<J> = (Capped<Job<J>, 3>,);
 fn build<RollupDayMetrics, R>(schema: Schema)
 where
     RollupDayMetrics: define::Job<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().module::<Metrics<RollupDayMetrics>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().register::<Metrics<RollupDayMetrics>>();
     app.routes::<R>();
 }
 "#,
@@ -981,18 +966,14 @@ fn named_shipping_missing_auth() {
     missing_dependency(
         "named_shipping_missing_auth",
         r#"
-use cadre::blueprint::modules::{Job, Module};
-struct Shipping<J>(std::marker::PhantomData<J>);
-impl<J: define::Job<Inputs: cadre::InputNeeds>> Module for Shipping<J> {
-    type Registrations = Job<J>;
-}
+type Shipping<J> = (Job<J>,);
 fn build<B, CancelShipment, R>(schema: Schema)
 where
     B: cadre::AuthBackend,
     CancelShipment: define::Job<Inputs = Delegated<B>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().module::<Shipping<CancelShipment>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().register::<Shipping<CancelShipment>>();
     app.routes::<R>();
 }
 "#,
@@ -1002,20 +983,17 @@ where
 }
 
 #[test]
-fn named_module_closes_pending_job_slots() {
+fn builder_register_closes_pending_job_slots() {
     for (case, chain) in [
-        ("enter_module", "job::<J>().module::<Empty>()"),
-        ("leave_module", "module::<Shipping<J>>()"),
+        ("enter_register", "job::<J>().register::<Empty>()"),
+        ("leave_register", "register::<Shipping<J>>()"),
     ] {
         compile_fail(
             case,
             &format!(
                 r#"
-use cadre::blueprint::modules::{{Job, Module}};
-struct Empty;
-impl Module for Empty {{ type Registrations = (); }}
-struct Shipping<J>(std::marker::PhantomData<J>);
-impl<J: define::Job<Inputs: cadre::InputNeeds>> Module for Shipping<J> {{ type Registrations = Job<J>; }}
+type Empty = ();
+type Shipping<J> = (Job<J>,);
 fn build<J: define::Job<Inputs = ()>>() {{
     let app = cadre::app!().into_builder().{chain};
     let _ = app.max_concurrent(2);
@@ -1028,23 +1006,19 @@ fn build<J: define::Job<Inputs = ()>>() {{
 }
 
 #[test]
-fn plan_missing_database_names_module_job() {
+fn plan_missing_database_names_registered_job() {
     missing_dependency(
         "plan_missing_database",
         r#"
-use cadre::blueprint::modules::{Job, Module};
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
-struct Metrics<J>(std::marker::PhantomData<J>);
-impl<J: define::Job<Inputs: cadre::InputNeeds>> Module for Metrics<J> {
-    type Registrations = (Job<J>,);
-}
+type Metrics<J> = (Job<J>,);
 fn build<Rollup, R>(schema: Schema)
 where
     Rollup: define::Job<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().database::<PrimaryDb>(schema).module::<Metrics<Rollup>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).register::<Metrics<Rollup>>();
     app.routes::<R>();
 }
 "#,
@@ -1072,16 +1046,15 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Sche
 }
 "#,
         "missing service `Audit` required by `Ledger`",
-        ".service::<Audit>() or .provide(...) or Service<Audit> in a module",
+        ".service::<Audit>() or .provide(...) or Service<Audit> in .register",
     );
 }
 
 #[test]
-fn plan_factory_missing_service_names_module_owner() {
+fn plan_factory_missing_service_names_registered_owner() {
     missing_dependency(
         "plan_factory_missing_service",
         r#"
-use cadre::blueprint::modules::{Module};
 #[derive(Clone)]
 struct Audit;
 #[derive(Clone)]
@@ -1090,17 +1063,14 @@ impl define::Service for Ledger {
     type Inputs = Service<Audit>;
     fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
 }
-struct Billing;
-impl Module for Billing {
-    type Registrations = (Service<Ledger>,);
-}
+type Billing = (Service<Ledger>,);
 fn build<R: TypedRouteTree<Needs = cadre::Nil> + 'static>(schema: Schema, routes: R) {
-    let app = cadre::app!().database::<PrimaryDb>(schema).module::<Billing>().provide(42_u32);
+    let app = cadre::app!().database::<PrimaryDb>(schema).register::<Billing>().provide(42_u32);
     app.routes_typed_with(move |_| Ok(routes));
 }
 "#,
         "missing service `Audit` required by `Ledger`",
-        ".service::<Audit>() or .provide(...) or Service<Audit> in a module",
+        ".service::<Audit>() or .provide(...) or Service<Audit> in .register",
     );
 }
 
@@ -1109,13 +1079,9 @@ fn plan_primary_does_not_cover_analytics() {
     missing_dependency(
         "plan_primary_only",
         r#"
-use cadre::blueprint::modules::{Job, Module};
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
-struct Reporting<J>(std::marker::PhantomData<J>);
-impl<J: define::Job<Inputs: cadre::InputNeeds>> Module for Reporting<J> {
-    type Registrations = Job<J>;
-}
+type Reporting<J> = (Job<J>,);
 fn build<Rollup, R>(schema: cadre::Schema)
 where
     Rollup: define::Job<Inputs = (Db<PrimaryDb>, Db<AnalyticsDb>)>,
@@ -1123,7 +1089,7 @@ where
 {
     let app = cadre::app!()
         .database::<PrimaryDb>(schema)
-        .module::<Reporting<Rollup>>();
+        .register::<Reporting<Rollup>>();
     app.routes::<R>();
 }
 "#,
@@ -1137,22 +1103,19 @@ fn plan_missing_job_names_shipping_routine() {
     missing_dependency(
         "plan_missing_sync",
         r#"
-struct Shipping;
-impl define::Module for Shipping {
-    type Registrations = Job<cadre::PurgeExpiredFlash>;
-}
+type Shipping = (Job<cadre::PurgeExpiredFlash>,);
 fn build<SyncShipment, TrackingSweep, R>(schema: Schema, routes: R)
 where
     SyncShipment: define::Job<Inputs = ()>,
     TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + 'static,
 {
-    let app = cadre::app!().database::<PrimaryDb>(schema).module::<Shipping>().routine::<TrackingSweep>(cadre::Cadence::every_minutes(5));
+    let app = cadre::app!().database::<PrimaryDb>(schema).register::<Shipping>().routine::<TrackingSweep>(cadre::Cadence::every_minutes(5));
     app.routes_typed_with(move |_| Ok(routes));
 }
 "#,
         "unregistered job `SyncShipment` required by `TrackingSweep`",
-        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or Job<SyncShipment> in a module",
+        ".job::<SyncShipment>() or inside .concurrency::<_>(...) or Job<SyncShipment> in .register",
     );
 }
 
@@ -1161,18 +1124,14 @@ fn plan_missing_managed_auth_names_shipping_job() {
     missing_dependency(
         "plan_missing_managed_auth",
         r#"
-use cadre::blueprint::modules::{Job, Module};
-struct Shipping<J>(std::marker::PhantomData<J>);
-impl<J: define::Job<Inputs: cadre::InputNeeds>> Module for Shipping<J> {
-    type Registrations = Job<J>;
-}
+type Shipping<J> = (Job<J>,);
 fn build<L, CancelShipment, R>(schema: Schema)
 where
     L: IdentityLoader,
     CancelShipment: define::Job<Inputs = Delegated<ManagedAuth<L>>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().database::<PrimaryDb>(schema).module::<Shipping<CancelShipment>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).register::<Shipping<CancelShipment>>();
     app.routes::<R>();
 }
 "#,
@@ -1188,25 +1147,25 @@ fn plan_caps_require_an_adjacent_uncapped_job() {
             "plan_twice",
             "job::<J>().max_concurrent(0).max_concurrent(2)",
         ),
-        ("plan_module_only", "module::<Shipping>().max_concurrent(2)"),
+        (
+            "plan_register_only",
+            "register::<Shipping>().max_concurrent(2)",
+        ),
         ("plan_provider", "job::<J>().provide(42).max_concurrent(2)"),
         (
             "plan_routine",
             "job::<J>().routine::<R>(cadre::Cadence::every_minutes(5)).max_concurrent(2)",
         ),
         (
-            "plan_module",
-            "job::<J>().module::<Shipping>().max_concurrent(2)",
+            "plan_register",
+            "job::<J>().register::<Shipping>().max_concurrent(2)",
         ),
     ] {
         compile_fail(
             case,
             &format!(
                 r#"
-struct Shipping;
-impl define::Module for Shipping {{
-    type Registrations = Job<cadre::PurgeExpiredFlash>;
-}}
+type Shipping = (Job<cadre::PurgeExpiredFlash>,);
 fn build<J: define::Job<Inputs = ()>, R: define::Routine<Inputs = ()>>() {{
     let _ = cadre::app!().{chain};
 }}
@@ -1218,17 +1177,16 @@ fn build<J: define::Job<Inputs = ()>, R: define::Routine<Inputs = ()>>() {{
 }
 
 #[test]
-fn pending_group_member_cannot_be_capped_across_a_module() {
+fn pending_group_member_cannot_be_capped_across_register() {
     compile_fail(
-        "group_module_cap",
+        "group_register_cap",
         r#"
-struct Empty;
-impl define::Module for Empty { type Registrations = (); }
+type Empty = ();
 fn build<J: define::Job<Inputs = ()>, L: Limit>() {
     let app = cadre::app!()
         .job::<cadre::PurgeExpiredFlash>()
         .concurrency::<L>(3, |group| group.job::<J>(Priority::High))
-        .module::<Empty>();
+        .register::<Empty>();
     let _ = app.max_concurrent(1);
 }
 "#,
@@ -1237,12 +1195,11 @@ fn build<J: define::Job<Inputs = ()>, L: Limit>() {
 }
 
 #[test]
-fn pending_group_preserves_member_inputs_across_a_module() {
+fn pending_group_preserves_member_inputs_across_register() {
     missing_dependency(
-        "group_module_missing_provider",
+        "group_register_missing_provider",
         r#"
-struct Empty;
-impl define::Module for Empty { type Registrations = (); }
+type Empty = ();
 #[derive(Clone)]
 struct MailClient;
 fn build<SendMail, Mailer, Routes>(schema: Schema)
@@ -1253,13 +1210,13 @@ where
 {
     let app = cadre::app!().database::<PrimaryDb>(schema)
         .concurrency::<Mailer>(2, |g| g.job::<SendMail>(Priority::Normal))
-        .module::<Empty>()
+        .register::<Empty>()
         .provide(42_u32);
     app.routes::<Routes>();
 }
 "#,
         "missing service `MailClient` required by `SendMail`",
-        ".service::<MailClient>() or .provide(...) or Service<MailClient> in a module",
+        ".service::<MailClient>() or .provide(...) or Service<MailClient> in .register",
     );
 }
 
@@ -1284,7 +1241,7 @@ where
 "#
             ),
             "unregistered job `PurgeExpiredFlash` required by `Producer`",
-            ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or Job<PurgeExpiredFlash> in a module",
+            ".job::<PurgeExpiredFlash>() or inside .concurrency::<_>(...) or Job<PurgeExpiredFlash> in .register",
         );
     }
 }
@@ -1447,7 +1404,7 @@ fn build(schema: Schema) {{
 "#
             ),
             "missing service `Gateway` required by `Hooks`",
-            ".service::<Gateway>() or .provide(...) or Service<Gateway> in a module",
+            ".service::<Gateway>() or .provide(...) or Service<Gateway> in .register",
         );
     }
 }
@@ -1482,7 +1439,7 @@ fn build(schema: Schema) {
 }
 "#,
         "missing service `std::string::String` required by `Client`",
-        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in .register",
     );
 }
 
@@ -1572,7 +1529,7 @@ fn checked(router: CheckedRouter<RouteNeeds<Service<Mail>>>) {{
         "nested_late_missing_provider",
         &fixture(1, 16, 12, true),
         "missing service `Late` required by `Inbox`",
-        ".service::<Late>() or .provide(...) or Service<Late> in a module",
+        ".service::<Late>() or .provide(...) or Service<Late> in .register",
     );
 }
 
@@ -1630,7 +1587,7 @@ async fn late(_: &Cx, _: LateInputs) -> Result<&'static str> {{ Ok("ok") }}
 "#
         ),
         "missing service `Late` required by `ManyRoutes`",
-        ".service::<Late>() or .provide(...) or Service<Late> in a module",
+        ".service::<Late>() or .provide(...) or Service<Late> in .register",
     );
 }
 
@@ -1686,7 +1643,7 @@ fn schedule<B: cadre::AuthBackend>(s: &mut cadre::JobSchedules<Report<B>>, expr:
 }
 
 #[test]
-fn module_registration_errors_point_to_the_declaration() {
+fn invalid_registrations_point_to_the_register_call() {
     for (registration, hint) in [
         ("Mail", "Service<S>"),
         ("Job<Mail>", "define::Job"),
@@ -1695,7 +1652,7 @@ fn module_registration_errors_point_to_the_declaration() {
             ".routine::<R>(cadence)",
         ),
         (
-            "cadre::blueprint::modules::Concurrency<Pool, 2, Job<cadre::PurgeExpiredFlash>>",
+            "Concurrency<Pool, 2, Job<cadre::PurgeExpiredFlash>>",
             "High<J>, Normal<J> or Low<J>",
         ),
         (
@@ -1703,10 +1660,11 @@ fn module_registration_errors_point_to_the_declaration() {
             "nest tuples",
         ),
     ] {
-        compile_fail(
-            registration,
-            &format!(
-                r#"
+        for start in ["cadre::app!()", "cadre::app!().into_builder()"] {
+            compile_fail(
+                registration,
+                &format!(
+                    r#"
 #[derive(Clone)]
 struct Mail;
 impl define::Service for Mail {{
@@ -1715,14 +1673,13 @@ impl define::Service for Mail {{
 }}
 struct Pool;
 impl Limit for Pool {{ const NAME: &'static str = "pool"; }}
-struct MailModule;
-impl define::Module for MailModule {{
-    type Registrations = {registration};
-}}
+type Entries = {registration};
+fn build() {{ let _ = {start}.register::<Entries>(); }}
 "#
-            ),
-            &["error[E0277]", "type Registrations =", hint],
-        );
+                ),
+                &["error[E0277]", "register::<Entries>", hint],
+            );
+        }
     }
 }
 
@@ -1745,19 +1702,15 @@ fn mount(scope: Scope) { let _ = scope.get().route(inbox); }
 }
 
 #[test]
-fn nested_module_and_member_tuples_accept_ten_entries_per_level() {
+fn nested_registration_and_member_tuples_accept_ten_entries_per_level() {
     let (success, stderr) = compile(
         r#"
-use cadre::blueprint::modules::{Capped, Concurrency, High};
 struct Pool;
 impl Limit for Pool { const NAME: &'static str = "pool"; }
 type Ten = ((), (), (), (), (), (), (), (), (), ());
-struct Maintenance;
-impl define::Module for Maintenance {
-    type Registrations = (Ten, Concurrency<Pool, 2, (Ten, Capped<High<cadre::PurgeExpiredFlash>, 1>)>);
-}
+type Maintenance = (Ten, Concurrency<Pool, 2, (Ten, Capped<High<cadre::PurgeExpiredFlash>, 1>)>);
 fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) {
-    cadre::app!().module::<Maintenance>().database::<PrimaryDb>(schema).routes::<R>();
+    cadre::app!().register::<Maintenance>().database::<PrimaryDb>(schema).routes::<R>();
 }
 "#,
     );
@@ -1837,7 +1790,7 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Sche
 "#
             ),
             "missing service `Audit` required by `Ledger`",
-            ".service::<Audit>() or .provide(...) or Service<Audit> in a module",
+            ".service::<Audit>() or .provide(...) or Service<Audit> in .register",
         );
     }
 }

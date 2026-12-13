@@ -154,24 +154,19 @@ macro_rules! {name} {{
     }};
 }}
 """)
-            module = "Missing" if omit else f"Group{start}"
+            alias = "Missing" if omit else f"Group{start}"
             members = "".join(
                 f"Service<S{i}>, " for i in range(start + int(omit), min(start + 10, size))
             )
-            parts.append(f"""
-pub struct {module};
-impl define::Module for {module} {{
-    type Registrations = ({members});
-}}
-""")
+            parts.append(f"pub type {alias} = ({members});\n")
     return "".join(parts)
 
 
 def client_source(size, mode, omit=False, edit=False):
     lines = []
-    if mode == "plan":
+    if mode == "plan_register":
         lines.append("use cadre::prelude::*;")
-    start = "cadre::app!()" if mode == "plan" else "cadre::app!().into_builder()"
+    start = "cadre::app!()" if mode == "plan_register" else "cadre::app!().into_builder()"
     lines.extend([
         "pub fn build() -> cadre::App {",
         f"    let app = {start};",
@@ -185,10 +180,10 @@ def client_source(size, mode, omit=False, edit=False):
         for i in range(int(omit), size):
             lines.append(f"        .service::<domains::S{i}>()")
         lines[-1] += ";"
-    elif mode in ("named", "plan"):
+    elif mode in ("builder_register", "plan_register"):
         for i in range(0, size, 10):
             name = "Missing" if omit and i == 0 else f"Group{i}"
-            lines.append(f"    let app = app.module::<domains::{name}>();")
+            lines.append(f"    let app = app.register::<domains::{name}>();")
     else:
         for i in range(0, size, 10):
             name = "missing" if omit and i == 0 else f"install_{i}"
@@ -273,7 +268,7 @@ def benchmark(args):
             if success:
                 entry["modes"] = [
                     measure(path, size, mode, args.repeats, args.timeout)
-                    for mode in ("flat", "grouped", "named", "plan")
+                    for mode in ("flat", "grouped", "builder_register", "plan_register")
                 ]
                 success = all(mode["status"] == "ok" for mode in entry["modes"])
             report["successful_sizes" if success else "failed_sizes"].append(size)

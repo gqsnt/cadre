@@ -184,7 +184,7 @@ where
 
 #[diagnostic::on_unimplemented(
     message = "missing service `{Self}` required by `{Owner}`",
-    note = "register it with .service::<{Self}>() or .provide(...) or Service<{Self}> in a module"
+    note = "register it with .service::<{Self}>() or .provide(...) or Service<{Self}> in .register"
 )]
 pub trait RegisteredSvc<Svcs, Owner, I> {}
 #[diagnostic::do_not_recommend]
@@ -208,7 +208,7 @@ where
 
 #[diagnostic::on_unimplemented(
     message = "unregistered job `{Self}` required by `{Owner}`",
-    note = "register it with .job::<{Self}>() or inside .concurrency::<_>(...) or Job<{Self}> in a module"
+    note = "register it with .job::<{Self}>() or inside .concurrency::<_>(...) or Job<{Self}> in .register"
 )]
 pub trait RegisteredJob<Jobs, Owner, I> {}
 #[diagnostic::do_not_recommend]
