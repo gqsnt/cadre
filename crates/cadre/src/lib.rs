@@ -30,7 +30,8 @@ pub mod service;
 pub use app::{ConfigRuntimeBuilder, Runtime, RuntimeBuilder};
 pub use blueprint::advanced;
 pub use blueprint::modules::{
-    AppPlan, CatalogWork, InlineGroup, PlanConcurrency, PlanGroup, PlanRoutes, Routine,
+    AppPlan, Capped, CatalogWork, Concurrency, High, InlineGroup, Low, Normal, PlanConcurrency,
+    PlanGroup, PlanRoutes, Routine,
 };
 pub use blueprint::{
     App, AppBuilder, AuthSpec, Boot, HttpExtension, HttpPolicies, JobGroup, JobSlot, RouteSet,

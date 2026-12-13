@@ -168,14 +168,3 @@ impl AppRoutes {
         self.root.assert_all_mounted(router);
     }
 }
-
-// The default HealthRoutes mount omits the policy required by managed auth.
-pub(crate) struct PublicHealth(pub(crate) HealthRoutes);
-
-impl TypedMountable for PublicHealth {
-    type Needs = <HealthRoutes as TypedMountable>::Needs;
-
-    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
-        self.0.mount_public(builder)
-    }
-}

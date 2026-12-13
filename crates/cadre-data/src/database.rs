@@ -69,7 +69,10 @@ impl Schema {
 }
 
 /// An opened database associated with its registered marker.
-pub struct Db<D: Database> {
+///
+/// The marker defaults to [`PrimaryDb`]. Use [`Db::begin`] for a write
+/// transaction or [`Db::begin_read`] for a read-only transaction.
+pub struct Db<D: Database = PrimaryDb> {
     pub(crate) db: RawDb,
     pub(crate) clock: SharedClock,
     pub(crate) tracker: Option<TxTracker>,

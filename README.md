@@ -4,13 +4,13 @@ Cadre is a Rust application framework built on Topcoat for HTTP and Toasty for p
 
 ## Run an example
 
-From the workspace root, use Rust 1.99 or later. Each command prints the application's route and runtime plan without opening a database.
+The workspace requires Rust 1.99 or later. These examples use Rust 1.100.1 with dependencies cached for offline use. Run them from the workspace root. Each command prints the application's route and runtime plan without opening a database.
 
 | Example | What to look for | Command |
 | --- | --- | --- |
-| [Starter](examples/starter) | Start with SQLite, a validated notes form, flash feedback, and a JSON endpoint. Starter needs no application jobs or routines. | `cargo run -p starter -- describe` |
-| [Backroom](examples/backroom) | Follow a tenant-authorized, idempotent refund into the SQLite outbox. Refund and welcome emails share the Mailer limit. | `cargo run -p backroom -- describe` |
-| [Dispatch](examples/dispatch) | Explore two PostgreSQL databases, shared payment, carrier and mail limits, and routines for shipment tracking, daily rollups and audit pruning. | `cargo run -p dispatch -- describe` |
+| [Starter](examples/starter) | Start with SQLite, a validated notes form, flash feedback, and a JSON endpoint. Starter needs no application jobs or routines. | `cargo run --offline -p starter -- describe` |
+| [Backroom](examples/backroom) | Follow a tenant-authorized, idempotent refund into the SQLite outbox. Refund and welcome emails share the Mailer limit. | `cargo run --offline -p backroom -- describe` |
+| [Dispatch](examples/dispatch) | Explore two PostgreSQL databases, shared payment, carrier and mail limits, and routines for shipment tracking, daily rollups and audit pruning. | `cargo run --offline -p dispatch -- describe` |
 
 Replace `describe` with `serve` to start the application with its development configuration. Starter and Backroom both default to port 3000. Dispatch uses port 4000. The debug binaries find their example's `cadre.toml` when run from the workspace root. The [raw Backroom baseline](examples/backroom-raw) shows the original Topcoat and Toasty implementation used to derive the framework boundaries.
 
@@ -56,7 +56,7 @@ Use `define::Service` or `cadre::service::Service` for implementations and trait
 
 Implement `define::Database` for each named database marker. Register its schema once with `.database::<D>(schema)`. Use `Db` for primary and `Db<D>` for a named database in HTTP handlers, jobs, routines and service boot inputs. Each resolves to the same typed handle, so a job with `type Inputs = (Service<AuditSink>, Db<AnalyticsDb>)` can accept `(audit, mut analytics): Self::Inputs`.
 
-Run Toasty queries with `.exec(&mut db).await?`. After `let mut tx = db.begin().await?`, use `.exec(&mut tx).await?` and finish with `tx.commit().await?`. HTTP requests guard each database marker separately. Other markers remain available during a transaction, but there is no cross-database atomicity.
+Run Toasty queries with `.exec(&mut db).await?`. Start a write transaction with `let mut tx = db.begin().await?` or a read-only transaction with `let mut tx = db.begin_read().await?`. Then use `.exec(&mut tx).await?` and finish with `tx.commit().await?`. HTTP requests guard each database marker separately. Other markers remain available during a transaction, but there is no cross-database atomicity.
 
 Only untracked handles in runtime code, workers, scripts and tests can use `db.raw()?` to clone a `cadre::toasty::Db`. Request handles reject this escape even before a transaction starts. Independently owned pools are outside the request guard.
 
@@ -127,18 +127,19 @@ Use a named `Limit` when jobs compete for the same resource. In [Dispatch Shippi
 
 ```rust
 use cadre::prelude::*;
-use Priority::{High, Low};
 
 pub struct Carrier;
 impl define::Limit for Carrier { const NAME: &'static str = "carrier"; }
 
 cadre::app!()
     .concurrency::<Carrier>(4, |c| {
-        c.job::<CreateShippingLabel>(High)
-            .job::<SyncShipment>(Low)
+        c.job::<CreateShippingLabel>(Priority::High)
+            .job::<SyncShipment>(Priority::Low)
             .max_concurrent(2)
     })
 ```
+
+In a `define::Module` registration tuple, the same group is `Concurrency<Carrier, 4, (High<CreateShippingLabel>, Capped<Low<SyncShipment>, 2>)>`. Import `Concurrency`, `Capped`, `High`, `Normal` and `Low` from `cadre` or its prelude. Use `Priority::High`, `Priority::Normal` and `Priority::Low` as values in fluent calls. [Nest tuples](docs/dependency-checks.md#composing-dispatch) for more than ten entries.
 
 An uncapped member inherits the group limit. Labels can use all four slots when syncs are idle. Syncs can use at most two, so two slots can sit idle when only syncs are waiting. Priority applies only within a group. When jobs compete, High, Normal and Low have weights of 3, 2 and 1 respectively. These weights guide selection without reserving slots.
 
@@ -146,7 +147,9 @@ In TOML, `concurrency` under `[jobs.policy.<job>]` overrides the individual cap.
 
 ### Routes and forms
 
-Declare `HealthRoutes::under(&root)` alongside the application's typed endpoints. Mount the JSON probes at `/livez` and `/readyz` explicitly with `builder.mount(health)`. Applications using the auth layer can use `health.mount_public(builder)` or supply their own guard and access policy with `health.mount_protected(builder, guard, access)`.
+Declare `HealthRoutes::under(&root)` alongside the application's typed endpoints. Starter mounts `.mount(r.health)`, leaving the access policy unspecified. Backroom and Dispatch explicitly opt into public JSON probes at `/livez` and `/readyz` with `.mount(r.health.clone().public())`. On a raw router builder, use `health.mount_public(builder)` or supply a policy with `health.mount_protected(builder, guard, access)`.
+
+For pages that only need route state and the request context, use `page_with` as in [Dispatch’s login page](examples/dispatch/src/routes.rs). Use `page_with_deps` when the handler also needs a checked extractor.
 
 For a form with a string field named `title`, `flash_fields!(NoteForm { title => TITLE });` declares the raw-input allowlist and old-input writer together. Use `NoteForm::TITLE` for the HTML control’s `name`, `flash.old(NoteForm::TITLE)`, and `flash.errors(NoteForm::TITLE)`. Numeric or optional fields can supply a conversion such as `count => COUNT = count.map(|n| n.to_string())`. The macro exhaustively destructures the form, so adding a field requires choosing whether to flash or skip it.
 

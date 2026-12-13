@@ -29,6 +29,12 @@ impl HealthRoutes {
         [self.livez.route(livez), self.readyz.route(readyz)].map(|route| route.format(Format::Json))
     }
 
+    /// Opt both JSON probes into public access when mounting in a [`crate::RouteSet`].
+    /// Mounting `HealthRoutes` directly leaves the policy unspecified.
+    pub fn public(self) -> impl cadre_route::TypedMountable<Needs = cadre_core::Nil> {
+        PublicHealth(self)
+    }
+
     /// Mount with an explicit public policy for applications using the auth layer.
     pub fn mount_public(&self, builder: RouterBuilder) -> RouterBuilder {
         self.mount_protected(builder, Guard::None, Access::Public)
@@ -65,5 +71,15 @@ impl cadre_route::TypedMountable for HealthRoutes {
 
     fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
         self.mount_into(builder)
+    }
+}
+
+struct PublicHealth(HealthRoutes);
+
+impl cadre_route::TypedMountable for PublicHealth {
+    type Needs = cadre_core::Nil;
+
+    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
+        self.0.mount_public(builder)
     }
 }

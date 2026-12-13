@@ -2,7 +2,9 @@
 
 [Starter](../examples/starter/src/lib.rs), [Backroom](../examples/backroom/src/lib.rs) and [Dispatch](../examples/dispatch/src/lib.rs) use `.bind_routes(|r: AppRoutes| RouteSet::new(&r.root).mount(...))`. The set owns a clone of the root scope and takes each `TypedMountable` by value. Each mount appends its requirements in order, including those from typed children and modifiers such as `webhook_from`. No root `type Needs` is required. The builder checks every occurrence against registrations and reports missing keys under `AppRoutes`. In `describe --tree`, each distinct route dependency appears once in first-use order.
 
-Cadre constructs the default root and invokes the closure only when opening the routes. The set replays the bindings in mount order, retaining their state and policies. In an authenticated app, give public probes an explicit public policy. Including a health subtree does not override authentication.
+Cadre constructs the default root and invokes the closure only when opening the routes. The set replays the bindings in mount order, retaining their state and policies. Mounting `HealthRoutes` directly leaves the policy unspecified. Backroom and Dispatch use `.mount(r.health.clone().public())` to set `Guard::None` and `Access::Public` on both JSON probes. The owned mount has `Needs = Nil` and preserves the declared scope.
+
+[Dispatch’s login page](../examples/dispatch/src/routes.rs) uses `page_with(self.clone(), handlers::login_page)` because the handler takes only `&Cx` and `AppRoutes`. Use `page_with_deps` for an additional checked input.
 
 [Dispatch’s shipment handlers](../examples/dispatch/src/shipping/handlers.rs) share the `CreateInputs` tuple for form and JSON creation. The [tenant subtree](../examples/dispatch/src/shipping/routes.rs) uses `RouteNeeds<handlers::CreateInputs>` to check its browser routes. The JSON binding carries the same requirements into the root independently.
 
@@ -59,7 +61,7 @@ Use `cadre::Auth<B>` from the prelude in handler signatures and `RouteNeeds`. Al
 
 Each binding's type records the steps installed so far. The first two steps are `.database::<cadre::PrimaryDb>(primary)` and `.database::<AnalyticsDb>(analytics)`. Their markers are distinct keys. The plan carries the caller's actual `Schema` values at runtime, so tests can substitute schemas without changing the type. The proof checks marker registration only. It cannot verify model ownership or database configuration.
 
-Private Rust types implement the `define::Module` trait with a concrete `Registrations` type. Its original path is `cadre::blueprint::modules::Module`. Dispatch installs the following fragments in order.
+Private Rust types implement the `define::Module` trait with a concrete `Registrations` type. Import the registration types with `use cadre::{Capped, Concurrency, High, Low, Normal};` or the prelude. Existing `cadre::blueprint::modules` imports remain compatible. In fluent calls, qualify priority values as `Priority::High`, `Priority::Normal` or `Priority::Low`. Dispatch installs the following fragments in order.
 
 - `.module::<Billing>()` owns `Service<PaymentGateway>` and the Payments group.
 - `.module::<Shipping>()` owns the fraud scorer used by both shipment creation handlers, the carrier client and shipment work.
@@ -68,6 +70,8 @@ Private Rust types implement the `define::Module` trait with a concrete `Registr
 - `.module::<Audit>()` owns the audit sink and its retention routine.
 
 Rust checks the shape of `Registrations` at the module declaration. Wrap services in `Service<S>` and use `High<J>`, `Normal<J>` or `Low<J>` inside `Concurrency`. Each tuple holds up to ten entries. For eleven registrations or group members, nest them as `((A, B, C, D, E, F, G, H, I, J), K)`. Nesting preserves order. Provider checks wait until route finalization.
+
+Rustc may print `Enqueue<J>` for `Job<J>`. Both names refer to the same producer. If a bad module declaration also causes a `Replay` error, fix the first error on `type Registrations` and check again.
 
 Each module labels its registrations in `describe --tree` through the same named domain on the ordinary builder. Labels impose no scheduling or visibility rules. Both databases, managed auth, the HTTP extension and routes belong to the root. The error type is set between auth and the extension.
 

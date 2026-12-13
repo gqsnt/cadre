@@ -119,7 +119,7 @@ fn inline_shipping() -> cadre::App {
     .bind_routes(|r: AppRoutes| {
         let cors = crate::routes::portal_cors();
         RouteSet::new(&r.root)
-            .mount(crate::routes::PublicHealth(r.health.clone()))
+            .mount(r.health.clone().public())
             .mount(r.login())
             .mount(r.login_submit())
             .mount(r.logout())

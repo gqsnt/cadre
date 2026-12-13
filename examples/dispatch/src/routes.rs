@@ -9,7 +9,6 @@ use cadre::{
     prelude::*,
     route::{PageBinding, RouteBinding},
 };
-use topcoat::router::RouterBuilder;
 
 pub use crate::shipping::routes::TenantsRoutes;
 use crate::{InvoiceId, TenantId, handlers};
@@ -73,17 +72,6 @@ impl AppRoutes {
     }
 }
 
-// Managed auth requires an explicit public policy on health endpoints.
-pub(crate) struct PublicHealth(pub(crate) HealthRoutes);
-
-impl TypedMountable for PublicHealth {
-    type Needs = <HealthRoutes as TypedMountable>::Needs;
-
-    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
-        self.0.mount_public(builder)
-    }
-}
-
 pub(crate) fn portal_cors() -> CorsPolicy {
     CorsPolicy::origins(["https://portal.dispatch.example"])
         .allow_headers(["authorization", "content-type", "idempotency-key"])
@@ -93,7 +81,7 @@ pub(crate) fn portal_cors() -> CorsPolicy {
 impl AppRoutes {
     pub(crate) fn login(&self) -> PageBinding<(), Self> {
         self.login
-            .page_with_deps(self.clone(), handlers::login_page)
+            .page_with(self.clone(), handlers::login_page)
             .protected(Guard::None, Access::Public)
             .format(Format::Html)
     }

@@ -22,9 +22,35 @@ pub use crate::{Auth, Job};
 
 /// Register a recurring routine in a module or plan.
 pub struct Routine<T>(PhantomData<T>);
+
+/// Share up to `MAX` concurrent executions among a module's jobs.
+///
+/// Use [`High`], [`Normal`] or [`Low`] for each member and [`Capped`] to
+/// limit a single job. Each tuple accepts up to ten entries. Nest tuples
+/// for larger groups, preserving declaration order.
+///
+/// ```
+/// use cadre::{Capped, Concurrency, High, Low, PurgeExpiredFlash, PurgeExpiredIdempotency, define};
+///
+/// struct Cleanup;
+/// impl define::Limit for Cleanup { const NAME: &'static str = "cleanup"; }
+/// struct Maintenance;
+/// impl define::Module for Maintenance {
+///     type Registrations = Concurrency<Cleanup, 3, (
+///         High<PurgeExpiredFlash>,
+///         (Capped<Low<PurgeExpiredIdempotency>, 1>,),
+///     )>;
+/// }
+/// ```
 pub struct Concurrency<L, const MAX: usize, Members>(PhantomData<(L, Members)>);
+
+/// Give job `J` high priority within a [`Concurrency`] group.
 pub struct High<J>(PhantomData<J>);
+
+/// Give job `J` normal priority within a [`Concurrency`] group.
 pub struct Normal<J>(PhantomData<J>);
+
+/// Give job `J` low priority within a [`Concurrency`] group.
 pub struct Low<J>(PhantomData<J>);
 
 /// Set an explicit cap on one standalone or grouped job. A cap of zero pauses that job.

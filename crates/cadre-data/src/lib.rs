@@ -135,6 +135,7 @@ mod outbox;
 mod sql;
 mod tx;
 
+pub use Db as DatabaseHandle;
 pub use app::{CadreApp, StartupErrors, password_hasher, public_origin, rate_limiter};
 pub use auth_store::{
     AuthUser, BearerEntryId, BearerTokenMetadata, CadreBearerToken, CadreSession,
@@ -150,10 +151,7 @@ pub use cadre_http::{
     RateLimiter, RateLimiterError, RouteLimitExt, check_rate_limit,
 };
 pub use cursor::{Paged, PerPage, next_cursor, open_cursor};
-pub use database::{Database, DatabaseMap, Driver, PrimaryDb, Schema};
-/// A typed database dependency. Defaults to the primary database.
-pub type Db<D = PrimaryDb> = database::Db<D>;
-pub use Db as DatabaseHandle;
+pub use database::{Database, DatabaseMap, Db, Driver, PrimaryDb, Schema};
 pub use error::{
     ConstraintKind, DataErrorMapper, ToastyErrorExt, classify_constraint, find_toasty_error,
     is_busy_or_locked, is_condition_failed, is_foreign_key_violation, is_record_not_found,

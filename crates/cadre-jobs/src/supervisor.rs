@@ -356,7 +356,7 @@ impl TrackedWebSocket {
     }
 }
 
-/// Upgrades a WebSocket connection through [`SupervisorHandle`]'s [`SocketTracker`], registering
+/// Upgrades a WebSocket connection through [`SupervisorHandle`]'s socket tracker, registering
 /// the upgraded task BEFORE returning `101 Switching Protocols` so shutdown actively closes and
 /// joins both active and idle upgraded sockets (`docs/5-system.md` §5.5).
 pub fn tracked_upgrade<C, F>(cx: &Cx, upgrade: WebSocketUpgrade, callback: C) -> Result<Response>

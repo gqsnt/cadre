@@ -25,6 +25,30 @@ use cadre::{
 };
 use serde::{Deserialize, Serialize};
 
+#[test]
+fn public_health_is_explicit_and_preserves_both_json_probes() {
+    use cadre::{HealthRoutes, Nil, RouteDescription, RouteSet, Router, TypedMountable};
+
+    fn check(probes: impl TypedMountable<Needs = Nil> + 'static, public: bool) {
+        let router = probes.mount_into_builder(Router::builder()).build();
+        let mut routes: Vec<_> = router.routes().map(RouteDescription::from).collect();
+        routes.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(routes.len(), 2);
+        for (route, path) in routes.iter().zip(["/ops/livez", "/ops/readyz"]) {
+            assert_eq!(route.path, path);
+            assert_eq!(route.method, "GET");
+            assert_eq!(route.format, Some("json"));
+            assert_eq!(route.guard, public.then_some("none"));
+            assert_eq!(route.access, public.then_some("public"));
+        }
+    }
+
+    let root = Scope::root();
+    let health = HealthRoutes::under(&root.lit("ops"));
+    check(RouteSet::new(&root).mount(health.clone().public()), true);
+    check(health, false);
+}
+
 const EMPTY_SCHEMA: cadre::Schema =
     cadre::Schema::sqlite(ModelSet::new, cadre::MigrationSet::new(&[]));
 

@@ -6,11 +6,7 @@ mod jobs;
 pub(crate) mod routes;
 
 use crate::FraudScorer;
-use cadre::{
-    Job, Routine, Service,
-    blueprint::modules::{Capped, Concurrency, High, Low},
-    define,
-};
+use cadre::{Capped, Concurrency, High, Job, Low, Routine, Service, define};
 use carrier::CarrierClient;
 pub use jobs::{CancelShipment, CreateShippingLabel, SyncShipment};
 use jobs::{Carrier, TrackingSweep};

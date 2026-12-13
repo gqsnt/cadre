@@ -136,7 +136,7 @@ pub struct ClaimedJob {
     pub max_attempts: u32,
     pub deadline_utc: Option<Timestamp>,
     pub lease_until: Timestamp,
-    /// Authoritative UTC timestamp sampled at claim time (used to initialize [`LeaseClock`]).
+    /// Authoritative UTC timestamp sampled at claim time (used to initialize the lease clock).
     pub claimed_at: Timestamp,
     /// Monotonic timestamp sampled alongside `claimed_at`.
     pub claimed_monotonic: Duration,
@@ -565,7 +565,7 @@ impl OutboxEngine {
     /// `id = j AND generation = g AND state = 'running' AND lease_until > now AND (deadline_utc IS NULL OR now < deadline_utc)`.
     ///
     /// Returns the paired UTC and monotonic samples in `Applied` on `affected_rows == 1`
-    /// so the caller can advance [`LeaseClock`], or `FenceLost` on `affected_rows == 0`.
+    /// so the caller can advance the lease clock, or `FenceLost` on `affected_rows == 0`.
     pub async fn renew(
         &self,
         id: JobId,

@@ -52,7 +52,7 @@ pub struct LoginForm {
     next: Option<String>,
 }
 
-pub fn login_page(cx: &Cx, routes: AppRoutes, (): ()) -> BoxView<'_> {
+pub fn login_page(cx: &Cx, routes: AppRoutes) -> BoxView<'_> {
     view! {
         let query = Validated::<LoginQuery>::from_query(cx)?.into_inner();
         let csrf = guest_csrf_token(cx)?;

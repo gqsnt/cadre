@@ -24,7 +24,7 @@ use std::num::NonZeroU32;
 
 use crate::{
     jobs::{NotifyRefund, SendWelcomeEmail},
-    routes::{AppRoutes, PublicHealth},
+    routes::AppRoutes,
 };
 
 /// Backroom's primary database.
@@ -60,7 +60,7 @@ pub fn app() -> cadre::App {
         .error_type::<BackroomError>()
         .bind_routes(|r: AppRoutes| {
             RouteSet::new(&r.root)
-                .mount(PublicHealth(r.health.clone()))
+                .mount(r.health.clone().public())
                 .mount(
                     r.home
                         .page_with_deps(r.clone(), handlers::home)

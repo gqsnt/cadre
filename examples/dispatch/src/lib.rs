@@ -87,9 +87,7 @@ pub use services::{
 
 use audit::Audit;
 use cadre::{
-    Job, RouteSet, RouteWebhookExt, Routine, Service,
-    blueprint::modules::{Capped, Concurrency, High, Normal},
-    define,
+    Capped, Concurrency, High, Job, Normal, RouteSet, RouteWebhookExt, Routine, Service, define,
 };
 use shipping::Shipping;
 
@@ -114,7 +112,7 @@ fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::
         .bind_routes(|r: AppRoutes| {
             let cors = crate::routes::portal_cors();
             RouteSet::new(&r.root)
-                .mount(crate::routes::PublicHealth(r.health.clone()))
+                .mount(r.health.clone().public())
                 .mount(r.login())
                 .mount(r.login_submit())
                 .mount(r.logout())
