@@ -326,7 +326,7 @@ async fn production_migrate_only_resolves_database_secrets() {
     let mut analytics = runtime.db_for::<AnalyticsDb>().unwrap();
     verify_framework_migrations_applied(&main).await.unwrap();
     assert!(
-        verify_framework_migrations_applied(&analytics.db())
+        verify_framework_migrations_applied(&analytics.raw().unwrap())
             .await
             .is_err()
     );
@@ -506,7 +506,7 @@ async fn selective_scope_does_not_open_or_resolve_unrequested_resources() {
             .to_string()
             .contains("not requested")
     );
-    let mut analytics = rt.database::<AnalyticsDb>().unwrap().db();
+    let mut analytics = rt.database::<AnalyticsDb>().unwrap().raw().unwrap();
     sql::query("SELECT id FROM visits")
         .exec(&mut analytics)
         .await

@@ -401,7 +401,7 @@ auto_schema = true
     .build()
     .await
     .unwrap();
-    let mut user = seed(app.db().db()).await;
+    let mut user = seed(app.db().raw().unwrap()).await;
 
     let response = sign_in(&app).await;
     assert!(set_cookie(&response).contains("Max-Age=60"));
@@ -445,7 +445,7 @@ auto_schema = true
     let hash = cadre::topcoat::session::Token::decode(session.value())
         .unwrap()
         .hash();
-    let backend = ManagedAuth::new(app.db().db(), TestIdentity::<0>);
+    let backend = ManagedAuth::new(app.db().raw().unwrap(), TestIdentity::<0>);
     let mut handle = app.db();
     let mut tx = handle.begin().await.unwrap();
     assert!(

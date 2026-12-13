@@ -334,7 +334,7 @@ mod tests {
             .replace(gateway.clone())
             .open()
             .await?;
-        probe_db.set(app.db().db()).ok().unwrap();
+        probe_db.set(app.db().raw().unwrap()).ok().unwrap();
         let mut db = app.db();
         let mut tx = db.begin().await?;
         let tenant = Tenant::create().name("test").exec(&mut tx).await?;

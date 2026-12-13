@@ -314,7 +314,7 @@ async fn bearer_routes_enforce_policies_and_enqueue_once_per_idempotency_scope()
     let tenant = Tenant::all().first().exec(&mut db).await?.unwrap();
     let owner = Account::all().first().exec(&mut db).await?.unwrap();
     let invoice = Invoice::all().first().exec(&mut db).await?.unwrap();
-    let token = DispatchAuth::new(db.db(), DispatchIdentity)
+    let token = DispatchAuth::new(db.raw().unwrap(), DispatchIdentity)
         .issue_api_key(
             &owner,
             &DispatchScopes {

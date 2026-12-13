@@ -123,7 +123,7 @@ impl define::Service for Report {
         Ok(Self {
             audit: audit.into_inner(),
             mailer: mailer.into_inner(),
-            db: db.db(),
+            db: db.raw()?,
             enabled: options.map(|options| options.enabled),
         })
     }

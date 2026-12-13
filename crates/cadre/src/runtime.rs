@@ -68,8 +68,8 @@ impl RuntimeScope {
     pub fn primary_db(&self) -> Result<RawDb> {
         self.databases
             .handle::<PrimaryDb>(self.shared_clock())
-            .map(|handle| handle.db())
-            .ok_or_else(|| Error::msg("primary database was not requested"))
+            .ok_or_else(|| Error::msg("primary database was not requested"))?
+            .raw()
     }
 
     pub fn database<D: Database>(&self) -> Result<Db<D>> {

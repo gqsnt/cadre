@@ -309,8 +309,8 @@ async fn multidb(main: DatabaseConfig, analytics: DatabaseConfig) -> Result<()> 
         .build()
         .await?;
     assert_eq!(app.database_names(), ["analytics", "main"]);
-    let mut main = app.db().db();
-    let mut analytics = app.db_for::<PgAnalyticsDb>()?.db();
+    let mut main = app.db().raw()?;
+    let mut analytics = app.db_for::<PgAnalyticsDb>()?.raw()?;
     verify_framework_migrations_applied(&main).await?;
     verify_migrations_applied(&main, &ACCOUNTS).await?;
     assert!(
@@ -699,8 +699,8 @@ CREATE TABLE parcels (id BIGINT PRIMARY KEY, state parcel_state NOT NULL);",
     let second = open().await?;
     let mut schemas = std::collections::HashSet::new();
     for runtime in [&first, &second] {
-        let mut main = runtime.db().db();
-        let mut analytics = runtime.db_for::<PgAnalyticsDb>()?.db();
+        let mut main = runtime.db().raw()?;
+        let mut analytics = runtime.db_for::<PgAnalyticsDb>()?.raw()?;
         verify_framework_migrations_applied(&main).await?;
         assert!(
             verify_framework_migrations_applied(&analytics)

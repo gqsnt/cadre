@@ -318,6 +318,21 @@ impl Database for UnregisteredDb {
 }
 
 #[tokio::test]
+async fn untracked_db_raw_returns_a_usable_clone() -> Result<()> {
+    let mut handle = DatabaseHandle::<PrimaryDb>::new(
+        connect_memory().await,
+        SharedClock(std::sync::Arc::new(TestClock::new(Timestamp::UNIX_EPOCH))),
+    );
+    let mut raw: toasty::Db = handle.raw()?;
+    assert_eq!(
+        toasty::sql::query("SELECT 1").exec(&mut raw).await?.len(),
+        1
+    );
+    handle.begin().await?.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn database_markers_select_registered_handles() {
     async fn handler(cx: &Cx) -> Result<&'static str> {
         let missing = db_for::<UnregisteredDb>(cx).expect_err("unregistered database must fail");
@@ -327,6 +342,13 @@ async fn database_markers_select_registered_handles() {
         let mut other = db(cx)?;
         use toasty::Executor;
         let mut peer = db_for::<AnalyticsDb>(cx)?;
+        let error = typed
+            .raw()
+            .expect_err("request raw access before begin")
+            .to_string();
+        assert!(error.contains("request-scoped") && error.contains("analytics"));
+        assert!(error.contains("&mut db") && error.contains("&mut tx"));
+        assert!(other.raw().is_err());
         let err = peer
             .transaction()
             .await
@@ -334,6 +356,8 @@ async fn database_markers_select_registered_handles() {
             .expect("raw transaction as first operation");
         assert!(err.to_string().contains("db.begin()"));
         let mut tx: Tx<'_, AnalyticsDb> = typed.begin().await?;
+        assert!(peer.raw().is_err());
+        assert!(other.raw().is_err());
         assert_eq!(tx.now_utc(), now_utc(cx)?);
         assert!(peer.begin_read().await.is_err());
         assert!(db_for::<AnalyticsDb>(cx).is_err());
@@ -375,6 +399,7 @@ async fn database_markers_select_registered_handles() {
                 .is_empty()
         );
         read.commit().await?;
+        assert!(typed.raw().is_err());
         assert!(
             Item::filter(Item::fields().version().eq(1))
                 .exec(&mut typed)
@@ -497,9 +522,8 @@ async fn request_queries_overlap_and_exclude_transactions_until_cancelled() {
 
 #[tokio::test]
 async fn begin_write_acquires_sqlite_write_lock_before_any_statements() {
-    async fn handler(cx: &Cx) -> Result<&'static str> {
-        let mut db = db(cx)?;
-        let mut contender = db.db().connection().await?;
+    async fn handler(mut db: DatabaseHandle, pool: toasty::Db) -> Result<&'static str> {
+        let mut contender = pool.connection().await?;
         toasty::sql::query("PRAGMA busy_timeout = 0")
             .exec(&mut contender)
             .await
@@ -521,8 +545,10 @@ async fn begin_write_acquires_sqlite_write_lock_before_any_statements() {
     let (db, path) = connect_temp_file("begin_write").await;
     let endpoint = Scope::root().lit("begin-write").get();
     let router = Router::builder()
-        .mount(Data::new(db))
-        .mount(endpoint.route(handler))
+        .mount(Data::new(db.clone()))
+        .mount(
+            endpoint.route_deps(move |_: &Cx, handle: DatabaseHandle| handler(handle, db.clone())),
+        )
         .build();
     let response = router
         .handle(

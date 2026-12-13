@@ -28,7 +28,7 @@ async fn session_rotation_preserves_device_context_and_is_atomic() -> Result<()>
     };
     let (app, account) = database(&pg.url).await?;
     let mut db = app.db();
-    let auth = DispatchAuth::new(db.db(), DispatchIdentity);
+    let auth = DispatchAuth::new(db.raw().unwrap(), DispatchIdentity);
     let now = Timestamp::UNIX_EPOCH;
     let expires_at = now + SignedDuration::from_hours(1);
     let meta = DeviceSessionMeta {
@@ -132,7 +132,7 @@ async fn bearer_and_delegated_refunds_use_current_tenant_membership() -> Result<
     };
     let (app, account) = database(&pg.url).await?;
     let mut db = app.db();
-    let auth = DispatchAuth::new(db.db(), DispatchIdentity);
+    let auth = DispatchAuth::new(db.raw().unwrap(), DispatchIdentity);
     let now = Timestamp::UNIX_EPOCH;
     let tenant = Tenant::create().name("Test tenant").exec(&mut db).await?;
     let member = Membership::create()
@@ -307,8 +307,8 @@ async fn development_config_and_both_migrations() -> Result<()> {
         "dispatch@dispatch.example"
     );
     assert_eq!(runtime.service::<AuditSink>()?.environment(), "development");
-    let main = runtime.db()?.db();
-    let analytics = runtime.db_for::<AnalyticsDb>()?.db();
+    let main = runtime.db()?.raw()?;
+    let analytics = runtime.db_for::<AnalyticsDb>()?.raw()?;
     verify_migrations_applied(&main, &dispatch::PRIMARY_SCHEMA.migrations()).await?;
     verify_migrations_applied(&analytics, &dispatch::ANALYTICS_SCHEMA.migrations()).await?;
     verify_framework_migrations_applied(&main).await?;
@@ -387,7 +387,7 @@ async fn production_migrate(main: &str, analytics: &str) -> Result<()> {
     assert_eq!(runtime.profile(), cadre::Profile::Production);
     assert!(runtime.require_non_production().is_err());
     assert!(runtime.service::<PaymentGateway>().is_err());
-    verify_framework_migrations_applied(&runtime.db()?.db()).await?;
+    verify_framework_migrations_applied(&runtime.db()?.raw()?).await?;
     Ok(())
 }
 

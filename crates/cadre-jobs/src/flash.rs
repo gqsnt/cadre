@@ -14,7 +14,7 @@ impl Job for PurgeExpiredFlash {
     const NAME: &'static str = "cadre.purge_expired_flash";
 
     async fn run(self, cx: &JobCx, _delivery: Delivery, _: ()) -> Result<()> {
-        ToastyFlashStore::new(cx.db().db())
+        ToastyFlashStore::new(cx.db().raw()?)
             .purge_expired(cx.now_utc())
             .await?;
         Ok(())
@@ -34,7 +34,7 @@ impl crate::Routine for PurgeExpiredFlash {
     }
 
     async fn tick(&self, cx: &crate::RoutineCx, _tick: &mut crate::Tick<'_>) -> Result<()> {
-        ToastyFlashStore::new(cx.db().db())
+        ToastyFlashStore::new(cx.db().raw()?)
             .purge_expired(cx.now_utc())
             .await?;
         Ok(())

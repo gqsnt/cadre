@@ -148,7 +148,7 @@ async fn executor_backend_supports_admission_transactions_and_delegation() -> Re
         .test()
         .open()
         .await?;
-    let db = runtime.db().db();
+    let db = runtime.db().raw().unwrap();
     let auth = DbAuth::new(db.clone(), Store);
     let now: Timestamp = "2026-06-01T12:00:00Z".parse()?;
     let expires_at = now.checked_add(SignedDuration::from_secs(60))?;

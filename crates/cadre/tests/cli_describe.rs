@@ -477,10 +477,10 @@ path = '{}'
     );
 
     let app = build().await.unwrap();
-    verify_framework_migrations_applied(&app.db().db())
+    verify_framework_migrations_applied(&app.db().raw().unwrap())
         .await
         .unwrap();
-    verify_migrations_applied(&app.db().db(), &MIGRATIONS)
+    verify_migrations_applied(&app.db().raw().unwrap(), &MIGRATIONS)
         .await
         .unwrap();
 }

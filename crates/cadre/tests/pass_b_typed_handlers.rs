@@ -119,7 +119,7 @@ async fn validated_refund_and_notification_commit_together() -> Result<()> {
         .test()
         .open()
         .await?;
-    let mut db = runtime.db().db();
+    let mut db = runtime.db().raw().unwrap();
     sql::statement("CREATE TABLE refunds (id INTEGER PRIMARY KEY)")
         .exec(&mut db)
         .await?;

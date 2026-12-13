@@ -162,9 +162,9 @@ async fn configured_databases_are_isolated_and_available_in_http() {
         .unwrap();
 
     assert_eq!(app.database_names(), ["analytics", "main"]);
-    let mut main = app.db_for::<PrimaryDb>().unwrap().db();
-    let mut analytics = app.db_for::<AnalyticsDb>().unwrap().db();
-    let primary = app.db().db();
+    let mut main = app.db_for::<PrimaryDb>().unwrap().raw().unwrap();
+    let mut analytics = app.db_for::<AnalyticsDb>().unwrap().raw().unwrap();
+    let primary = app.db().raw().unwrap();
     verify_framework_migrations_applied(&primary).await.unwrap();
     assert!(
         verify_framework_migrations_applied(&analytics)
@@ -250,7 +250,7 @@ impl define::Job for RecordVisit {
         (main, mut analytics): Self::Inputs,
     ) -> Result<()> {
         assert!(
-            main.db()
+            main.raw()?
                 .schema()
                 .db
                 .tables
@@ -514,7 +514,7 @@ async fn auto_schema_applies_migrations_and_is_rejected_in_production() {
         .build()
         .await
         .unwrap();
-    let db = app.db().db();
+    let db = app.db().raw().unwrap();
     verify_framework_migrations_applied(&db).await.unwrap();
     verify_migrations_applied(&db, &V2).await.unwrap();
 
@@ -683,8 +683,8 @@ path = '{}'
         )
         .await?;
     let app = builder().build().await?;
-    verify_framework_migrations_applied(&app.db().db()).await?;
-    framework_migrations::assert_framework_tables(&app.db().db()).await?;
+    verify_framework_migrations_applied(&app.db().raw()?).await?;
+    framework_migrations::assert_framework_tables(&app.db().raw()?).await?;
     assert_eq!(app.migrate_all().await?["main"], MigrationReport::default());
     Ok(())
 }
@@ -748,7 +748,7 @@ async fn secondary_auto_schema_reopens_and_detects_drift() -> Result<()> {
     };
     for boot in 0..3 {
         let runtime = start().await?;
-        let mut db = runtime.db_for::<AnalyticsDb>()?.db();
+        let mut db = runtime.db_for::<AnalyticsDb>()?.raw()?;
         if boot == 0 {
             Visit::create().id(7).exec(&mut db).await?;
         } else {

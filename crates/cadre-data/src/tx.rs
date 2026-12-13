@@ -46,8 +46,9 @@ struct DataConfig {
 
 /// Per-dispatch request frame installed by [`Data`]'s pathless layer.
 ///
-/// Tracks whether a [`Tx`] is currently open for each marker so any accidental
-/// `db(cx)` or nested transaction fails fast with a `500` naming both call sites.
+/// Each database marker has its own tracker. [`db`] uses the primary tracker,
+/// while [`db_for`] uses the selected marker's tracker. An active [`Tx`] blocks
+/// lookups, queries on other handles and new transactions for that marker only.
 #[derive(Clone)]
 pub(crate) struct DataFrame {
     config: Arc<DataConfig>,
@@ -295,6 +296,7 @@ pub fn now_utc(cx: &Cx) -> Result<Timestamp> {
 ///
 /// - Implements [`toasty::Executor`], so model queries (`Order::filter(...).exec(&mut tx)`),
 ///   inserts (`Refund::create()...exec(&mut tx)`), and raw SQL work directly with `&mut tx`.
+/// - Does not dereference to a raw Toasty transaction. Use [`Tx::savepoint`] for nested work.
 /// - Dropping an uncommitted `Tx` automatically rolls back the inner transaction and releases
 ///   the request frame's active-transaction guard.
 /// - Has private fields — application code cannot forge a `Tx` outside a [`Db`].

@@ -172,8 +172,8 @@ async fn plan_bindings_show_only_installed_steps() -> Result<()> {
     impl define::Service for Stores {
         type Inputs = (Db, Db<AnalyticsDb>);
         fn boot((primary, analytics): Self::Inputs) -> Result<Self> {
-            assert!(!primary.db().schema().app.models.is_empty());
-            assert!(analytics.db().schema().app.models.is_empty());
+            assert!(!primary.raw()?.schema().app.models.is_empty());
+            assert!(analytics.raw()?.schema().app.models.is_empty());
             Ok(Self)
         }
     }

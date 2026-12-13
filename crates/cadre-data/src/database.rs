@@ -95,10 +95,18 @@ impl<D: Database> Db<D> {
         }
     }
 
-    /// Returns another handle to this database.
-    #[must_use]
-    pub fn db(&self) -> RawDb {
-        self.db.clone()
+    /// Clones the raw Toasty pool for untracked runtime, worker, script and test code.
+    ///
+    /// Request handles always reject raw access because a clone could bypass a later
+    /// transaction guard. Run queries directly on this handle or its transaction.
+    pub fn raw(&self) -> topcoat::Result<RawDb> {
+        if self.tracker.is_some() {
+            return Err(topcoat::Error::msg(format!(
+                "cannot call Db::raw() on a request-scoped Db for database `{}`; use .exec(&mut db) or .exec(&mut tx) inside a transaction",
+                D::NAME
+            )));
+        }
+        Ok(self.db.clone())
     }
 }
 

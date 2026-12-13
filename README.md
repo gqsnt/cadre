@@ -56,7 +56,11 @@ Use `define::Service` or `cadre::service::Service` for implementations and trait
 
 Implement `define::Database` for each named database marker. Register its schema once with `.database::<D>(schema)`. Use `Db` for primary and `Db<D>` for a named database in HTTP handlers, jobs, routines and service boot inputs. Each resolves to the same typed handle, so a job with `type Inputs = (Service<AuditSink>, Db<AnalyticsDb>)` can accept `(audit, mut analytics): Self::Inputs`.
 
-The raw Toasty handle is available at `cadre::toasty::Db`. The facade and prelude export the checked HTTP extractor `Auth<B>`. Low-level integrations can import the static API explicitly from `cadre::auth::Auth`.
+Run Toasty queries with `.exec(&mut db).await?`. After `let mut tx = db.begin().await?`, use `.exec(&mut tx).await?` and finish with `tx.commit().await?`. HTTP requests guard each database marker separately. Other markers remain available during a transaction, but there is no cross-database atomicity.
+
+Only untracked handles in runtime code, workers, scripts and tests can use `db.raw()?` to clone a `cadre::toasty::Db`. Request handles reject this escape even before a transaction starts. Independently owned pools are outside the request guard.
+
+The facade and prelude export the checked HTTP extractor `Auth<B>`. Low-level integrations can import the static API explicitly from `cadre::auth::Auth`.
 
 Implement `define::Config` on a deserializable settings type and set `PATH` to its exact TOML path, such as `"services.mail"`. In a service or HTTP extension, use `Config<MailConfig>` for required settings or `Option<Config<BrandConfig>>` for optional settings. Only an absent section yields `None`. Invalid fields and missing secrets still fail startup.
 

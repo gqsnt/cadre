@@ -69,7 +69,7 @@ async fn starter_cli_and_http_round_trip() {
         .await
         .unwrap();
     for _ in 0..2 {
-        starter::seed_demo(app.db().db(), app.clock().now_utc())
+        starter::seed_demo(app.db().raw().unwrap(), app.clock().now_utc())
             .await
             .unwrap();
     }

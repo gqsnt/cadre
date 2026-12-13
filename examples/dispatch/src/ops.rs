@@ -189,7 +189,7 @@ pub async fn rotate_api_key(
     label: BearerLabel,
 ) -> Result<String> {
     let mut main = runtime.db()?;
-    let auth = DispatchAuth::new(main.db(), DispatchIdentity);
+    let auth = DispatchAuth::new(main.raw()?, DispatchIdentity);
     let mut tx = main.begin().await?;
     // Serialize concurrent rotations, including the first rotation for a new label.
     if toasty::sql::query("SELECT id FROM tenants WHERE id = $1 FOR UPDATE")

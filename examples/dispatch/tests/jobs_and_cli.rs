@@ -308,7 +308,7 @@ async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
         .role(Role::Owner)
         .exec(&mut db)
         .await?;
-    let auth = DispatchAuth::new(db.db(), DispatchIdentity);
+    let auth = DispatchAuth::new(db.raw().unwrap(), DispatchIdentity);
     let issued = auth
         .issue_api_key(
             &owner,

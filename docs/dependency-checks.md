@@ -31,7 +31,13 @@ Paging reduces compiler recursion depth but lookup still scans pages and the com
 
 A `Service<S>` input resolves to the wrapper itself. It holds one clone of the registered `S`, supports dereferencing and yields the owned value through `.into_inner()`. For example, `SyncShipment` declares `type Inputs = (Service<CarrierClient>, Service<AuditSink>)` and receives `(carrier, audit): Self::Inputs`. Dispatch’s `RollupDayMetrics` also receives `Self::Inputs` for `(Service<AuditSink>, Db<AnalyticsDb>)`.
 
-The same `Db<D>` works in handlers, jobs, routines and service boot inputs. A request shares its transaction guard across all databases. While a transaction is active, pass `&mut tx` to helpers. A fresh lookup or a second transaction on another extracted handle will fail. A transaction started on `Db<AnalyticsDb>` has type `Tx<'_, AnalyticsDb>`.
+### Query and transact by database marker
+
+In an HTTP request, all handles for the same database marker share a guard. This includes primary `Db` and `Db<PrimaryDb>`. Queries can overlap, but finish or drop them before starting a transaction. While a transaction is active, a fresh lookup, a query on another handle or a second transaction for that marker fails. Other markers remain available. A transaction on `Db<AnalyticsDb>` has type `Tx<'_, AnalyticsDb>` and commits independently of primary work. Cadre provides no cross-database atomicity.
+
+Run model queries and SQL directly with `.exec(&mut db).await?`. Start a transaction with `db.begin().await?` or `db.begin_read().await?`, pass `&mut tx` to helpers and use `.exec(&mut tx).await?`. Use `tx.savepoint().await?` for nested work and `tx.commit().await?` or `tx.rollback().await?` to finish. Both handles implement Toasty’s `Executor` without dereferencing to raw handles.
+
+For APIs that require an owned `toasty::Db`, untracked runtime, worker, script and test handles offer the explicit escape `db.raw()?`. This clones the pool handle. Request-scoped handles always return an error, even before `begin()`, because a retained clone could bypass a later guard. The guard cannot control unrelated pools owned by the application.
 
 ### Find definition traits
 
