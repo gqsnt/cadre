@@ -69,7 +69,12 @@ impl ToastyFlashStore {
     /// Deletes all expired rows (`expires_at <= now`) from `cadre_flash`, returning the deleted
     /// row count. Safe to call both opportunistically and from a periodic cleanup job.
     pub async fn purge_expired(&self, now: Timestamp) -> Result<u64> {
-        let mut db = self.db.clone();
+        Self::purge_expired_in(&mut self.db.clone(), now).await
+    }
+
+    /// Run housekeeping on a scoped handle without extracting the raw pool.
+    #[doc(hidden)]
+    pub async fn purge_expired_in(db: &mut dyn toasty::Executor, now: Timestamp) -> Result<u64> {
         let cap = db.capability();
         let sql = match cap.sql_placeholder {
             Some(SqlPlaceholder::NumberedQuestionMark) => {
@@ -88,10 +93,7 @@ impl ToastyFlashStore {
             }
         };
         let now_val = timestamp_bind_value(cap.native_timestamp, now);
-        let deleted = toasty::sql::statement(sql)
-            .bind(now_val)
-            .exec(&mut db)
-            .await?;
+        let deleted = toasty::sql::statement(sql).bind(now_val).exec(db).await?;
         Ok(deleted)
     }
 }

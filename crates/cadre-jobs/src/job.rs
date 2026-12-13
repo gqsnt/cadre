@@ -23,7 +23,7 @@ use cadre_auth::{
 use cadre_core::{Clock, RequestId, SharedClock, redact_diagnostic};
 use cadre_data::{
     __internal_outbox::NewOutboxEntry, AUTH_KIND_DELEGATED, AUTH_KIND_SERVICE, Database,
-    DatabaseMap, Db, DelegatedAuthRecheck, OutboxId, PrimaryDb, Tx,
+    DatabaseMap, DatabaseScope, Db, DelegatedAuthRecheck, OutboxId, PrimaryDb, Tx,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Serialize, de::DeserializeOwned};
@@ -752,7 +752,7 @@ impl JobEnqueueOptions {
 /// bearer token, or request tenant, so request-bound `cadre_auth::Auth::authorize*` functions
 /// fail to compile if called inside a job.
 pub struct JobCx {
-    databases: DatabaseMap,
+    databases: DatabaseScope,
     clock: Arc<dyn Clock>,
     registry: JobRegistry,
     services: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
@@ -789,7 +789,7 @@ impl JobCx {
         shutdown: CancellationToken,
     ) -> Self {
         Self {
-            databases,
+            databases: DatabaseScope::new(databases, SharedClock(clock.clone())),
             clock,
             services: registry.services(),
             registry,
@@ -800,16 +800,16 @@ impl JobCx {
         }
     }
 
-    /// Returns a clone of the primary database handle.
+    /// Shares the primary transaction guard with this attempt's injected database handles.
     #[must_use]
     pub fn db(&self) -> Db<PrimaryDb> {
-        Db::new(self.databases.primary(), SharedClock(self.clock.clone()))
+        self.databases.primary()
     }
 
     /// Returns a typed handle for the database registered for marker `D`.
     fn database<D: Database>(&self) -> Result<Db<D>> {
         self.databases
-            .handle::<D>(SharedClock(self.clock.clone()))
+            .handle::<D>()
             .ok_or_else(missing_database::<D>)
     }
 

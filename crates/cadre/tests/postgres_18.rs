@@ -717,6 +717,17 @@ CREATE TABLE parcels (id BIGINT PRIMARY KEY, state parcel_state NOT NULL);",
             );
         }
     }
+    let mut analytics = first.db_for::<PgAnalyticsDb>()?;
+    let mut read: ReadTx<'_, PgAnalyticsDb> = analytics.begin_read().await?;
+    assert_eq!(Account::all().count().exec(&mut read).await?, 1);
+    let mut nested = read.savepoint().await?;
+    let error = Account::create().id(2).exec(&mut nested).await.unwrap_err();
+    assert!(error.is_read_only_transaction());
+    // Rejection before dispatch leaves the Postgres transaction usable.
+    assert_eq!(Account::all().count().exec(&mut nested).await?, 1);
+    nested.rollback().await?;
+    read.commit().await?;
+    drop(analytics);
     drop((first, second));
     for name in schemas {
         assert!(

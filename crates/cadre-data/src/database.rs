@@ -76,6 +76,8 @@ pub struct Db<D: Database = PrimaryDb> {
     pub(crate) db: RawDb,
     pub(crate) clock: SharedClock,
     pub(crate) tracker: Option<TxTracker>,
+    // Only the HTTP layer binds auth proofs and session effects to tracker IDs.
+    pub(crate) request_bound: bool,
     marker: PhantomData<fn() -> D>,
 }
 
@@ -94,18 +96,24 @@ impl<D: Database> Db<D> {
             db,
             clock,
             tracker: None,
+            request_bound: false,
             marker: PhantomData,
         }
     }
 
-    /// Clones the raw Toasty pool for untracked runtime, worker, script and test code.
+    /// Clones the raw Toasty pool for untracked runtime, script and test code.
     ///
-    /// Request handles always reject raw access because a clone could bypass a later
+    /// Scoped handles always reject raw access because a clone could bypass a later
     /// transaction guard. Run queries directly on this handle or its transaction.
     pub fn raw(&self) -> topcoat::Result<RawDb> {
         if self.tracker.is_some() {
+            let scope = if self.request_bound {
+                "request-scoped"
+            } else {
+                "job or routine"
+            };
             return Err(topcoat::Error::msg(format!(
-                "cannot call Db::raw() on a request-scoped Db for database `{}`; use .exec(&mut db) or .exec(&mut tx) inside a transaction",
+                "cannot call Db::raw() on a {scope} handle for database `{}`. Use .exec(&mut db) or .exec(&mut tx)",
                 D::NAME
             )));
         }
@@ -139,7 +147,7 @@ impl DatabaseMap {
         Arc::make_mut(&mut self.databases).insert(TypeId::of::<D>(), db);
     }
 
-    pub(crate) fn request_trackers(&self, primary: &TxTracker) -> HashMap<TypeId, TxTracker> {
+    fn trackers(&self, primary: &TxTracker) -> HashMap<TypeId, TxTracker> {
         self.databases
             .keys()
             .map(|&id| {
@@ -168,5 +176,44 @@ impl DatabaseMap {
     /// Returns a typed handle using the supplied transaction clock.
     pub fn handle<D: Database>(&self, clock: SharedClock) -> Option<Db<D>> {
         self.db_for::<D>().map(|db| Db::new(db, clock))
+    }
+}
+
+/// Internal resolution scope shared by all handles for an operation.
+/// Clones share transaction slots. A new scope always gets fresh slots.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct DatabaseScope {
+    databases: DatabaseMap,
+    clock: SharedClock,
+    trackers: Arc<HashMap<TypeId, TxTracker>>,
+}
+
+impl DatabaseScope {
+    pub fn new(databases: DatabaseMap, clock: SharedClock) -> Self {
+        Self::with_primary(databases, clock, &TxTracker::new())
+    }
+
+    pub(crate) fn with_primary(
+        databases: DatabaseMap,
+        clock: SharedClock,
+        primary: &TxTracker,
+    ) -> Self {
+        Self {
+            trackers: Arc::new(databases.trackers(primary)),
+            databases,
+            clock,
+        }
+    }
+
+    pub fn handle<D: Database>(&self) -> Option<Db<D>> {
+        let mut db = self.databases.handle::<D>(self.clock.clone())?;
+        db.tracker = Some(self.trackers[&TypeId::of::<D>()].clone());
+        Some(db)
+    }
+
+    pub fn primary(&self) -> Db {
+        self.handle()
+            .expect("DatabaseMap always contains PrimaryDb")
     }
 }

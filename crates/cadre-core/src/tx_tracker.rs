@@ -1,8 +1,8 @@
-//! Request-scoped active-transaction tracker and commit-coupled post-commit hook primitives
+//! Scoped active-transaction tracker and commit-coupled post-commit hook primitives
 //! shared across Cadre crates without ORM coupling.
 //!
 //! - [`TxTracker`] tracks the active guarded database transaction (`tx_id` + call site) and
-//!   active savepoint depth for a single HTTP request.
+//!   active savepoint depth for one database in an HTTP request, job attempt or routine instance.
 //! - [`CommitWitness`] and [`AfterCommit`] let transaction adapters (such as `cadre-data`'s
 //!   `Tx::commit_and`) execute post-commit side effects (such as staging a `cadre-auth`
 //!   `SessionCookie`) **only** after the outer database transaction commits successfully.
@@ -23,7 +23,7 @@ struct TxTrackerState {
     savepoint_depth: usize,
 }
 
-/// Shared per-marker, per-request slot recording the active guarded database transaction (`tx_id` + source
+/// Shared per-marker slot recording the active guarded database transaction (`tx_id` + source
 /// location) and savepoint depth.
 #[derive(Clone, Default)]
 pub struct TxTracker {
@@ -54,7 +54,7 @@ pub struct TxTrackerGuard {
 }
 
 impl TxTrackerGuard {
-    /// Returns the request-unique monotonic transaction ID assigned when this transaction began.
+    /// Returns the scope-unique monotonic transaction ID assigned when this transaction began.
     #[must_use]
     pub const fn tx_id(&self) -> u64 {
         self.tx_id
@@ -89,7 +89,7 @@ impl Drop for QueryGuard {
     }
 }
 
-/// RAII guard tracking an active nested savepoint inside the outer request transaction.
+/// RAII guard tracking an active nested savepoint inside the outer transaction.
 #[must_use = "dropping SavepointGuard immediately decrements the active savepoint depth"]
 pub struct SavepointGuard {
     tx_id: Option<u64>,
@@ -109,13 +109,13 @@ impl Drop for SavepointGuard {
 }
 
 impl TxTracker {
-    /// Creates an inactive tracker for a new request dispatch.
+    /// Creates an inactive tracker for a new execution scope.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates an independent database slot sharing this request's commit ID sequence.
+    /// Creates an independent database slot sharing this scope's commit ID sequence.
     #[must_use]
     pub fn sibling(&self) -> Self {
         Self {
@@ -149,7 +149,7 @@ impl TxTracker {
             .map(|(_, loc)| loc)
     }
 
-    /// Returns the monotonic request-scoped ID of the currently active transaction, if any.
+    /// Returns the monotonic scope-local ID of the currently active transaction, if any.
     #[must_use]
     pub fn active_tx_id(&self) -> Option<u64> {
         self.state

@@ -76,9 +76,9 @@ Use `define::Service` or `cadre::service::Service` for implementations and trait
 
 Implement `define::Database` for each named database marker. Register its schema once with `.database::<D>(schema)`. Use `Db` for primary and `Db<D>` for a named database in HTTP handlers, jobs, routines and service boot inputs. Each resolves to the same typed handle, so a job with `type Inputs = (Service<AuditSink>, Db<AnalyticsDb>)` can accept `(audit, mut analytics): Self::Inputs`.
 
-Run Toasty queries with `.exec(&mut db).await?`. Start a write transaction with `let mut tx = db.begin().await?` or a read-only transaction with `let mut tx = db.begin_read().await?`. Then use `.exec(&mut tx).await?` and finish with `tx.commit().await?`. HTTP requests guard each database marker separately. Other markers remain available during a transaction, but there is no cross-database atomicity.
+Use `.exec(&mut db).await?` for a single query. For changes that must commit together, call `db.begin().await?`, pass the same `&mut tx` to each helper and finish with `tx.commit().await?`. For read-only model queries, `db.begin_read().await?` returns `ReadTx`. It rejects writes and raw SQL. Read-only access alone does not guarantee a stable snapshot.
 
-Only untracked handles in runtime code, workers, scripts and tests can use `db.raw()?` to clone a `cadre::toasty::Db`. Request handles reject this escape even before a transaction starts. Independently owned pools are outside the request guard.
+HTTP requests, job attempts and routine instances guard each database marker separately. Scoped handles reject `db.raw()?`. Independent databases remain usable and commit separately. See [transaction boundaries and migration](docs/dependency-checks.md#query-and-transact-by-database-marker).
 
 The facade and prelude export the checked HTTP extractor `Auth<B>`. Low-level integrations can import the static API explicitly from `cadre::auth::Auth`.
 

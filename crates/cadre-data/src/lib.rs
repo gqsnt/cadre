@@ -151,7 +151,7 @@ pub use cadre_http::{
     RateLimiter, RateLimiterError, RouteLimitExt, check_rate_limit,
 };
 pub use cursor::{Paged, PerPage, next_cursor, open_cursor};
-pub use database::{Database, DatabaseMap, Db, Driver, PrimaryDb, Schema};
+pub use database::{Database, DatabaseMap, DatabaseScope, Db, Driver, PrimaryDb, Schema};
 pub use error::{
     ConstraintKind, DataErrorMapper, ToastyErrorExt, classify_constraint, find_toasty_error,
     is_busy_or_locked, is_condition_failed, is_foreign_key_violation, is_record_not_found,
@@ -164,7 +164,7 @@ pub use garde;
 pub use idempotency::{
     IdempotencyConflictError, IdempotencyEntry, IdempotencyEntryId, IdempotencyKey,
     IdempotencyOperation, IdempotencyScope, idempotency_key, purge_expired_idempotency,
-    try_idempotency_key,
+    purge_expired_idempotency_in, try_idempotency_key,
 };
 pub use models::{
     CRON_CURSORS_TABLE_NAME, CRON_TICKS_TABLE_NAME, CronCursor, CronTick, CronTickId,
@@ -179,7 +179,7 @@ pub use sql::{
     TenantAuthority, TenantKey, TenantOwned, TenantQuery, TenantStatement, WriteAuthority,
     exec_sql_with_placeholders, load_in_tenant, sql, sql_query, update_one,
 };
-pub use tx::{Data, Tx, begin_write_raw, database, db, db_for, now_utc};
+pub use tx::{Data, ReadTx, Tx, begin_write_raw, database, db, db_for, now_utc};
 
 /// Internal transactional outbox support for Cadre crates.
 #[doc(hidden)]

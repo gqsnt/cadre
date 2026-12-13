@@ -1,8 +1,7 @@
-use cadre::{Error, Result};
+use cadre::{Db, Error, Result, Tx};
 use jiff::{Timestamp, tz::TimeZone};
-use toasty::Executor;
 
-use crate::{DailyMetric, Invoice, InvoiceStatus, Shipment, TenantId};
+use crate::{AnalyticsDb, DailyMetric, Invoice, InvoiceStatus, Shipment, TenantId};
 
 pub(crate) fn utc_midnight(now: Timestamp) -> Result<Timestamp> {
     Ok(now
@@ -14,8 +13,8 @@ pub(crate) fn utc_midnight(now: Timestamp) -> Result<Timestamp> {
 }
 
 pub(crate) async fn write_daily_metric(
-    main: &mut dyn Executor,
-    analytics: &mut dyn Executor,
+    main: &mut Db,
+    analytics: &mut Tx<'_, AnalyticsDb>,
     tenant_id: TenantId,
     start: Timestamp,
     end: Timestamp,

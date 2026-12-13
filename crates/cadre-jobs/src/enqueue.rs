@@ -132,6 +132,14 @@ impl<J: crate::Job> Job<J> {
     // A named future keeps the method bound off the opaque future type.
     // Otherwise rustc repeats a missing PlainJob error at the call and await.
     /// Write the payload to the outbox in the caller’s primary transaction.
+    ///
+    /// ```compile_fail,E0308
+    /// use cadre_data::ReadTx;
+    /// use cadre_jobs::{Enqueue, PurgeExpiredFlash};
+    /// async fn read_only(tx: &mut ReadTx<'_>, jobs: Enqueue<PurgeExpiredFlash>) {
+    ///     let _ = jobs.enqueue(tx, PurgeExpiredFlash).await;
+    /// }
+    /// ```
     pub fn enqueue<'a>(&'a self, tx: &'a mut Tx<'_>, job: J) -> BoxFuture<'a, Result<JobId>>
     where
         J: crate::PlainJob,

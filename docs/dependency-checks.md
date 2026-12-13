@@ -41,11 +41,23 @@ An unused service has no lookup for rustc to check. Startup still rejects a dupl
 
 ### Query and transact by database marker
 
-In an HTTP request, all handles for the same database marker share a guard. This includes primary `Db` and `Db<PrimaryDb>`. Queries can overlap, but finish or drop them before starting a transaction. While a transaction is active, a fresh lookup, a query on another handle or a second transaction for that marker fails. Other markers remain available. A transaction on `Db<AnalyticsDb>` has type `Tx<'_, AnalyticsDb>` and commits independently of primary work. Cadre provides no cross-database atomicity.
+| Operation | Handle | Guarantee |
+|---|---|---|
+| Look up a model | `Db<D>` | No explicit transaction required |
+| Run related model reads | `db.begin_read().await?` → `ReadTx<'_, D>` | Read-only access at the configured isolation level |
+| Commit changes together | `db.begin().await?` → `Tx<'_, D>` | One commit or rollback for work using that transaction |
 
-Run model queries and SQL directly with `.exec(&mut db).await?`. Start a transaction with `db.begin().await?` or `db.begin_read().await?`, pass `&mut tx` to helpers and use `.exec(&mut tx).await?`. Use `tx.savepoint().await?` for nested work and `tx.commit().await?` or `tx.rollback().await?` to finish. Both handles implement Toasty’s `Executor` without dereferencing to raw handles.
+Pass the same `&mut tx` to each helper. Both transaction types support `.exec(&mut tx).await?`, `now_utc()`, `savepoint().await?`, `commit().await?` and `rollback().await?`. A savepoint retains its parent’s access mode.
 
-For APIs that require an owned `toasty::Db`, untracked runtime, worker, script and test handles offer the explicit escape `db.raw()?`. This clones the pool handle. Request-scoped handles always return an error, even before `begin()`, because a retained clone could bypass a later guard. The guard cannot control unrelated pools owned by the application.
+**Migrating reads.** Change explicit `Tx<'_, D>` annotations on `begin_read()` results to `ReadTx<'_, D>`, or let Rust infer them. APIs such as `Job::enqueue` require a writable transaction. Toasty accepts a general executor, so `ReadTx` rejects model mutations at execution time, including mutations inside batches. It also rejects raw SQL, even a raw SELECT, and raw nested transactions. Use a typed model query, or use `Db` or `db.begin()` when raw SQL is required.
+
+**Isolation.** PostgreSQL’s default READ COMMITTED isolation allows successive reads to see different commits. When a report must describe a single instant, prefer a single aggregate query or explicitly arrange a stable snapshot at the database level. A transaction writing Analytics cannot freeze the source data in Primary.
+
+**Scope.** Cadre shares one guard per database marker within each HTTP request, job delivery attempt or routine instance. Routine boot inputs and `Tick::atomic` share that instance’s guard across serialized ticks. Each independent routine and each new job attempt gets its own guards. `Db` and `Db<PrimaryDb>` refer to the same marker.
+
+Queries may overlap. Finish or drop them before starting a transaction. While it is live, another scoped handle for that marker cannot query or begin a transaction. HTTP lookups for the marker also fail. Other markers remain available and commit independently. Two separate commits can leave partial results, even if they never overlap.
+
+**Migrating workers.** Scoped handles reject `db.raw()?` even before a transaction starts. Execute model queries or SQL on `&mut db` or `&mut tx` directly. Runtime and script handles, service dependencies resolved at application boot and independent pools remain outside the guard. If a service must participate in the caller’s transaction, give its method `&mut Tx<'_, D>`.
 
 ### Find definition traits
 

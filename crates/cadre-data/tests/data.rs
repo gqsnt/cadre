@@ -318,6 +318,61 @@ impl Database for UnregisteredDb {
 }
 
 #[tokio::test]
+async fn read_transaction_rejects_mutations() -> Result<()> {
+    use toasty::{Executor, stmt::IntoStatement};
+
+    fn assert_read_only<T>(result: toasty::Result<T>) {
+        let Err(error) = result else {
+            panic!("ReadTx accepted a forbidden operation");
+        };
+        assert!(error.is_read_only_transaction(), "{error}");
+    }
+
+    let mut db = DatabaseHandle::<PrimaryDb>::new(
+        connect_memory().await,
+        SharedClock(std::sync::Arc::new(TestClock::new(Timestamp::UNIX_EPOCH))),
+    );
+    let mut tx = db.begin_read().await?;
+    let insert = Item::create()
+        .tenant_id(TenantId(1))
+        .sku("READ".to_owned())
+        .version(1)
+        .label("must not persist".to_owned())
+        .exec(&mut tx)
+        .await;
+    assert_read_only(insert);
+    assert_eq!(tx.now_utc(), Timestamp::UNIX_EPOCH);
+    assert_read_only(Item::all().update().version(2).exec(&mut tx).await);
+    assert_read_only(
+        toasty::sql::statement("DELETE FROM test_items")
+            .exec(&mut tx)
+            .await,
+    );
+    assert_read_only(toasty::sql::query("SELECT 1").exec(&mut tx).await);
+    assert_read_only(tx.transaction().await);
+    let batch = (Item::all().count(), Item::all().delete()).into_statement();
+    assert_read_only(batch.exec(&mut tx).await);
+
+    // A mutation can also be the body of a Query without an inner Statement.
+    let delete = Item::all()
+        .delete()
+        .into_statement()
+        .into_untyped()
+        .into_delete_unwrap();
+    let query = toasty_core::stmt::Query::new(delete);
+    assert_read_only(tx.exec_untyped(query.into()).await);
+
+    let mut nested = tx.savepoint().await?;
+    assert_read_only(Item::all().delete().exec(&mut nested).await);
+    assert_eq!(Item::all().count().exec(&mut nested).await?, 0);
+    nested.commit().await?;
+    assert!(Item::all().exec(&mut tx).await?.is_empty());
+    tx.commit().await?;
+    assert_eq!(Item::all().count().exec(&mut db).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn untracked_db_raw_returns_a_usable_clone() -> Result<()> {
     let mut handle = DatabaseHandle::<PrimaryDb>::new(
         connect_memory().await,
@@ -425,7 +480,7 @@ async fn database_markers_select_registered_handles() {
         tx.commit().await?;
 
         let mut analytics = db_for::<AnalyticsDb>(cx)?;
-        let mut tx: Tx<'_, AnalyticsDb> = analytics.begin_read().await?;
+        let mut tx: cadre_data::ReadTx<'_, AnalyticsDb> = analytics.begin_read().await?;
         let items = Item::filter(Item::fields().sku().eq("ANALYTICS".to_owned()));
         assert_eq!(items.clone().exec(&mut tx).await?.len(), 1);
         tx.rollback().await?;

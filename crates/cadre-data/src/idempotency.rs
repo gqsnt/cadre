@@ -292,6 +292,12 @@ where
 
 /// Deletes receipts that expire at or before `now` and returns the number deleted.
 pub async fn purge_expired_idempotency(db: &toasty::Db, now: Timestamp) -> Result<u64> {
+    purge_expired_idempotency_in(&mut db.clone(), now).await
+}
+
+/// Run housekeeping on a scoped handle without extracting the raw pool.
+#[doc(hidden)]
+pub async fn purge_expired_idempotency_in(db: &mut dyn Executor, now: Timestamp) -> Result<u64> {
     let cap = db.capability();
     let placeholder = match cap.sql_placeholder {
         Some(SqlPlaceholder::NumberedQuestionMark) => "?1",
@@ -306,6 +312,6 @@ pub async fn purge_expired_idempotency(db: &toasty::Db, now: Timestamp) -> Resul
     let sql = format!("DELETE FROM {IDEMPOTENCY_TABLE_NAME} WHERE expires_at <= {placeholder}");
     Ok(toasty::sql::statement(sql)
         .bind(timestamp_bind_value(cap.native_timestamp, now))
-        .exec(&mut db.clone())
+        .exec(db)
         .await?)
 }

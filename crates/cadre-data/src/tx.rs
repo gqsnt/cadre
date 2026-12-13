@@ -1,10 +1,10 @@
-//! Database layer (`Data`), injected `Clock`, per-request active-transaction escape guard,
-//! and guarded `Tx<'a>` handle implementing `toasty::Executor`.
+//! Database layer (`Data`), injected `Clock`, per-marker transaction guard,
+//! and guarded [`Tx`] and [`ReadTx`] handles implementing [`toasty::Executor`].
 
-use std::{
-    any::TypeId, collections::HashMap, future::Future, marker::PhantomData, panic::Location,
-    sync::Arc,
-};
+use std::{future::Future, marker::PhantomData, panic::Location, sync::Arc};
+
+mod read;
+pub use read::ReadTx;
 
 use async_trait::async_trait;
 use cadre_core::{
@@ -12,6 +12,7 @@ use cadre_core::{
     SystemClock, TxTracker, TxTrackerGuard,
 };
 use cadre_route::Mountable;
+use futures_util::TryFutureExt;
 use jiff::Timestamp;
 use toasty::{Executor, Transaction};
 use toasty_core::{
@@ -29,7 +30,7 @@ use topcoat::{
 };
 
 use crate::{
-    database::{Database, DatabaseMap, Db, PrimaryDb},
+    database::{Database, DatabaseMap, DatabaseScope, Db, PrimaryDb},
     models::{MissingFrameworkModelsError, verify_db_models},
 };
 
@@ -52,7 +53,7 @@ struct DataConfig {
 #[derive(Clone)]
 pub(crate) struct DataFrame {
     config: Arc<DataConfig>,
-    trackers: Arc<HashMap<TypeId, TxTracker>>,
+    scope: DatabaseScope,
 }
 
 impl DataFrame {
@@ -201,7 +202,11 @@ impl Layer for DataLayer {
         let tx_tracker = TxTracker::new();
         let frame = DataFrame {
             config: Arc::clone(&self.config),
-            trackers: Arc::new(self.config.databases.request_trackers(&tx_tracker)),
+            scope: DatabaseScope::with_primary(
+                self.config.databases.clone(),
+                SharedClock(self.config.clock.clone()),
+                &tx_tracker,
+            ),
         };
         Box::pin(async move {
             let scoped = cx.with(frame).with(tx_tracker);
@@ -268,17 +273,15 @@ pub fn database<D: Database>(cx: &Cx) -> Result<Db<D>> {
     let caller = Location::caller();
     let frame = data_frame(cx)?;
     let mut handle = frame
-        .config
-        .databases
-        .handle::<D>(SharedClock(frame.config.clock.clone()))
+        .scope
+        .handle::<D>()
         .ok_or_else(|| Error::msg(format!("database `{}` is not registered on Data", D::NAME)))?;
-    let tracker = &frame.trackers[&TypeId::of::<D>()];
-    if let Some(started_at) = tracker.active_location() {
+    if let Some(started_at) = handle.tracker.as_ref().and_then(TxTracker::active_location) {
         return Err(Error::msg(format!(
             "cannot call `cadre_data::db(cx)` or `cadre_data::db_for(cx)` at {caller} while transaction started at {started_at} is active; pass `&mut tx` instead"
         )));
     }
-    handle.tracker = Some(tracker.clone());
+    handle.request_bound = true;
     Ok(handle)
 }
 
@@ -292,13 +295,13 @@ pub fn now_utc(cx: &Cx) -> Result<Timestamp> {
 
 /// Guarded transaction for database marker `D`, defaulting to [`PrimaryDb`].
 ///
-/// Carries the injected [`Clock`] and, for HTTP requests, the active-transaction frame guard.
+/// Carries the injected [`Clock`] and the active transaction guard for scoped handles.
 ///
 /// - Implements [`toasty::Executor`], so model queries (`Order::filter(...).exec(&mut tx)`),
 ///   inserts (`Refund::create()...exec(&mut tx)`), and raw SQL work directly with `&mut tx`.
 /// - Does not dereference to a raw Toasty transaction. Use [`Tx::savepoint`] for nested work.
 /// - Dropping an uncommitted `Tx` automatically rolls back the inner transaction and releases
-///   the request frame's active-transaction guard.
+///   the scope's active-transaction guard.
 /// - Has private fields — application code cannot forge a `Tx` outside a [`Db`].
 pub struct Tx<'a, D: Database = PrimaryDb> {
     database: PhantomData<fn() -> D>,
@@ -314,7 +317,7 @@ pub struct Tx<'a, D: Database = PrimaryDb> {
 impl<D: Database> std::fmt::Debug for Tx<'_, D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tx")
-            .field("request_guarded", &self.tx_id.is_some())
+            .field("guarded", &self.tracker.is_some())
             .field("tx_id", &self.tx_id)
             .field("is_savepoint", &self.is_savepoint)
             .finish()
@@ -332,7 +335,7 @@ impl<'a, D: Database> Tx<'a, D> {
         self.clock.now_utc()
     }
 
-    /// Starts a nested savepoint inside this transaction without clearing the outer request guard.
+    /// Starts a nested savepoint inside this transaction without clearing the outer transaction guard.
     pub async fn savepoint(&mut self) -> toasty::Result<Tx<'_, D>> {
         let sp_guard = self.tracker.as_ref().map(TxTracker::enter_savepoint);
         let inner = self.inner.transaction().await?;
@@ -348,7 +351,7 @@ impl<'a, D: Database> Tx<'a, D> {
         })
     }
 
-    /// Commits the transaction and clears the active-transaction request guard.
+    /// Commits the transaction and clears the active transaction guard.
     pub async fn commit(self) -> toasty::Result<()> {
         let Self {
             inner,
@@ -393,7 +396,7 @@ impl<'a, D: Database> Tx<'a, D> {
         after.run_after_commit(witness).map_err(Into::into)
     }
 
-    /// Explicitly rolls back the transaction and clears the active-transaction request guard.
+    /// Explicitly rolls back the transaction and clears the active transaction guard.
     pub async fn rollback(self) -> toasty::Result<()> {
         let Self {
             inner,
@@ -501,25 +504,14 @@ impl<D: Database> Db<D> {
     /// Begins a write transaction, acquiring the SQLite write lock immediately.
     #[track_caller]
     pub fn begin(&mut self) -> impl Future<Output = Result<Tx<'_, D>>> + Send {
-        start_transaction(
-            &mut self.db,
-            self.clock.0.clone(),
-            self.tracker.clone(),
-            Mode::Write,
-            Location::caller(),
-        )
+        start_transaction(self, Mode::Write, Location::caller())
     }
 
-    /// Begins a read-only transaction on this database.
+    /// Begins a [`ReadTx`] for model queries using the database's configured isolation.
+    /// Use [`Db::begin`] for mutations and raw SQL.
     #[track_caller]
-    pub fn begin_read(&mut self) -> impl Future<Output = Result<Tx<'_, D>>> + Send {
-        start_transaction(
-            &mut self.db,
-            self.clock.0.clone(),
-            self.tracker.clone(),
-            Mode::ReadOnly,
-            Location::caller(),
-        )
+    pub fn begin_read(&mut self) -> impl Future<Output = Result<ReadTx<'_, D>>> + Send {
+        start_transaction(self, Mode::ReadOnly, Location::caller()).map_ok(ReadTx)
     }
 }
 
@@ -541,16 +533,16 @@ enum Mode {
 }
 
 async fn start_transaction<'a, D: Database>(
-    db: &'a mut toasty::Db,
-    clock: Arc<dyn Clock>,
-    tracker: Option<TxTracker>,
+    handle: &'a mut Db<D>,
     mode: Mode,
     caller: &'static Location<'static>,
 ) -> Result<Tx<'a, D>> {
-    let guard = tracker
+    let guard = handle
+        .tracker
         .as_ref()
         .map(|t| enter_tracker(t, caller))
         .transpose()?;
+    let db = &mut handle.db;
     let inner = match mode {
         Mode::ReadOnly => db.transaction_builder().read_only(true).begin().await?,
         Mode::Write => begin_write_raw(db).await?,
@@ -558,10 +550,15 @@ async fn start_transaction<'a, D: Database>(
     Ok(Tx {
         database: PhantomData,
         inner,
-        clock,
-        tx_id: guard.as_ref().map(TxTrackerGuard::tx_id),
+        clock: handle.clock.0.clone(),
+        // Background operations share the exclusion guard, but delegated
+        // proofs still require a transaction detached from HTTP authority.
+        tx_id: guard
+            .as_ref()
+            .filter(|_| handle.request_bound)
+            .map(TxTrackerGuard::tx_id),
         is_savepoint: false,
-        tracker,
+        tracker: handle.tracker.clone(),
         _guard: guard,
         _savepoint_guard: None,
     })
@@ -570,6 +567,25 @@ async fn start_transaction<'a, D: Database>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn independent_scopes_on_the_same_pool_do_not_lock_each_other() -> Result<()> {
+        let pool = toasty::Db::builder().connect("sqlite::memory:").await?;
+        let databases = DatabaseMap::new(pool);
+        let clock = SharedClock(Arc::new(cadre_core::TestClock::new(Timestamp::UNIX_EPOCH)));
+        let first = DatabaseScope::new(databases.clone(), clock.clone());
+        let second = DatabaseScope::new(databases, clock);
+        let mut db = first.primary();
+        let read = db.begin_read().await?;
+        // Check admission directly, independent of SQLite's pool capacity.
+        let peer = first.clone().primary();
+        let other = second.primary();
+        assert!(peer.tracker.as_ref().unwrap().enter_query().is_err());
+        assert!(other.tracker.as_ref().unwrap().enter_query().is_ok());
+        read.rollback().await?;
+        assert!(peer.tracker.as_ref().unwrap().enter_query().is_ok());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn live_stream_blocks_transactions_until_eof_error_or_drop() {

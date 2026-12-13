@@ -245,23 +245,29 @@ impl define::Job for RecordVisit {
 
     async fn run(
         self,
-        _: &JobCx,
+        cx: &JobCx,
         _delivery: Delivery,
-        (main, mut analytics): Self::Inputs,
+        (mut main, mut analytics): Self::Inputs,
     ) -> Result<()> {
+        assert!(main.raw().is_err());
         assert!(
-            main.raw()?
-                .schema()
+            toasty::Executor::schema(&mut main)
                 .db
                 .tables
                 .iter()
                 .any(|table| table.name == "accounts")
         );
+        let mut peer = cx.db();
+        let primary = main.begin().await?;
+        assert!(peer.begin_read().await.is_err());
+        assert!(Account::all().count().exec(&mut cx.db()).await.is_err());
         let mut tx = analytics.begin().await?;
         sql::statement("INSERT INTO stats_visits (id) VALUES (9)")
             .exec(&mut tx)
             .await?;
         tx.commit().await?;
+        primary.rollback().await?;
+        peer.begin_read().await?.commit().await?;
         Ok(())
     }
 }

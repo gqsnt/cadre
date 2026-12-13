@@ -73,6 +73,55 @@ async fn registry_defaults_preserve_explicit_cadence() -> Result<()> {
     Ok(())
 }
 
+struct GuardedRoutine(tokio::sync::Mutex<DatabaseHandle>);
+
+impl Routine for GuardedRoutine {
+    type Inputs = DatabaseInput<PrimaryDb>;
+    const NAME: &'static str = "test.guarded_routine";
+
+    fn boot(db: Self::Inputs) -> Result<Self> {
+        Ok(Self(tokio::sync::Mutex::new(db)))
+    }
+
+    async fn tick(&self, cx: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
+        let mut input = self.0.lock().await;
+        assert!(input.raw().is_err());
+        let read = input.begin_read().await?;
+        assert!(cx.db().begin().await.is_err());
+        drop(read);
+
+        let mut peer = cx.db();
+        tick.atomic(async |tx| {
+            assert!(input.begin_read().await.is_err());
+            assert!(OutboxEntry::all().count().exec(&mut peer).await.is_err());
+            assert_eq!(OutboxEntry::all().count().exec(tx).await?, 0);
+            Ok(())
+        })
+        .await?;
+        input.begin().await?.rollback().await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn routine_boot_handle_and_tick_share_the_guard_across_repeated_ticks() -> Result<()> {
+    let clock = TestClock::new(Timestamp::UNIX_EPOCH);
+    let runner = runner::<GuardedRoutine>(
+        &database().await,
+        &clock,
+        &Arc::new(Events::default()),
+        Cadence::every_minutes(1),
+    );
+    for _ in 0..2 {
+        clock.advance(SignedDuration::from_secs(60));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), runner.tick_once()).await??,
+            1
+        );
+    }
+    Ok(())
+}
+
 struct Restart(Arc<Events>);
 impl Routine for Restart {
     type Inputs = (

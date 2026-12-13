@@ -4,7 +4,9 @@ use crate::{
     ScheduleExpr, Shared, cron::upsert_cursor, cron_tick_key, job::redacted_error_string,
 };
 use cadre_core::{Clock, SharedClock};
-use cadre_data::{CronCursor, CronTick, Database, Db, IdempotencyOperation, PrimaryDb, Tx};
+use cadre_data::{
+    CronCursor, CronTick, Database, DatabaseScope, Db, IdempotencyOperation, PrimaryDb, Tx,
+};
 use futures_util::{FutureExt, future::BoxFuture};
 use jiff::{SignedDuration, Timestamp};
 use std::{
@@ -154,9 +156,8 @@ impl<D: Database> RoutineInputs for Db<D> {
     }
     type Values = Self;
     fn resolve(cx: &RoutineInputsContext<'_>) -> Result<Self::Values> {
-        cx.0.jobs
-            .databases(cx.0.primary.clone())
-            .handle::<D>(SharedClock(cx.0.clock.clone()))
+        cx.0.databases
+            .handle::<D>()
             .ok_or_else(|| Error::msg(format!("missing routine database {}", D::NAME)))
     }
 }
@@ -190,7 +191,7 @@ pub trait Routine: Send + Sync + Sized + 'static {
 
 #[derive(Clone)]
 pub struct RoutineCx {
-    primary: toasty::Db,
+    databases: DatabaseScope,
     clock: Arc<dyn Clock>,
     jobs: JobRegistry,
     stop: CancellationToken,
@@ -202,8 +203,9 @@ impl RoutineCx {
     pub fn now_utc(&self) -> Timestamp {
         self.clock.now_utc()
     }
+    /// Shares the transaction guard with this routine's boot inputs and [`Tick::atomic`].
     pub fn db(&self) -> Db<PrimaryDb> {
-        Db::new(self.primary.clone(), SharedClock(self.clock.clone()))
+        self.databases.primary()
     }
     pub async fn cancelled(&self) {
         self.stop.cancelled().await
@@ -381,6 +383,9 @@ impl RoutineRegistry {
     }
 }
 struct Entry {
+    // Boot inputs live across ticks. The entry lock serializes ticks, so the
+    // context can share their trackers without coupling independent routines.
+    cx: RoutineCx,
     name: &'static str,
     exclusive: bool,
     cursor: Cursor,
@@ -396,7 +401,8 @@ struct State {
 }
 #[derive(Clone)]
 pub struct RoutineRunner {
-    cx: RoutineCx,
+    primary: toasty::Db,
+    clock: Arc<dyn Clock>,
     scheduler: CronScheduler,
     config: CronConfig,
     entries: Arc<[Entry]>,
@@ -425,12 +431,11 @@ impl RoutineRunner {
             vec![],
             config.clone(),
         )?;
-        let cx = RoutineCx {
-            primary: db,
-            clock,
-            jobs,
-            stop: CancellationToken::new(),
-        };
+        // The cursor, lease and Tick::atomic must use the scheduler's primary
+        // even if the registry was built with a different default pool.
+        let databases = jobs
+            .databases(db.clone())
+            .with_database::<PrimaryDb>(db.clone());
         let mut names = std::collections::BTreeSet::new();
         let mut entries = Vec::new();
         for d in routines.0 {
@@ -440,8 +445,15 @@ impl RoutineRunner {
                     d.name
                 )));
             }
+            let cx = RoutineCx {
+                databases: DatabaseScope::new(databases.clone(), SharedClock(clock.clone())),
+                clock: clock.clone(),
+                jobs: jobs.clone(),
+                stop: CancellationToken::new(),
+            };
             let instance = (d.boot)(&cx)?;
             entries.push(Entry {
+                cx,
                 name: d.name,
                 exclusive: d.lease == Lease::Exclusive || d.cursor != Cursor::Memory,
                 cursor: d.cursor,
@@ -450,13 +462,14 @@ impl RoutineRunner {
                 boot: d.boot,
                 state: Mutex::new(State {
                     instance: Some(instance),
-                    last: cx.now_utc(),
+                    last: clock.now_utc(),
                     startup: d.cadence.startup,
                 }),
             });
         }
         Ok(Self {
-            cx,
+            primary: db,
+            clock,
             scheduler,
             config,
             entries: entries.into(),
@@ -473,20 +486,20 @@ impl RoutineRunner {
     pub async fn tick_once(&self) -> Result<usize> {
         let mut count = 0;
         for entry in self.entries.iter() {
-            count += self.evaluate(entry, &self.cx).await?;
+            count += self.evaluate(entry, &entry.cx).await?;
         }
         Ok(count)
     }
 
     async fn claim(&self, name: &str, horizon: Option<Timestamp>) -> Result<bool> {
-        let mut db = self.cx.db();
+        let mut db = Db::<PrimaryDb>::new(self.primary.clone(), SharedClock(self.clock.clone()));
         let mut tx = db.begin().await?;
         let result = upsert_cursor(
             &mut tx,
             name,
             horizon,
             &self.config.owner_id,
-            self.cx.now_utc(),
+            self.clock.now_utc(),
             self.config.lease_duration,
             true,
         )
@@ -510,7 +523,7 @@ impl RoutineRunner {
             tokio::time::sleep(delay).await;
             let cursor = self.load_cursor(name).await?.ok_or(LeaseLost)?;
             if cursor.lease_owner.as_ref() != Some(&self.config.owner_id)
-                || cursor.lease_until <= Some(self.cx.now_utc())
+                || cursor.lease_until <= Some(self.clock.now_utc())
                 || !self.claim(name, None).await?
             {
                 return Err(LeaseLost.into());
@@ -651,11 +664,13 @@ impl RoutineRunner {
     /// Each routine runs independently. Drain stops new ticks and cutoff
     /// drops in-flight futures, rolling back open transactions.
     pub async fn run(&self, stop: CancellationToken, cutoff: CancellationToken) -> Result<()> {
-        let cx = RoutineCx {
-            stop,
-            ..self.cx.clone()
-        };
-        let loops = self.entries.iter().map(|entry| self.run_entry(entry, &cx));
+        let loops = self.entries.iter().map(|entry| {
+            let cx = RoutineCx {
+                stop: stop.clone(),
+                ..entry.cx.clone()
+            };
+            async move { self.run_entry(entry, &cx).await }
+        });
         tokio::select! {
             biased;
             () = cutoff.cancelled() => {},

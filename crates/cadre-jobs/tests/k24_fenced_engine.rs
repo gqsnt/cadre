@@ -1406,24 +1406,31 @@ impl cadre_data::Database for AnalyticsDb {
 struct RecordAnalytics;
 
 impl Job for RecordAnalytics {
-    type Inputs = cadre_jobs::DatabaseInput<AnalyticsDb>;
+    type Inputs = (DatabaseHandle<AnalyticsDb>, DatabaseHandle<AnalyticsDb>);
     const NAME: &'static str = "test.record_analytics";
 
     async fn run(
         self,
         _: &JobCx,
         _delivery: Delivery,
-        mut db: cadre_data::DatabaseHandle<AnalyticsDb>,
+        (mut db, mut peer): Self::Inputs,
     ) -> Result<()> {
+        assert!(db.raw().is_err());
         let mut tx = db.begin().await?;
+        assert!(peer.begin_read().await.is_err());
+        assert!(
+            toasty::sql::query("SELECT 1")
+                .exec(&mut peer)
+                .await
+                .is_err()
+        );
         assert_eq!(tx.now_utc(), t0());
         toasty::sql::statement("INSERT INTO visits (id) VALUES (7)")
             .exec(&mut tx)
             .await?;
         tx.commit().await?;
 
-        let mut analytics = db;
-        let mut tx = analytics.begin().await?;
+        let mut tx = peer.begin().await?;
         let rows = toasty::sql::query("SELECT id FROM visits WHERE id = 7")
             .exec(&mut tx)
             .await?;
