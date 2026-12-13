@@ -1,4 +1,4 @@
-//! Compact application plans and named fragments of typed registrations.
+//! Compact application plans and ordered registration tuples.
 
 use std::marker::PhantomData;
 
@@ -14,7 +14,8 @@ use crate::{
 
 pub use crate::{Auth, Job};
 
-/// Plan step for a routine registered with [`AppPlan::routine`].
+/// Plan type recorded by [`AppPlan::routine`]. It cannot appear in a registration tuple.
+/// Implement [`define::Routine`] on `T` and pass its cadence to `.routine::<T>(cadence)`.
 pub struct Routine<T>(PhantomData<T>);
 
 /// Share up to `MAX` concurrent executions among a group's jobs.
@@ -385,6 +386,18 @@ impl<S: Step, const CAN_CAP: bool> AppPlan<S, CAN_CAP> {
     }
 
     /// Register a routine and check its inputs when routes are finalized.
+    /// The plan supplies the cadence. The implementation keeps its lease and cursor policy.
+    ///
+    /// ```
+    /// use cadre::{Cadence, PurgeExpiredFlash};
+    /// let _plan = cadre::app!().routine::<PurgeExpiredFlash>(Cadence::every_hours(2));
+    /// ```
+    ///
+    /// A cadence is required even for a built-in routine.
+    ///
+    /// ```compile_fail,E0061
+    /// let _plan = cadre::app!().routine::<cadre::PurgeExpiredFlash>();
+    /// ```
     pub fn routine<T: define::Routine>(self, cadence: crate::Cadence) -> AppPlan<S::Out>
     where
         S: Push<Routine<T>>,
@@ -409,8 +422,16 @@ impl<S: Step, const CAN_CAP: bool> AppPlan<S, CAN_CAP> {
     }
 
     /// Register services, jobs and concurrency groups in tuple order.
-    /// Nest tuple aliases for larger groups. Add routines with [`Self::routine`].
+    /// Nest tuples above ten entries. Add routines with [`Self::routine`].
     /// Dependencies may be provided later, before routes are finalized.
+    ///
+    /// ```
+    /// use cadre::{Capped, Job, PurgeExpiredFlash, PurgeExpiredIdempotency};
+    /// let _plan = cadre::app!().register::<(
+    ///     Job<PurgeExpiredFlash>,
+    ///     Capped<Job<PurgeExpiredIdempotency>, 2>,
+    /// )>();
+    /// ```
     pub fn register<T: Registration>(self) -> AppPlan<S::Out>
     where
         S: Push<sealed::Group<T>>,

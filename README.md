@@ -16,7 +16,7 @@ Replace `describe` with `serve` to start the application with its development co
 
 ## Application declarations
 
-`cadre::app!()` returns an `AppPlan`. You can mix direct registrations with named modules in the same chain. [Dispatch](examples/dispatch/src/lib.rs) starts with two databases and `.module::<Billing>()`. The prelude brings `.concurrency::<Mailer>(2, |group| …)` and `.routes::<AppRoutes>()` into scope. The plan checks dependencies when you finalize routes, so a provider can come after its consumer. Every full application requires `.database::<PrimaryDb>(schema)` before finalization, even with an empty HTTP root or `.routes_unchecked_with(...)`.
+`cadre::app!()` returns an `AppPlan`. In [Backroom](examples/backroom/src/lib.rs) and [Dispatch](examples/dispatch/src/lib.rs), declare the databases first, then list services, jobs and concurrency groups in one inline `.register::<(...)>()`. The prelude brings `.concurrency::<Mailer>(2, |group| …)` and `.routes::<AppRoutes>()` into scope. The plan checks dependencies when you finalize routes, so a provider can come after its consumer. Every full application requires `.database::<PrimaryDb>(schema)` before finalization, even with an empty HTTP root or `.routes_unchecked_with(...)`.
 
 [Starter](examples/starter/src/lib.rs) shows the smallest declaration in the examples.
 
@@ -36,6 +36,26 @@ With `use cadre::prelude::*;`, start a `RouteSet` from the root scope and mount 
 
 Choose a driver and migrations in Rust with `Schema::sqlite(models, migrations)` or `Schema::postgres(models, migrations)`. Use `.database::<D>(schema)` for both the primary database and named databases such as Dispatch’s `AnalyticsDb`. The corresponding configuration section supplies the path or connection URL.
 
+### Register capabilities and schedule routines
+
+[Backroom](examples/backroom/src/lib.rs) keeps its whole list at the root.
+
+```rust
+cadre::app!()
+    .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
+    .register::<(
+        Service<MailProvider>,
+        Service<BrandService>,
+        Job<ArchiveOrder>,
+        Concurrency<Mailer, 2, (High<NotifyRefund>, Normal<SendWelcomeEmail>)>,
+    )>()
+    .auth_managed::<BackroomIdentity>()
+```
+
+Use a Rust type alias only when it encapsulates a unit like [shipping::Registrations](examples/dispatch/src/shipping.rs), which keeps the carrier client and its limit group together. Nest tuples beyond ten entries. You can also mix in `.service::<S>()`, `.provide(value)`, `.job::<J>()` and `.concurrency::<L>(...)`.
+
+**Breaking change.** Replace `define::Module` implementations and `.module()` calls with ordinary tuple registrations. Move each routine’s cadence to a root `.routine::<T>(cadence)` call after the tuple and before managed auth. Keep `LEASE` and `CURSOR` on `define::Routine`. `Routine<T>` only records a plan step. Cadre does not discover application work. An omitted routine leaves no inputs to check, so verify the intended schedules with `describe` and tests. See [Dispatch composition](docs/dependency-checks.md#composing-dispatch).
+
 ### Definition traits
 
 Use `define::` for new application implementations. The prelude brings the namespace into scope.
@@ -50,9 +70,9 @@ impl define::Limit for Mailer {
 }
 ```
 
-In an indexed rust-analyzer workspace, request completion after `define::` to find `Service`, `Job`, `Routine`, `Config`, `Database`, `Module` and `Limit`. Use Go to Definition on a trait to inspect its requirements. `define::Module` is experimental.
+In an indexed rust-analyzer workspace, request completion after `define::` to find `Service`, `Job`, `Routine`, `Config`, `Database` and `Limit`. Use Go to Definition on a trait to inspect its requirements.
 
-Use `define::Service` or `cadre::service::Service` for implementations and trait bounds. The root and prelude now export `Service<S>` for dependencies. For jobs and routines, implement `define::Job` and `define::Routine`. The same traits are available under `cadre::jobs`. In a module, register `Job<J>` and `Routine<R>`. Importing the namespace alone leaves trait methods out of scope. For a call such as `MailerService::boot(...)`, use `use cadre::define::Service as _;` if the trait is outside scope.
+Use `define::Service` or `cadre::service::Service` for implementations and trait bounds. The root and prelude now export `Service<S>` for dependencies. For jobs and routines, implement `define::Job` and `define::Routine`. The same traits are available under `cadre::jobs`. Importing the namespace alone leaves trait methods out of scope. For a call such as `MailerService::boot(...)`, use `use cadre::define::Service as _;` if the trait is outside scope.
 
 Implement `define::Database` for each named database marker. Register its schema once with `.database::<D>(schema)`. Use `Db` for primary and `Db<D>` for a named database in HTTP handlers, jobs, routines and service boot inputs. Each resolves to the same typed handle, so a job with `type Inputs = (Service<AuditSink>, Db<AnalyticsDb>)` can accept `(audit, mut analytics): Self::Inputs`.
 
@@ -73,13 +93,13 @@ In Starter, Backroom and Dispatch, all HTTP handler database, service, job and a
 | Extractor | Required registration |
 | --- | --- |
 | `Db` or `Db<D>` | The primary database or the named database `D` via `.database::<D>(schema)` |
-| `Service<S>` | A service via `.service::<S>()` or a supplied value via `.provide(value)` |
-| `Job<J>` | Job `J` via `.job::<J>()` or a shared limit group |
+| `Service<S>` | `Service<S>` in the tuple, `.service::<S>()` or a supplied value via `.provide(value)` |
+| `Job<J>` | `Job<J>` in the tuple, `.job::<J>()` or a shared limit group |
 | `Auth<B>` | Auth backend `B`, such as `ManagedAuth<L>` registered via `.auth_managed::<L>()` |
 
 For example, [Backroom’s orders subtree](examples/backroom/src/routes.rs) declares `type Needs = RouteNeeds<(Auth<BackroomAuth>, Db, Job<NotifyRefund>)>;` in its `TypedMountable` implementation. Its `CheckedRouter` checks each child against that list. [Backroom’s root](examples/backroom/src/lib.rs) mounts both orders subtrees by value in `.bind_routes(...)`. Rust infers the root requirements from the mounts. Removing the refund job registration breaks the build even if no request ever reaches that handler.
 
-[Dispatch’s payment route](examples/dispatch/src/lib.rs) uses `.webhook_from(PaymentGateway::webhook_verifier)`. Mounting the resulting binding adds `Service<PaymentGateway>` to the handler’s existing requirements. Billing registers the service. A supplied verifier via `.webhook(verifier)` adds no service requirement. Both handlers must call `verify_webhook_body` before processing the payload.
+[Dispatch’s payment route](examples/dispatch/src/lib.rs) uses `.webhook_from(PaymentGateway::webhook_verifier)`. Mounting the resulting binding adds `Service<PaymentGateway>` to the handler’s existing requirements. Dispatch registers the service at the root. A supplied verifier via `.webhook(verifier)` adds no service requirement. Both handlers must call `verify_webhook_body` before processing the payload.
 
 See [Dependency checks](docs/dependency-checks.md) for what Rust checks at each step, what Cadre validates at startup, and which lookups can fail during execution.
 
@@ -90,16 +110,16 @@ The prelude keeps HTTP request helpers and `cx.background()` available through `
 ### Choosing background work
 
 - Implement `define::Job` for durable work. Register it with `.job::<J>()` and declare dependencies in `define::Job::Inputs`. In a handler with `jobs: Job<J>`, `jobs.enqueue(&mut tx, job).await?` writes to the outbox in the same transaction as the business change. Both commit or roll back together.
-- Implement `define::Routine` for recurring work. Register it with `.routine::<R>()`. The routine defines its cadence, lease and cursor policy. For example, [Dispatch’s TrackingSweep](examples/dispatch/src/shipping/jobs.rs) runs every five minutes and enqueues a `SyncShipment` job for each labeled shipment in an atomic tick.
+- Implement `define::Routine` for recurring work. Dispatch schedules [TrackingSweep](examples/dispatch/src/shipping/jobs.rs) with `.routine::<shipping::TrackingSweep>(Cadence::every_minutes(5))`. Each tick enqueues a `SyncShipment` job for each labeled shipment atomically.
 - Use `cx.background()?.spawn("refresh", async move { refresh().await })?` for supervised, process-local work that can be lost on restart. The runtime can reject a spawn when capacity is full or shutdown has begun.
 
-Use `Service<S>` in handlers, jobs, routines, service boot inputs and HTTP extensions. It dereferences to `S` and `.into_inner()` moves out the value. Jobs and routines can receive `Self::Inputs` directly when every input resolves to itself. Register a service with `.service::<S>()` on the plan, or list `Service<S>` in a module’s `Registrations`. A supplied value needs no service implementation.
+Use `Service<S>` in handlers, jobs, routines, service boot inputs and HTTP extensions. It dereferences to `S` and `.into_inner()` moves out the value. Jobs and routines can receive `Self::Inputs` directly when every input resolves to itself. Register a service with `.service::<S>()` on the plan, or list `Service<S>` in `.register::<(...)>()`. A supplied value needs no service implementation.
 
 For example, Dispatch defines `type DispatchAuth = ManagedAuth<DispatchIdentity>` and registers it with `.auth_managed::<DispatchIdentity>()`. Handlers take `auth: Auth<DispatchAuth>`. Guests can extract this handle and call `auth.try_identity(cx)?`. The [refund job](examples/dispatch/src/jobs.rs) declares `type Inputs = (Service<PaymentGateway>, Delegated<DispatchAuth>)` and receives `(payments, auth): Self::Inputs`. To enqueue it, use `refunds.delegated(actor).enqueue(&mut tx, payload).await?` or `refunds.delegated(actor).enqueue_with(&mut tx, payload, opts).await?`. A `Delegated<B>` input anywhere in a tuple requires this step even when the options contain an actor. For jobs such as `SendWelcomeEmail` without that input, delegation stays optional. Authorization still reloads the actor and checks access at execution.
 
 The same `Job<J>` works in HTTP handlers, `define::Job::Inputs` and `define::Routine::Inputs`, including tuples. Receive it in `run` or store it at routine boot and call `enqueue` inside `Tick::atomic`. Finalizing the builder checks that each declared target is registered, including jobs in shared limit groups. Follow-ups carry the request ID when available. Delegation is explicit. Typed job and routine producers keep the existing worker polling behavior. Scripts can import the raw `cadre::JobProducer` explicitly. See [dependency checks](docs/dependency-checks.md) for migration from unchecked context methods and the limits of these checks.
 
-Auto-housekeeping registers routines to purge expired flash and idempotency records by default. Use `.housekeeping(Housekeeping::Disabled)` to opt out.
+By default, the hourly flash and idempotency purges use exclusive leases and in-memory cursors. `describe --json` marks them with `housekeeping: true`. Use `.housekeeping(Housekeeping::Disabled)` to opt out.
 
 ### Migrating delegated actions and example services
 
@@ -139,7 +159,7 @@ cadre::app!()
     })
 ```
 
-In a `define::Module` registration tuple, the same group is `Concurrency<Carrier, 4, (High<CreateShippingLabel>, Capped<Low<SyncShipment>, 2>)>`. Import `Concurrency`, `Capped`, `High`, `Normal` and `Low` from `cadre` or its prelude. Use `Priority::High`, `Priority::Normal` and `Priority::Low` as values in fluent calls. [Nest tuples](docs/dependency-checks.md#composing-dispatch) for more than ten entries.
+In a registration tuple, the same group is `Concurrency<Carrier, 4, (High<CreateShippingLabel>, Capped<Low<SyncShipment>, 2>)>`. Import `Concurrency`, `Capped`, `High`, `Normal` and `Low` from `cadre` or its prelude. Use `Priority::High`, `Priority::Normal` and `Priority::Low` as values in fluent calls. [Nest tuples](docs/dependency-checks.md#composing-dispatch) for more than ten entries.
 
 An uncapped member inherits the group limit. Labels can use all four slots when syncs are idle. Syncs can use at most two, so two slots can sit idle when only syncs are waiting. Priority applies only within a group. When jobs compete, High, Normal and Low have weights of 3, 2 and 1 respectively. These weights guide selection without reserving slots.
 
@@ -169,15 +189,9 @@ The default mode is `serve`. Put global options such as `--config PATH` and `--s
 
 Run `cargo run --offline -p dispatch -- describe --models` to see each Toasty root, table and owning database. Add `--json` for machine-readable output. Dispatch declares five roots in `main` and two in `analytics`. [Model discovery](docs/dependency-checks.md#review-model-ownership) flags unassigned candidates and shared roots for review without changing registration, reading secrets or opening databases. Choose either `--models` or `--tree`.
 
-Run `cargo run --offline -p dispatch -- describe --tree` to see which domains provide services, which jobs routines enqueue, and the effective job caps, priorities and shared limits. Add `--json` for the [dependency graph](docs/dependency-checks.md#reading-the-dependency-tree). Both forms use the same secret-free plan validation as `describe`.
+Run `cargo run --offline -p dispatch -- describe --tree` to see services, enqueue edges, job caps, priorities and shared limits under `root`. Tuple aliases add no graph labels. Private Rust paths in JSON grant no access to the carrier’s restricted operations. Add `--json` for the [dependency graph](docs/dependency-checks.md#reading-the-dependency-tree). Both forms use the same secret-free plan validation as `describe`.
 
-For an optional local review, pipe the checked tree to [discovery](docs/dependency-checks.md#review-possible-omissions). It uses the workspace’s Rust 1.100.1 rust-analyzer to suggest implementations worth checking. It never registers them.
-
-```sh
-cargo run --offline -p dispatch -- describe --tree --json | python3 -B examples/discover.py --app examples/dispatch
-```
-
-See [measuring builder checks](docs/dependency-checks.md#measure-builder-checks) for the separate downstream compile benchmark.
+Try the [IDE checklist](docs/dependency-checks.md#ide-checklist) to trace a registration to its implementation and callers. See [measuring builder checks](docs/dependency-checks.md#measure-builder-checks) for the separate downstream compile benchmark.
 
 ## Production deployment
 

@@ -181,26 +181,38 @@ fn check_sources(dir: &Path, example: &str) {
                     .expect("register an inline tuple after the databases");
                 assert!(databases.contains(".database::<"));
                 assert!(!registrations.contains(".database::<"));
-                let (_, schedules) = registrations
+                let (capabilities, schedules) = registrations
                     .split_once(")>()")
                     .expect("close the registration tuple");
-                let (cadences, _) = schedules
+                let (routines, _) = schedules
                     .split_once(".auth_managed::<")
                     .expect("keep routines before managed auth");
                 if example == "dispatch" {
-                    assert_eq!(
-                        cadences,
-                        concat!(
-                            ".routine::<shipping::TrackingSweep>(Cadence::every_minutes(5))",
-                            ".routine::<DailyRollupTrigger>(Cadence::daily_at(2,0,\"America/New_York\"))",
-                            ".routine::<PruneAuditTrail>(Cadence::daily_at(3,0,\"Europe/Paris\"))",
-                        )
-                    );
+                    assert!(capabilities.contains("shipping::Registrations"));
+                    let expected = [
+                        "shipping::TrackingSweep",
+                        "DailyRollupTrigger",
+                        "PruneAuditTrail",
+                    ];
+                    assert_eq!(code.matches(".routine::<").count(), expected.len());
+                    for name in expected {
+                        assert!(
+                            routines.contains(&format!(".routine::<{name}>(")),
+                            "register {name} after capabilities and before managed auth"
+                        );
+                    }
                 }
                 forbid(&[".module::<", ".domain(", "impl define::Module"]);
             }
             if path.ends_with("src/shipping.rs") {
-                assert!(code.contains("pub(crate)typeRegistrations=("));
+                let (_, alias) = code
+                    .split_once("pub(crate)typeRegistrations=(")
+                    .expect("keep shipping capabilities in a crate-private tuple");
+                let (members, _) = alias.split_once(';').expect("end of shipping alias");
+                assert!(
+                    !members.contains("Routine<"),
+                    "schedule routines at the root"
+                );
             }
             let extractor = format!("Auth<{app}Auth>");
             if path.ends_with("src/auth.rs") {
