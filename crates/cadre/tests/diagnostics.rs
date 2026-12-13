@@ -1486,6 +1486,96 @@ fn build(schema: Schema) {
 }
 
 #[test]
+fn bind_routes_checks_nested_route_sets() {
+    use std::fmt::Write;
+
+    fn fixture(children: usize, routes: usize, inputs: usize, missing: bool) -> String {
+        let mail = "Service<Mail>, ".repeat(inputs);
+        let mut mounts =
+            String::from("let root = Scope::root();\nlet parent = RouteSet::new(&root);\n");
+        for group in 0..children {
+            mounts.push_str("let child = RouteSet::new(&root);\n");
+            for route in 0..routes {
+                let handler = if missing && group + 1 == children && route + 1 == routes {
+                    "late"
+                } else {
+                    "read"
+                };
+                writeln!(
+                    mounts,
+                    r#"let child = child.mount(root.lit("item{group}_{route}").get().route_deps({handler}));"#
+                )
+                .unwrap();
+            }
+            mounts.push_str("let parent = parent.mount(child);\n");
+        }
+        let mut source = format!(
+            r#"
+#[derive(Default)]
+struct Inbox;
+#[derive(Clone)]
+struct Mail;
+type Inputs = ({mail});
+async fn read(_: &Cx, _: Inputs) -> Result<&'static str> {{ Ok("ok") }}
+fn wrap<M: TypedMountable + 'static>(item: M) -> impl TypedMountable<Needs = M::Needs> {{
+    RouteSet::new(&Scope::root()).mount(item)
+}}
+fn build(schema: Schema) {{
+    let plan = cadre::app!().database::<PrimaryDb>(schema).provide(Mail);
+    plan.bind_routes(|_: Inbox| {{
+        {mounts}
+        parent
+    }});
+}}
+"#
+        );
+        if missing {
+            writeln!(
+                source,
+                r#"
+#[derive(Clone)]
+struct Late;
+type LateInputs = ({}Service<Late>);
+async fn late(_: &Cx, _: LateInputs) -> Result<&'static str> {{ Ok("ok") }}"#,
+                "Service<Mail>, ".repeat(inputs - 1)
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                source,
+                r#"
+fn checked(router: CheckedRouter<RouteNeeds<Service<Mail>>>) {{
+    {mounts}
+    let _ = router.mount_sub(parent);
+}}"#
+            )
+            .unwrap();
+        }
+        source
+    }
+
+    for (children, routes, inputs) in [
+        (1, 16, 8),
+        (1, 11, 12),
+        (1, 16, 12),
+        (1, 17, 12),
+        (4, 4, 12),
+    ] {
+        let (success, stderr) = compile(&fixture(children, routes, inputs, false));
+        assert!(
+            success,
+            "{children} children × {routes} routes × {inputs} inputs\n{stderr}"
+        );
+    }
+    missing_dependency(
+        "nested_late_missing_provider",
+        &fixture(1, 16, 12, true),
+        "missing service `Late` required by `Inbox`",
+        ".service::<Late>() or .provide(...) or Service<Late> in a module",
+    );
+}
+
+#[test]
 fn bind_routes_checks_three_hundred_mounts() {
     use std::fmt::Write;
 

@@ -70,7 +70,17 @@ macro_rules! pages {
         pages!(@append <$base as Store>::Push<$head>; $($rest)*)
     };
 
-    // A single page can expose the traditional flat TypedMountable::Needs.
+    // A singleton must preserve even an opaque M::Needs exactly. For multiple
+    // mounts, flatten only when the join is bounded by the page width.
+    (@needs $head:ident) => { $head };
+    (@needs $head:ident $($rest:ident)+) => {
+        pages!(@select [pages!(@join $head $($rest)+)] $head $($rest)+)
+    };
+    (@select [$flat:ty]) => { $flat };
+    (@select [$flat:ty] $head:ident $($rest:ident)*) => {
+        <$head as List>::IfSimpleMount<pages!(@select [$flat] $($rest)*), Self>
+    };
+
     (@join $head:ident) => { $head };
     (@join $head:ident $($rest:ident)+) => {
         <$head as List>::Join<pages!(@join $($rest)+)>
@@ -86,10 +96,12 @@ macro_rules! pages {
         impl<T: List, $($key: List),*> List for Page<($($key,)*), T> {
             type Tagged<Owner> = Page<($($key::Tagged<Owner>,)*), T::Tagged<Owner>>;
             type Join<U: List> = Page<(Self, U), Nil>;
+            type IfEmpty<Empty: List, Other: List> = Other;
+            type IfSimpleMount<Flat: List, Grouped: List> = Grouped;
         }
 
         impl<$($key: List),*> MountNeeds for Page<($($key,)*), Nil> {
-            type Needs = pages!(@join $($key)+);
+            type Needs = pages!(@needs $($key)+);
         }
 
         impl<P: List, T, W, $($key, $proof),*>
@@ -278,17 +290,25 @@ where
 pub trait List {
     type Tagged<Owner>: List;
     type Join<T: List>: List;
+    #[doc(hidden)]
+    type IfEmpty<Empty: List, Other: List>: List;
+    #[doc(hidden)]
+    type IfSimpleMount<Flat: List, Grouped: List>: List;
 }
 impl List for Nil {
     type Tagged<Owner> = Nil;
     type Join<T: List> = T;
+    type IfEmpty<Empty: List, Other: List> = Empty;
+    type IfSimpleMount<Flat: List, Grouped: List> = Flat;
 }
 impl<H, T: List> List for Cons<H, T> {
     type Tagged<Owner> = Cons<Need<H, Owner>, T::Tagged<Owner>>;
     type Join<U: List> = Cons<H, T::Join<U>>;
+    type IfEmpty<Empty: List, Other: List> = Other;
+    type IfSimpleMount<Flat: List, Grouped: List> = T::IfEmpty<Flat, Grouped>;
 }
-/// Keep small route sets compatible with flat route declarations. Once a set
-/// spans pages, preserve the groups when mounting it in another checked tree.
+/// Preserve flat declarations for simple single-page sets and keep larger
+/// proofs grouped when mounting a set in another checked tree.
 #[doc(hidden)]
 pub trait MountNeeds: List {
     type Needs: List;
