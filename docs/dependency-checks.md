@@ -31,6 +31,12 @@ Paging reduces compiler recursion depth but lookup still scans pages and the com
 
 A `Service<S>` input resolves to the wrapper itself. It holds one clone of the registered `S`, supports dereferencing and yields the owned value through `.into_inner()`. For example, `SyncShipment` declares `type Inputs = (Service<CarrierClient>, Service<AuditSink>)` and receives `(carrier, audit): Self::Inputs`. Dispatch’s `RollupDayMetrics` also receives `Self::Inputs` for `(Service<AuditSink>, Db<AnalyticsDb>)`.
 
+### Find a repeated service
+
+If rustc reports E0283 at route finalization and lists multiple ways to satisfy the same service key, look for two providers of the type inside `Service<S>`. Search module `Registrations` tuples for `Service<S>`, check whether a module was installed twice, and inspect direct `.service::<S>()` and `.provide(value)` calls. Multiple consumers can share one provider. Remove the extra registration. To substitute a test value for an existing provider, use `.test().replace(value)`.
+
+An unused service has no lookup for rustc to check. Startup still rejects a duplicate and reports the first and repeated providers. Count service registrations from one in installation order, including provided values and services inside module tuples. Skip databases, jobs and other registrations. Each position includes the full module path, the explicit domain label or `root` for an ungrouped call.
+
 ### Query and transact by database marker
 
 In an HTTP request, all handles for the same database marker share a guard. This includes primary `Db` and `Db<PrimaryDb>`. Queries can overlap, but finish or drop them before starting a transaction. While a transaction is active, a fresh lookup, a query on another handle or a second transaction for that marker fails. Other markers remain available. A transaction on `Db<AnalyticsDb>` has type `Tx<'_, AnalyticsDb>` and commits independently of primary work. Cadre provides no cross-database atomicity.
@@ -88,6 +94,8 @@ The concrete `Registrations` type lets rustc compute which providers and needs a
 Group membership and priority come from the typed declaration. TOML can change the shared maximum (`[limits.budget]` with `max`) and override even an explicit member cap (`[jobs.policy.trace]` with `concurrency`). These settings leave membership and dependency proofs unchanged. Duplicate unused jobs still fail runtime validation as they do inline.
 
 ### Reading the dependency tree
+
+Both tree formats use short module names such as `Shipping` when unique. If `shipping::Module` and `billing::Module` would both display as `Module`, their headings, JSON domains and dependency references use full Rust paths. Explicit `.domain(...)` labels stay as written.
 
 Run `cargo run --offline -p dispatch -- describe --tree`. Under Shipping, `SyncShipment` needs the service `Audit::AuditSink`. The routine `TrackingSweep` enqueues `SyncShipment`. An enqueue edge identifies a producer, so following it does not imply booting the job's dependencies. Root routes target `Billing::PaymentGateway` and `Shipping::FraudScorer`. Billing's webhook job and Reporting's rollup also depend on `Audit::AuditSink`. Look under Notifications for Mailer. The plan applies configuration overrides before displaying job caps and shared limit maxima.
 

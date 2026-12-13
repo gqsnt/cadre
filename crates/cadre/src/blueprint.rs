@@ -32,7 +32,7 @@ use crate::{
     toasty::Db as RawDb,
 };
 
-use crate::composition::{Graph, Kind};
+use crate::composition::{Domain, Graph, Kind};
 use crate::env::{
     AuthKey, DbKey, Env, Full, InputNeeds, JobKey, MountNeeds, Nil, Satisfies, Store, SvcKey,
     TagNeeds,
@@ -147,7 +147,9 @@ impl<Dbs: Store, Svcs: Store, Jobs: Store, Auths: Store, R: Store, I, Slot>
         fake: S,
     ) -> WithProvided<Dbs, Svcs, Jobs, Auths, R, I, S> {
         self.app.graph.add::<S>(Kind::Provided, None);
-        self.app.services.provide(fake);
+        self.app
+            .services
+            .provide(fake, self.app.graph.domain.name());
         AppBuilder::wrap(self.app)
     }
     pub fn auth_managed<L: IdentityLoader>(self) -> WithAuth<Dbs, Svcs, Jobs, Auths, R, I, L> {
@@ -188,11 +190,19 @@ impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     /// Label a private registration fragment. Both boundaries consume any pending job slot.
     #[doc(hidden)]
     pub fn domain<Q, N: Store, J, End>(
-        mut self,
+        self,
         name: &'static str,
         install: impl FnOnce(AppBuilder<P, R, I>) -> AppBuilder<Q, N, J, End>,
     ) -> AppBuilder<Q, N, J> {
-        let previous = self.app.graph.domain.replace(name);
+        self.install_domain(Domain::Explicit(name), install)
+    }
+
+    fn install_domain<Q, N: Store, J, End>(
+        mut self,
+        domain: Domain,
+        install: impl FnOnce(AppBuilder<P, R, I>) -> AppBuilder<Q, N, J, End>,
+    ) -> AppBuilder<Q, N, J> {
+        let previous = std::mem::replace(&mut self.app.graph.domain, domain);
         let mut app = install(AppBuilder::wrap(self.app)).app;
         app.graph.domain = previous;
         AppBuilder::wrap(app)
@@ -631,7 +641,12 @@ impl App {
 
     fn register_service<S: define::Service>(mut self, opaque: bool) -> Self {
         self.graph.add::<S>(Kind::Service, None).opaque = opaque;
-        self.services.register::<S>();
+        let method = match self.graph.domain {
+            Domain::Module(_) => "Registrations",
+            _ => ".service()",
+        };
+        self.services
+            .register_in::<S>(self.graph.domain.name(), method);
         self
     }
 

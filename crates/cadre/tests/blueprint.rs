@@ -295,7 +295,7 @@ async fn reports_duplicate_services_and_deterministic_cycles() {
     assert_eq!(
         error.errors(),
         [
-            "duplicate service declaration for `blueprint::Left`",
+            "duplicate service declaration for `blueprint::Left`: service registration #1 in root via .service() and service registration #3 in root via .service()",
             "service dependency cycle: blueprint::Left -> blueprint::Right -> blueprint::Left",
         ]
     );
@@ -306,6 +306,32 @@ async fn reports_duplicate_services_and_deterministic_cycles() {
     graph
         .validate(&ServiceOverrides::new().replace(Left))
         .unwrap();
+}
+
+#[tokio::test]
+async fn unused_duplicate_reports_both_providers_in_service_order() {
+    struct Notifications;
+    impl define::Module for Notifications {
+        type Registrations = Service<Mailer>;
+    }
+
+    let error = cadre::app!()
+        .database::<PrimaryDb>(EMPTY_SCHEMA)
+        .module::<Notifications>()
+        .provide(42u32)
+        .provide(Mailer("test".into()))
+        .routes_unchecked_with(|_| Ok(EmptyRoutes(Scope::root())))
+        .build_with_config(ResolvedConfig::test(), ServiceOverrides::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.errors(),
+        [format!(
+            "duplicate service declaration for `{}`: service registration #1 in {} via Registrations and service registration #3 in root via .provide()",
+            std::any::type_name::<Mailer>(),
+            std::any::type_name::<Notifications>(),
+        )]
+    );
 }
 
 struct MailQueue;

@@ -130,13 +130,10 @@ where
     type Out = AppBuilder<Q, N, J>;
 
     fn apply(builder: AppBuilder<P, R, I, Slot>) -> Self::Out {
-        let name = type_name::<M>();
-        let label = if name.contains('<') {
-            name
-        } else {
-            name.rsplit("::").next().unwrap_or(name)
-        };
-        builder.domain(label, M::Registrations::apply)
+        builder.install_domain(
+            super::Domain::Module(type_name::<M>()),
+            M::Registrations::apply,
+        )
     }
 }
 
@@ -409,6 +406,24 @@ impl<S: Step, const CAN_CAP: bool> AppPlan<S, CAN_CAP> {
         self.append::<Service<T>>(PhantomData)
     }
 
+    /// Register a value once. Two providers make a used service ambiguous.
+    ///
+    /// ```compile_fail,E0283
+    /// use cadre::prelude::*;
+    /// #[derive(Clone)]
+    /// struct Client;
+    /// impl define::Service for Client {
+    ///     type Inputs = Service<String>;
+    ///     fn boot(_: Self::Inputs) -> Result<Self> { Ok(Client) }
+    /// }
+    /// fn app<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) -> App {
+    ///     cadre::app!().database::<PrimaryDb>(schema)
+    ///         .provide(String::from("first"))
+    ///         .provide(String::from("second"))
+    ///         .service::<Client>()
+    ///         .routes::<R>()
+    /// }
+    /// ```
     pub fn provide<T: Clone + Send + Sync + 'static>(self, value: T) -> AppPlan<S::Out>
     where
         S: Push<Provide<T>>,

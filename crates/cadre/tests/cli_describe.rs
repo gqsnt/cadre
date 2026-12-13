@@ -531,6 +531,78 @@ async fn production_describe_loads_the_overlay_without_secrets_or_database_files
     assert!(!path.exists());
 }
 
+mod billing {
+    pub(super) struct Module;
+    impl cadre::define::Module for Module {
+        type Registrations = cadre::Service<super::WebhookKey>;
+    }
+}
+
+mod shipping {
+    pub(super) struct Module;
+    impl cadre::define::Module for Module {
+        type Registrations = cadre::Service<Client>;
+    }
+
+    #[derive(Clone)]
+    pub(super) struct Client;
+    impl cadre::define::Service for Client {
+        type Inputs = cadre::Service<super::WebhookKey>;
+        fn boot(_: Self::Inputs) -> cadre::Result<Self> {
+            panic!("describe must not boot services")
+        }
+    }
+}
+
+#[tokio::test]
+async fn tree_qualifies_colliding_modules_and_their_cross_domain_edge() -> Result<()> {
+    let dir = TestDir::new();
+    let config = dir.write("cadre.toml", TEST_CONFIG);
+    let args = [
+        "app",
+        "--config",
+        config.to_str().unwrap(),
+        "describe",
+        "--tree",
+        "--json",
+    ];
+    let app = || {
+        cadre::app!()
+            .database::<PrimaryDb>(EMPTY_SCHEMA)
+            .module::<shipping::Module>()
+            .module::<billing::Module>()
+            .domain("custom::Module", |app| app.provide(42u32))
+            .routes_unchecked_with(|_| Ok(Routes(Scope::root())))
+    };
+    let shipping = std::any::type_name::<shipping::Module>();
+    let billing = std::any::type_name::<billing::Module>();
+    let mut output = Vec::new();
+    app().run_with(args, &mut output).await?;
+    let tree: serde_json::Value = serde_json::from_slice(&output)?;
+    assert_eq!(tree["nodes"][1]["domain"], shipping);
+    assert_eq!(tree["nodes"][2]["domain"], billing);
+    assert_eq!(tree["nodes"][3]["domain"], "custom::Module");
+    assert_eq!(tree["edges"][0]["owner_domain"], shipping);
+    assert_eq!(tree["edges"][0]["target_domain"], billing);
+
+    output.clear();
+    app()
+        .run_with(args[..5].iter().copied(), &mut output)
+        .await?;
+    let text = String::from_utf8(output)?;
+    assert!(
+        text.contains(&format!(
+            "{shipping}\n  service Client\n    needs service {billing}::WebhookKey"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("{billing}\n  service WebhookKey")),
+        "{text}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn tree_uses_checked_inputs_even_when_a_route_factory_needs_runtime_state() -> Result<()> {
     #[derive(Clone)]

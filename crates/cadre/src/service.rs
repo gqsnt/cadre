@@ -205,7 +205,25 @@ fn install<S: Clone + Send + Sync + 'static>(
 }
 
 type ServiceFactory = dyn Fn(&ServiceResolver<'_>) -> Result<Value> + Send + Sync;
+
+struct Provider {
+    number: usize,
+    domain: &'static str,
+    method: &'static str,
+}
+
+impl std::fmt::Display for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "service registration #{} in {} via {}",
+            self.number, self.domain, self.method
+        )
+    }
+}
+
 struct Declaration {
+    provider: Provider,
     name: &'static str,
     dependencies: Vec<(TypeId, &'static str)>,
     sections: Vec<&'static str>,
@@ -229,7 +247,12 @@ impl ServiceGraph {
 
     /// Declares a service. Duplicate types are reported when the graph is validated.
     pub fn register<S: Service>(&mut self) {
+        self.register_in::<S>("root", ".register()");
+    }
+
+    pub(crate) fn register_in<S: Service>(&mut self, domain: &'static str, method: &'static str) {
         self.insert::<S>(Declaration {
+            provider: self.provider(domain, method),
             name: type_name::<S>(),
             dependencies: S::Inputs::named_dependencies(),
             sections: S::Inputs::sections(),
@@ -239,9 +262,14 @@ impl ServiceGraph {
         });
     }
 
-    pub(crate) fn provide<S: Clone + Send + Sync + 'static>(&mut self, value: S) {
+    pub(crate) fn provide<S: Clone + Send + Sync + 'static>(
+        &mut self,
+        value: S,
+        domain: &'static str,
+    ) {
         let value: Value = Arc::new(value);
         self.insert::<S>(Declaration {
+            provider: self.provider(domain, ".provide()"),
             name: type_name::<S>(),
             dependencies: vec![],
             sections: vec![],
@@ -251,6 +279,14 @@ impl ServiceGraph {
         });
     }
 
+    fn provider(&self, domain: &'static str, method: &'static str) -> Provider {
+        Provider {
+            number: self.order.len() + self.errors.len() + 1,
+            domain,
+            method,
+        }
+    }
+
     fn insert<S: 'static>(&mut self, declaration: Declaration) {
         let id = TypeId::of::<S>();
         match self.declarations.entry(id) {
@@ -258,9 +294,14 @@ impl ServiceGraph {
                 self.order.push(id);
                 entry.insert(declaration);
             }
-            Entry::Occupied(_) => self.errors.push((
+            Entry::Occupied(entry) => self.errors.push((
                 id,
-                format!("duplicate service declaration for `{}`", type_name::<S>()),
+                format!(
+                    "duplicate service declaration for `{}`: {} and {}",
+                    declaration.name,
+                    entry.get().provider,
+                    declaration.provider
+                ),
             )),
         }
     }
