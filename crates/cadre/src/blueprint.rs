@@ -34,7 +34,8 @@ use crate::{
 
 use crate::composition::{Graph, Kind};
 use crate::env::{
-    AuthKey, DbKey, Env, InputNeeds, JobKey, MountNeeds, Nil, Satisfies, Store, SvcKey, TagNeeds,
+    AuthKey, DbKey, Env, Full, InputNeeds, JobKey, MountNeeds, Nil, Satisfies, Store, SvcKey,
+    TagNeeds,
 };
 use cadre_jobs::{Limit, Priority, RoutineRegistry, WorkPlan};
 
@@ -109,7 +110,7 @@ impl<I> AppBuilder<Env, Nil, I> {
         self
     }
 }
-type WithRoutes<Q, R> = <Q as Store>::Push<TagNeeds<<R as TypedRouteTree>::Needs, R>>;
+type WithRoutes<Q, R> = Full<<Q as Store>::Push<TagNeeds<<R as TypedRouteTree>::Needs, R>>>;
 type WithInputs<R, T, Owner> = <R as Store>::Push<TagNeeds<<T as InputNeeds>::Needs, Owner>>;
 type WithDatabase<Dbs, Svcs, Jobs, Auths, R, I, D> =
     AppBuilder<Env<<Dbs as Store>::Push<DbKey<D>>, Svcs, Jobs, Auths>, R, I>;
@@ -246,9 +247,10 @@ impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     where
         Owner: Default + 'static,
         N: MountNeeds + 'static,
-        P: Satisfies<R, AppProof> + Satisfies<TagNeeds<N, Owner>, RouteProof>,
+        P: Satisfies<Full<R>, AppProof>,
+        P: Satisfies<TagNeeds<N, Owner>, RouteProof>,
     {
-        self.app.graph.collect::<P, R, AppProof>();
+        self.app.graph.collect::<P, Full<R>, AppProof>();
         self.app
             .graph
             .collect_bindings::<P, TagNeeds<N, Owner>, RouteProof>();
@@ -280,7 +282,8 @@ impl<P, Req: Store, I, Slot> AppBuilder<P, Req, I, Slot> {
     where
         R: Default + 'static,
         N: MountNeeds + 'static,
-        P: Satisfies<Req, I> + Satisfies<TagNeeds<N, R>, J>,
+        P: Satisfies<Full<Req>, I>,
+        P: Satisfies<TagNeeds<N, R>, J>,
     {
         self.finish_bindings::<R, N, I, J>(bind)
     }
@@ -290,8 +293,8 @@ impl<P, Req: Store, I, Slot> AppBuilder<P, Req, I, Slot> {
     ///
     /// ```compile_fail,E0277
     /// use cadre::prelude::*;
-    /// fn legacy<R: RouteTree + Default + 'static>() {
-    ///     cadre::app!().routes::<R>();
+    /// fn legacy<R: RouteTree + Default + 'static>(schema: Schema) {
+    ///     cadre::app!().database::<PrimaryDb>(schema).routes::<R>();
     /// }
     /// ```
     pub fn routes<R>(self) -> App
@@ -321,9 +324,9 @@ impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
         make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,
     ) -> App
     where
-        P: Satisfies<R, I>,
+        P: Satisfies<Full<R>, I>,
     {
-        self.finish::<T, R, I>(make, true)
+        self.finish::<T, Full<R>, I>(make, true)
     }
     pub fn debug_fallback_dir(&self) -> Option<&Path>
     where
@@ -544,7 +547,9 @@ pub mod advanced {
 ///     type Inputs = cadre::Service<String>;
 ///     fn boot(_: Self::Inputs) -> cadre::Result<Self> { Ok(Self) }
 /// }
-/// let app: cadre::App = cadre::app!().bind_routes(|(): ()| RouteSet::new(&Scope::root()));
+/// let schema = cadre::Schema::sqlite(cadre::toasty::ModelSet::new, Default::default());
+/// let app: cadre::App = cadre::app!().database::<cadre::PrimaryDb>(schema)
+///     .bind_routes(|(): ()| RouteSet::new(&Scope::root()));
 /// let _ = app.service::<Down>();
 /// ```
 #[must_use]

@@ -23,8 +23,8 @@ use crate::{
 ///     type Inputs = ();
 ///     fn boot(_: ()) -> Result<Self> { Ok(Self) }
 /// }
-/// fn missing<R: TypedRouteTree<Needs = RouteNeeds<Service<Brand>>> + Default + 'static>() {
-///     cadre::app!().routes::<R>();
+/// fn missing<R: TypedRouteTree<Needs = RouteNeeds<Service<Brand>>> + Default + 'static>(schema: Schema) {
+///     cadre::app!().database::<PrimaryDb>(schema).routes::<R>();
 /// }
 /// ```
 ///
@@ -50,8 +50,8 @@ pub use cadre_jobs::Service;
 ///
 /// ```compile_fail,E0277
 /// use cadre::prelude::*;
-/// fn missing<J: define::Job, R: TypedRouteTree<Needs = RouteNeeds<Job<J>>> + Default + 'static>() {
-///     cadre::app!().routes::<R>();
+/// fn missing<J: define::Job, R: TypedRouteTree<Needs = RouteNeeds<Job<J>>> + Default + 'static>(schema: Schema) {
+///     cadre::app!().database::<PrimaryDb>(schema).routes::<R>();
 /// }
 /// ```
 ///
@@ -59,8 +59,8 @@ pub use cadre_jobs::Service;
 ///
 /// ```compile_fail,E0277
 /// use cadre::prelude::*;
-/// fn missing<L: Limit, R: TypedRouteTree<Needs = RouteNeeds<Job<cadre::PurgeExpiredFlash>>> + Default + 'static>() {
-///     cadre::app!()
+/// fn missing<L: Limit, R: TypedRouteTree<Needs = RouteNeeds<Job<cadre::PurgeExpiredFlash>>> + Default + 'static>(schema: Schema) {
+///     cadre::app!().database::<PrimaryDb>(schema)
 ///         .concurrency::<L>(1, |g| g.job::<cadre::PurgeExpiredIdempotency>(Priority::Low))
 ///         .routes::<R>();
 /// }
@@ -70,13 +70,13 @@ pub use cadre_jobs::Service;
 ///
 /// ```compile_fail,E0277
 /// use cadre::prelude::*;
-/// fn missing<J, L, R>()
+/// fn missing<J, L, R>(schema: Schema)
 /// where
 ///     J: define::Job<Inputs = Service<String>>,
 ///     L: Limit,
 ///     R: TypedRouteTree<Needs = RouteNeeds<Job<J>>> + Default + 'static,
 /// {
-///     cadre::app!()
+///     cadre::app!().database::<PrimaryDb>(schema)
 ///         .concurrency::<L>(1, |g| g.job::<J>(Priority::High))
 ///         .routes::<R>();
 /// }
@@ -93,11 +93,11 @@ pub use cadre_jobs::Enqueue as Job;
 ///
 /// ```compile_fail,E0277
 /// use cadre::prelude::*;
-/// fn missing<L: IdentityLoader, R>()
+/// fn missing<L: IdentityLoader, R>(schema: Schema)
 /// where
 ///     R: TypedRouteTree<Needs = RouteNeeds<Auth<ManagedAuth<L>>>> + Default + 'static,
 /// {
-///     cadre::app!().routes::<R>();
+///     cadre::app!().database::<PrimaryDb>(schema).routes::<R>();
 /// }
 /// ```
 ///

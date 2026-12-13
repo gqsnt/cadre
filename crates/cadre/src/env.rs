@@ -3,8 +3,8 @@
 //!
 //! ```
 //! use cadre::prelude::*;
-//! fn wired<J: define::Job<Inputs = Service<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() -> App {
-//!     cadre::app!()
+//! fn wired<J: define::Job<Inputs = Service<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) -> App {
+//!     cadre::app!().database::<PrimaryDb>(schema)
 //!         .concurrency::<L>(2, |g| g.job::<J>(Priority::High))
 //!         .provide(String::new())
 //!         .routes::<R>()
@@ -19,8 +19,8 @@
 //!     type Inputs = Service<String>;
 //!     fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
 //! }
-//! fn missing<R: RouteTree + 'static>(routes: R) {
-//!     let _ = cadre::app!().service::<Client>().routes_unchecked_with(move |_| Ok(routes));
+//! fn missing<R: RouteTree + 'static>(schema: Schema, routes: R) {
+//!     let _ = cadre::app!().database::<PrimaryDb>(schema).service::<Client>().routes_unchecked_with(move |_| Ok(routes));
 //! }
 //! ```
 //!
@@ -41,8 +41,8 @@
 //!
 //! ```compile_fail,E0277
 //! use cadre::prelude::*;
-//! fn standalone<J: define::Job<Inputs = Service<String>>, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
-//!     let _ = cadre::app!().job::<J>().routes::<R>();
+//! fn standalone<J: define::Job<Inputs = Service<String>>, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) {
+//!     let _ = cadre::app!().database::<PrimaryDb>(schema).job::<J>().routes::<R>();
 //! }
 //! ```
 //!
@@ -56,12 +56,24 @@
 //!
 //! ```compile_fail,E0277
 //! use cadre::prelude::*;
-//! fn missing<J: define::Job<Inputs = Service<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
-//!     let _ = cadre::app!().concurrency::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
+//! fn missing<J: define::Job<Inputs = Service<String>>, L: Limit, R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) {
+//!     let _ = cadre::app!().database::<PrimaryDb>(schema).concurrency::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
 //! }
 //! ```
 use crate::{AppClock, Config, ConfigSection, Db, Delegated, Service};
 pub use cadre_core::env::*;
+
+/// Proof-only requirement for a full app. The default visitor adds no graph edge.
+#[doc(hidden)]
+pub struct ImplicitPrimary;
+
+impl<D, S, J, A, I> Has<ImplicitPrimary, I> for Env<D, S, J, A> where
+    Self: Has<Cons<Need<DbKey<crate::PrimaryDb>, crate::App>, Nil>, I>
+{
+}
+
+// Check declared inputs first so explicit dependencies retain their owner.
+pub(crate) type Full<R> = Page<(R, ImplicitPrimary), Nil>;
 
 /// Common mapping for service, HTTP, job and routine inputs. Custom input
 /// implementations can opt in without changing their runtime traits.

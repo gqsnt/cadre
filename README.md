@@ -16,7 +16,7 @@ Replace `describe` with `serve` to start the application with its development co
 
 ## Application declarations
 
-`cadre::app!()` returns an `AppPlan`. You can mix direct registrations with named modules in the same chain. [Dispatch](examples/dispatch/src/lib.rs) starts with two databases and `.module::<Billing>()`. The prelude brings `.concurrency::<Mailer>(2, |group| …)` and `.routes::<AppRoutes>()` into scope. The plan checks dependencies when you finalize routes, so a provider can come after its consumer.
+`cadre::app!()` returns an `AppPlan`. You can mix direct registrations with named modules in the same chain. [Dispatch](examples/dispatch/src/lib.rs) starts with two databases and `.module::<Billing>()`. The prelude brings `.concurrency::<Mailer>(2, |group| …)` and `.routes::<AppRoutes>()` into scope. The plan checks dependencies when you finalize routes, so a provider can come after its consumer. Every full application requires `.database::<PrimaryDb>(schema)` before finalization, even with an empty HTTP root or `.routes_unchecked_with(...)`.
 
 [Starter](examples/starter/src/lib.rs) shows the smallest declaration in the examples.
 
@@ -68,7 +68,7 @@ For example, [Backroom’s mail provider](examples/backroom/src/jobs.rs) takes `
 
 ### Compile-checked HTTP handlers
 
-In Starter, Backroom and Dispatch, all HTTP handler database, service, job and auth backend dependencies are checked end to end at compile time. Declare them as handler parameters with extractors from `cadre::prelude::*`.
+In Starter, Backroom and Dispatch, all HTTP handler database, service, job and auth backend dependencies are checked end to end at compile time. Declare them as handler parameters with extractors from `cadre::prelude::*`. Typed handlers infer their dependencies without importing `FromCx`. Custom extractor authors can import `cadre::FromCx` explicitly.
 
 | Extractor | Required registration |
 | --- | --- |

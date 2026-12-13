@@ -1,5 +1,5 @@
 use cadre::{
-    ActorId, CancellationToken, MigrationSet,
+    ActorId, CancellationToken, FromCx, MigrationSet,
     data::garde::{Path, Report, Validate},
     jobs::{JobAuthKind, ProcessOutcome},
     prelude::*,

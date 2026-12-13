@@ -36,12 +36,14 @@ fn fragments_compose_in_either_order() {
     let _ = app
         .module::<Audit>()
         .auth_managed::<DispatchIdentity>()
+        .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .routes::<Routes>();
 
     let app = cadre::app!().into_builder().module::<Audit>();
     let _ = app
         .module::<Shipping>()
         .auth_managed::<DispatchIdentity>()
+        .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .routes_typed_with(|_| Ok(Routes::default()));
 }
 
@@ -51,6 +53,7 @@ fn compact_plan_accepts_audit_before_shipping_with_a_route_factory() {
         .module::<Audit>()
         .module::<Shipping>()
         .auth_managed::<DispatchIdentity>()
+        .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .routes_typed_with(|_| Ok(Routes::default()));
 }
 
@@ -64,6 +67,7 @@ fn shipping_accepts_a_provided_sink() -> Result<()> {
         .provide(sink)
         .module::<Shipping>()
         .auth_managed::<DispatchIdentity>()
+        .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .routes::<Routes>();
     Ok(())
 }

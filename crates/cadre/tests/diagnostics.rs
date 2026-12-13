@@ -4,8 +4,10 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{self, Command},
-    sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 static CHECK: Mutex<()> = Mutex::new(());
@@ -13,14 +15,22 @@ static CHECK: Mutex<()> = Mutex::new(());
 struct Fixture(PathBuf);
 
 impl Fixture {
-    fn new(cadre_dir: &Path, workspace: &Path, target: &Path) -> Self {
+    fn new(cadre_dir: &Path, workspace: &Path, target: &Path, source: &str) -> Self {
         fs::create_dir_all(target).unwrap();
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = target.join(format!("fixture-{}-{nonce}", process::id()));
-        fs::create_dir(&dir).unwrap();
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = target.join(format!("fixture-{}-{id}", process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create fixture directory: {e}"),
+            }
+        };
+        // FNV-1a keeps Cargo artifacts distinct even for same-size, same-mtime variants.
+        let hash = source.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
         let fixture = Self(dir);
         fs::copy(workspace.join("Cargo.lock"), fixture.0.join("Cargo.lock")).unwrap();
         fs::write(
@@ -30,11 +40,12 @@ impl Fixture {
 [workspace]
 
 [package]
-name = "diagnostic-fixture"
+name = "f{hash:016x}"
 version = "0.0.0"
 edition = "2024"
 
 [lib]
+name = "f{hash:016x}"
 path = "lib.rs"
 
 [dependencies]
@@ -75,12 +86,9 @@ fn compile(source: &str) -> (bool, String) {
     let target = workspace.join("target/diagnostics-check");
     let output = {
         let _guard = CHECK.lock().unwrap();
-        let fixture = Fixture::new(&cadre_dir, workspace, &target);
-        fs::write(
-            fixture.0.join("lib.rs"),
-            format!("use cadre::prelude::*;\n{source}"),
-        )
-        .unwrap();
+        let source = format!("use cadre::prelude::*;\n{source}");
+        let fixture = Fixture::new(&cadre_dir, workspace, &target, &source);
+        fs::write(fixture.0.join("lib.rs"), source).unwrap();
         Command::new(cargo)
             .current_dir(&fixture.0)
             .args([
@@ -160,6 +168,95 @@ fn job_inputs_cannot_be_optional() {
 }
 
 #[test]
+fn full_apps_require_primary_at_every_finalizer() {
+    for start in ["cadre::app!()", "cadre::app!().into_builder()"] {
+        for finish in [
+            "bind_routes(|_: ()| RouteSet::new(&Scope::root()))",
+            "routes::<R>()",
+            "routes_typed_with(|_| Ok(R::default()))",
+            "routes_unchecked_with(|_| Ok(R::default()))",
+        ] {
+            let fixture = |registration: &str| {
+                format!(
+                    r#"
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) {{
+    let app = {start}{registration};
+    app.{finish};
+}}
+"#
+                )
+            };
+            missing_dependency(
+                &format!("{start}.{finish}"),
+                &fixture(""),
+                "missing database `PrimaryDb` required by `App`",
+                ".database::<PrimaryDb>(...) before finalizing routes",
+            );
+            let (success, stderr) = compile(&fixture(".database::<PrimaryDb>(schema)"));
+            assert!(success, "{start}.{finish}\n{stderr}");
+        }
+    }
+}
+
+#[test]
+fn primary_is_required_after_builder_transitions_and_managed_work() {
+    for chain in [
+        ".housekeeping(Housekeeping::Disabled)",
+        r#".domain("empty", |app| app)"#,
+        ".auth_managed::<L>().job::<J>()",
+        ".auth_managed::<L>().work::<C>(Housekeeping::Disabled)",
+        ".database::<AnalyticsDb>(schema)",
+    ] {
+        missing_dependency(
+            chain,
+            &format!(
+                r#"
+struct AnalyticsDb;
+impl define::Database for AnalyticsDb {{ const NAME: &'static str = "analytics"; }}
+fn build<L: IdentityLoader, J: define::Job<Inputs = ()>, C: cadre::Catalog>(schema: Schema) {{
+    let app = cadre::app!(){chain};
+    app.bind_routes(|_: ()| RouteSet::new(&Scope::root()));
+}}
+"#
+            ),
+            "missing database `PrimaryDb` required by `App`",
+            ".database::<PrimaryDb>(...) before finalizing routes",
+        );
+    }
+}
+
+#[test]
+fn extractor_lookup_requires_explicit_import_but_typed_handlers_infer() {
+    let lookup = r#"
+#[derive(Clone)]
+struct Mail;
+fn lookup(cx: &Cx) -> Result<Service<Mail>> { Service::<Mail>::from_cx(cx) }
+"#;
+    compile_fail(
+        "prelude_from_cx",
+        lookup,
+        &["error[E0599]", "named `from_cx`", "FromCx"],
+    );
+    let (success, stderr) = compile(&format!("use cadre::FromCx;\n{lookup}"));
+    assert!(success, "{stderr}");
+
+    let (success, stderr) = compile(
+        r#"
+#[derive(Clone)]
+struct Mail;
+async fn inbox(_: &Cx, _: Service<Mail>) -> Result<&'static str> { Ok("ok") }
+fn build(schema: Schema) -> App {
+    cadre::app!().provide(Mail).database::<PrimaryDb>(schema).bind_routes(|_: ()| {
+        let root = Scope::root();
+        RouteSet::new(&root).mount(root.get().route_deps(inbox))
+    })
+}
+"#,
+    );
+    assert!(success, "{stderr}");
+}
+
+#[test]
 fn route_missing_database() {
     missing_dependency(
         "route_missing_database",
@@ -230,8 +327,9 @@ fn route_missing_service() {
     missing_dependency(
         "route_missing_service",
         r#"
-fn build<R: TypedRouteTree<Needs = RouteNeeds<Service<String>>> + Default + 'static>() {
-    cadre::app!().routes::<R>();
+fn build<R: TypedRouteTree<Needs = RouteNeeds<Service<String>>> + Default + 'static>(schema: Schema) {
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.routes::<R>();
 }
 "#,
         "missing service `std::string::String` required by `R`",
@@ -244,8 +342,9 @@ fn route_missing_job() {
     missing_dependency(
         "route_missing_job",
         r#"
-fn build<R: TypedRouteTree<Needs = RouteNeeds<Job<cadre::PurgeExpiredFlash>>> + Default + 'static>() {
-    cadre::app!().routes::<R>();
+fn build<R: TypedRouteTree<Needs = RouteNeeds<Job<cadre::PurgeExpiredFlash>>> + Default + 'static>(schema: Schema) {
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.routes::<R>();
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `R`",
@@ -258,13 +357,14 @@ fn delegated_job_missing_auth() {
     missing_dependency(
         "delegated_job_missing_auth",
         r#"
-fn build<B, J, R>()
+fn build<B, J, R>(schema: Schema)
 where
     B: cadre::AuthBackend,
     J: define::Job<Inputs = Delegated<B>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    cadre::app!().job::<J>().routes::<R>();
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.job::<J>().routes::<R>();
 }
 "#,
         "missing auth backend `B` required by `J`",
@@ -283,8 +383,9 @@ impl define::Service for Client {
     type Inputs = Service<String>;
     fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
 }
-fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
-    cadre::app!().service::<Client>().routes::<R>();
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) {
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.service::<Client>().routes::<R>();
 }
 "#,
         "missing service `std::string::String` required by `Client`",
@@ -297,13 +398,14 @@ fn shared_job_missing_service() {
     missing_dependency(
         "shared_job_missing_service",
         r#"
-fn build<J, L, R>()
+fn build<J, L, R>(schema: Schema)
 where
     J: define::Job<Inputs = Service<String>>,
     L: Limit,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    cadre::app!().concurrency::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.concurrency::<L>(2, |g| g.job::<J>(Priority::High)).routes::<R>();
 }
 "#,
         "missing service `std::string::String` required by `J`",
@@ -316,12 +418,13 @@ fn routine_missing_service() {
     missing_dependency(
         "routine_missing_service",
         r#"
-fn build<T, R>()
+fn build<T, R>(schema: Schema)
 where
     T: define::Routine<Inputs = Service<String>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    cadre::app!().routine::<T>().routes::<R>();
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.routine::<T>().routes::<R>();
 }
 "#,
         "missing service `std::string::String` required by `T`",
@@ -336,12 +439,13 @@ fn routine_missing_named_database() {
         r#"
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
-fn build<T, R>()
+fn build<T, R>(schema: Schema)
 where
     T: define::Routine<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    cadre::app!().routine::<T>().routes::<R>();
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.routine::<T>().routes::<R>();
 }
 "#,
         "missing database `AnalyticsDb` required by `T`",
@@ -356,12 +460,13 @@ fn job_missing_named_database() {
         r#"
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
-fn build<J, R>()
+fn build<J, R>(schema: Schema)
 where
     J: define::Job<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    cadre::app!().job::<J>().routes::<R>();
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.job::<J>().routes::<R>();
 }
 "#,
         "missing database `AnalyticsDb` required by `J`",
@@ -374,12 +479,13 @@ fn http_extension_missing_service() {
     missing_dependency(
         "http_extension_missing_service",
         r#"
-fn build<E, R>()
+fn build<E, R>(schema: Schema)
 where
     E: HttpExtension<Inputs = Service<String>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    cadre::app!().extend::<E>().routes::<R>();
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.extend::<E>().routes::<R>();
 }
 "#,
         "missing service `std::string::String` required by `E`",
@@ -392,8 +498,9 @@ fn routes_typed_with_missing_service() {
     missing_dependency(
         "routes_typed_with_missing_service",
         r#"
-fn build<R: TypedRouteTree<Needs = RouteNeeds<Service<String>>> + 'static>(routes: R) {
-    cadre::app!().routes_typed_with(move |_| Ok(routes));
+fn build<R: TypedRouteTree<Needs = RouteNeeds<Service<String>>> + 'static>(schema: Schema, routes: R) {
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.routes_typed_with(move |_| Ok(routes));
 }
 "#,
         "missing service `std::string::String` required by `R`",
@@ -469,11 +576,12 @@ fn route_missing_auth() {
     missing_dependency(
         "route_missing_auth",
         r#"
-fn build<L: IdentityLoader, R>()
+fn build<L: IdentityLoader, R>(schema: Schema)
 where
     R: TypedRouteTree<Needs = RouteNeeds<Auth<ManagedAuth<L>>>> + Default + 'static,
 {
-    cadre::app!().routes::<R>();
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.routes::<R>();
 }
 "#,
         "missing auth backend `cadre::ManagedAuth<L>` required by `R`",
@@ -548,12 +656,13 @@ fn job_missing_enqueue_target() {
     missing_dependency(
         "job_missing_enqueue_target",
         r#"
-fn build<Producer, R>()
+fn build<Producer, R>(schema: Schema)
 where
     Producer: define::Job<Inputs = ((), Job<cadre::PurgeExpiredFlash>)>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    cadre::app!().job::<Producer>().routes::<R>();
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.job::<Producer>().routes::<R>();
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `Producer`",
@@ -566,12 +675,13 @@ fn routine_missing_enqueue_target() {
     missing_dependency(
         "routine_missing_enqueue_target",
         r#"
-fn build<Producer, R>()
+fn build<Producer, R>(schema: Schema)
 where
     Producer: define::Routine<Inputs = Job<cadre::PurgeExpiredFlash>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    cadre::app!().routine::<Producer>().routes::<R>();
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.routine::<Producer>().routes::<R>();
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `Producer`",
@@ -615,7 +725,11 @@ fn webhook_from_missing_registration() {
     missing_dependency(
         "webhook_from_missing_registration",
         &format!(
-            "{tree}\nfn build() {{ cadre::app!().routes_typed_with(|_| Ok(Hooks(Scope::root()))); }}"
+            r#"{tree}
+fn build(schema: Schema) {{
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.routes_typed_with(|_| Ok(Hooks(Scope::root())));
+}}"#
         ),
         "missing service `Gateway` required by `Hooks`",
         ".service::<Gateway>() or .provide(...) or Service<Gateway> in a module",
@@ -661,14 +775,14 @@ mod shipping {
     }
     pub(crate) use install;
 }
-fn build<Carrier, SyncShipment, TrackingSweep, R>()
+fn build<Carrier, SyncShipment, TrackingSweep, R>(schema: Schema)
 where
     Carrier: Limit,
     SyncShipment: define::Job<Inputs = (Service<CarrierClient>, Service<AuditSink>)>,
     TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = shipping::install!(cadre::app!());
+    let app = shipping::install!(cadre::app!().database::<PrimaryDb>(schema));
     app.routes::<R>();
 }
 "#,
@@ -711,8 +825,9 @@ struct Shipping;
 impl Module for Shipping {
     type Registrations = (Service<CarrierClient>, Concurrency<Carrier, 4, (Capped<Low<SyncShipment>, 2>,)>);
 }
-fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
-    cadre::app!().module::<Shipping>().routes::<R>();
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) {
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.module::<Shipping>().routes::<R>();
 }
 "#,
         "missing service `AuditSink` required by `SyncShipment`",
@@ -731,13 +846,13 @@ mod shipping {
     }
     pub(crate) use install;
 }
-fn build<SyncShipment, TrackingSweep, R>(routes: R)
+fn build<SyncShipment, TrackingSweep, R>(schema: Schema, routes: R)
 where
     SyncShipment: define::Job<Inputs = ()>,
     TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + 'static,
 {
-    let app = shipping::install!(cadre::app!());
+    let app = shipping::install!(cadre::app!().database::<PrimaryDb>(schema));
     app.routes_typed_with(move |_| Ok(routes));
 }
 "#,
@@ -764,8 +879,8 @@ impl<const N: usize> define::Service for Other<N> {
     type Inputs = ();
     fn boot(_: ()) -> Result<Self> { Ok(Self) }
 }
-fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
-    let app = cadre::app!().into_builder()
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) {
+    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder()
 "#,
     );
     for n in 1..300 {
@@ -794,13 +909,13 @@ struct Shipping<T>(std::marker::PhantomData<T>);
 impl<T> Module for Shipping<T> {
     type Registrations = Routine<T>;
 }
-fn build<SyncShipment, TrackingSweep, R>(routes: R)
+fn build<SyncShipment, TrackingSweep, R>(schema: Schema, routes: R)
 where
     SyncShipment: define::Job<Inputs = ()>,
     TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + 'static,
 {
-    let app = cadre::app!().into_builder().module::<Shipping<TrackingSweep>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().module::<Shipping<TrackingSweep>>();
     app.routes_typed_with(move |_| Ok(routes));
 }
 "#,
@@ -821,13 +936,13 @@ struct Shipping<L, J>(std::marker::PhantomData<(L, J)>);
 impl<L, J> Module for Shipping<L, J> {
     type Registrations = Concurrency<L, 4, Capped<Low<J>, 2>>;
 }
-fn build<Carrier, SyncShipment, R>()
+fn build<Carrier, SyncShipment, R>(schema: Schema)
 where
     Carrier: Limit,
     SyncShipment: define::Job<Inputs = Service<CarrierClient>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().into_builder().module::<Shipping<Carrier, SyncShipment>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().module::<Shipping<Carrier, SyncShipment>>();
     app.routes::<R>();
 }
 "#,
@@ -848,12 +963,12 @@ struct Metrics<J>(std::marker::PhantomData<J>);
 impl<J> Module for Metrics<J> {
     type Registrations = Capped<Job<J>, 3>;
 }
-fn build<RollupDayMetrics, R>()
+fn build<RollupDayMetrics, R>(schema: Schema)
 where
     RollupDayMetrics: define::Job<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().into_builder().module::<Metrics<RollupDayMetrics>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().module::<Metrics<RollupDayMetrics>>();
     app.routes::<R>();
 }
 "#,
@@ -872,13 +987,13 @@ struct Shipping<J>(std::marker::PhantomData<J>);
 impl<J> Module for Shipping<J> {
     type Registrations = Job<J>;
 }
-fn build<B, CancelShipment, R>()
+fn build<B, CancelShipment, R>(schema: Schema)
 where
     B: cadre::AuthBackend,
     CancelShipment: define::Job<Inputs = Delegated<B>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().into_builder().module::<Shipping<CancelShipment>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().module::<Shipping<CancelShipment>>();
     app.routes::<R>();
 }
 "#,
@@ -925,12 +1040,12 @@ struct Metrics<J>(std::marker::PhantomData<J>);
 impl<J> Module for Metrics<J> {
     type Registrations = (Job<J>,);
 }
-fn build<Rollup, R>()
+fn build<Rollup, R>(schema: Schema)
 where
     Rollup: define::Job<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().module::<Metrics<Rollup>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).module::<Metrics<Rollup>>();
     app.routes::<R>();
 }
 "#,
@@ -952,8 +1067,8 @@ impl define::Service for Ledger {
     type Inputs = Service<Audit>;
     fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
 }
-fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
-    let plan = cadre::app!().service::<Ledger>().provide(42_u32);
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) {
+    let plan = cadre::app!().database::<PrimaryDb>(schema).service::<Ledger>().provide(42_u32);
     plan.routes::<R>();
 }
 "#,
@@ -980,8 +1095,8 @@ struct Billing;
 impl Module for Billing {
     type Registrations = (Service<Ledger>,);
 }
-fn build<R: TypedRouteTree<Needs = cadre::Nil> + 'static>(routes: R) {
-    let app = cadre::app!().module::<Billing>().provide(42_u32);
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + 'static>(schema: Schema, routes: R) {
+    let app = cadre::app!().database::<PrimaryDb>(schema).module::<Billing>().provide(42_u32);
     app.routes_typed_with(move |_| Ok(routes));
 }
 "#,
@@ -1028,13 +1143,13 @@ struct Shipping<T>(std::marker::PhantomData<T>);
 impl<T> Module for Shipping<T> {
     type Registrations = Routine<T>;
 }
-fn build<SyncShipment, TrackingSweep, R>(routes: R)
+fn build<SyncShipment, TrackingSweep, R>(schema: Schema, routes: R)
 where
     SyncShipment: define::Job<Inputs = ()>,
     TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + 'static,
 {
-    let app = cadre::app!().module::<Shipping<TrackingSweep>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).module::<Shipping<TrackingSweep>>();
     app.routes_typed_with(move |_| Ok(routes));
 }
 "#,
@@ -1053,13 +1168,13 @@ struct Shipping<J>(std::marker::PhantomData<J>);
 impl<J> Module for Shipping<J> {
     type Registrations = Job<J>;
 }
-fn build<L, CancelShipment, R>()
+fn build<L, CancelShipment, R>(schema: Schema)
 where
     L: IdentityLoader,
     CancelShipment: define::Job<Inputs = Delegated<ManagedAuth<L>>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().module::<Shipping<CancelShipment>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).module::<Shipping<CancelShipment>>();
     app.routes::<R>();
 }
 "#,
@@ -1132,13 +1247,13 @@ struct Empty;
 impl define::Module for Empty { type Registrations = (); }
 #[derive(Clone)]
 struct MailClient;
-fn build<SendMail, Mailer, Routes>()
+fn build<SendMail, Mailer, Routes>(schema: Schema)
 where
     SendMail: define::Job<Inputs = Service<MailClient>>,
     Mailer: Limit,
     Routes: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!()
+    let app = cadre::app!().database::<PrimaryDb>(schema)
         .concurrency::<Mailer>(2, |g| g.job::<SendMail>(Priority::Normal))
         .module::<Empty>()
         .provide(42_u32);
@@ -1157,12 +1272,13 @@ fn direct_plan_preserves_missing_target_owner() {
             method,
             &format!(
                 r#"
-fn build<Producer, R>()
+fn build<Producer, R>(schema: Schema)
 where
     Producer: define::{definition}<Inputs = Job<cadre::PurgeExpiredFlash>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {{
-    cadre::app!().{method}::<Producer>().routes::<R>();
+    let app = cadre::app!().database::<PrimaryDb>(schema);
+    app.{method}::<Producer>().routes::<R>();
 }}
 "#
             ),
@@ -1290,7 +1406,7 @@ fn auth_capabilities_are_scope_specific() {
             &format!(
                 r#"
 mod scope {{
-    use super::{{Cx, JobNeeds, {input}, {scope}}};
+    use cadre::{{Cx, JobNeeds, {input}, {scope}}};
     fn invalid<B: cadre::AuthBackend>(cx: &Cx, needs: &mut JobNeeds) {{
         let _ = {input}::<B>::{method}({args});
     }}
@@ -1320,8 +1436,9 @@ impl Default for Hooks {{
     fn default() -> Self {{ Self(Scope::root()) }}
 }}
 async fn receive(_: &Cx) -> Result<&'static str> {{ Ok("ok") }}
-fn build() {{
-    cadre::app!(){plan}.bind_routes(|r: Hooks| {{
+fn build(schema: Schema) {{
+    let app = cadre::app!().database::<PrimaryDb>(schema){plan};
+    app.bind_routes(|r: Hooks| {{
         let hook = r.0.post().route(receive).webhook_from::<Gateway>(|_| unreachable!());
         RouteSet::new(&r.0).mount(hook)
     }});
@@ -1358,8 +1475,8 @@ impl define::Service for Client {
     type Inputs = Service<String>;
     fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
 }
-fn build() {
-    let plan = cadre::app!().service::<Client>();
+fn build(schema: Schema) {
+    let plan = cadre::app!().database::<PrimaryDb>(schema).service::<Client>();
     plan.bind_routes(|_: ()| RouteSet::new(&Scope::root()));
 }
 "#,
@@ -1387,8 +1504,8 @@ fn bind_routes_checks_three_hundred_mounts() {
 struct ManyRoutes;
 type Inputs = (Service<u8>, Service<u16>, Service<u32>, Service<u64>);
 async fn read(_: &Cx, _: Inputs) -> Result<&'static str> {{ Ok("ok") }}
-fn build() {{
-    let plan = cadre::app!().provide(0u8).provide(0u16).provide(0u32).provide(0u64);
+fn build(schema: Schema) {{
+    let plan = cadre::app!().database::<PrimaryDb>(schema).provide(0u8).provide(0u16).provide(0u32).provide(0u64);
     plan.bind_routes(|_: ManyRoutes| {{
         {mounts}
         set.mount(root.lit("last").get().route_deps({last}))

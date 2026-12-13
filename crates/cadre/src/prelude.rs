@@ -8,8 +8,8 @@
 //! use cadre::prelude::*;
 //! struct AnalyticsDb;
 //! impl define::Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
-//! fn missing<R: TypedRouteTree<Needs = RouteNeeds<Db<AnalyticsDb>>> + Default + 'static>() {
-//!     cadre::app!().routes::<R>();
+//! fn missing<R: TypedRouteTree<Needs = RouteNeeds<Db<AnalyticsDb>>> + Default + 'static>(schema: Schema) {
+//!     cadre::app!().database::<PrimaryDb>(schema).routes::<R>();
 //! }
 //! ```
 //!
@@ -94,12 +94,12 @@ pub use crate::{
     AdmissionScope, App, AppBuilder, AppPlan, Auth, AuthSpec, Background, BackgroundConfig,
     BindingFormatExt, BindingPolicyExt, Cadence, CheckedRouter, Config, Cursor, Cx, CxExt,
     Database, Db, Delegated, Delivery, Driver, Endpoint, Error, Execution, Flash, FlashView,
-    Flashable, Format, FromCx, Get, HealthRoutes, Housekeeping, HttpExtension, Identity,
-    IdentityLoader, IntoProblem, Job, JobCx, JobEnqueueOptions, JobInputs, JobNeeds, Lease, Limit,
-    ManagedAuth, Mountable, PlanConcurrency, PlanRoutes, Post, PrimaryDb, Priority, Problem,
-    Result, RouteBodyLimitExt, RouteCorsExt, RouteLimitExt, RouteNeeds, RouteSet, RouteTree,
-    RouteUrl, RouteWebhookExt, RouterBuilderExt, Routine, RoutineCx, RoutineInputs, SafeRedirect,
-    Schema, Scope, Service, SpawnRejected, TenantOwned, Tick, Tx, TypedMountable, TypedRouteTree,
+    Flashable, Format, Get, HealthRoutes, Housekeeping, HttpExtension, Identity, IdentityLoader,
+    IntoProblem, Job, JobCx, JobEnqueueOptions, JobInputs, JobNeeds, Lease, Limit, ManagedAuth,
+    Mountable, PlanConcurrency, PlanRoutes, Post, PrimaryDb, Priority, Problem, Result,
+    RouteBodyLimitExt, RouteCorsExt, RouteLimitExt, RouteNeeds, RouteSet, RouteTree, RouteUrl,
+    RouteWebhookExt, RouterBuilderExt, Routine, RoutineCx, RoutineInputs, SafeRedirect, Schema,
+    Scope, Service, SpawnRejected, TenantOwned, Tick, Tx, TypedMountable, TypedRouteTree,
     Validated, ValidatedForm, ValidatedJson, ValidatedQuery, define, flash_fields, id_types,
     load_in_tenant, now_utc, request_id,
 };

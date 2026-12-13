@@ -9,7 +9,7 @@ use super::{
 use crate::{
     Database, Db, HttpExtension, IdentityLoader, IntoProblem, Limit, ManagedAuth, Priority, Result,
     RouteSet, Schema, Service, TypedRouteTree, define,
-    env::{Env, InputNeeds, JobKey, MountNeeds, Nil, Satisfies, Store, TagNeeds},
+    env::{Env, Full, InputNeeds, JobKey, MountNeeds, Nil, Satisfies, Store, TagNeeds},
 };
 
 /// A named fragment whose registrations are applied in tuple order.
@@ -719,9 +719,9 @@ where
         make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,
     ) -> App
     where
-        P: Satisfies<Req, I>,
+        P: Satisfies<Full<Req>, I>,
     {
-        self.lower().finish::<T, Req, I>(make, true)
+        self.lower().finish::<T, Full<Req>, I>(make, true)
     }
 
     /// Infer route requirements from the typed mounts after lowering the plan.
@@ -729,7 +729,8 @@ where
     where
         R: Default + 'static,
         N: MountNeeds + 'static,
-        P: Satisfies<Req, I> + Satisfies<TagNeeds<N, R>, J>,
+        P: Satisfies<Full<Req>, I>,
+        P: Satisfies<TagNeeds<N, R>, J>,
     {
         self.lower().finish_bindings::<R, N, I, J>(bind)
     }
