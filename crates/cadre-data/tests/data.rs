@@ -108,7 +108,9 @@ impl std::error::Error for CasConflict {}
 #[derive(Clone, Copy)]
 struct UpdateItem;
 
-impl Action<FakeAuthBackend, Item> for UpdateItem {
+impl Action for UpdateItem {
+    type Backend = FakeAuthBackend;
+    type Resource = Item;
     type Kind = Write;
 
     fn decide(
@@ -125,7 +127,9 @@ impl Action<FakeAuthBackend, Item> for UpdateItem {
 #[derive(Clone, Copy)]
 struct ReadItem;
 
-impl Action<FakeAuthBackend, Item> for ReadItem {
+impl Action for ReadItem {
+    type Backend = FakeAuthBackend;
+    type Resource = Item;
     type Kind = Read;
 
     fn decide(
@@ -1716,7 +1720,7 @@ async fn proof_bound_tenant_sql_cas_race_and_bound_cursor_pagination() {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST, "per_page={bad_pp}");
     }
 
-    // 5. Proof-bound read SQL works with ReadProof!
+    // 5. A read action may bind the tenant in a query.
     let read_res = router
         .handle(
             ep_read_sql

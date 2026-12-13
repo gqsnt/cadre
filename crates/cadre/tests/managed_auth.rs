@@ -92,7 +92,9 @@ impl Resource for Record {
 #[derive(Clone, Copy)]
 struct Inspect;
 
-impl Action<TestBackend, Record> for Inspect {
+impl Action for Inspect {
+    type Backend = TestBackend;
+    type Resource = Record;
     type Kind = Read;
 
     fn decide(
@@ -110,7 +112,7 @@ impl Action<TestBackend, Record> for Inspect {
     }
 }
 
-impl DelegatedAction<TestBackend, Record> for Inspect {}
+impl DelegatedAction for Inspect {}
 
 #[derive(Serialize, Deserialize)]
 struct RecordJob(u64);
@@ -168,7 +170,9 @@ async fn account(cx: &Cx, auth: Auth<TestBackend>) -> Result<String> {
 #[derive(Clone, Copy)]
 struct Edit;
 
-impl Action<TestBackend, Record> for Edit {
+impl Action for Edit {
+    type Backend = TestBackend;
+    type Resource = Record;
     type Kind = cadre::Write;
 
     fn decide(

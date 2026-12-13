@@ -32,8 +32,8 @@ use topcoat::{
 
 use crate::{
     action::{
-        Action, CredentialGrant, Decision, Proof, Read, ReadProof, TenantAction, TenantProof,
-        TenantReadProof, Write, check_write_on_safe_method, decision_to_result,
+        Action, CredentialGrant, Decision, Proof, Read, TenantAction, TenantProof, Write,
+        check_write_on_safe_method, decision_to_result,
     },
     backend::{AuthBackend, AuthRecheck, AuthSessionTx, NewSession, Resource, RotateOutcome},
     policy::{
@@ -693,10 +693,10 @@ impl<B: AuthBackend> Auth<B> {
         Ok(Some(tx_id))
     }
 
-    /// Authoritatively authorizes a mutating (`A::WRITES == true`) `action` against the **live**
+    /// Authoritatively authorizes a mutating (`Kind = Write`) `action` against the **live**
     /// `resource` inside an open write transaction `tx`, returning an unforgeable [`Proof`] in one step:
     ///
-    /// 1. Enforces `A::WRITES == true` **at compile time** (read-only actions cannot mint write proofs).
+    /// 1. Enforces `Kind = Write` **at compile time** (read-only actions cannot mint write proofs).
     /// 2. Rejects safe HTTP methods (`GET`, `HEAD`, `OPTIONS`) with `500`.
     /// 3. Enforces the One-Target Rule (`404` if `resource.tenant_id()` does not match the route's bound tenant).
     /// 4. Reloads the live credential (session or bearer, checking expiry + revocation) inside `tx` (`401`).
@@ -708,17 +708,16 @@ impl<B: AuthBackend> Auth<B> {
     /// Because `B: AuthRecheck<Tx>` is implemented only for your database transaction type
     /// (e.g. `toasty::Transaction<'_>`), passing a pool/handle like `&mut db` fails at compile time.
     /// The returned [`Proof`] releases `&mut tx` immediately once awaited.
-    pub async fn authorize_in_tx<'r, Tx, R, A>(
+    pub async fn authorize_in_tx<'r, Tx, A>(
         cx: &'r Cx,
         tx: &mut Tx,
         action: A,
-        resource: &'r R,
-    ) -> Result<Proof<'r, B, R, A>>
+        resource: &'r A::Resource,
+    ) -> Result<Proof<'r, A>>
     where
         Tx: ?Sized,
         B: AuthRecheck<Tx>,
-        R: Resource<TenantId = B::TenantId>,
-        A: Action<B, R, Kind = Write>,
+        A: Action<Backend = B, Kind = Write>,
     {
         let frame = Self::frame(cx)?;
         check_write_on_safe_method(frame.is_safe)?;
@@ -755,12 +754,12 @@ impl<B: AuthBackend> Auth<B> {
             resource,
         ))?;
 
-        Ok(Proof::new(
+        Ok(Proof::write(
             cx,
             live_user,
             live_membership,
             resource,
-            frame.tenant_id.clone(),
+            frame.tenant_id.as_ref(),
             tx_id,
         ))
     }
@@ -772,11 +771,11 @@ impl<B: AuthBackend> Auth<B> {
         cx: &'r Cx,
         tx: &mut Tx,
         action: A,
-    ) -> Result<TenantProof<'r, B, A>>
+    ) -> Result<TenantProof<'r, A>>
     where
         Tx: ?Sized,
         B: AuthRecheck<Tx>,
-        A: TenantAction<B, Kind = Write>,
+        A: TenantAction<Backend = B, Kind = Write>,
     {
         let frame = Self::frame(cx)?;
         check_write_on_safe_method(frame.is_safe)?;
@@ -800,7 +799,7 @@ impl<B: AuthBackend> Auth<B> {
         };
         decision_to_result(action.decide(&live_user, &live_membership, grant_ref))?;
 
-        Ok(TenantProof::new(
+        Ok(TenantProof::write(
             cx,
             live_user,
             live_membership,
@@ -810,17 +809,16 @@ impl<B: AuthBackend> Auth<B> {
     }
 
     /// Evaluates a read-only (`Kind = Read`) [`Action`] against `resource` using
-    /// the request-admission frame and mints a [`ReadProof`].
+    /// the request-admission frame and mints a [`Proof`].
     ///
     /// Fails **at type-check time** (`cargo check` & `rust-analyzer`) if handed a [`Write`] action.
-    pub fn authorize_read<'r, R, A>(
+    pub fn authorize_read<'r, A>(
         cx: &'r Cx,
         action: A,
-        resource: &'r R,
-    ) -> Result<ReadProof<'r, B, R, A>>
+        resource: &'r A::Resource,
+    ) -> Result<Proof<'r, A>>
     where
-        R: Resource<TenantId = B::TenantId>,
-        A: Action<B, R, Kind = Read>,
+        A: Action<Backend = B, Kind = Read>,
     {
         let frame = Self::frame(cx)?;
         let resolved = frame.current_resolved().ok_or_else(unauthorized)?;
@@ -834,7 +832,7 @@ impl<B: AuthBackend> Auth<B> {
         }
         let membership = frame.current_membership();
         decision_to_result(action.decide(resolved.user(), membership, resolved.grant(), resource))?;
-        Ok(ReadProof::new(
+        Ok(Proof::read(
             cx,
             resolved.user(),
             membership,
@@ -844,12 +842,12 @@ impl<B: AuthBackend> Auth<B> {
     }
 
     /// Evaluates a read-only (`Kind = Read`) [`TenantAction`] on a tenant-bound
-    /// route using the request-admission frame and mints a [`TenantReadProof`].
+    /// route using the request-admission frame and mints a [`TenantProof`].
     ///
     /// Fails **at type-check time** (`cargo check` & `rust-analyzer`) if handed a [`Write`] action.
-    pub fn authorize_tenant_read<'r, A>(cx: &'r Cx, action: A) -> Result<TenantReadProof<'r, B, A>>
+    pub fn authorize_tenant_read<'r, A>(cx: &'r Cx, action: A) -> Result<TenantProof<'r, A>>
     where
-        A: TenantAction<B, Kind = Read>,
+        A: TenantAction<Backend = B, Kind = Read>,
     {
         let frame = Self::frame(cx)?;
         let resolved = frame.current_resolved().ok_or_else(unauthorized)?;
@@ -858,7 +856,7 @@ impl<B: AuthBackend> Auth<B> {
         })?;
         let membership = frame.current_membership().ok_or_else(not_found)?;
         decision_to_result(action.decide(resolved.user(), membership, resolved.grant()))?;
-        Ok(TenantReadProof::new(
+        Ok(TenantProof::read(
             cx,
             resolved.user(),
             membership,
@@ -867,14 +865,13 @@ impl<B: AuthBackend> Auth<B> {
     }
 
     /// Preview check using the exact same decision path as [`Auth::authorize_in_tx`],
-    /// without tripping `A::WRITES` so `GET` pages can preview mutating controls.
+    /// without minting a write proof so `GET` pages can preview mutating controls.
     ///
     /// Maps unauthenticated, cross-tenant, `Deny`, and `Hide` to `Ok(false)`,
     /// while propagating missing-frame configuration errors as `Err`.
-    pub fn can<R, A>(cx: &Cx, action: A, resource: &R) -> Result<bool>
+    pub fn can<A>(cx: &Cx, action: A, resource: &A::Resource) -> Result<bool>
     where
-        R: Resource<TenantId = B::TenantId>,
-        A: Action<B, R>,
+        A: Action<Backend = B>,
     {
         let frame = Self::frame(cx)?;
         if try_context::<RoutePolicy>(cx)
@@ -906,10 +903,10 @@ impl<B: AuthBackend> Auth<B> {
 
     /// Preview check for a [`TenantAction`] on a tenant-bound route (e.g. showing a
     /// "New Order" button on an index page using the same `CreateOrder` rule),
-    /// without tripping `A::WRITES`.
+    /// without minting a write proof.
     pub fn can_tenant<A>(cx: &Cx, action: A) -> Result<bool>
     where
-        A: TenantAction<B>,
+        A: TenantAction<Backend = B>,
     {
         let frame = Self::frame(cx)?;
         let Some(resolved) = frame.current_resolved() else {
@@ -1649,10 +1646,9 @@ impl<'cx, B: AuthBackend> Identity<'cx, B> {
         self.resolved.user()
     }
 
-    pub fn can<R, A>(&self, action: A, resource: &R) -> Result<bool>
+    pub fn can<A>(&self, action: A, resource: &A::Resource) -> Result<bool>
     where
-        R: Resource<TenantId = B::TenantId>,
-        A: Action<B, R>,
+        A: Action<Backend = B>,
     {
         Ok(self.is_current() && Auth::<B>::can(self.cx, action, resource)?)
     }
@@ -1667,32 +1663,30 @@ impl<'cx, B: AuthBackend> Identity<'cx, B> {
         Auth::<B>::csrf_field(self.cx)
     }
 
-    pub async fn authorize_in<'r, Tx, R, A>(
+    pub async fn authorize_in<'r, Tx, A>(
         &self,
         tx: &mut Tx,
         action: A,
-        resource: &'r R,
-    ) -> Result<Proof<'r, B, R, A>>
+        resource: &'r A::Resource,
+    ) -> Result<Proof<'r, A>>
     where
         Tx: ?Sized,
         'cx: 'r,
         B: AuthRecheck<Tx>,
-        R: Resource<TenantId = B::TenantId>,
-        A: Action<B, R, Kind = Write>,
+        A: Action<Backend = B, Kind = Write>,
     {
         self.require_current()?;
         Auth::<B>::authorize_in_tx(self.cx, tx, action, resource).await
     }
 
-    pub fn authorize_read<'r, R, A>(
+    pub fn authorize_read<'r, A>(
         &self,
         action: A,
-        resource: &'r R,
-    ) -> Result<ReadProof<'r, B, R, A>>
+        resource: &'r A::Resource,
+    ) -> Result<Proof<'r, A>>
     where
         'cx: 'r,
-        R: Resource<TenantId = B::TenantId>,
-        A: Action<B, R, Kind = Read>,
+        A: Action<Backend = B, Kind = Read>,
     {
         self.require_current()?;
         Auth::<B>::authorize_read(self.cx, action, resource)

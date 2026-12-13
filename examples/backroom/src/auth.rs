@@ -61,7 +61,9 @@ impl Resource for Order {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RefundAccess;
 
-impl Action<BackroomAuth, Order> for RefundAccess {
+impl Action for RefundAccess {
+    type Backend = BackroomAuth;
+    type Resource = Order;
     type Kind = Write;
 
     fn decide(
@@ -85,7 +87,9 @@ impl Action<BackroomAuth, Order> for RefundAccess {
 #[derive(Debug, Clone, Copy)]
 pub struct RefundOrder;
 
-impl Action<BackroomAuth, Order> for RefundOrder {
+impl Action for RefundOrder {
+    type Backend = BackroomAuth;
+    type Resource = Order;
     type Kind = Write;
 
     fn decide(
@@ -105,7 +109,9 @@ impl Action<BackroomAuth, Order> for RefundOrder {
 #[derive(Debug, Clone, Copy)]
 pub struct ArchiveOrderAction;
 
-impl Action<BackroomAuth, Order> for ArchiveOrderAction {
+impl Action for ArchiveOrderAction {
+    type Backend = BackroomAuth;
+    type Resource = Order;
     type Kind = Write;
 
     fn decide(
@@ -123,4 +129,4 @@ impl Action<BackroomAuth, Order> for ArchiveOrderAction {
     }
 }
 
-impl DelegatedAction<BackroomAuth, Order> for ArchiveOrderAction {}
+impl DelegatedAction for ArchiveOrderAction {}

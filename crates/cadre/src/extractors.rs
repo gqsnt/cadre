@@ -7,10 +7,10 @@ use topcoat::{cookie::Cookie, router::response::Response, view::BoxView};
 
 use crate::{
     Action, AuthBackend, AuthKey, AuthRecheck, AuthSessionTx, Cons, CredentialGrant, Cx, FromCx,
-    Get, Head, Identity, IdentityLoader, ManagedAuth, Nil, Proof, Read, ReadProof, Resource,
-    Result, RouteUrl, SessionCookie, SignedHref, Write,
+    Get, Head, Identity, IdentityLoader, ManagedAuth, Nil, Proof, Read, Result, RouteUrl,
+    SessionCookie, SignedHref, Write,
     auth::Auth as StaticAuth,
-    auth::{LoginOptions, TenantAction, TenantProof, TenantReadProof},
+    auth::{LoginOptions, TenantAction, TenantProof},
 };
 
 /// A clone of a service registered with the application.
@@ -181,42 +181,36 @@ impl<B: AuthBackend> Auth<B> {
         StaticAuth::<B>::csrf_field(cx)
     }
 
-    pub fn authorize_read<'r, R, A>(
+    pub fn authorize_read<'r, A>(
         &self,
         cx: &'r Cx,
         action: A,
-        resource: &'r R,
-    ) -> Result<ReadProof<'r, B, R, A>>
+        resource: &'r A::Resource,
+    ) -> Result<Proof<'r, A>>
     where
-        R: Resource<TenantId = B::TenantId>,
-        A: Action<B, R, Kind = Read>,
+        A: Action<Backend = B, Kind = Read>,
     {
         StaticAuth::<B>::authorize_read(cx, action, resource)
     }
 
-    pub async fn authorize_in_tx<'r, Tx, R, A>(
+    pub async fn authorize_in_tx<'r, Tx, A>(
         &self,
         cx: &'r Cx,
         tx: &mut Tx,
         action: A,
-        resource: &'r R,
-    ) -> Result<Proof<'r, B, R, A>>
+        resource: &'r A::Resource,
+    ) -> Result<Proof<'r, A>>
     where
         Tx: ?Sized,
         B: AuthRecheck<Tx>,
-        R: Resource<TenantId = B::TenantId>,
-        A: Action<B, R, Kind = Write>,
+        A: Action<Backend = B, Kind = Write>,
     {
         StaticAuth::<B>::authorize_in_tx(cx, tx, action, resource).await
     }
 
-    pub fn authorize_tenant_read<'r, A>(
-        &self,
-        cx: &'r Cx,
-        action: A,
-    ) -> Result<TenantReadProof<'r, B, A>>
+    pub fn authorize_tenant_read<'r, A>(&self, cx: &'r Cx, action: A) -> Result<TenantProof<'r, A>>
     where
-        A: TenantAction<B, Kind = Read>,
+        A: TenantAction<Backend = B, Kind = Read>,
     {
         StaticAuth::<B>::authorize_tenant_read(cx, action)
     }
@@ -226,26 +220,25 @@ impl<B: AuthBackend> Auth<B> {
         cx: &'r Cx,
         tx: &mut Tx,
         action: A,
-    ) -> Result<TenantProof<'r, B, A>>
+    ) -> Result<TenantProof<'r, A>>
     where
         Tx: ?Sized,
         B: AuthRecheck<Tx>,
-        A: TenantAction<B, Kind = Write>,
+        A: TenantAction<Backend = B, Kind = Write>,
     {
         StaticAuth::<B>::authorize_tenant_in_tx(cx, tx, action).await
     }
 
-    pub fn can<R, A>(&self, cx: &Cx, action: A, resource: &R) -> Result<bool>
+    pub fn can<A>(&self, cx: &Cx, action: A, resource: &A::Resource) -> Result<bool>
     where
-        R: Resource<TenantId = B::TenantId>,
-        A: Action<B, R>,
+        A: Action<Backend = B>,
     {
         StaticAuth::<B>::can(cx, action, resource)
     }
 
     pub fn can_tenant<A>(&self, cx: &Cx, action: A) -> Result<bool>
     where
-        A: TenantAction<B>,
+        A: TenantAction<Backend = B>,
     {
         StaticAuth::<B>::can_tenant(cx, action)
     }

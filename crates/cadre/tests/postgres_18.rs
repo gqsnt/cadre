@@ -410,7 +410,8 @@ impl AuthRecheck<Tx<'_>> for CasAuth {
 
 #[derive(Clone, Copy)]
 struct UpdateVersion;
-impl TenantAction<CasAuth> for UpdateVersion {
+impl TenantAction for UpdateVersion {
+    type Backend = CasAuth;
     type Kind = Write;
 
     fn decide(self, _: &(), _: &(), _: CredentialGrant<'_, ()>) -> Decision {

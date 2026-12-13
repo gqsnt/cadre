@@ -39,7 +39,7 @@
 //! where
 //!     B: AuthBackend + AuthRecheck<Tx<'_>>,
 //!     R: Resource<TenantId = B::TenantId>,
-//!     A: Action<B, R, Kind = Write>,
+//!     A: Action<Backend = B, Resource = R, Kind = Write>,
 //! {
 //!     let _ = Auth::<B>::authorize_in_tx(cx, tx, action, record).await;
 //! }
@@ -55,7 +55,7 @@
 //! where
 //!     B: AuthBackend,
 //!     R: Resource<TenantId = B::TenantId>,
-//!     A: Action<B, R, Kind = Read>,
+//!     A: Action<Backend = B, Resource = R, Kind = Read>,
 //! {
 //!     let _ = Auth::<B>::authorize_read(cx, action, record);
 //! }

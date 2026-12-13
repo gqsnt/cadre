@@ -1,4 +1,4 @@
-use std::{fmt, future::Future, marker::PhantomData};
+use std::{fmt, future::Future};
 
 use serde::{Deserialize, Serialize};
 use topcoat::{Error, Result};
@@ -68,42 +68,35 @@ pub trait DelegatedAuthBackend<B: AuthBackend>: Send + Sync + 'static {
 
 /// Opts an action into delegated execution for this specific backend and resource.
 /// Each policy that workers may invoke needs its own explicit implementation.
-pub trait DelegatedAction<B: AuthBackend, R: Resource<TenantId = B::TenantId>>:
-    Action<B, R>
-{
-}
+pub trait DelegatedAction: Action {}
 
 /// Proof that delegated authorization reloaded the actor and any tenant membership, and
 /// that the action allowed access to the resource.
 ///
 /// ```compile_fail,E0451
-/// use cadre_auth::{Action, AuthBackend, DelegatedProof, Resource};
+/// use cadre_auth::{AuthBackend, DelegatedAction, DelegatedProof, Resource};
 ///
 /// fn substitute_resource<'r, B, R, A>(
-///     proof: DelegatedProof<'r, B, R, A>,
+///     proof: DelegatedProof<'r, A>,
 ///     resource: &'r R,
-/// ) -> DelegatedProof<'r, B, R, A>
+/// ) -> DelegatedProof<'r, A>
 /// where
 ///     B: AuthBackend,
 ///     R: Resource<TenantId = B::TenantId>,
-///     A: Action<B, R>,
+///     A: DelegatedAction<Backend = B, Resource = R>,
 /// {
 ///     DelegatedProof { resource, ..proof }
 /// }
 /// ```
-pub struct DelegatedProof<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>>
-{
+pub struct DelegatedProof<'r, A: DelegatedAction> {
     actor_id: ActorId,
-    user: B::User,
-    membership: Option<B::Membership>,
-    resource: &'r R,
-    tenant_id: Option<B::TenantId>,
-    _action: PhantomData<A>,
+    user: <A::Backend as AuthBackend>::User,
+    membership: Option<<A::Backend as AuthBackend>::Membership>,
+    resource: &'r A::Resource,
+    tenant_id: Option<<A::Backend as AuthBackend>::TenantId>,
 }
 
-impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>>
-    DelegatedProof<'r, B, R, A>
-{
+impl<'r, A: DelegatedAction> DelegatedProof<'r, A> {
     /// Returns the [`ActorId`] used to reload the actor.
     #[must_use]
     pub fn actor_id(&self) -> &ActorId {
@@ -112,25 +105,25 @@ impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R>>
 
     /// Returns the freshly reloaded user record.
     #[must_use]
-    pub fn user(&self) -> &B::User {
+    pub fn user(&self) -> &<A::Backend as AuthBackend>::User {
         &self.user
     }
 
     /// Returns the freshly reloaded membership for the record's own tenant, if tenant-scoped.
     #[must_use]
-    pub fn membership(&self) -> Option<&B::Membership> {
+    pub fn membership(&self) -> Option<&<A::Backend as AuthBackend>::Membership> {
         self.membership.as_ref()
     }
 
     /// Returns the authorized resource.
     #[must_use]
-    pub fn resource(&self) -> &'r R {
+    pub fn resource(&self) -> &'r A::Resource {
         self.resource
     }
 
     /// Returns the record's own tenant ID verified during authorization.
     #[must_use]
-    pub fn tenant_id(&self) -> Option<&B::TenantId> {
+    pub fn tenant_id(&self) -> Option<&<A::Backend as AuthBackend>::TenantId> {
         self.tenant_id.as_ref()
     }
 }
@@ -162,22 +155,21 @@ pub enum DelegatedAuthError {
 ///     B: AuthBackend,
 ///     D: DelegatedAuthBackend<B>,
 ///     R: Resource<TenantId = B::TenantId>,
-///     A: Action<B, R>,
+///     A: Action<Backend = B, Resource = R>,
 /// {
 ///     authorize_delegated(db, id, action, record).await.unwrap();
 /// }
 /// ```
-pub async fn authorize_delegated<'r, B, D, R, A>(
+pub async fn authorize_delegated<'r, B, D, A>(
     backend: &D,
     actor_id: &ActorId,
     action: A,
-    resource: &'r R,
-) -> Result<DelegatedProof<'r, B, R, A>, DelegatedAuthError>
+    resource: &'r A::Resource,
+) -> Result<DelegatedProof<'r, A>, DelegatedAuthError>
 where
     B: AuthBackend,
     D: DelegatedAuthBackend<B>,
-    R: Resource<TenantId = B::TenantId>,
-    A: DelegatedAction<B, R>,
+    A: DelegatedAction<Backend = B>,
 {
     let loaded = backend
         .load_delegated_actor(actor_id)
@@ -205,7 +197,6 @@ where
             membership,
             resource,
             tenant_id,
-            _action: PhantomData,
         }),
         Decision::Deny => Err(DelegatedAuthError::Denied),
         Decision::Hide => Err(DelegatedAuthError::Hidden),

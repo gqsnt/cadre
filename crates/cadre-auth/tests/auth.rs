@@ -239,7 +239,9 @@ type TestAuth = Auth<MemBackend>;
 #[derive(Clone, Copy)]
 struct RefundOrder;
 
-impl Action<MemBackend, Order> for RefundOrder {
+impl Action for RefundOrder {
+    type Backend = MemBackend;
+    type Resource = Order;
     type Kind = Write;
 
     fn decide(
@@ -268,7 +270,9 @@ impl Action<MemBackend, Order> for RefundOrder {
 #[derive(Clone, Copy)]
 struct ViewOrder;
 
-impl Action<MemBackend, Order> for ViewOrder {
+impl Action for ViewOrder {
+    type Backend = MemBackend;
+    type Resource = Order;
     type Kind = Read;
 
     fn decide(
@@ -288,7 +292,8 @@ impl Action<MemBackend, Order> for ViewOrder {
 #[derive(Clone, Copy)]
 struct ListOrders;
 
-impl TenantAction<MemBackend> for ListOrders {
+impl TenantAction for ListOrders {
+    type Backend = MemBackend;
     type Kind = Read;
 
     fn decide(
@@ -304,7 +309,8 @@ impl TenantAction<MemBackend> for ListOrders {
 #[derive(Clone, Copy)]
 struct CreateOrder;
 
-impl TenantAction<MemBackend> for CreateOrder {
+impl TenantAction for CreateOrder {
+    type Backend = MemBackend;
     type Kind = Write;
 
     fn decide(
@@ -323,7 +329,9 @@ impl TenantAction<MemBackend> for CreateOrder {
 #[derive(Clone, Copy)]
 struct SuperadminForceRefund;
 
-impl Action<MemBackend, Order> for SuperadminForceRefund {
+impl Action for SuperadminForceRefund {
+    type Backend = MemBackend;
+    type Resource = Order;
     type Kind = Write;
 
     fn decide(
@@ -651,7 +659,10 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
 
     fn show_page(cx: &Cx, (org_id, _order_id): (OrgId, OrderId)) -> BoxView<'_> {
         let order = Order { org_id, paid: true };
-        let _read_proof = TestAuth::authorize_read(cx, ViewOrder, &order).unwrap();
+        let proof: cadre_auth::Proof<'_, ViewOrder> =
+            TestAuth::authorize_read(cx, ViewOrder, &order).unwrap();
+        assert!(std::ptr::eq(proof.resource(), &order));
+        assert_eq!(proof.tenant_id(), Some(&org_id));
         let can_refund = TestAuth::can(cx, RefundOrder, &order).unwrap();
         let can_create = TestAuth::can_tenant(cx, CreateOrder).unwrap();
         let csrf = TestAuth::csrf_field(cx).unwrap();
@@ -707,7 +718,7 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
         let order = Order { org_id, paid: true };
         let mut guard = backend.state.lock().await;
         let mut tx = FakeTx(&mut guard);
-        // Minting WRITES=true proof on GET must fail closed with 500!
+        // A GET cannot authorize a record write.
         let _proof = TestAuth::authorize_in_tx(cx, &mut tx, RefundOrder, &order).await?;
         Ok("never")
     }
@@ -719,13 +730,13 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
     ) -> Result<&'static str> {
         let mut guard = backend.state.lock().await;
         let mut tx = FakeTx(&mut guard);
-        // TenantAction::WRITES defaults to true, so CreateOrder on GET must fail closed 500!
+        // CreateOrder requires a write transaction on an unsafe HTTP method.
         let _proof = TestAuth::authorize_tenant_in_tx(cx, &mut tx, CreateOrder).await?;
         Ok("never")
     }
 
     async fn get_tenant_read(cx: &Cx, _org_id: OrgId) -> Result<String> {
-        // ListOrders sets `const WRITES: bool = false`, so authorize_tenant_read succeeds on GET.
+        // ListOrders authorizes a read of the collection.
         let proof = TestAuth::authorize_tenant_read(cx, ListOrders)?;
         Ok(format!("list:{}", proof.tenant_id()))
     }
@@ -881,7 +892,7 @@ async fn cookies_csrf_strip_deny_unknown_fields_session_lifecycle_and_clock() {
     assert!(html.contains("data-create=\"true\""), "got: {html}");
     let csrf = extract_hidden_csrf(&html);
 
-    // 6. Write proofs (both Action and TenantAction default WRITES=true) on GET fail closed 500!
+    // 6. Both kinds of write proof fail closed on GET.
     let bad_write = router
         .handle(
             ep_bad_get_write
@@ -2221,4 +2232,20 @@ async fn deep_audit_membership_invalidation_relogin_revocation_get_block_max_age
         1,
         "second login_in_tx must fail before writing a second session row"
     );
+}
+
+#[test]
+fn ordinary_handlers_accept_any_request_lifetime() {
+    use cadre_auth::{Proof, TenantProof};
+
+    async fn show(proof: Proof<'_, ViewOrder>) -> bool {
+        proof.resource().paid
+    }
+    async fn create(proof: TenantProof<'_, CreateOrder>) -> bool {
+        proof.tx_id().is_some()
+    }
+    fn check_read(_: impl for<'r> AsyncFn(Proof<'r, ViewOrder>) -> bool) {}
+    fn check_create(_: impl for<'r> AsyncFn(TenantProof<'r, CreateOrder>) -> bool) {}
+    check_read(show);
+    check_create(create);
 }

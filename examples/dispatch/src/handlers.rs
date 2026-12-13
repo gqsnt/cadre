@@ -192,24 +192,33 @@ pub async fn api_refund_invoice(
             let proof = auth
                 .authorize_in_tx(cx, tx, ApproveRefund, &invoice)
                 .await?;
-            refunds
-                .delegated(ActorId::from_display(proof.user().id))
-                .enqueue(
-                    tx,
-                    IssueRefund {
-                        tenant_id: Some(tenant_id),
-                        invoice_id,
-                    },
-                )
-                .await?;
-            Ok(RefundReceipt {
-                invoice_id,
-                status: "queued".into(),
-            })
+            queue_refund(tx, proof, refunds).await
         })
         .await?;
     tx.commit().await?;
     Ok((StatusCode::ACCEPTED, Json(receipt)))
+}
+
+async fn queue_refund(
+    tx: &mut Tx<'_>,
+    proof: Proof<'_, ApproveRefund>,
+    refunds: Job<IssueRefund>,
+) -> Result<RefundReceipt> {
+    let invoice = proof.resource();
+    refunds
+        .delegated(ActorId::from_display(proof.user().id))
+        .enqueue(
+            tx,
+            IssueRefund {
+                tenant_id: Some(invoice.tenant_id),
+                invoice_id: invoice.id,
+            },
+        )
+        .await?;
+    Ok(RefundReceipt {
+        invoice_id: invoice.id,
+        status: "queued".into(),
+    })
 }
 
 #[derive(Serialize)]
@@ -221,10 +230,18 @@ pub struct AnalyticsMetric {
 
 pub async fn api_tenant_analytics(
     cx: &Cx,
-    tenant_id: TenantId,
-    (mut db, auth): AnalyticsInputs,
+    _tenant_id: TenantId,
+    (db, auth): AnalyticsInputs,
 ) -> Result<Json<Vec<AnalyticsMetric>>> {
-    auth.authorize_tenant_read(cx, ReadAnalyticsAction)?;
+    let proof = auth.authorize_tenant_read(cx, ReadAnalyticsAction)?;
+    list_analytics(db, proof).await
+}
+
+async fn list_analytics(
+    mut db: Db<AnalyticsDb>,
+    proof: TenantProof<'_, ReadAnalyticsAction>,
+) -> Result<Json<Vec<AnalyticsMetric>>> {
+    let tenant_id = *proof.tenant_id();
     let metrics = DailyMetric::filter(DailyMetric::fields().tenant_id().eq(tenant_id))
         .order_by(DailyMetric::fields().day().desc())
         .exec(&mut db)

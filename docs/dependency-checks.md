@@ -150,6 +150,19 @@ An `unassigned` advisory means a candidate has no declared owner. A `multiple_ow
 - **Databases.** Explicit inputs require their marker even for primary. Full startup uses the primary database (`main`) even without a `Db` input. Managed auth and the outbox use it implicitly. [app.rs](../crates/cadre/src/app.rs) checks declarations and configuration, opens databases and adds framework models to primary. [database.rs](../crates/cadre/src/database.rs) handles targets and migration policy. A [typed handle](../crates/cadre-data/src/database.rs) identifies the database. Its marker does not prove a Toasty model belongs to the selected schema. Check the model set and exercise queries against the intended database.
 - **Managed auth.** [Auth setup](../crates/cadre/src/blueprint.rs) rejects duplicate auth declarations and wires HTTP and delegated backends. At request time `Auth` checks backend availability. Guests can extract it. Identity, access policies and authorization still require runtime checks.
 
+### Authorization proofs
+
+An [action](../crates/cadre-auth/src/action.rs) fixes its backend and kind. Record actions also fix the resource. The backend and resource must agree on the tenant ID type. The HTTP adapter extracts `Auth<B>` and asks it for the permission needed by the operation.
+
+| Target | Admission state, `Kind = Read` | Live check, `Kind = Write` | Operation receives |
+| --- | --- | --- | --- |
+| One record | `auth.authorize_read(cx, action, &record)?` | `auth.authorize_in_tx(cx, tx, action, &record).await?` | `Proof<'_, A>` |
+| Tenant | `auth.authorize_tenant_read(cx, action)?` | `auth.authorize_tenant_in_tx(cx, tx, action).await?` | `TenantProof<'_, A>` |
+
+The [analytics query](../examples/dispatch/src/handlers.rs) uses the tenant ID from the proof. A tenant proof always carries membership. A record proof can represent a global resource, so its route tenant and membership are optional. Both kinds of read proof borrow admission state. Write proofs own the reloaded user and membership. Only write proofs expose `tx_id()` and implement `WriteAuthority` for supported tenant keys.
+
+The caller supplies the record. The type checker verifies the target type and permission. It cannot establish when the caller loaded the record, which rows a general query touches or whether another transaction changed them. Load writes inside the transaction and keep concurrency checks in domain code. [Backroom](../examples/backroom/src/handlers.rs) checks the order version and status in the update. [Proof-bound SQL](../crates/cadre-data/src/sql.rs) checks the transaction identity at execution.
+
 ### Background work
 
 [JobInputs](../crates/cadre-jobs/src/job.rs) describe worker needs and resolve values at delivery before `define::Job::run`. [RoutineInputs](../crates/cadre-jobs/src/routine.rs) resolve for `define::Routine::boot` before ticks. Both support shared services, database inputs, typed producers, unit and tuples. Only jobs support delegated auth. Backend registration cannot guarantee a valid actor or permission at execution.
@@ -164,7 +177,7 @@ This check proves that the typed caller supplied an actor ID when the input tree
 
 The four `JobSchedules` factories and `CronSchedule::new` require `PlainJob`. For scheduled work with even a nested `Delegated<B>`, use `CronSchedule::new_with_options` and return `(job, JobEnqueueOptions::default().delegated(actor))` on each tick. Dynamic schedules and raw enqueue calls reject service authority before inserting an outbox row. Workers dead-letter legacy service rows for these jobs before calling `run`.
 
-Both `authorize_action` and `authorize_action_in` require `DelegatedAction<B, R>` for the exact backend and resource, as does [the direct helper](../crates/cadre-auth/src/delegated.rs). The marker extends `Action<B, R>` and requires matching tenant ID types. It permits a runtime check. Only an allow decision after reloading the actor and any tenant membership grants access.
+Both `authorize_action` and `authorize_action_in` require `DelegatedAction<Backend = B>`, as does [the direct helper](../crates/cadre-auth/src/delegated.rs). The marker inherits the action's exact backend and resource. It permits a runtime check. Only an allow decision after reloading the actor and any tenant membership grants access.
 
 [App::background](../crates/cadre/src/blueprint.rs) plans selected work at startup. A narrow worker (`--only`) still comes from the fully checked builder. It checks selectors and work settings, collects selected job and routine needs, checks delegated backend compatibility and follows transitive service dependencies. It opens primary plus needed databases and resolves requested services without booting the HTTP tree. Success here does not validate unrelated service configuration.
 

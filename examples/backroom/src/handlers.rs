@@ -3,7 +3,7 @@
 use std::fmt;
 
 use cadre::{
-    FlashPayload, IdempotencyKey, Paged, PerPage,
+    FlashPayload, IdempotencyKey, Paged, PerPage, TenantAuthority,
     auth::{BearerHash, LoginOptions, PasswordHashError, VerifyOutcome},
     data::ToastyErrorExt,
     guest_csrf_token,
@@ -532,47 +532,44 @@ async fn refund_order(
         .exec(&mut tx)
         .await?
         .ok_or_else(not_found)?;
-    let amount_cents = input.amount_cents;
-    let reason = input.reason.as_str();
+    let identity = auth.identity(cx)?;
     let dto = if let Some(key) = key {
         // A replay still requires live authority. Only a new refund requires a paid order.
-        let access = auth
-            .identity(cx)?
+        let access = identity
             .authorize_in(&mut tx, RefundAccess, &live_order)
             .await?;
         let actor_id = access.user().id;
-        let input = (actor_id, org_id, order_id, &input);
-        tx.idempotent(cx, key, &input, async move |tx| {
+        let binding = (actor_id, org_id, order_id, &input);
+        let input = &input;
+        tx.idempotent(cx, key, &binding, async move |tx| {
             let order = cadre::load_in_tenant::<Order>(&access, order_id, tx)
                 .await?
                 .ok_or_else(not_found)?;
-            apply_refund(cx, auth, notify, tx, &order, amount_cents, reason).await
+            let proof = identity.authorize_in(tx, RefundOrder, &order).await?;
+            apply_refund(tx, proof, notify, input).await
         })
         .await?
     } else {
-        apply_refund(cx, auth, notify, &mut tx, &live_order, amount_cents, reason).await?
+        let proof = identity
+            .authorize_in(&mut tx, RefundOrder, &live_order)
+            .await?;
+        apply_refund(&mut tx, proof, notify, &input).await?
     };
     tx.commit().await?;
     Ok(dto)
 }
 
 async fn apply_refund(
-    cx: &Cx,
-    auth: Auth<BackroomAuth>,
-    notify: Job<NotifyRefund>,
     tx: &mut Tx<'_>,
-    live_order: &Order,
-    amount_cents: i64,
-    reason: &str,
+    proof: Proof<'_, RefundOrder>,
+    notify: Job<NotifyRefund>,
+    input: &ApiRefundInput,
 ) -> Result<RefundDto> {
-    let org_id = live_order.org_id;
+    let live_order = proof.resource();
+    let org_id = *proof.authorized_tenant()?;
     let order_id = live_order.id;
-
-    // Authoritative 1-step in-transaction check of live session/bearer + membership + order.
-    let proof = auth
-        .identity(cx)?
-        .authorize_in(tx, RefundOrder, live_order)
-        .await?;
+    let amount_cents = input.amount_cents;
+    let reason = input.reason.as_str();
 
     let prior_refunds = Refund::filter(Refund::fields().org_id().eq(org_id))
         .filter(Refund::fields().order_id().eq(order_id))
@@ -600,17 +597,13 @@ async fn apply_refund(
         .ok_or_else(|| bad_request("version overflow"))?;
 
     let fields = Order::fields();
-    let update = Order::filter(
-        fields
-            .org_id()
-            .eq(*cadre::TenantAuthority::authorized_tenant(&proof)?),
-    )
-    .filter(fields.id().eq(order_id))
-    .filter(fields.status().eq(live_order.status))
-    .filter(fields.version().eq(live_order.version))
-    .update()
-    .status(next_status)
-    .version(next_version);
+    let update = Order::filter(fields.org_id().eq(org_id))
+        .filter(fields.id().eq(order_id))
+        .filter(fields.status().eq(live_order.status))
+        .filter(fields.version().eq(live_order.version))
+        .update()
+        .status(next_status)
+        .version(next_version);
     if !cadre::update_one(tx, update).await? {
         return Err(BackroomError::OrderConflict.into());
     }

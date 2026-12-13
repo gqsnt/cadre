@@ -564,3 +564,80 @@ async fn extension_hooks_report_rate_denials_and_correlated_gateway_errors() -> 
     assert_eq!(error.occurred_at, clock.now_utc());
     Ok(())
 }
+
+#[tokio::test]
+async fn refund_replay_after_invoice_changes() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (app, _, _) = fixture(&pg.url, TestClock::new(now())).await?;
+    seed(&app).await?;
+    let mut db = app.db();
+    let tenant = Tenant::all().first().exec(&mut db).await?.unwrap();
+    let owner = Account::all().first().exec(&mut db).await?.unwrap();
+    let invoice = Invoice::all().first().exec(&mut db).await?.unwrap();
+    let token = DispatchAuth::new(db.raw().unwrap(), DispatchIdentity)
+        .issue_api_key(
+            &owner,
+            &DispatchScopes {
+                shipments_write: false,
+                billing_refund: true,
+                analytics_read: false,
+            },
+            BearerLabel::new("http test")?,
+            Some(tenant.id),
+            None,
+            now(),
+        )
+        .await?
+        .token;
+    let router = app.router();
+    let root = format!("/api/v1/tenants/{}", tenant.id);
+    let refunds = format!("{root}/invoices/{}/refunds", invoice.id);
+    let submit = |key: &'static str, data: &'static str| {
+        router.handle(
+            request("POST", &refunds)
+                .header(header::ORIGIN, PORTAL)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("idempotency-key", key)
+                .body(Body::from(data))
+                .unwrap(),
+        )
+    };
+    let first = submit("one", "{}").await;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let receipt = body(first).await;
+    Invoice::filter(Invoice::fields().id().eq(invoice.id))
+        .update()
+        .status(dispatch::InvoiceStatus::Refunded)
+        .exec(&mut db)
+        .await?;
+    let replay = submit("one", "{}").await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(body(replay).await, receipt);
+    let conflict = submit("one", r#"{"reason":"changed"}"#).await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert!(body(conflict).await.contains("idempotency_conflict"));
+    let fresh = submit("two", "{}").await;
+    assert_eq!(fresh.status(), StatusCode::CONFLICT);
+    assert!(body(fresh).await.contains("invoice_not_refundable"));
+    dispatch::Membership::filter(dispatch::Membership::fields().account_id().eq(owner.id))
+        .filter(dispatch::Membership::fields().tenant_id().eq(tenant.id))
+        .update()
+        .role(dispatch::Role::Viewer)
+        .exec(&mut db)
+        .await?;
+    let denied = submit("one", "{}").await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        OutboxEntry::all()
+            .exec(&mut db)
+            .await?
+            .iter()
+            .filter(|e| e.job_name == "dispatch.issue_refund")
+            .count(),
+        1
+    );
+    Ok(())
+}

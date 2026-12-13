@@ -13,19 +13,21 @@
 //! }
 //! ```
 //!
-//! 2. Mutating [`sql`] rejects a read-only [`cadre_auth::ReadProof`] at compile time:
+//! 2. Mutating [`sql`] requires write authority for both records and collections.
 //!
-//! ```compile_fail
-//! use cadre_auth::{Action, AuthBackend, CredentialGrant, Decision, Read, ReadProof, Resource};
-//! use cadre_data::sql;
+//! ```compile_fail,E0271
+//! use cadre_auth::{Action, AuthBackend, Proof, Read};
+//! fn bad<A: Action<Kind = Read>>(proof: &Proof<'_, A>)
+//! where A::Backend: AuthBackend<TenantId = i64> {
+//!     let _ = cadre_data::sql(proof, "UPDATE orders SET status = 'archived' WHERE org_id = {tenant}");
+//! }
+//! ```
 //!
-//! fn bad<B, R, A>(read_proof: &ReadProof<'_, B, R, A>)
-//! where
-//!     B: AuthBackend<TenantId = i64>,
-//!     R: Resource<TenantId = i64>,
-//!     A: Action<B, R, Kind = Read>,
-//! {
-//!     let _ = sql(read_proof, "UPDATE orders SET status = 'archived' WHERE org_id = {tenant}");
+//! ```compile_fail,E0271
+//! use cadre_auth::{AuthBackend, TenantAction, TenantProof, Read};
+//! fn bad<A: TenantAction<Kind = Read>>(proof: &TenantProof<'_, A>)
+//! where A::Backend: AuthBackend<TenantId = i64> {
+//!     let _ = cadre_data::sql(proof, "DELETE FROM orders WHERE org_id = {tenant}");
 //! }
 //! ```
 //!
@@ -35,11 +37,11 @@
 //! use cadre_auth::{Action, AuthBackend, Proof, Resource, Write};
 //! use cadre_data::sql;
 //!
-//! fn bad<B, R, A>(proof: &Proof<'_, B, R, A>, user_input: String)
+//! fn bad<B, R, A>(proof: &Proof<'_, A>, user_input: String)
 //! where
 //!     B: AuthBackend<TenantId = i64>,
 //!     R: Resource<TenantId = i64>,
-//!     A: Action<B, R, Kind = Write>,
+//!     A: Action<Backend = B, Resource = R, Kind = Write>,
 //! {
 //!     let dynamic = format!("DELETE FROM orders WHERE org_id = {{tenant}} AND ref = '{user_input}'");
 //!     let _ = sql(proof, &dynamic);
@@ -72,11 +74,11 @@
 //! use cadre_auth::{Action, AuthBackend, Proof, Resource, Write};
 //! use cadre_data::sql;
 //!
-//! async fn bad<B, R, A>(db: &mut toasty::Db, proof: &Proof<'_, B, R, A>)
+//! async fn bad<B, R, A>(db: &mut toasty::Db, proof: &Proof<'_, A>)
 //! where
 //!     B: AuthBackend<TenantId = i64>,
 //!     R: Resource<TenantId = i64>,
-//!     A: Action<B, R, Kind = Write>,
+//!     A: Action<Backend = B, Resource = R, Kind = Write>,
 //! {
 //!     let _ = sql(proof, "UPDATE orders SET version = 2 WHERE org_id = {tenant}").exec(db).await;
 //! }
@@ -85,14 +87,14 @@
 //! 6. Mutating [`sql`] rejects a delegated proof for a read action:
 //!
 //! ```compile_fail,E0271
-//! use cadre_auth::{Action, AuthBackend, DelegatedProof, Read, Resource};
+//! use cadre_auth::{AuthBackend, DelegatedAction, DelegatedProof, Read, Resource};
 //! use cadre_data::sql;
 //!
-//! fn bad<B, R, A>(proof: &DelegatedProof<'_, B, R, A>)
+//! fn bad<B, R, A>(proof: &DelegatedProof<'_, A>)
 //! where
 //!     B: AuthBackend<TenantId = i64>,
 //!     R: Resource<TenantId = i64>,
-//!     A: Action<B, R, Kind = Read>,
+//!     A: DelegatedAction<Backend = B, Resource = R, Kind = Read>,
 //! {
 //!     let _ = sql(proof, "UPDATE orders SET status = 'archived' WHERE org_id = {tenant}");
 //! }

@@ -60,8 +60,9 @@ pub use topcoat;
 pub use auth::{
     Access, Action, AuthBackend, AuthRecheck, AuthSessionTx, BearerBinding, BearerLabel,
     BindingPolicyExt, CredentialGrant, Decision, Guard, GuestCsrf, GuestCsrfExt, Identity,
-    PasswordHasher, PolicyGroup, Proof, Read, ReadProof, Resource, SessionCookie, SignedHref,
-    SignedUrlConfig, Write, guest_csrf_token, verify_guest_csrf, verify_guest_csrf_routes,
+    PasswordHasher, PolicyGroup, Proof, Read, Resource, SessionCookie, SignedHref, SignedUrlConfig,
+    TenantAction, TenantProof, Write, guest_csrf_token, verify_guest_csrf,
+    verify_guest_csrf_routes,
 };
 pub use config::{
     AppConfig, AuthConfig, ConfigDocument, ConfigError, ConfigErrorKind, ConfigLocation,

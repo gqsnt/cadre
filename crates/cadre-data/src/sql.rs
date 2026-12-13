@@ -4,8 +4,7 @@
 use std::fmt::Write as _;
 
 use cadre_auth::{
-    Action, AuthBackend, DelegatedProof, Proof, Read, ReadProof, Resource, TenantAction,
-    TenantProof, TenantReadProof, Write,
+    Action, AuthBackend, DelegatedAction, DelegatedProof, Proof, TenantAction, TenantProof, Write,
 };
 use toasty::Executor;
 use toasty_core::{
@@ -123,21 +122,19 @@ pub trait WriteAuthority: TenantAuthority {
     fn authorized_tx_id(&self) -> Option<u64>;
 }
 
-impl<B, R, A> sealed::Sealed for Proof<'_, B, R, A>
+impl<B, A> sealed::Sealed for Proof<'_, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R, Kind = Write>,
+    A: Action<Backend = B>,
 {
 }
 
-impl<B, R, A> TenantAuthority for Proof<'_, B, R, A>
+impl<B, A> TenantAuthority for Proof<'_, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R, Kind = Write>,
+    A: Action<Backend = B>,
 {
     type Tenant = B::TenantId;
 
@@ -148,31 +145,30 @@ where
     }
 }
 
-impl<B, R, A> WriteAuthority for Proof<'_, B, R, A>
+impl<B, A> WriteAuthority for Proof<'_, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R, Kind = Write>,
+    A: Action<Backend = B, Kind = Write>,
 {
     fn authorized_tx_id(&self) -> Option<u64> {
         self.tx_id()
     }
 }
 
-impl<B, A> sealed::Sealed for TenantProof<'_, B, A>
+impl<B, A> sealed::Sealed for TenantProof<'_, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    A: TenantAction<B, Kind = Write>,
+    A: TenantAction<Backend = B>,
 {
 }
 
-impl<B, A> TenantAuthority for TenantProof<'_, B, A>
+impl<B, A> TenantAuthority for TenantProof<'_, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    A: TenantAction<B, Kind = Write>,
+    A: TenantAction<Backend = B>,
 {
     type Tenant = B::TenantId;
 
@@ -181,78 +177,30 @@ where
     }
 }
 
-impl<B, A> WriteAuthority for TenantProof<'_, B, A>
+impl<B, A> WriteAuthority for TenantProof<'_, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    A: TenantAction<B, Kind = Write>,
+    A: TenantAction<Backend = B, Kind = Write>,
 {
     fn authorized_tx_id(&self) -> Option<u64> {
         self.tx_id()
     }
 }
 
-impl<B, R, A> sealed::Sealed for ReadProof<'_, B, R, A>
+impl<B, A> sealed::Sealed for DelegatedProof<'_, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R, Kind = Read>,
+    A: DelegatedAction<Backend = B>,
 {
 }
 
-impl<B, R, A> TenantAuthority for ReadProof<'_, B, R, A>
+impl<B, A> TenantAuthority for DelegatedProof<'_, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R, Kind = Read>,
-{
-    type Tenant = B::TenantId;
-
-    fn authorized_tenant(&self) -> Result<&Self::Tenant> {
-        self.tenant_id().ok_or_else(|| {
-            Error::msg("cannot bind `{tenant}` from a read proof over a non-tenant resource")
-        })
-    }
-}
-
-impl<B, A> sealed::Sealed for TenantReadProof<'_, B, A>
-where
-    B: AuthBackend,
-    B::TenantId: TenantKey,
-    A: TenantAction<B, Kind = Read>,
-{
-}
-
-impl<B, A> TenantAuthority for TenantReadProof<'_, B, A>
-where
-    B: AuthBackend,
-    B::TenantId: TenantKey,
-    A: TenantAction<B, Kind = Read>,
-{
-    type Tenant = B::TenantId;
-
-    fn authorized_tenant(&self) -> Result<&Self::Tenant> {
-        Ok(self.tenant_id())
-    }
-}
-
-impl<B, R, A> sealed::Sealed for DelegatedProof<'_, B, R, A>
-where
-    B: AuthBackend,
-    B::TenantId: TenantKey,
-    R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R>,
-{
-}
-
-impl<B, R, A> TenantAuthority for DelegatedProof<'_, B, R, A>
-where
-    B: AuthBackend,
-    B::TenantId: TenantKey,
-    R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R>,
+    A: DelegatedAction<Backend = B>,
 {
     type Tenant = B::TenantId;
 
@@ -263,12 +211,11 @@ where
     }
 }
 
-impl<B, R, A> WriteAuthority for DelegatedProof<'_, B, R, A>
+impl<B, A> WriteAuthority for DelegatedProof<'_, A>
 where
     B: AuthBackend,
     B::TenantId: TenantKey,
-    R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R, Kind = Write>,
+    A: DelegatedAction<Backend = B, Kind = Write>,
 {
     fn authorized_tx_id(&self) -> Option<u64> {
         None

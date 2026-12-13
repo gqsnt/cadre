@@ -43,12 +43,14 @@
 //!
 //! #[derive(Clone, Copy)]
 //! struct EditItem;
-//! impl Action<DummyBackend, Item> for EditItem {
+//! impl Action for EditItem {
+//!     type Backend = DummyBackend;
+//!     type Resource = Item;
 //!     type Kind = Write;
 //!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
 //! }
 //!
-//! fn forge<'a>() -> Proof<'a, DummyBackend, Item, EditItem> {
+//! fn forge<'a>() -> Proof<'a, EditItem> {
 //!     Proof {}
 //! }
 //! ```
@@ -90,7 +92,9 @@
 //!
 //! #[derive(Clone, Copy)]
 //! struct EditItem;
-//! impl Action<Backend, Item> for EditItem {
+//! impl Action for EditItem {
+//!     type Backend = Backend;
+//!     type Resource = Item;
 //!     type Kind = Write;
 //!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
 //! }
@@ -102,47 +106,51 @@
 //! }
 //! ```
 //!
-//! 4. A mutation service accepting `Proof` rejects a non-transactional `ReadProof` at compile time:
+//! 4. A mutation accepting one action rejects a different action on the same record.
 //!
-//! ```compile_fail
-//! use cadre_auth::{Action, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Proof, Read, ReadProof, Resource, RotateOutcome, SessionRecord, Write};
-//! use jiff::Timestamp;
-//! use topcoat::{Result, session::TokenHash};
+//! ```compile_fail,E0308
+//! use cadre_auth::{Action, Proof, Read, Write};
+//! fn apply<A: Action<Kind = Write>>(_: Proof<'_, A>) {}
+//! fn wrong<A, V>(read: Proof<'_, V>)
+//! where
+//!     A: Action<Kind = Write>,
+//!     V: Action<Backend = A::Backend, Resource = A::Resource, Kind = Read>,
+//! {
+//!     apply::<A>(read);
+//! }
+//! ```
 //!
-//! struct Backend;
-//! impl AuthBackend for Backend {
-//!     type User = u64;
-//!     type TenantId = u64;
-//!     type Membership = ();
-//!     type BearerGrant = ();
-//!     type SessionMeta = ();
-//!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
-//!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
-//!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
-//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
-//!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
+//! Two writes to the same resource also carry distinct permissions.
+//!
+//! ```compile_fail,E0308
+//! use cadre_auth::{Action, Proof, Write};
+//! fn wrong<A, B>(proof: Proof<'_, A>) -> Proof<'_, B>
+//! where
+//!     A: Action<Kind = Write>,
+//!     B: Action<Backend = A::Backend, Resource = A::Resource, Kind = Write>,
+//! {
+//!     proof
 //! }
-//! struct Item(u64);
-//! impl Resource for Item {
-//!     type TenantId = u64;
-//!     fn tenant_id(&self) -> Option<&u64> { Some(&self.0) }
+//! ```
+//!
+//! A tenant grant cannot stand in for the record check, even for the same action.
+//!
+//! ```compile_fail,E0308
+//! use cadre_auth::{Action, Proof, TenantAction, TenantProof, Write};
+//! fn after_insert<A>(proof: TenantProof<'_, A>) -> Proof<'_, A>
+//! where
+//!     A: Action<Kind = Write> + TenantAction<Backend = <A as Action>::Backend, Kind = Write>,
+//! {
+//!     proof
 //! }
-//! #[derive(Clone, Copy)]
-//! struct ViewItem;
-//! impl Action<Backend, Item> for ViewItem {
-//!     type Kind = Read;
-//!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
-//! }
-//! #[derive(Clone, Copy)]
-//! struct EditItem;
-//! impl Action<Backend, Item> for EditItem {
-//!     type Kind = Write;
-//!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
-//! }
-//! fn requires_tx_proof(_proof: Proof<'_, Backend, Item, EditItem>) {}
-//! fn pass_read_proof(read: ReadProof<'_, Backend, Item, ViewItem>) {
-//!     requires_tx_proof(read);
+//! ```
+//!
+//! Read permissions cannot carry write transaction authority.
+//!
+//! ```compile_fail,E0599
+//! use cadre_auth::{Action, Proof, Read};
+//! fn read<A: Action<Kind = Read>>(proof: Proof<'_, A>) {
+//!     let _ = proof.tx_id();
 //! }
 //! ```
 //!
@@ -232,83 +240,49 @@
 //! }
 //! ```
 //!
-//! 8. A read-only action (`type Kind = Read;`) cannot mint a write `Proof` via `authorize_in_tx` (caught immediately by `cargo check` and `rust-analyzer`):
+//! 8. A read action cannot authorize a write, even on a valid transaction.
 //!
-//! ```compile_fail
-//! use cadre_auth::{Action, Auth, AuthBackend, AuthRecheck, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Read, Resource, RotateOutcome, SessionRecord};
-//! use jiff::Timestamp;
-//! use topcoat::{Result, context::Cx, session::TokenHash};
-//!
-//! struct FakeTx;
-//! struct Backend;
-//! impl AuthBackend for Backend {
-//!     type User = u64;
-//!     type TenantId = u64;
-//!     type Membership = ();
-//!     type BearerGrant = ();
-//!     type SessionMeta = ();
-//!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
-//!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
-//!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
-//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
-//!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
-//! }
-//! impl AuthRecheck<FakeTx> for Backend {
-//!     async fn recheck_session_in_tx(&self, _: &mut FakeTx, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn recheck_bearer_in_tx(&self, _: &mut FakeTx, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
-//!     async fn load_membership_in_tx(&self, _: &mut FakeTx, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
-//! }
-//! struct Item(u64);
-//! impl Resource for Item {
-//!     type TenantId = u64;
-//!     fn tenant_id(&self) -> Option<&u64> { Some(&self.0) }
-//! }
-//! #[derive(Clone, Copy)]
-//! struct ViewItem;
-//! impl Action<Backend, Item> for ViewItem {
-//!     type Kind = Read;
-//!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
-//! }
-//! async fn bad_write_proof(cx: &Cx, tx: &mut FakeTx, item: &Item) {
-//!     let _ = Auth::<Backend>::authorize_in_tx(cx, tx, ViewItem, item).await;
+//! ```compile_fail,E0271
+//! use cadre_auth::{Action, Auth, AuthRecheck, Read};
+//! use topcoat::context::Cx;
+//! async fn bad_write<A: Action<Kind = Read>, Tx>(
+//!     cx: &Cx, tx: &mut Tx, action: A, record: &A::Resource,
+//! ) where A::Backend: AuthRecheck<Tx> {
+//!     let _ = Auth::<A::Backend>::authorize_in_tx(cx, tx, action, record).await;
 //! }
 //! ```
 //!
-//! 9. A mutating action (`type Kind = Write;`) cannot use `authorize_read`:
+//! 9. A write action cannot use admission state alone.
 //!
-//! ```compile_fail
-//! use cadre_auth::{Action, Auth, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Resource, RotateOutcome, SessionRecord, Write};
-//! use jiff::Timestamp;
-//! use topcoat::{Result, context::Cx, session::TokenHash};
+//! ```compile_fail,E0271
+//! use cadre_auth::{Action, Auth, Write};
+//! use topcoat::context::Cx;
+//! fn bad_read<A: Action<Kind = Write>>(cx: &Cx, action: A, record: &A::Resource) {
+//!     let _ = Auth::<A::Backend>::authorize_read(cx, action, record);
+//! }
+//! ```
 //!
-//! struct Backend;
-//! impl AuthBackend for Backend {
-//!     type User = u64;
-//!     type TenantId = u64;
-//!     type Membership = ();
-//!     type BearerGrant = ();
-//!     type SessionMeta = ();
-//!     async fn load_session(&self, _: &TokenHash) -> Result<Option<SessionRecord<u64>>> { Ok(None) }
-//!     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<u64, (), u64>>> { Ok(None) }
-//!     async fn load_membership(&self, _: &u64, _: &u64) -> Result<Option<()>> { Ok(None) }
-//!     async fn create_session(&self, _: NewSession<'_, u64, ()>) -> Result<()> { Ok(()) }
-//!     async fn rotate_session(&self, _: &TokenHash, _: NewSession<'_, u64, ()>, _: Timestamp) -> Result<RotateOutcome> { Ok(RotateOutcome::Rotated) }
-//!     async fn revoke_session(&self, _: &TokenHash, _: Timestamp) -> Result<bool> { Ok(true) }
+//! A proof cannot escape the record's lifetime.
+//!
+//! ```compile_fail,E0515
+//! use cadre_auth::{Action, Auth, Proof, Read};
+//! use topcoat::context::Cx;
+//! fn escape<A: Action<Kind = Read>>(cx: &Cx, action: A, record: A::Resource) -> Proof<'_, A> {
+//!     Auth::<A::Backend>::authorize_read(cx, action, &record).unwrap()
 //! }
-//! struct Item(u64);
-//! impl Resource for Item {
-//!     type TenantId = u64;
-//!     fn tenant_id(&self) -> Option<&u64> { Some(&self.0) }
-//! }
-//! #[derive(Clone, Copy)]
-//! struct EditItem;
-//! impl Action<Backend, Item> for EditItem {
-//!     type Kind = Write;
-//!     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Item) -> Decision { Decision::Allow }
-//! }
-//! fn bad_read_proof(cx: &Cx, item: &Item) {
-//!     let _ = Auth::<Backend>::authorize_read(cx, EditItem, item);
+//! ```
+//!
+//! Matching tenant IDs alone cannot substitute another backend.
+//!
+//! ```compile_fail,E0271
+//! use cadre_auth::{Action, Auth, AuthBackend, Read};
+//! use topcoat::context::Cx;
+//! fn other_backend<A, B>(cx: &Cx, action: A, record: &A::Resource)
+//! where
+//!     A: Action<Kind = Read>,
+//!     B: AuthBackend<TenantId = <A::Backend as AuthBackend>::TenantId>,
+//! {
+//!     let _ = Auth::<B>::authorize_read(cx, action, record);
 //! }
 //! ```
 //!
@@ -349,8 +323,7 @@ mod signed;
 mod token;
 
 pub use action::{
-    Action, ActionKind, CredentialGrant, Decision, Proof, Read, ReadProof, TenantAction,
-    TenantProof, TenantReadProof, Write,
+    Action, ActionKind, CredentialGrant, Decision, Proof, Read, TenantAction, TenantProof, Write,
 };
 pub use backend::{
     AuthBackend, AuthRecheck, AuthSessionTx, BearerBinding, BearerLabel, BearerRecord, NewSession,

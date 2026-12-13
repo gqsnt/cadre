@@ -1,17 +1,8 @@
-//! Pure synchronous domain authorization (`Action`, `TenantAction`, `ActionKind`, `Write`, `Read`,
-//! `Decision`) and unforgeable authorization proofs:
-//!
-//! - [`Proof`] / [`TenantProof`]: minted **only** inside an open database transaction for
-//!   mutating actions (`type Kind = Write;`) by [`Auth::authorize_in_tx`](crate::Auth::authorize_in_tx)
-//!   / [`Auth::authorize_tenant_in_tx`](crate::Auth::authorize_tenant_in_tx), proving live credential,
-//!   live membership, live resource checks, and active `Tx` identity.
-//! - [`ReadProof`] / [`TenantReadProof`]: minted **only** for read-only actions (`type Kind = Read;`)
-//!   by [`Auth::authorize_read`](crate::Auth::authorize_read) /
-//!   [`Auth::authorize_tenant_read`](crate::Auth::authorize_tenant_read). Distinct types from
-//!   [`Proof`] / [`TenantProof`] so write services and `cadre_data::sql` reject read checks at
-//!   compile time (during `cargo check` and in `rust-analyzer`).
+//! An action fixes its backend, target and read/write kind. A proof carries
+//! the decision for that exact action. Reads borrow request-admission state,
+//! while writes own the actor and membership reloaded in the transaction.
 
-use std::marker::PhantomData;
+use std::borrow::Borrow;
 
 use topcoat::{
     Error, Result,
@@ -21,8 +12,13 @@ use topcoat::{
 
 use crate::backend::{AuthBackend, Resource};
 
+// Keep the proof itself a concrete type for higher-ranked async handlers.
+// Only storage varies by kind. Reads never allocate or clone a membership.
 mod sealed {
-    pub trait Sealed {}
+    pub trait Sealed {
+        type Stored<'r, T: Send + Sync + 'static>: std::borrow::Borrow<T> + Send + Sync;
+        type Transaction: Send + Sync;
+    }
 }
 
 /// Sealed type-level marker distinguishing mutating ([`Write`]) vs. read-only ([`Read`]) actions.
@@ -39,7 +35,10 @@ pub trait ActionKind: sealed::Sealed + Copy + Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Write;
 
-impl sealed::Sealed for Write {}
+impl sealed::Sealed for Write {
+    type Stored<'r, T: Send + Sync + 'static> = T;
+    type Transaction = Option<u64>;
+}
 impl ActionKind for Write {
     const WRITES: bool = true;
 }
@@ -48,7 +47,10 @@ impl ActionKind for Write {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Read;
 
-impl sealed::Sealed for Read {}
+impl sealed::Sealed for Read {
+    type Stored<'r, T: Send + Sync + 'static> = &'r T;
+    type Transaction = ();
+}
 impl ActionKind for Read {
     const WRITES: bool = false;
 }
@@ -78,19 +80,22 @@ pub enum CredentialGrant<'a, G> {
 /// Every implementation declares `type Kind = Write;` (mutating — requires `authorize_in_tx` inside
 /// a write transaction and is blocked on safe `GET`/`HEAD`/`OPTIONS` methods) or `type Kind = Read;`
 /// (read-only — uses `authorize_read` and cannot mint write `Proof`s or `cadre_data::sql`).
-pub trait Action<B: AuthBackend, R: Resource<TenantId = B::TenantId>>:
-    Copy + Send + Sync + 'static
-{
+pub trait Action: Copy + Send + Sync + 'static {
+    /// Backend whose identity and grants this rule evaluates.
+    type Backend: AuthBackend;
+    /// Record evaluated by the rule and borrowed by the proof.
+    type Resource: Resource<TenantId = <Self::Backend as AuthBackend>::TenantId>;
+
     /// Whether this action mutates state ([`Write`]) or is read-only ([`Read`]).
     type Kind: ActionKind;
 
     /// Pure decision over already-loaded actor, membership, credential grant, and record.
     fn decide(
         self,
-        user: &B::User,
-        membership: Option<&B::Membership>,
-        grant: CredentialGrant<'_, B::BearerGrant>,
-        resource: &R,
+        user: &<Self::Backend as AuthBackend>::User,
+        membership: Option<&<Self::Backend as AuthBackend>::Membership>,
+        grant: CredentialGrant<'_, <Self::Backend as AuthBackend>::BearerGrant>,
+        resource: &Self::Resource,
     ) -> Decision;
 }
 
@@ -98,290 +103,189 @@ pub trait Action<B: AuthBackend, R: Resource<TenantId = B::TenantId>>:
 /// individual record exists yet.
 ///
 /// Every implementation declares `type Kind = Write;` or `type Kind = Read;`.
-pub trait TenantAction<B: AuthBackend>: Copy + Send + Sync + 'static {
+pub trait TenantAction: Copy + Send + Sync + 'static {
+    /// Backend whose identity and grants this rule evaluates.
+    type Backend: AuthBackend;
+
     /// Whether this tenant action mutates state ([`Write`]) or is read-only ([`Read`]).
     type Kind: ActionKind;
 
     /// Pure decision over already-loaded actor, tenant membership, and credential grant.
     fn decide(
         self,
-        user: &B::User,
-        membership: &B::Membership,
-        grant: CredentialGrant<'_, B::BearerGrant>,
+        user: &<Self::Backend as AuthBackend>::User,
+        membership: &<Self::Backend as AuthBackend>::Membership,
+        grant: CredentialGrant<'_, <Self::Backend as AuthBackend>::BearerGrant>,
     ) -> Decision;
 }
 
-/// Unforgeable, authoritative in-transaction record proof minted **exclusively** by
-/// [`Auth::authorize_in_tx`](crate::Auth::authorize_in_tx) for mutating actions (`Kind = Write`).
+type Stored<'r, K, T> = <K as sealed::Sealed>::Stored<'r, T>;
+type Transaction<K> = <K as sealed::Sealed>::Transaction;
+type User<B> = <B as AuthBackend>::User;
+type Membership<B> = <B as AuthBackend>::Membership;
+type TenantId<B> = <B as AuthBackend>::TenantId;
+
+/// Permission for one specific record, borrowed for the request.
 ///
-/// Holding a `Proof<'_, B, R, A>` guarantees at compile time that:
-/// 1. `A` is a [`Write`] action (read actions cannot even name or construct `Proof`).
-/// 2. The credential (session or bearer) was re-verified live inside the write transaction.
-/// 3. Route-bound tenant membership was reloaded live inside the write transaction.
-/// 4. The One-Target Rule matched `resource.tenant_id()` against the route tenant.
-/// 5. `A::decide` returned [`Decision::Allow`] against the **live** user, membership, grant, and `resource`.
-/// 6. When `cadre-data` is mounted, `tx_id` binds this proof to the exact active `Tx` so `cadre_data::sql`
-///    rejects stale proofs after commit/rollback or across transactions.
-///
-/// Mutation services accept `proof: Proof<'_, B, R, A>` — there is no separate `.recheck()` step to forget.
-pub struct Proof<
-    'r,
-    B: AuthBackend,
-    R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R, Kind = Write>,
-> {
+/// [`Read`] actions borrow admission state. [`Write`] actions require
+/// a live credential and membership check inside a write transaction. Only
+/// write proofs expose the transaction ID for proof-bound SQL.
+pub struct Proof<'r, A: Action> {
     cx: &'r Cx,
-    user: B::User,
-    membership: Option<B::Membership>,
-    resource: &'r R,
-    authorized_tenant: Option<B::TenantId>,
-    tx_id: Option<u64>,
-    _action: PhantomData<A>,
+    user: Stored<'r, A::Kind, User<A::Backend>>,
+    membership: Option<Stored<'r, A::Kind, Membership<A::Backend>>>,
+    resource: &'r A::Resource,
+    authorized_tenant: Option<&'r TenantId<A::Backend>>,
+    tx_id: Transaction<A::Kind>,
 }
 
-impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R, Kind = Write>>
-    Proof<'r, B, R, A>
-{
-    pub(crate) fn new(
-        cx: &'r Cx,
-        user: B::User,
-        membership: Option<B::Membership>,
-        resource: &'r R,
-        authorized_tenant: Option<B::TenantId>,
-        tx_id: Option<u64>,
-    ) -> Self {
-        Self {
-            cx,
-            user,
-            membership,
-            resource,
-            authorized_tenant,
-            tx_id,
-            _action: PhantomData,
-        }
-    }
-
-    /// The request [`Cx`] from which this proof was minted.
+impl<'r, A: Action> Proof<'r, A> {
     #[must_use]
     pub fn cx(&self) -> &'r Cx {
         self.cx
     }
 
-    /// The live authorized record reference evaluated inside `tx`.
+    /// The exact record against which the action was evaluated.
     #[must_use]
-    pub fn resource(&self) -> &'r R {
+    pub fn resource(&self) -> &'r A::Resource {
         self.resource
     }
 
-    /// The live authenticated user reloaded inside `tx`.
+    /// Actor at admission for reads, or reloaded in the transaction for writes.
     #[must_use]
-    pub fn user(&self) -> &B::User {
-        &self.user
+    pub fn user(&self) -> &User<A::Backend> {
+        self.user.borrow()
     }
 
-    /// The live route-bound tenant membership reloaded inside `tx` (`None` on non-tenant routes).
+    /// Membership verified on a tenant-bound route.
     #[must_use]
-    pub fn membership(&self) -> Option<&B::Membership> {
-        self.membership.as_ref()
+    pub fn membership(&self) -> Option<&Membership<A::Backend>> {
+        self.membership.as_ref().map(Borrow::borrow)
     }
 
-    /// The route-verified tenant ID (`Some` ONLY on tenant-bound routes where membership was
-    /// verified live and matched `resource.tenant_id()`; `None` on non-tenant routes).
+    /// Only tenant-bound routes supply a verified route tenant.
     #[must_use]
-    pub fn tenant_id(&self) -> Option<&B::TenantId> {
-        self.authorized_tenant.as_ref()
-    }
-
-    /// Request-scoped ID of the guarded transaction in which this proof was minted (if `TxTracker`
-    /// was active on `cx`), used by `cadre-data` to reject proofs reused after commit or on another `Tx`.
-    #[must_use]
-    pub const fn tx_id(&self) -> Option<u64> {
-        self.tx_id
-    }
-}
-
-/// Unforgeable, authoritative in-transaction tenant proof minted **exclusively** by
-/// [`Auth::authorize_tenant_in_tx`](crate::Auth::authorize_tenant_in_tx) for mutating tenant actions
-/// (`Kind = Write`).
-///
-/// Use for tenant-scoped mutations (e.g. `CreateOrder`) where no individual record exists yet.
-pub struct TenantProof<'r, B: AuthBackend, A: TenantAction<B, Kind = Write>> {
-    cx: &'r Cx,
-    user: B::User,
-    membership: B::Membership,
-    tenant_id: &'r B::TenantId,
-    tx_id: Option<u64>,
-    _action: PhantomData<A>,
-}
-
-impl<'r, B: AuthBackend, A: TenantAction<B, Kind = Write>> TenantProof<'r, B, A> {
-    pub(crate) fn new(
-        cx: &'r Cx,
-        user: B::User,
-        membership: B::Membership,
-        tenant_id: &'r B::TenantId,
-        tx_id: Option<u64>,
-    ) -> Self {
-        Self {
-            cx,
-            user,
-            membership,
-            tenant_id,
-            tx_id,
-            _action: PhantomData,
-        }
-    }
-
-    /// The request [`Cx`] from which this proof was minted.
-    #[must_use]
-    pub fn cx(&self) -> &'r Cx {
-        self.cx
-    }
-
-    /// The verified tenant ID.
-    #[must_use]
-    pub fn tenant_id(&self) -> &'r B::TenantId {
-        self.tenant_id
-    }
-
-    /// The live authenticated user reloaded inside `tx`.
-    #[must_use]
-    pub fn user(&self) -> &B::User {
-        &self.user
-    }
-
-    /// The live tenant membership reloaded inside `tx`.
-    #[must_use]
-    pub fn membership(&self) -> &B::Membership {
-        &self.membership
-    }
-
-    /// Request-scoped ID of the guarded transaction in which this proof was minted (if `TxTracker`
-    /// was active on `cx`).
-    #[must_use]
-    pub const fn tx_id(&self) -> Option<u64> {
-        self.tx_id
-    }
-}
-
-/// Unforgeable read-only record proof minted exclusively by
-/// [`Auth::authorize_read`](crate::Auth::authorize_read) for read-only actions (`Kind = Read`).
-///
-/// Deliberately a distinct type from [`Proof`] so mutation services accepting `Proof`
-/// reject non-transactional read checks at compile time.
-pub struct ReadProof<
-    'r,
-    B: AuthBackend,
-    R: Resource<TenantId = B::TenantId>,
-    A: Action<B, R, Kind = Read>,
-> {
-    cx: &'r Cx,
-    user: &'r B::User,
-    membership: Option<&'r B::Membership>,
-    resource: &'r R,
-    authorized_tenant: Option<&'r B::TenantId>,
-    _action: PhantomData<A>,
-}
-
-impl<'r, B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<B, R, Kind = Read>>
-    ReadProof<'r, B, R, A>
-{
-    pub(crate) fn new(
-        cx: &'r Cx,
-        user: &'r B::User,
-        membership: Option<&'r B::Membership>,
-        resource: &'r R,
-        authorized_tenant: Option<&'r B::TenantId>,
-    ) -> Self {
-        Self {
-            cx,
-            user,
-            membership,
-            resource,
-            authorized_tenant,
-            _action: PhantomData,
-        }
-    }
-
-    /// The request [`Cx`] from which this read proof was minted.
-    #[must_use]
-    pub fn cx(&self) -> &'r Cx {
-        self.cx
-    }
-
-    /// The authorized record reference.
-    #[must_use]
-    pub fn resource(&self) -> &'r R {
-        self.resource
-    }
-
-    /// The authenticated user from request admission.
-    #[must_use]
-    pub fn user(&self) -> &'r B::User {
-        self.user
-    }
-
-    /// The route-bound tenant membership from request admission (`None` on non-tenant routes).
-    #[must_use]
-    pub fn membership(&self) -> Option<&'r B::Membership> {
-        self.membership
-    }
-
-    /// The route-verified tenant ID (`Some` ONLY on tenant-bound routes).
-    #[must_use]
-    pub fn tenant_id(&self) -> Option<&'r B::TenantId> {
+    pub fn tenant_id(&self) -> Option<&'r TenantId<A::Backend>> {
         self.authorized_tenant
     }
 }
 
-/// Unforgeable read-only tenant proof minted exclusively by
-/// [`Auth::authorize_tenant_read`](crate::Auth::authorize_tenant_read) for read-only actions (`Kind = Read`).
-pub struct TenantReadProof<'r, B: AuthBackend, A: TenantAction<B, Kind = Read>> {
-    cx: &'r Cx,
-    user: &'r B::User,
-    membership: &'r B::Membership,
-    tenant_id: &'r B::TenantId,
-    _action: PhantomData<A>,
+impl<'r, A: Action<Kind = Read>> Proof<'r, A> {
+    pub(crate) fn read(
+        cx: &'r Cx,
+        user: &'r User<A::Backend>,
+        membership: Option<&'r Membership<A::Backend>>,
+        resource: &'r A::Resource,
+        authorized_tenant: Option<&'r TenantId<A::Backend>>,
+    ) -> Self {
+        Self {
+            cx,
+            user,
+            membership,
+            resource,
+            authorized_tenant,
+            tx_id: (),
+        }
+    }
 }
 
-impl<'r, B: AuthBackend, A: TenantAction<B, Kind = Read>> TenantReadProof<'r, B, A> {
-    pub(crate) fn new(
+impl<'r, A: Action<Kind = Write>> Proof<'r, A> {
+    pub(crate) fn write(
         cx: &'r Cx,
-        user: &'r B::User,
-        membership: &'r B::Membership,
-        tenant_id: &'r B::TenantId,
+        user: User<A::Backend>,
+        membership: Option<Membership<A::Backend>>,
+        resource: &'r A::Resource,
+        authorized_tenant: Option<&'r TenantId<A::Backend>>,
+        tx_id: Option<u64>,
+    ) -> Self {
+        Self {
+            cx,
+            user,
+            membership,
+            resource,
+            authorized_tenant,
+            tx_id,
+        }
+    }
+
+    /// Active guarded transaction at authorization, if tracking is installed.
+    #[must_use]
+    pub const fn tx_id(&self) -> Option<u64> {
+        self.tx_id
+    }
+}
+
+/// Permission for a tenant collection or a create operation. The tenant
+/// and membership are guaranteed. No individual record has been authorized.
+pub struct TenantProof<'r, A: TenantAction> {
+    cx: &'r Cx,
+    user: Stored<'r, A::Kind, User<A::Backend>>,
+    membership: Stored<'r, A::Kind, Membership<A::Backend>>,
+    tenant_id: &'r TenantId<A::Backend>,
+    tx_id: Transaction<A::Kind>,
+}
+
+impl<'r, A: TenantAction> TenantProof<'r, A> {
+    #[must_use]
+    pub fn cx(&self) -> &'r Cx {
+        self.cx
+    }
+
+    #[must_use]
+    pub fn tenant_id(&self) -> &'r TenantId<A::Backend> {
+        self.tenant_id
+    }
+
+    /// Actor at admission for reads, or reloaded in the transaction for writes.
+    #[must_use]
+    pub fn user(&self) -> &User<A::Backend> {
+        self.user.borrow()
+    }
+
+    #[must_use]
+    pub fn membership(&self) -> &Membership<A::Backend> {
+        self.membership.borrow()
+    }
+}
+
+impl<'r, A: TenantAction<Kind = Read>> TenantProof<'r, A> {
+    pub(crate) fn read(
+        cx: &'r Cx,
+        user: &'r User<A::Backend>,
+        membership: &'r Membership<A::Backend>,
+        tenant_id: &'r TenantId<A::Backend>,
     ) -> Self {
         Self {
             cx,
             user,
             membership,
             tenant_id,
-            _action: PhantomData,
+            tx_id: (),
+        }
+    }
+}
+
+impl<'r, A: TenantAction<Kind = Write>> TenantProof<'r, A> {
+    pub(crate) fn write(
+        cx: &'r Cx,
+        user: User<A::Backend>,
+        membership: Membership<A::Backend>,
+        tenant_id: &'r TenantId<A::Backend>,
+        tx_id: Option<u64>,
+    ) -> Self {
+        Self {
+            cx,
+            user,
+            membership,
+            tenant_id,
+            tx_id,
         }
     }
 
-    /// The request [`Cx`] from which this read proof was minted.
+    /// Active guarded transaction at authorization, if tracking is installed.
     #[must_use]
-    pub fn cx(&self) -> &'r Cx {
-        self.cx
-    }
-
-    /// The verified tenant ID.
-    #[must_use]
-    pub fn tenant_id(&self) -> &'r B::TenantId {
-        self.tenant_id
-    }
-
-    /// The authenticated user from request admission.
-    #[must_use]
-    pub fn user(&self) -> &'r B::User {
-        self.user
-    }
-
-    /// The tenant membership from request admission.
-    #[must_use]
-    pub fn membership(&self) -> &'r B::Membership {
-        self.membership
+    pub const fn tx_id(&self) -> Option<u64> {
+        self.tx_id
     }
 }
 

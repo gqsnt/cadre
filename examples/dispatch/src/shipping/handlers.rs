@@ -136,16 +136,15 @@ pub struct ShipmentReceipt {
 }
 
 async fn insert_shipment(
-    cx: &Cx,
     auth: Auth<DispatchAuth>,
     tx: &mut Tx<'_>,
-    tenant_id: TenantId,
+    proof: TenantProof<'_, CreateShipmentAction>,
     input: &ShipmentInput,
     labels: Job<CreateShippingLabel>,
 ) -> Result<ShipmentReceipt> {
     let now = tx.now_utc();
     let shipment = Shipment::create()
-        .tenant_id(tenant_id)
+        .tenant_id(*proof.tenant_id())
         .reference(&input.reference)
         .status(ShipmentStatus::Pending)
         .version(1)
@@ -159,13 +158,23 @@ async fn insert_shipment(
                 Error::from(error)
             }
         })?;
-    auth.authorize_in_tx(cx, tx, CreateShipmentAction, &shipment)
+    let proof = auth
+        .authorize_in_tx(proof.cx(), tx, CreateShipmentAction, &shipment)
         .await?;
+    enqueue_label(tx, proof, labels).await
+}
+
+async fn enqueue_label(
+    tx: &mut Tx<'_>,
+    proof: Proof<'_, CreateShipmentAction>,
+    labels: Job<CreateShippingLabel>,
+) -> Result<ShipmentReceipt> {
+    let shipment = proof.resource();
     labels
         .enqueue(
             tx,
             CreateShippingLabel {
-                tenant_id: Some(tenant_id),
+                tenant_id: Some(shipment.tenant_id),
                 shipment_id: shipment.id,
             },
         )
@@ -186,7 +195,8 @@ pub async fn shipment_create_form(
     let input = input.into_inner();
     let target = routes.shipments_index.url(tenant_id)?;
     let mut tx = db.begin().await?;
-    auth.authorize_tenant_in_tx(cx, &mut tx, CreateShipmentAction)
+    let proof = auth
+        .authorize_tenant_in_tx(cx, &mut tx, CreateShipmentAction)
         .await?;
     if !fraud.allows(input.risk_score) {
         tx.rollback().await?;
@@ -199,7 +209,7 @@ pub async fn shipment_create_form(
         )
         .await;
     }
-    insert_shipment(cx, auth, &mut tx, tenant_id, &input, labels).await?;
+    insert_shipment(auth, &mut tx, proof, &input, labels).await?;
     tx.commit().await?;
     Flash::put_redirect(cx, target, FlashPayload::message("Shipment created.")).await
 }
@@ -232,7 +242,7 @@ pub fn shipment_label(
 
 pub async fn api_create_shipment(
     cx: &Cx,
-    tenant_id: TenantId,
+    _tenant_id: TenantId,
     (mut db, fraud, labels, auth): CreateInputs,
     ValidatedJson(input): ValidatedJson<ShipmentInput>,
 ) -> Result<(StatusCode, Json<ShipmentReceipt>)> {
@@ -242,14 +252,14 @@ pub async fn api_create_shipment(
     let proof = auth
         .authorize_tenant_in_tx(cx, &mut tx, CreateShipmentAction)
         .await?;
-    let binding = (proof.user().id, tenant_id, &input);
+    let binding = (proof.user().id, *proof.tenant_id(), &input);
     let request = &input;
     let receipt = tx
         .idempotent(cx, key, &binding, async move |tx| {
             if !fraud.allows(request.risk_score) {
                 return Err(DispatchError::FraudBlocked.into());
             }
-            insert_shipment(cx, auth, tx, tenant_id, request, labels).await
+            insert_shipment(auth, tx, proof, request, labels).await
         })
         .await?;
     tx.commit().await?;

@@ -129,7 +129,8 @@ fn scope_allows(
 #[derive(Debug, Clone, Copy)]
 pub struct CreateShipmentAction;
 
-impl TenantAction<DispatchAuth> for CreateShipmentAction {
+impl TenantAction for CreateShipmentAction {
+    type Backend = DispatchAuth;
     type Kind = Write;
 
     fn decide(
@@ -146,7 +147,9 @@ impl TenantAction<DispatchAuth> for CreateShipmentAction {
     }
 }
 
-impl Action<DispatchAuth, Shipment> for CreateShipmentAction {
+impl Action for CreateShipmentAction {
+    type Backend = DispatchAuth;
+    type Resource = Shipment;
     type Kind = Write;
 
     fn decide(
@@ -166,7 +169,9 @@ impl Action<DispatchAuth, Shipment> for CreateShipmentAction {
 #[derive(Debug, Clone, Copy)]
 pub struct CancelShipmentAction;
 
-impl Action<DispatchAuth, Shipment> for CancelShipmentAction {
+impl Action for CancelShipmentAction {
+    type Backend = DispatchAuth;
+    type Resource = Shipment;
     type Kind = Write;
 
     fn decide(
@@ -183,12 +188,14 @@ impl Action<DispatchAuth, Shipment> for CancelShipmentAction {
     }
 }
 
-impl DelegatedAction<DispatchAuth, Shipment> for CancelShipmentAction {}
+impl DelegatedAction for CancelShipmentAction {}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ApproveRefund;
 
-impl Action<DispatchAuth, Invoice> for ApproveRefund {
+impl Action for ApproveRefund {
+    type Backend = DispatchAuth;
+    type Resource = Invoice;
     type Kind = Write;
 
     fn decide(
@@ -209,7 +216,9 @@ impl Action<DispatchAuth, Invoice> for ApproveRefund {
 #[derive(Clone, Copy)]
 pub(crate) struct RefundAccess;
 
-impl Action<DispatchAuth, Invoice> for RefundAccess {
+impl Action for RefundAccess {
+    type Backend = DispatchAuth;
+    type Resource = Invoice;
     type Kind = Write;
 
     fn decide(
@@ -228,14 +237,15 @@ impl Action<DispatchAuth, Invoice> for RefundAccess {
     }
 }
 
-impl DelegatedAction<DispatchAuth, Invoice> for RefundAccess {}
+impl DelegatedAction for RefundAccess {}
 
-impl DelegatedAction<DispatchAuth, Invoice> for ApproveRefund {}
+impl DelegatedAction for ApproveRefund {}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ReadAnalyticsAction;
 
-impl TenantAction<DispatchAuth> for ReadAnalyticsAction {
+impl TenantAction for ReadAnalyticsAction {
+    type Backend = DispatchAuth;
     type Kind = Read;
 
     fn decide(
@@ -250,7 +260,9 @@ impl TenantAction<DispatchAuth> for ReadAnalyticsAction {
     }
 }
 
-impl Action<DispatchAuth, DailyMetric> for ReadAnalyticsAction {
+impl Action for ReadAnalyticsAction {
+    type Backend = DispatchAuth;
+    type Resource = DailyMetric;
     type Kind = Read;
 
     fn decide(

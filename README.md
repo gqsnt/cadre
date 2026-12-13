@@ -121,15 +121,37 @@ The same `Job<J>` works in HTTP handlers, `define::Job::Inputs` and `define::Rou
 
 By default, the hourly flash and idempotency purges use exclusive leases and in-memory cursors. `describe --json` marks them with `housekeeping: true`. Use `.housekeeping(Housekeeping::Disabled)` to opt out.
 
-### Migrating delegated actions and example services
+### Authorizing an operation
 
-The new marker is a source-breaking change. Replace `impl DelegatedAction<Order> for ArchiveOrderAction { type Backend = BackroomAuth; }` with the following implementation alongside the existing `Action` policy.
+The [action](examples/backroom/src/auth.rs) names its backend, resource and kind. Handlers import `Proof` and `TenantProof` from `cadre::prelude::*`. An operation takes the permission it requires.
 
 ```rust
-impl DelegatedAction<BackroomAuth, Order> for ArchiveOrderAction {}
+async fn apply_refund(
+    tx: &mut Tx<'_>,
+    proof: Proof<'_, RefundOrder>,
+    notify: Job<NotifyRefund>,
+    input: &ApiRefundInput,
+) -> Result<RefundDto> {
+    let order = proof.resource();
+    // Check the remaining balance and version, record the refund and notify.
+    // ...
+}
 ```
 
-Opt in separately for each backend and resource pair that may run on behalf of an actor. Generic callers now need `A: DelegatedAction<B, R>`, including callers of `cadre_auth::authorize_delegated` that previously needed only `Action<B, R>`. Calls such as `auth.authorize_action(ArchiveOrderAction, &order).await?` still infer the types. Workers still reload current grants and evaluate the same policy.
+[Backroom](examples/backroom/src/handlers.rs) shares this operation between the form and API. Retrieving an existing API receipt requires live `RefundAccess`. Only a new refund needs `RefundOrder` and runs the operation. [Dispatch shipping](examples/dispatch/src/shipping/handlers.rs) takes `TenantProof<'_, CreateShipmentAction>` before inserting a shipment. It checks the resulting record and passes `Proof<'_, CreateShipmentAction>` to the label producer.
+
+### Migrating actions and example services
+
+This is a breaking API change. Move the parameters of `impl Action<B, R>` into `type Backend = B;` and `type Resource = R;` inside `impl Action`. For `TenantAction`, move only the backend. Keep `type Kind = Read;` or `type Kind = Write;`. Give distinct backend or record policies separate action types. An action can implement both traits, as [Dispatch](examples/dispatch/src/auth.rs) does.
+
+| Previous signature | Current signature |
+| --- | --- |
+| `Proof<'_, B, R, A>` or `ReadProof<'_, B, R, A>` | `Proof<'_, A>` |
+| `TenantProof<'_, B, A>` or `TenantReadProof<'_, B, A>` | `TenantProof<'_, A>` |
+| `DelegatedProof<'_, B, R, A>` | `DelegatedProof<'_, A>` |
+| `impl DelegatedAction<BackroomAuth, Order> for ArchiveOrderAction {}` | `impl DelegatedAction for ArchiveOrderAction {}` |
+
+Let Rust infer the resource in authorization calls. Keep the proof in scope while borrowing `user()` or `membership()`. Generic helpers that require writes must constrain `A: Action<Kind = Write>` or `A: TenantAction<Kind = Write>`. See the [proof contracts](docs/dependency-checks.md#authorization-proofs) and the [proposed route grammar](docs/route-grammar.md).
 
 In Dispatch tests, import `cadre::define::Service as _` for `MailerService::boot(Config(config.require()?))?`. Use `mailer.sender()` for the sender and `config.require::<MailerConfig>()?` to test settings. Backroom uses `MailProvider::boot` for configured mail, `MailProvider::default()` for the fake and `BrandService::boot(None)?` for default branding.
 

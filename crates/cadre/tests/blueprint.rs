@@ -728,7 +728,9 @@ impl Resource for Record {
 #[derive(Clone, Copy)]
 struct Inspect;
 
-impl Action<Backend, Record> for Inspect {
+impl Action for Inspect {
+    type Backend = Backend;
+    type Resource = Record;
     type Kind = Read;
 
     fn decide(
@@ -746,7 +748,7 @@ impl Action<Backend, Record> for Inspect {
     }
 }
 
-impl DelegatedAction<Backend, Record> for Inspect {}
+impl DelegatedAction for Inspect {}
 
 #[derive(Serialize, Deserialize)]
 struct Review;

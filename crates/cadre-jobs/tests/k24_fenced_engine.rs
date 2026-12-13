@@ -1137,7 +1137,9 @@ impl DelegatedAuthBackend<MemAuthBackend> for MemAuthBackend {
 #[derive(Debug, Clone, Copy)]
 struct ArchiveRecord;
 
-impl Action<MemAuthBackend, TestRecord> for ArchiveRecord {
+impl Action for ArchiveRecord {
+    type Backend = MemAuthBackend;
+    type Resource = TestRecord;
     type Kind = Write;
     fn decide(
         self,
@@ -1154,7 +1156,7 @@ impl Action<MemAuthBackend, TestRecord> for ArchiveRecord {
     }
 }
 
-impl DelegatedAction<MemAuthBackend, TestRecord> for ArchiveRecord {}
+impl DelegatedAction for ArchiveRecord {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DelegatedSqlJob;

@@ -533,7 +533,9 @@ impl Resource for Global {
 
 #[derive(Clone, Copy)]
 struct Allow;
-impl Action<Backend, Global> for Allow {
+impl Action for Allow {
+    type Backend = Backend;
+    type Resource = Global;
     type Kind = Read;
     fn decide(self, _: &u64, _: Option<&()>, _: CredentialGrant<'_, ()>, _: &Global) -> Decision {
         Decision::Allow
