@@ -28,6 +28,7 @@ pub mod runtime;
 pub mod service;
 
 pub use app::{ConfigRuntimeBuilder, Runtime, RuntimeBuilder};
+pub use blueprint::advanced;
 pub use blueprint::modules::{
     AppPlan, CatalogWork, InlineGroup, PlanConcurrency, PlanGroup, PlanRoutes, Routine,
 };

@@ -866,12 +866,13 @@ fn tokio_runtime() -> io::Result<tokio::runtime::Runtime> {
 #[cfg(test)]
 mod tests {
     use super::{Mode, parse_mode};
-    use crate::{App, Schema, Supervisor};
+    use crate::{Schema, Supervisor, advanced::UncheckedAppBuilder};
 
     #[tokio::test]
     async fn supervisor_modes_reject_a_draining_runtime() {
-        let runtime = App::new()
+        let runtime = UncheckedAppBuilder::new()
             .database::<crate::PrimaryDb>(Schema::sqlite(toasty::ModelSet::new, Default::default()))
+            .finish()
             .test()
             .open()
             .await
@@ -904,8 +905,9 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_runtime_describe_supports_only_flat_output() -> crate::Result<()> {
-        let runtime = App::new()
+        let runtime = UncheckedAppBuilder::new()
             .database::<crate::PrimaryDb>(Schema::sqlite(toasty::ModelSet::new, Default::default()))
+            .finish()
             .test()
             .open()
             .await?;

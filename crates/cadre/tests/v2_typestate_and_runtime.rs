@@ -312,7 +312,14 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
     let size = std::mem::size_of_val(&empty);
     let direct: AppPlan<(cadre::Service<Client>,)> = empty.service::<Client>();
     assert_eq!(std::mem::size_of_val(&direct), size);
+    let bound: App = cadre::app!()
+        .service::<Client>()
+        .module::<Reporting>()
+        .provide(String::from("fake"))
+        .database::<PrimaryDb>(SCHEMA)
+        .bind_routes(|r: Routes| RouteSet::new(&r.0));
     for app in [
+        bound,
         direct
             .module::<Reporting>()
             .provide(String::from("fake"))
@@ -478,7 +485,7 @@ async fn automatic_housekeeping_and_opt_out() {
         .provide(Client("fake".into()))
         .database::<PrimaryDb>(SCHEMA)
         .housekeeping(Housekeeping::Disabled)
-        .routes_with(|boot| {
+        .routes_unchecked_with(|boot| {
             assert_eq!(boot.service::<Client>()?.0, "fake");
             Ok(Routes::default())
         })

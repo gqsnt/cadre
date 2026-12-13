@@ -142,9 +142,10 @@ impl ExecAuthBackend for Store {
 
 #[tokio::test]
 async fn executor_backend_supports_admission_transactions_and_delegation() -> Result<()> {
-    let runtime = cadre::App::new()
+    let runtime = cadre::advanced::UncheckedAppBuilder::new()
         .database::<PrimaryDb>(cadre::Schema::sqlite(models, Default::default()))
         .auth(AuthSpec::exec(Store))
+        .finish()
         .test()
         .open()
         .await?;

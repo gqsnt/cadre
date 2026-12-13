@@ -688,9 +688,10 @@ CREATE TABLE parcels (id BIGINT PRIMARY KEY, state parcel_state NOT NULL);",
 
     assert_eq!(PRIMARY_SCHEMA.driver(), Driver::Postgres);
     let open = || {
-        App::new()
+        cadre::advanced::UncheckedAppBuilder::new()
             .database::<PgAnalyticsDb>(Schema::postgres(|| toasty::models!(Account), ACCOUNTS))
             .database::<PrimaryDb>(PRIMARY_SCHEMA)
+            .finish()
             .test()
             .postgres(&server)
             .open()

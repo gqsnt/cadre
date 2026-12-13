@@ -64,7 +64,6 @@ async fn fixture(url: &str, clock: TestClock) -> Result<(Runtime, PaymentGateway
     let payments = PaymentGateway::boot(cadre::Config(config.require()?))?;
     let audit = AuditSink::boot(cadre::Config(config.require()?))?;
     let app = app()
-        .routes_with(|_| Ok(CarrierProbe(Scope::root())))
         .test()
         .postgres(url)
         .config_document(config)
@@ -469,6 +468,18 @@ async fn extension_hooks_report_rate_denials_and_correlated_gateway_errors() -> 
         return Ok(());
     };
     let (app, _, audit) = fixture(&pg.url, clock.clone()).await?;
+    let probe = cadre::app!()
+        .database::<PrimaryDb>(dispatch::PRIMARY_SCHEMA)
+        .auth_managed::<DispatchIdentity>()
+        .provide(audit.clone())
+        .error_type::<dispatch::DispatchError>()
+        .extend::<dispatch::DispatchHttp>()
+        .routes_unchecked_with(|_| Ok(CarrierProbe(Scope::root())))
+        .test()
+        .postgres(&pg.url)
+        .clock(clock.clone())
+        .open()
+        .await?;
     let router = app.router();
     let response = router
         .handle(request("GET", "/login").body(Body::empty())?)
@@ -500,7 +511,8 @@ async fn extension_hooks_report_rate_denials_and_correlated_gateway_errors() -> 
     assert!(response.headers().contains_key(header::RETRY_AFTER));
     assert!(body(response).await.contains("Dispatch"));
 
-    let response = router
+    let response = probe
+        .router()
         .handle(request("GET", "/carrier-probe").body(Body::empty())?)
         .await;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
@@ -542,7 +554,8 @@ async fn extension_hooks_report_rate_denials_and_correlated_gateway_errors() -> 
     assert_eq!(recovered.detail["outcome"], "allowed");
     assert_eq!(recovered.occurred_at, clock.now_utc());
 
-    let response = router
+    let response = probe
+        .router()
         .handle(request("GET", "/carrier-probe").body(Body::empty())?)
         .await;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);

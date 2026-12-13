@@ -309,15 +309,15 @@ async fn primary_declaration_reserves_the_main_database() {
     }
 
     for app in [
-        App::new()
+        cadre::advanced::UncheckedAppBuilder::new()
             .database::<PrimaryDb>(PRIMARY_SCHEMA)
             .database::<OtherMain>(PRIMARY_SCHEMA),
-        App::new().database::<OtherMain>(PRIMARY_SCHEMA),
-        App::new()
+        cadre::advanced::UncheckedAppBuilder::new().database::<OtherMain>(PRIMARY_SCHEMA),
+        cadre::advanced::UncheckedAppBuilder::new()
             .database::<PrimaryDb>(PRIMARY_SCHEMA)
             .database::<PrimaryDb>(PRIMARY_SCHEMA),
     ] {
-        let error = app.test().open().await.unwrap_err().to_string();
+        let error = app.finish().test().open().await.unwrap_err().to_string();
         assert!(
             error.contains("database `main` is reserved")
                 || error.contains("duplicate database declaration for `main`"),
@@ -665,11 +665,12 @@ path = '{}'
     };
     let error = builder().build().await.unwrap_err();
     assert!(error.to_string().contains("__cadre_migrations"), "{error}");
-    App::new()
+    cadre::advanced::UncheckedAppBuilder::new()
         .database::<PrimaryDb>(cadre::Schema::sqlite(
             toasty::ModelSet::new,
             Default::default(),
         ))
+        .finish()
         .run_with(
             [
                 "app",

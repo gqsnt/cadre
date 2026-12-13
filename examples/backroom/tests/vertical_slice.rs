@@ -2339,8 +2339,11 @@ async fn m5_routine_purge_expired_flash_sweeps_only_expired_rows() {
 
 #[tokio::test]
 async fn m5_cadre_app_rejects_duplicate_service_registration() {
-    let result = backroom::app()
+    let result = cadre::app!()
+        .database::<cadre::PrimaryDb>(backroom::PRIMARY_SCHEMA)
         .service::<MailProvider>()
+        .service::<MailProvider>()
+        .bind_routes(|(): ()| cadre::RouteSet::new(&cadre::Scope::root()))
         .test()
         .open()
         .await;

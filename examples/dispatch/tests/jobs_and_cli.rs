@@ -627,6 +627,18 @@ async fn filtered_analytics_worker_delivers_without_payment_secrets() -> Result<
 
     let source =
         test_config::for_runtime(&app).replace("dev-payments-key", "${secret:unused_payment_key}");
+    // Only the rollup job is declared by this worker.
+    let mut keep = true;
+    let source = source
+        .lines()
+        .filter(|line| {
+            if line.starts_with('[') {
+                keep = !line.starts_with("[jobs.policy.") || line.contains(RollupDayMetrics::NAME);
+            }
+            keep
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let unrelated = temp.path().join("unrelated-socket");
     let config = temp.path().join("cadre.toml");
     std::fs::write(
@@ -637,11 +649,17 @@ async fn filtered_analytics_worker_delivers_without_payment_secrets() -> Result<
         ),
     )?;
     std::fs::write(temp.path().join("cadre.secrets.toml"), "invalid TOML [[[")?;
-    let worker = dispatch::app()
+    let worker = cadre::app!()
+        .database::<PrimaryDb>(dispatch::PRIMARY_SCHEMA)
+        .database::<AnalyticsDb>(dispatch::ANALYTICS_SCHEMA)
         .database::<UnrelatedDb>(cadre::Schema::postgres(
             toasty::ModelSet::new,
             Default::default(),
         ))
+        .service::<AuditSink>()
+        .service::<PaymentGateway>()
+        .job::<RollupDayMetrics>()
+        .bind_routes(|(): ()| cadre::RouteSet::new(&cadre::Scope::root()))
         .run_with(
             [
                 "dispatch",

@@ -77,7 +77,8 @@ impl IdentityLoader for Users {
 #[tokio::test]
 async fn help_lists_the_seven_builtin_modes_without_loading_config() {
     let mut output = Vec::new();
-    App::new()
+    cadre::advanced::UncheckedAppBuilder::new()
+        .finish()
         .run_with(["app", "--config", "missing.toml", "--help"], &mut output)
         .await
         .unwrap();
@@ -170,12 +171,13 @@ async fn describe_reads_materialized_route_and_service_metadata() {
     let config = dir.write("cadre.toml", TEST_CONFIG);
     let args = ["app", "--config", config.to_str().unwrap()];
     let declare = || {
-        App::new()
+        cadre::advanced::UncheckedAppBuilder::new()
             .database::<PrimaryDb>(EMPTY_SCHEMA)
             .auth_managed::<Users>()
             .service::<WebhookKey>()
             .work::<()>(Housekeeping::Enabled)
             .routes_with(|_| Ok(Routes(Scope::root())))
+            .finish()
     };
     let document = ConfigDocument::load_files(&config, None).unwrap();
     let app = declare()
@@ -280,10 +282,12 @@ async fn check_and_worker_use_the_builtin_runner() {
         ),
     );
     let args = ["app", "--config", config.to_str().unwrap()];
-    let declare = || App::new().database::<PrimaryDb>(EMPTY_SCHEMA);
+    let declare =
+        || cadre::advanced::UncheckedAppBuilder::new().database::<PrimaryDb>(EMPTY_SCHEMA);
     let mut output = Vec::new();
     let error = declare()
         .work::<(On<DefaultQueue, (PurgeExpiredFlash,)>,)>(Housekeeping::Disabled)
+        .finish()
         .run_with(
             args.into_iter()
                 .chain(["worker", "--queues", "default,unknown"]),
@@ -294,12 +298,14 @@ async fn check_and_worker_use_the_builtin_runner() {
     assert!(error.to_string().contains("undeclared queue `unknown`"));
     assert!(!dir.path().join("check.db").exists());
     declare()
+        .finish()
         .run_with(args.into_iter().chain(["check"]), Vec::new())
         .await
         .unwrap_err();
     assert!(!dir.path().join("check.db").exists());
     std::fs::write(dir.path().join("check.db"), []).unwrap();
     let error = declare()
+        .finish()
         .run_with(args.into_iter().chain(["check"]), Vec::new())
         .await
         .unwrap_err();
@@ -310,11 +316,13 @@ async fn check_and_worker_use_the_builtin_runner() {
             .is_empty()
     );
     declare()
+        .finish()
         .run_with(args.into_iter().chain(["migrate"]), Vec::new())
         .await
         .unwrap();
     let before = std::fs::read(dir.path().join("check.db")).unwrap();
     declare()
+        .finish()
         .run_with(args.into_iter().chain(["check"]), &mut output)
         .await
         .unwrap();
@@ -327,7 +335,8 @@ async fn check_and_worker_use_the_builtin_runner() {
 async fn removed_commands_are_rejected_before_loading_config() {
     for command in ["seed", "cli", "routes"] {
         let mut output = Vec::new();
-        let error = App::new()
+        let error = cadre::advanced::UncheckedAppBuilder::new()
+            .finish()
             .run_with(["app", "--config", "missing.toml", command], &mut output)
             .await
             .unwrap_err();
@@ -359,10 +368,13 @@ async fn worker_requires_queues() {
     let config = dir.write("cadre.toml", TEST_CONFIG);
     let error = tokio::time::timeout(
         Duration::from_secs(1),
-        App::new().database::<PrimaryDb>(EMPTY_SCHEMA).run_with(
-            ["app", "--config", config.to_str().unwrap(), "worker"],
-            Vec::new(),
-        ),
+        cadre::advanced::UncheckedAppBuilder::new()
+            .database::<PrimaryDb>(EMPTY_SCHEMA)
+            .finish()
+            .run_with(
+                ["app", "--config", config.to_str().unwrap(), "worker"],
+                Vec::new(),
+            ),
     )
     .await
     .expect("worker without queues must exit immediately")
@@ -449,9 +461,10 @@ path = '{}'
         secrets.to_str().unwrap(),
     ];
     let declare = || {
-        App::new()
+        cadre::advanced::UncheckedAppBuilder::new()
             .database::<PrimaryDb>(PRIMARY_SCHEMA)
             .work::<(On<DefaultQueue, (PurgeExpiredFlash,)>,)>(Housekeeping::Disabled)
+            .finish()
     };
     let document = ConfigDocument::load_files(&config, Some(&secrets)).unwrap();
     let build =
@@ -496,9 +509,10 @@ async fn production_describe_loads_the_overlay_without_secrets_or_database_files
     );
     dir.write("cadre.secrets.toml", "invalid TOML [[[");
     let mut output = Vec::new();
-    App::new()
+    cadre::advanced::UncheckedAppBuilder::new()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
         .work::<(On<DefaultQueue, (PurgeExpiredFlash,)>,)>(Housekeeping::Disabled)
+        .finish()
         .run_with(
             [
                 "app",
@@ -579,7 +593,7 @@ async fn tree_uses_checked_inputs_even_when_a_route_factory_needs_runtime_state(
 
     output.clear();
     declare!()
-        .routes_with(|_| Ok(Routes(Scope::root())))
+        .routes_unchecked_with(|_| Ok(Routes(Scope::root())))
         .run_with(args, &mut output)
         .await?;
     let raw: serde_json::Value = serde_json::from_slice(&output)?;
@@ -602,7 +616,7 @@ async fn tree_uses_checked_inputs_even_when_a_route_factory_needs_runtime_state(
     output.clear();
     declare!()
         .extend::<Client>()
-        .routes_with(|_| Ok(Routes(Scope::root())))
+        .routes_unchecked_with(|_| Ok(Routes(Scope::root())))
         .run_with(args, &mut output)
         .await?;
     let ambiguous: serde_json::Value = serde_json::from_slice(&output)?;
@@ -678,7 +692,7 @@ mod inventory {
                 .database::<Reports>(SHARED)
                 .database::<PrimaryDb>(SHARED)
                 .service::<NeverBoot>()
-                .routes_with(|_| Ok(Routes(Scope::root())))
+                .routes_unchecked_with(|_| Ok(Routes(Scope::root())))
         };
         let mut output = Vec::new();
         declare()
@@ -721,10 +735,12 @@ mod inventory {
             "--models",
         ];
         let declare = || {
-            App::new().database::<PrimaryDb>(cadre::Schema::sqlite(
-                || toasty::models!(cadre::IdempotencyEntry),
-                MIGRATIONS,
-            ))
+            cadre::advanced::UncheckedAppBuilder::new()
+                .database::<PrimaryDb>(cadre::Schema::sqlite(
+                    || toasty::models!(cadre::IdempotencyEntry),
+                    MIGRATIONS,
+                ))
+                .finish()
         };
         let mut output = Vec::new();
         declare()
@@ -746,7 +762,8 @@ mod inventory {
 
     #[tokio::test]
     async fn describe_models_conflicts_with_tree_before_config_loading() {
-        let error = App::new()
+        let error = cadre::advanced::UncheckedAppBuilder::new()
+            .finish()
             .run_with(
                 [
                     "app",
@@ -773,10 +790,9 @@ mod inventory {
         let config = dir.write("cadre.toml", TEST_CONFIG);
         let args = ["app", "--config", config.to_str().unwrap(), "describe"];
         let declare = || {
-            App::new().database::<PrimaryDb>(cadre::Schema::sqlite(
-                || panic!("unexpected schema read"),
-                MIGRATIONS,
-            ))
+            cadre::advanced::UncheckedAppBuilder::new().database::<PrimaryDb>(
+                cadre::Schema::sqlite(|| panic!("unexpected schema read"), MIGRATIONS),
+            )
         };
         for flags in [
             vec![],
@@ -785,11 +801,13 @@ mod inventory {
             vec!["--tree", "--json"],
         ] {
             declare()
+                .finish()
                 .run_with(args.into_iter().chain(flags), Vec::new())
                 .await?;
         }
         declare()
             .database::<PrimaryDb>(EMPTY_SCHEMA)
+            .finish()
             .run_with(args.into_iter().chain(["--models"]), Vec::new())
             .await
             .unwrap_err();
@@ -815,7 +833,7 @@ async fn tree_preserves_input_order_across_pages_with_late_providers() -> Result
                 .domain("Consumers", |app| app$(.service::<Consumer<$n>>())+)
                 $(.provide([0u8; $n]))+
                 .provide(String::new())
-                .routes_with(|_| Ok(Routes(Scope::root())));
+                .routes_unchecked_with(|_| Ok(Routes(Scope::root())));
             (app, [$(std::any::type_name::<Consumer<$n>>()),+])
         }};
     }

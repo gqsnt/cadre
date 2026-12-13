@@ -9,9 +9,10 @@ use std::{
 };
 
 use cadre::{
-    App, AppClock, Clock, Config, ConfigDocument, ConfigSection, Database, Db, DefaultQueue,
-    Delivery, JobCx, JobEnqueueOptions, MigrationFile, MigrationSet, Mountable, PrimaryDb, Profile,
-    Result, RouteTree, RuntimeLoader, RuntimeScope, Scope, Secret, Service, TestClock, TestLoader,
+    AppClock, Clock, Config, ConfigDocument, ConfigSection, Database, Db, DefaultQueue, Delivery,
+    JobCx, JobEnqueueOptions, MigrationFile, MigrationSet, Mountable, PrimaryDb, Profile, Result,
+    RouteTree, RuntimeLoader, RuntimeScope, Scope, Secret, Service, TestClock, TestLoader,
+    advanced::UncheckedAppBuilder,
     define,
     define::Job as _,
     toasty::{ModelSet, sql},
@@ -100,8 +101,8 @@ impl RouteTree for EmptyRoutes {
     }
 }
 
-fn blueprint() -> App {
-    App::new()
+fn blueprint() -> UncheckedAppBuilder {
+    UncheckedAppBuilder::new()
         .database::<PrimaryDb>(PRIMARY_SCHEMA)
         .database::<AnalyticsDb>(ANALYTICS_SCHEMA)
         .service::<Mailer>()
@@ -139,6 +140,7 @@ async fn cli_arguments_in_child() {
 
     let mut help = Vec::new();
     blueprint()
+        .finish()
         .run_with(["app", "--help"], &mut help)
         .await
         .unwrap();
@@ -160,6 +162,7 @@ async fn cli_arguments_in_child() {
     }
     for command in ["seed", "cli", "routes"] {
         let error = blueprint()
+            .finish()
             .run_with(["app", command], &mut Vec::new())
             .await
             .unwrap_err()
@@ -168,6 +171,7 @@ async fn cli_arguments_in_child() {
         assert!(error.contains(command), "{error}");
     }
     let error = blueprint()
+        .finish()
         .run_with(["app"], &mut Vec::new())
         .await
         .unwrap_err()
@@ -215,6 +219,7 @@ key = '${{secret:mailer_key}}'
                 );
                 Ok(EmptyRoutes(Scope::root()))
             })
+            .finish()
     };
 
     let mut output = Vec::new();
@@ -277,6 +282,7 @@ async fn production_migrate_only_resolves_database_secrets() {
         blueprint().routes_with(|_| -> Result<EmptyRoutes> { panic!("migrate built HTTP routes") })
     };
     blueprint()
+        .finish()
         .run_with(
             args.into_iter()
                 .chain(["migrate", "--database", "analytics"]),
@@ -297,6 +303,7 @@ async fn production_migrate_only_resolves_database_secrets() {
     .unwrap();
     let mut output = Vec::new();
     blueprint()
+        .finish()
         .run_with(args.into_iter().chain(["migrate"]), &mut output)
         .await
         .unwrap();
@@ -315,6 +322,7 @@ async fn production_migrate_only_resolves_database_secrets() {
     );
 
     let runtime: RuntimeScope = blueprint()
+        .finish()
         .runtime()
         .config_path(&config)
         .secrets_path(&secrets)
@@ -340,6 +348,7 @@ async fn production_migrate_only_resolves_database_secrets() {
         .unwrap();
 
     let error = blueprint()
+        .finish()
         .run_with(args.into_iter().chain(["serve"]), &mut Vec::new())
         .await
         .unwrap_err()
@@ -399,9 +408,10 @@ token = "test"
 typo = true
 "#;
     let config = cadre::ResolvedConfig::from_toml_str_with_env(source, None, |_| None).unwrap();
-    let error = App::new()
+    let error = UncheckedAppBuilder::new()
         .database::<PrimaryDb>(PRIMARY_SCHEMA)
         .service::<Relay>()
+        .finish()
         .build_with_config(config, cadre::ServiceOverrides::new())
         .await
         .unwrap_err();
@@ -433,6 +443,7 @@ async fn optional_config_only_skips_absent_sections_in_scoped_boot() {
         })?;
         blueprint()
             .service::<Relay>()
+            .finish()
             .runtime()
             .config_document(doc)
             .service::<Relay>()
@@ -489,6 +500,7 @@ async fn selective_scope_does_not_open_or_resolve_unrequested_resources() {
     })
     .unwrap();
     let rt = blueprint()
+        .finish()
         .runtime()
         .database::<AnalyticsDb>()
         .config_document(document)
@@ -538,6 +550,7 @@ async fn requested_service_opens_transitive_database_and_peer_inputs() {
     .unwrap();
     let clock = clock();
     let rt: RuntimeScope = blueprint()
+        .finish()
         .runtime()
         .config_document(document)
         .service::<Reporting>()
@@ -582,6 +595,7 @@ auto_schema = true
     let rt = blueprint()
         .work::<(cadre::On<DefaultQueue, (ReportJob,)>,)>(cadre::Housekeeping::Disabled)
         .routes_with(|_| -> Result<EmptyRoutes> { panic!("scoped startup built HTTP routes") })
+        .finish()
         .runtime()
         .database::<PrimaryDb>()
         .jobs()
@@ -619,7 +633,8 @@ async fn production_guard_uses_document_profile() {
     ] {
         let source = format!("[app]\nprofile = '{name}'");
         let document = ConfigDocument::from_toml_str_with_env(&source, None, |_| None).unwrap();
-        let rt = App::new()
+        let rt = UncheckedAppBuilder::new()
+            .finish()
             .runtime()
             .config_document(document)
             .open()
@@ -642,6 +657,7 @@ fn script_wrapper_skips_schema_checks_on_request() {
     )
     .unwrap();
     let loader: RuntimeLoader<'_> = blueprint()
+        .finish()
         .runtime()
         .config_document(document)
         .database::<PrimaryDb>()
@@ -679,6 +695,7 @@ async fn test_loader_synthesizes_databases_and_queues_and_injects_dependencies()
             );
             Ok(EmptyRoutes(Scope::root()))
         })
+        .finish()
         .test()
         .profile(Profile::Test)
         .clock(clock.clone())
@@ -711,7 +728,8 @@ async fn test_loader_synthesizes_databases_and_queues_and_injects_dependencies()
 
 #[tokio::test]
 async fn test_loader_checks_production_keys_and_schema() {
-    let error = App::new()
+    let error = UncheckedAppBuilder::new()
+        .finish()
         .test()
         .profile(Profile::Production)
         .open()
@@ -724,8 +742,9 @@ async fn test_loader_checks_production_keys_and_schema() {
         |_| None,
     )
     .unwrap();
-    let error = App::new()
+    let error = UncheckedAppBuilder::new()
         .database::<PrimaryDb>(PRIMARY_SCHEMA)
+        .finish()
         .test()
         .config_document(document)
         .config(|config| config.databases_mut().get_mut("main").unwrap().auto_schema = true)
@@ -738,6 +757,7 @@ async fn test_loader_checks_production_keys_and_schema() {
 #[tokio::test]
 async fn test_loader_accepts_typed_section_bodies() {
     let runtime = blueprint()
+        .finish()
         .test()
         .section_toml::<MailConfig>("key = 'mailer'")
         .unwrap()
@@ -765,7 +785,7 @@ async fn postgres_loader_requires_server_before_opening_sqlite() {
     }
     let dir = TestDir::new();
     let blueprint = || {
-        App::new()
+        UncheckedAppBuilder::new()
             .database::<PrimaryDb>(PRIMARY_SCHEMA)
             .database::<AnalyticsDb>(cadre::Schema::postgres(
                 ModelSet::new,
@@ -774,6 +794,7 @@ async fn postgres_loader_requires_server_before_opening_sqlite() {
     };
     let loader = || {
         blueprint()
+            .finish()
             .test()
             .database_at::<PrimaryDb>(dir.path().join("main.db"))
     };

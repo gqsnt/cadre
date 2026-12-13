@@ -211,6 +211,7 @@ fn check_sources(dir: &Path, example: &str) {
                 "AppRoutes::Needs",
                 ".routes::<AppRoutes>",
                 ".routes_with(",
+                ".routes_unchecked_with(",
             ]);
             // No single route needs jobs from both of these independent handlers.
             // Check aliases and helper signatures as well as associated types.

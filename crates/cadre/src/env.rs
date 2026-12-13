@@ -20,7 +20,7 @@
 //!     fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
 //! }
 //! fn missing<R: RouteTree + 'static>(routes: R) {
-//!     let _ = cadre::app!().service::<Client>().routes_with(move |_| Ok(routes));
+//!     let _ = cadre::app!().service::<Client>().routes_unchecked_with(move |_| Ok(routes));
 //! }
 //! ```
 //!

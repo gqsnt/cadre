@@ -713,7 +713,8 @@ where
         self.into_builder().housekeeping(setting)
     }
 
-    pub fn routes_with<T: crate::RouteTree + 'static, I>(
+    /// Check all accumulated inputs while leaving the route tree opaque.
+    pub fn routes_unchecked_with<T: crate::RouteTree + 'static, I>(
         self,
         make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,
     ) -> App

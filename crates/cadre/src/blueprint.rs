@@ -286,7 +286,7 @@ impl<P, Req: Store, I, Slot> AppBuilder<P, Req, I, Slot> {
     }
 
     /// Check both application inputs and the route tree's dependencies.
-    /// Legacy trees can still be built with [`Self::routes_with`].
+    /// Legacy trees can still be built with [`Self::routes_unchecked_with`].
     ///
     /// ```compile_fail,E0277
     /// use cadre::prelude::*;
@@ -315,7 +315,8 @@ impl<P, Req: Store, Slot> AppBuilder<P, Req, Nil, Slot> {
 }
 
 impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
-    pub fn routes_with<T: RouteTree + 'static>(
+    /// Check all accumulated inputs while leaving the route tree opaque.
+    pub fn routes_unchecked_with<T: RouteTree + 'static>(
         self,
         make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,
     ) -> App
@@ -467,8 +468,85 @@ enum HttpDeclaration {
 type BuilderStep = Box<dyn FnOnce(ConfigRuntimeBuilder) -> ConfigRuntimeBuilder>;
 type BootStep = Box<dyn FnOnce(&Boot<'_>) -> Result<BuilderStep>>;
 
-/// An I/O-free set of declarations for an application runtime.
-#[derive(Default)]
+/// Low-level composition for custom authentication and dynamic registrations.
+pub mod advanced {
+    use super::*;
+
+    /// Builds an application without compile-time dependency checks.
+    /// Runtime validation still applies when the application starts.
+    #[must_use]
+    pub struct UncheckedAppBuilder(App);
+
+    impl Default for UncheckedAppBuilder {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl UncheckedAppBuilder {
+        pub fn new() -> Self {
+            Self(App::with_debug_fallback_dir(None))
+        }
+
+        pub fn database<D: Database>(self, schema: crate::Schema) -> Self {
+            Self(self.0.database::<D>(schema))
+        }
+
+        pub fn service<S: define::Service>(self) -> Self {
+            Self(self.0.register_service::<S>(true))
+        }
+
+        pub fn work<C: Catalog>(self, housekeeping: Housekeeping) -> Self {
+            Self(self.0.work::<C>(housekeeping))
+        }
+
+        pub fn auth_managed<L: IdentityLoader>(self) -> Self {
+            Self(self.0.auth_managed::<L>())
+        }
+
+        /// Configure a custom backend, including optional delegated job authentication.
+        pub fn auth<B: AuthBackend>(mut self, auth: AuthSpec<B>) -> Self {
+            self.0.graph.add::<B>(Kind::Auth, Some("custom")).opaque = true;
+            Self(self.0.with_auth("custom", Box::new(auth)))
+        }
+
+        pub fn error_type<E: IntoProblem>(self) -> Self {
+            Self(self.0.error_type::<E>())
+        }
+
+        pub fn extend<X: HttpExtension>(self) -> Self {
+            Self(self.0.register_extend::<X>(true))
+        }
+
+        /// Register a route factory whose dependencies are resolved at startup.
+        pub fn routes_with<R: RouteTree + 'static>(
+            mut self,
+            routes: impl FnOnce(&Boot<'_>) -> Result<R> + 'static,
+        ) -> Self {
+            self.0.graph.add::<R>(Kind::Routes, None).opaque = true;
+            Self(self.0.register_routes::<R>(route_factory(routes)))
+        }
+
+        /// Seal the registrations for testing, inspection, or execution.
+        pub fn finish(self) -> App {
+            self.0
+        }
+    }
+}
+
+/// A finalized application declaration. Register components before binding routes.
+///
+/// ```compile_fail,E0599
+/// use cadre::{RouteSet, Scope, define};
+/// #[derive(Clone)]
+/// struct Down;
+/// impl define::Service for Down {
+///     type Inputs = cadre::Service<String>;
+///     fn boot(_: Self::Inputs) -> cadre::Result<Self> { Ok(Self) }
+/// }
+/// let app: cadre::App = cadre::app!().bind_routes(|(): ()| RouteSet::new(&Scope::root()));
+/// let _ = app.service::<Down>();
+/// ```
 #[must_use]
 pub struct App {
     graph: Graph,
@@ -499,15 +577,33 @@ pub struct App {
 }
 
 impl App {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[doc(hidden)]
-    pub fn with_debug_fallback_dir(dir: Option<&'static str>) -> Self {
+    fn with_debug_fallback_dir(debug_fallback_dir: Option<&'static str>) -> Self {
         Self {
-            debug_fallback_dir: dir,
-            ..Self::default()
+            graph: Default::default(),
+            caller_package: None,
+            debug_fallback_dir,
+            databases: Vec::new(),
+            services: Default::default(),
+            registry: Default::default(),
+            limits: Vec::new(),
+            routine_decls: Vec::new(),
+            routines: BTreeMap::new(),
+            plans: Vec::new(),
+            inventory: Default::default(),
+            routine_housekeeping: None,
+            queues: Vec::new(),
+            housekeeping: false,
+            schedules: Vec::new(),
+            schedule_errors: Vec::new(),
+            auth: None,
+            auth_mode: None,
+            extensions: Vec::new(),
+            read_only: false,
+            duplicate_auth: false,
+            http: Vec::new(),
+            extension_services: Vec::new(),
+            extension_databases: Vec::new(),
+            http_sections: Vec::new(),
         }
     }
 
@@ -517,7 +613,7 @@ impl App {
     }
 
     /// Declares the models, migrations and driver for database D.
-    pub fn database<D: Database>(mut self, schema: crate::Schema) -> Self {
+    fn database<D: Database>(mut self, schema: crate::Schema) -> Self {
         self.graph.add::<D>(Kind::Database, Some(D::NAME));
         let declaration = DatabaseDeclaration::new::<D>(schema);
         if declaration.is_primary {
@@ -526,11 +622,6 @@ impl App {
             self.databases.push(declaration);
         }
         self
-    }
-
-    /// Declares a service available to routes, extensions, and peer services.
-    pub fn service<S: define::Service>(self) -> Self {
-        self.register_service::<S>(true)
     }
 
     fn register_service<S: define::Service>(mut self, opaque: bool) -> Self {
@@ -619,7 +710,7 @@ impl App {
     }
 
     /// Registers the queues, handlers, producers and schedules of a work catalog.
-    pub fn work<C: Catalog>(mut self, housekeeping: Housekeeping) -> Self {
+    fn work<C: Catalog>(mut self, housekeeping: Housekeeping) -> Self {
         self.graph.add::<C>(Kind::Catalog, None).opaque = true;
         let registry = std::mem::take(&mut self.registry);
         let jobs = registry.register_catalog::<C>(&mut WorkVisitor(&mut self));
@@ -631,7 +722,7 @@ impl App {
     }
 
     /// Configures managed HTTP and delegated job authentication.
-    pub fn auth_managed<L: IdentityLoader>(mut self) -> Self {
+    fn auth_managed<L: IdentityLoader>(mut self) -> Self {
         self.graph
             .add::<crate::ManagedAuth<L>>(Kind::Auth, Some("managed"));
         let backend = |db| crate::ManagedAuth::<L>::new(db, L::default());
@@ -641,12 +732,6 @@ impl App {
         )
     }
 
-    /// Configures application-owned authentication.
-    pub fn auth<B: AuthBackend>(mut self, auth: AuthSpec<B>) -> Self {
-        self.graph.add::<B>(Kind::Auth, Some("custom")).opaque = true;
-        self.with_auth("custom", Box::new(auth))
-    }
-
     fn with_auth(mut self, mode: &'static str, auth: Box<dyn AuthSetup>) -> Self {
         self.auth_mode = Some(mode);
         self.duplicate_auth |= self.auth.replace(auth).is_some();
@@ -654,16 +739,11 @@ impl App {
     }
 
     /// Installs the problem mapping for an application error type.
-    pub fn error_type<E: IntoProblem>(mut self) -> Self {
+    fn error_type<E: IntoProblem>(mut self) -> Self {
         self.http.push(HttpDeclaration::Install(Box::new(|_| {
             Ok(Box::new(ConfigRuntimeBuilder::error_type::<E>))
         })));
         self
-    }
-
-    /// Installs HTTP policies using typed startup dependencies.
-    pub fn extend<X: HttpExtension>(self) -> Self {
-        self.register_extend::<X>(true)
     }
 
     fn register_extend<X: HttpExtension>(mut self, opaque: bool) -> Self {
@@ -695,15 +775,6 @@ impl App {
             }))
         })));
         self
-    }
-
-    /// Builds a route tree using typed startup dependencies.
-    pub fn routes_with<R: RouteTree + 'static>(
-        mut self,
-        routes: impl FnOnce(&Boot<'_>) -> Result<R> + 'static,
-    ) -> Self {
-        self.graph.add::<R>(Kind::Routes, None).opaque = true;
-        self.register_routes::<R>(route_factory(routes))
     }
 
     fn register_routes<Owner>(mut self, make: RouteFactory) -> Self {
