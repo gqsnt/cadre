@@ -9,7 +9,7 @@ use super::{
 use crate::{
     Database, Db, HttpExtension, IdentityLoader, IntoProblem, Limit, ManagedAuth, Priority, Result,
     RouteSet, Schema, Service, TypedRouteTree, define,
-    env::{Env, InputNeeds, JobKey, List, Nil, Satisfies, Store, TagNeeds},
+    env::{Env, InputNeeds, JobKey, MountNeeds, Nil, Satisfies, Store, TagNeeds},
 };
 
 /// A named fragment whose registrations are applied in tuple order.
@@ -727,7 +727,7 @@ where
     pub fn bind_routes<R, N, I, J>(self, bind: impl FnOnce(R) -> RouteSet<N> + 'static) -> App
     where
         R: Default + 'static,
-        N: List + 'static,
+        N: MountNeeds + 'static,
         P: Satisfies<Req, I> + Satisfies<TagNeeds<N, R>, J>,
     {
         self.lower().finish_bindings::<R, N, I, J>(bind)

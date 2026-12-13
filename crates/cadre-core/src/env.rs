@@ -70,11 +70,33 @@ macro_rules! pages {
         pages!(@append <$base as Store>::Push<$head>; $($rest)*)
     };
 
+    // A single page can expose the traditional flat TypedMountable::Needs.
+    (@join $head:ident) => { $head };
+    (@join $head:ident $($rest:ident)+) => {
+        <$head as List>::Join<pages!(@join $($rest)+)>
+    };
+
     (@page [$(($key:ident, $proof:ident, $index:literal))+] $state:ident) => {
         impl<T: Store, $($key),*> Store for Page<($($key,)*), T> {
             type Push<X> = pages!(@push $state $($key)+);
             type AppendTo<Base: Store> = pages!(@append T::AppendTo<Base>; $($key)+);
         }
+
+        // Each entry is one mount's list (possibly another paged set).
+        impl<T: List, $($key: List),*> List for Page<($($key,)*), T> {
+            type Tagged<Owner> = Page<($($key::Tagged<Owner>,)*), T::Tagged<Owner>>;
+            type Join<U: List> = Page<(Self, U), Nil>;
+        }
+
+        impl<$($key: List),*> MountNeeds for Page<($($key,)*), Nil> {
+            type Needs = pages!(@join $($key)+);
+        }
+
+        impl<P: List, T, W, $($key, $proof),*>
+            Covers<Page<($($key,)*), T>, Page<($($proof,)*), W>> for P
+        where
+            P: Covers<T, W> $(+ Covers<$key, $proof>)*,
+        {}
 
         pages!(@lookup [$($key),+] $(($key, $index))*);
         impl<Dbs, Svcs, Jobs, Auths, T, W, $($key, $proof),*>
@@ -265,6 +287,22 @@ impl<H, T: List> List for Cons<H, T> {
     type Tagged<Owner> = Cons<Need<H, Owner>, T::Tagged<Owner>>;
     type Join<U: List> = Cons<H, T::Join<U>>;
 }
+/// Keep small route sets compatible with flat route declarations. Once a set
+/// spans pages, preserve the groups when mounting it in another checked tree.
+#[doc(hidden)]
+pub trait MountNeeds: List {
+    type Needs: List;
+}
+impl MountNeeds for Nil {
+    type Needs = Nil;
+}
+impl<E, F, T> MountNeeds for Page<E, Page<F, T>>
+where
+    Self: List,
+{
+    type Needs = Self;
+}
+
 pub type TagNeeds<L, Owner> = <L as List>::Tagged<Owner>;
 
 pub trait Append<T: List> {

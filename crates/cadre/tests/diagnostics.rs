@@ -66,7 +66,7 @@ fn missing_dependency(case: &str, source: &str, headline: &str, fix: &str) {
     );
 }
 
-fn compile_fail(case: &str, source: &str, markers: &[&str]) {
+fn compile(source: &str) -> (bool, String) {
     let cadre_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory"));
     let cargo = env::var_os("CARGO").expect("Cargo executable");
@@ -97,10 +97,15 @@ fn compile_fail(case: &str, source: &str, markers: &[&str]) {
     let stderr = String::from_utf8_lossy(&output.stderr)
         .replace("\r\n", "\n")
         .replace(&*workspace.to_string_lossy(), "$WORKSPACE");
+    (output.status.success(), stderr)
+}
+
+fn compile_fail(case: &str, source: &str, markers: &[&str]) {
+    let (success, stderr) = compile(source);
     let lines = stderr.lines().count();
     let bytes = stderr.len();
     eprintln!("{case}: {lines} lines, {bytes} bytes");
-    assert!(!output.status.success(), "{case} unexpectedly compiled");
+    assert!(!success, "{case} unexpectedly compiled");
     assert_eq!(
         stderr
             .lines()
@@ -1360,5 +1365,63 @@ fn build() {
 "#,
         "missing service `std::string::String` required by `Client`",
         ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
+    );
+}
+
+#[test]
+fn bind_routes_checks_three_hundred_mounts() {
+    use std::fmt::Write;
+
+    let mut mounts = String::from("let root = Scope::root();\nlet set = RouteSet::new(&root);\n");
+    for i in 0..299 {
+        writeln!(
+            mounts,
+            r#"let set = set.mount(root.lit("item{i}").get().route_deps(read));"#
+        )
+        .unwrap();
+    }
+    let fixture = |last: &str| {
+        format!(
+            r#"
+#[derive(Default)]
+struct ManyRoutes;
+type Inputs = (Service<u8>, Service<u16>, Service<u32>, Service<u64>);
+async fn read(_: &Cx, _: Inputs) -> Result<&'static str> {{ Ok("ok") }}
+fn build() {{
+    let plan = cadre::app!().provide(0u8).provide(0u16).provide(0u32).provide(0u64);
+    plan.bind_routes(|_: ManyRoutes| {{
+        {mounts}
+        set.mount(root.lit("last").get().route_deps({last}))
+    }});
+}}
+"#
+        )
+    };
+    let valid = fixture("read");
+    let (success, stderr) = compile(&format!(
+        r#"
+{valid}
+fn nested(router: CheckedRouter<RouteNeeds<Inputs>>) {{
+    {mounts}
+    let _ = router.mount_sub(RouteSet::new(&root).mount(set));
+}}
+"#
+    ));
+    assert!(success, "{stderr}");
+
+    let missing = fixture("late");
+    missing_dependency(
+        "late_missing_provider",
+        &format!(
+            r#"
+#[derive(Clone)]
+struct Late;
+type LateInputs = (Service<u8>, Service<u16>, Service<u32>, Service<Late>);
+async fn late(_: &Cx, _: LateInputs) -> Result<&'static str> {{ Ok("ok") }}
+{missing}
+"#
+        ),
+        "missing service `Late` required by `ManyRoutes`",
+        ".service::<Late>() or .provide(...) or Service<Late> in a module",
     );
 }

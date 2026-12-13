@@ -34,7 +34,7 @@ use crate::{
 
 use crate::composition::{Graph, Kind};
 use crate::env::{
-    AuthKey, DbKey, Env, InputNeeds, JobKey, List, Nil, Satisfies, Store, SvcKey, TagNeeds,
+    AuthKey, DbKey, Env, InputNeeds, JobKey, MountNeeds, Nil, Satisfies, Store, SvcKey, TagNeeds,
 };
 use cadre_jobs::{Limit, Priority, RoutineRegistry, WorkPlan};
 
@@ -43,7 +43,7 @@ type Mount = Box<dyn FnOnce(RouterBuilder) -> RouterBuilder>;
 /// Owned typed mounts in declaration order. The compiler infers the combined
 /// requirements from each binding or subtree passed to [`Self::mount`].
 #[must_use]
-pub struct RouteSet<N: List = Nil> {
+pub struct RouteSet<N = Nil> {
     root: Scope,
     mounts: Vec<Mount>,
     needs: PhantomData<fn() -> N>,
@@ -59,8 +59,8 @@ impl RouteSet {
     }
 }
 
-impl<N: List> RouteSet<N> {
-    pub fn mount<M: TypedMountable + 'static>(mut self, item: M) -> RouteSet<N::Join<M::Needs>> {
+impl<N: Store> RouteSet<N> {
+    pub fn mount<M: TypedMountable + 'static>(mut self, item: M) -> RouteSet<N::Push<M::Needs>> {
         self.mounts
             .push(Box::new(move |builder| item.mount_into_builder(builder)));
         RouteSet {
@@ -71,8 +71,8 @@ impl<N: List> RouteSet<N> {
     }
 }
 
-impl<N: List> TypedMountable for RouteSet<N> {
-    type Needs = N;
+impl<N: MountNeeds> TypedMountable for RouteSet<N> {
+    type Needs = N::Needs;
 
     fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
         self.mounts
@@ -245,7 +245,7 @@ impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     ) -> App
     where
         Owner: Default + 'static,
-        N: List + 'static,
+        N: MountNeeds + 'static,
         P: Satisfies<R, AppProof> + Satisfies<TagNeeds<N, Owner>, RouteProof>,
     {
         self.app.graph.collect::<P, R, AppProof>();
@@ -279,7 +279,7 @@ impl<P, Req: Store, I, Slot> AppBuilder<P, Req, I, Slot> {
     pub fn bind_routes<R, N, J>(self, bind: impl FnOnce(R) -> RouteSet<N> + 'static) -> App
     where
         R: Default + 'static,
-        N: List + 'static,
+        N: MountNeeds + 'static,
         P: Satisfies<Req, I> + Satisfies<TagNeeds<N, R>, J>,
     {
         self.finish_bindings::<R, N, I, J>(bind)
