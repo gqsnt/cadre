@@ -168,13 +168,11 @@ impl define::Module for {module} {{
 
 
 def client_source(size, mode, omit=False, edit=False):
-    lines = ["pub fn build() -> cadre::App {", "    let app = cadre::app!();"]
+    lines = []
     if mode == "plan":
-        lines = [
-            "use cadre::blueprint::modules::PlanRoutes;",
-            "pub fn build() -> cadre::App {",
-            "    let app = cadre::app!().plan();",
-        ]
+        lines.append("use cadre::prelude::*;")
+    start = "cadre::app!()" if mode == "plan" else "cadre::app!().into_builder()"
+    lines.extend(["pub fn build() -> cadre::App {", f"    let app = {start};"])
     if mode == "flat":
         lines.append("    let app = app")
         for i in range(int(omit), size):

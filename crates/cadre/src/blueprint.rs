@@ -367,8 +367,12 @@ impl<R: Store, P: Store, Slot> JobGroup<R, P, Slot> {
 }
 impl<R, P> JobGroup<R, P, usize> {
     /// Cap this job within the shared limit. Zero pauses it.
-    pub fn max_concurrent(mut self, max: usize) -> JobGroup<R, P> {
-        self.steps[self.slot].cap = Some(max);
+    pub fn max_concurrent(self, max: usize) -> JobGroup<R, P> {
+        self.finish_member(Some(max))
+    }
+
+    fn finish_member(mut self, cap: Option<usize>) -> JobGroup<R, P> {
+        self.steps[self.slot].cap = cap;
         JobGroup {
             steps: self.steps,
             slot: (),
@@ -1427,7 +1431,9 @@ fn startup_error(error: impl std::fmt::Display) -> StartupErrors {
     vec![error.to_string()].into()
 }
 
-/// Declares an App and captures the calling crate's manifest directory in debug builds.
+/// Start a compact [`AppPlan`](crate::AppPlan) in the calling package.
+/// Debug builds also retain its manifest directory for configuration discovery.
+/// Import `cadre::prelude::*` for direct concurrency groups and `.routes::<R>()`.
 ///
 /// ```
 /// let bp = cadre::app!();
@@ -1451,6 +1457,7 @@ macro_rules! app {
         let dir = ::core::option::Option::None;
         $crate::AppBuilder::with_debug_fallback_dir(dir)
             .with_caller_package(::core::env!("CARGO_PKG_NAME"))
+            .plan()
     }};
 }
 

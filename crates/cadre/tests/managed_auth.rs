@@ -635,8 +635,8 @@ async fn verifies_and_upgrades_only_a_matching_outdated_password() {
 
 #[test]
 fn managed_plan_uses_the_checked_auth_type() {
-    use cadre::blueprint::modules::AppPlan;
-    let _: AppPlan<(Auth<TestBackend>,)> = cadre::app!().plan().auth_managed::<TestIdentity>();
+    use cadre::AppPlan;
+    let _: AppPlan<(Auth<TestBackend>,)> = cadre::app!().auth_managed::<TestIdentity>();
 }
 
 #[test]

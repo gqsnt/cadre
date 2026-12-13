@@ -32,13 +32,13 @@ impl TypedRouteTree for Routes {
 
 #[test]
 fn fragments_compose_in_either_order() {
-    let app = cadre::app!().module::<Shipping>();
+    let app = cadre::app!().into_builder().module::<Shipping>();
     let _ = app
         .module::<Audit>()
         .auth_managed::<DispatchIdentity>()
         .routes::<Routes>();
 
-    let app = cadre::app!().module::<Audit>();
+    let app = cadre::app!().into_builder().module::<Audit>();
     let _ = app
         .module::<Shipping>()
         .auth_managed::<DispatchIdentity>()
@@ -47,10 +47,7 @@ fn fragments_compose_in_either_order() {
 
 #[test]
 fn compact_plan_accepts_audit_before_shipping_with_a_route_factory() {
-    use cadre::blueprint::modules::PlanRoutes;
-
     let _ = cadre::app!()
-        .plan()
         .module::<Audit>()
         .module::<Shipping>()
         .auth_managed::<DispatchIdentity>()
@@ -73,6 +70,7 @@ fn shipping_accepts_a_provided_sink() -> Result<()> {
 
 fn inline_shipping() -> cadre::App {
     let app = cadre::app!()
+        .into_builder()
         .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .database::<AnalyticsDb>(ANALYTICS_SCHEMA)
         .domain("Billing", |app| {

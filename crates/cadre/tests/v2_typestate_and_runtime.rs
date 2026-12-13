@@ -2,9 +2,7 @@ use cadre::define::Job as _;
 use cadre::define::Routine as _;
 use cadre::{
     ConfigDocument, CxUntypedExt, DefaultQueue, On, Queue,
-    blueprint::modules::{
-        Capped, Concurrency, High, Job, Low, Module, Normal, PlanRoutes, Routine,
-    },
+    blueprint::modules::{Capped, Concurrency, High, Job, Low, Module, Normal, Routine},
     jobs::{JobAuthKind, ProcessOutcome},
     topcoat::router::{Body, request::Request},
 };
@@ -131,10 +129,10 @@ impl Database for AnalyticsDb {
 
 #[tokio::test]
 async fn plan_bindings_show_only_installed_steps() -> Result<()> {
-    use cadre::blueprint::modules::{AppPlan, Provide};
+    use cadre::blueprint::modules::Provide;
     use std::any::{type_name, type_name_of_val};
 
-    let app = cadre::app!().plan();
+    let app = cadre::app!();
     assert_eq!(type_name_of_val(&app), type_name::<AppPlan>());
     let app = app.database::<PrimaryDb>(SCHEMA);
     assert_eq!(
@@ -206,7 +204,6 @@ async fn plan_replays_across_tuple_chunks() -> Result<()> {
     }
 
     let app = cadre::app!()
-        .plan()
         .module::<Shipping>()
         .provide(1_u8)
         .provide(2_u16)
@@ -245,7 +242,6 @@ async fn plan_preserves_registration_order_and_root_labels() -> Result<()> {
     );
     let mut output = Vec::new();
     cadre::app!()
-        .plan()
         .database::<PrimaryDb>(SCHEMA)
         .module::<Shipping>()
         .module::<Clients>()
@@ -297,8 +293,6 @@ async fn plan_preserves_registration_order_and_root_labels() -> Result<()> {
 
 #[tokio::test]
 async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> {
-    use cadre::blueprint::modules::AppPlan;
-
     #[derive(Clone)]
     struct Report(String);
     impl define::Service for Report {
@@ -314,7 +308,7 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
         type Registrations = (Service<Report>, Job<Message>, Routine<Refresh>);
     }
 
-    let empty = cadre::app!().plan();
+    let empty = cadre::app!();
     let size = std::mem::size_of_val(&empty);
     let direct: AppPlan<(cadre::Service<Client>,)> = empty.service::<Client>();
     assert_eq!(std::mem::size_of_val(&direct), size);
@@ -328,7 +322,6 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
                 Ok(Routes::default())
             }),
         cadre::app!()
-            .plan()
             .database::<PrimaryDb>(SCHEMA)
             .provide(String::from("fake"))
             .module::<Reporting>()
@@ -352,14 +345,12 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
 async fn named_modules_compose_in_both_orders() -> Result<()> {
     for app in [
         cadre::app!()
-            .plan()
             .module::<Shipping>()
             .provide(String::from("fake"))
             .module::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
             .routes::<Routes>(),
         cadre::app!()
-            .plan()
             .module::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
             .module::<Shipping>()
@@ -369,12 +360,14 @@ async fn named_modules_compose_in_both_orders() -> Result<()> {
                 Ok(Routes::default())
             }),
         cadre::app!()
+            .into_builder()
             .module::<Shipping>()
             .provide(String::from("fake"))
             .module::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
             .routes::<Routes>(),
         cadre::app!()
+            .into_builder()
             .module::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
             .module::<Shipping>()
@@ -714,7 +707,6 @@ async fn plan_caps_stay_on_their_jobs_across_chunks_and_modules() -> Result<()> 
 
     let plan = || {
         cadre::app!()
-            .plan()
             .database::<PrimaryDb>(SCHEMA)
             .provide(Client("fake".into()))
             .provide(1_u8)
@@ -1027,7 +1019,7 @@ mod definition_namespace {
         use super::{
             Budget, Client, Message, Payment, PaymentConfig, Refresh, Routes, SCHEMA, document,
         };
-        use cadre::blueprint::modules::{Concurrency, Normal, PlanRoutes as _, Routine};
+        use cadre::blueprint::modules::{Concurrency, Normal, Routine};
 
         struct Definitions;
         impl define::Module for Definitions {
@@ -1042,7 +1034,6 @@ mod definition_namespace {
         from_legacy::<Payment, Message, Refresh, PaymentConfig, PrimaryDb, Definitions, Budget>();
 
         let runtime = cadre::app!()
-            .plan()
             .database::<PrimaryDb>(SCHEMA)
             .module::<Definitions>()
             .provide(String::from("fake"))
@@ -1180,11 +1171,11 @@ async fn bind_routes_reports_checked_owner_and_first_use_order() -> Result<()> {
         set
     };
     let direct = cadre::app!()
+        .into_builder()
         .database::<PrimaryDb>(SCHEMA)
         .provide(Gateway)
         .bind_routes(bind);
     let compact = cadre::app!()
-        .plan()
         .database::<PrimaryDb>(SCHEMA)
         .provide(Gateway)
         .bind_routes(bind);

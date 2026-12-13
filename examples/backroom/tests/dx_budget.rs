@@ -112,6 +112,10 @@ fn check_sources(dir: &Path, example: &str) {
             }
         };
         forbid(&[
+            ".plan()",
+            ".into_builder()",
+            "PlanRoutes",
+            "PlanConcurrency",
             "AuthCx",
             "DelegatedFor",
             "impl Queue",

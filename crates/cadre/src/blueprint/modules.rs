@@ -1,4 +1,4 @@
-//! Experimental named fragments of typed application registrations.
+//! Compact application plans and named fragments of typed registrations.
 
 use std::{any::type_name, marker::PhantomData};
 
@@ -70,6 +70,16 @@ mod sealed {
 use sealed::{Apply, Lower, Push, Replay, Step};
 
 impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
+    // Inline groups on the low-level builder consume a proof parameter.
+    // Replayed groups already know their member types and can supply it here.
+    fn with_proof<J>(self) -> AppBuilder<P, R, J, Slot> {
+        AppBuilder {
+            app: self.app,
+            slot: self.slot,
+            state: PhantomData,
+        }
+    }
+
     /// Install a named module, closing any pending standalone job slot.
     #[doc(hidden)]
     pub fn module<M: Module>(self) -> <sealed::Domain<M> as Apply<Self>>::Out
@@ -192,14 +202,9 @@ where
     type Out = AppBuilder<Env<Dbs, Svcs, G::AppendTo<Jobs>, Auths>, N::AppendTo<R>, I>;
 
     fn apply(builder: AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>) -> Self::Out {
-        // The group fixes its own stores and slot. The incoming proof is
-        // reserved for the remaining inline groups and route finalization.
-        AppBuilder {
-            app: builder.app,
-            slot: builder.slot,
-            state: PhantomData::<(Env<Dbs, Svcs, Jobs, Auths>, R, (N, G, End, I))>,
-        }
-        .concurrency::<L>(MAX, Members::apply)
+        builder
+            .with_proof::<(N, G, End, I)>()
+            .concurrency::<L>(MAX, Members::apply)
     }
 }
 
@@ -266,7 +271,7 @@ impl<T> Step for Service<T> {
 }
 
 impl<J> Step for Job<J> {
-    type Value = Option<usize>;
+    type Value = (Priority, Option<usize>);
 }
 
 impl<T> Step for Routine<T> {
@@ -289,7 +294,7 @@ stored_steps!(Provide, Extend, ErrorType);
 
 #[doc(hidden)]
 impl AppBuilder<Env, Nil, Nil> {
-    /// Start an experimental compact plan that replays registrations at route finalization.
+    /// Start a compact plan that replays registrations at route finalization.
     pub fn plan(self) -> AppPlan {
         AppPlan {
             app: self.app,
@@ -317,7 +322,7 @@ impl<S: Step, const CAN_CAP: bool> AppPlan<S, CAN_CAP> {
     {
         AppPlan {
             app: self.app,
-            steps: S::push(self.steps, None),
+            steps: S::push(self.steps, (Priority::Normal, None)),
         }
     }
 
@@ -335,6 +340,14 @@ impl<S: Step, const CAN_CAP: bool> AppPlan<S, CAN_CAP> {
         S: Push<Db<D>>,
     {
         self.append::<Db<D>>(schema)
+    }
+
+    /// Register a legacy catalog at this position in the plan.
+    pub fn work<C: crate::Catalog>(self, housekeeping: crate::Housekeeping) -> AppPlan<S::Out>
+    where
+        S: Push<CatalogWork<C>>,
+    {
+        self.append::<CatalogWork<C>>(housekeeping)
     }
 
     pub fn module<M: Module>(self) -> AppPlan<S::Out>
@@ -421,7 +434,7 @@ macro_rules! plan_tuple {
 
         impl<Payload, $($tail: Step,)*> sealed::LastJob for ($($tail,)* Job<Payload>,) {
             fn set_cap(values: &mut Self::Value, max: usize) {
-                let (.., cap) = values;
+                let (.., (_, cap)) = values;
                 *cap = Some(max);
             }
         }
@@ -462,7 +475,7 @@ where
 {
     type Out = AppBuilder<Env<D, S, Jobs::Push<JobKey<J>>, A>, WithInputs<R, J::Inputs, J>>;
 
-    fn replay(cap: Option<usize>, builder: AppBuilder<Env<D, S, Jobs, A>, R>) -> Self::Out {
+    fn replay((_, cap): Self::Value, builder: AppBuilder<Env<D, S, Jobs, A>, R>) -> Self::Out {
         let job = builder.job::<J>();
         match cap {
             Some(max) => job.max_concurrent(max),
@@ -558,32 +571,187 @@ where
     }
 }
 
-/// Infer the dependency proof at the route call, keeping it off the plan.
-pub trait PlanRoutes<I>: Lower + Sized {
+/// A legacy catalog registration with its own housekeeping setting.
+pub struct CatalogWork<C>(PhantomData<C>);
+
+impl<C> Step for CatalogWork<C> {
+    type Value = crate::Housekeeping;
+}
+
+impl<P, R: Store, C: crate::Catalog> Replay<AppBuilder<P, R>> for CatalogWork<C> {
+    type Out = AppBuilder<P, R>;
+
+    fn replay(setting: Self::Value, builder: AppBuilder<P, R>) -> Self::Out {
+        builder.work::<C>(setting)
+    }
+}
+
+/// A directly configured limit and its ordered group of jobs.
+pub struct InlineGroup<L, Members>(PhantomData<(L, Members)>);
+
+impl<L, M: Step> Step for InlineGroup<L, M> {
+    type Value = (usize, M::Value);
+}
+
+/// A group closure records only job types, priorities and optional caps.
+/// Replay builds the dependency stores when the application is finalized.
+#[must_use]
+pub struct PlanGroup<M: Step = (), const CAN_CAP: bool = false>(M::Value);
+
+impl<M: Step, const CAP: bool> PlanGroup<M, CAP> {
+    /// Register a member that inherits the shared limit.
+    pub fn job<J: define::Job>(self, priority: Priority) -> PlanGroup<M::Out, true>
+    where
+        M: Push<Job<J>>,
+        J::Inputs: InputNeeds,
+    {
+        PlanGroup(M::push(self.0, (priority, None)))
+    }
+}
+
+impl<M: sealed::LastJob> PlanGroup<M, true> {
+    /// Cap the immediately preceding member once. Zero pauses it.
+    pub fn max_concurrent(mut self, max: usize) -> PlanGroup<M> {
+        M::set_cap(&mut self.0, max);
+        PlanGroup(self.0)
+    }
+}
+
+/// Infer the member list and final slot from the group closure.
+pub trait PlanConcurrency<M: Step, const END: bool>: Sized {
+    type Steps: Step;
+
+    /// Share a per-process limit across jobs, with weighted priority within the group.
+    fn concurrency<L: Limit>(
+        self,
+        max: usize,
+        configure: impl FnOnce(PlanGroup) -> PlanGroup<M, END>,
+    ) -> AppPlan<<Self::Steps as Push<InlineGroup<L, M>>>::Out>
+    where
+        Self::Steps: Push<InlineGroup<L, M>>;
+}
+
+impl<S: Step, const CAP: bool, M: Step, const END: bool> PlanConcurrency<M, END>
+    for AppPlan<S, CAP>
+{
+    type Steps = S;
+
+    fn concurrency<L: Limit>(
+        self,
+        max: usize,
+        configure: impl FnOnce(PlanGroup) -> PlanGroup<M, END>,
+    ) -> AppPlan<<S as Push<InlineGroup<L, M>>>::Out>
+    where
+        S: Push<InlineGroup<L, M>>,
+    {
+        let group = configure(PlanGroup(()));
+        self.append::<InlineGroup<L, M>>((max, group.0))
+    }
+}
+
+impl<R: Store, P: Store, J: define::Job> Replay<JobGroup<R, P>> for Job<J>
+where
+    J::Inputs: InputNeeds,
+{
+    type Out = JobGroup<WithInputs<R, J::Inputs, J>, P::Push<JobKey<J>>>;
+
+    fn replay((priority, cap): Self::Value, group: JobGroup<R, P>) -> Self::Out {
+        group.job::<J>(priority).finish_member(cap)
+    }
+}
+
+impl<D, S, Jobs: Store, A, R: Store, L: Limit, M, N: Store, G: Store>
+    Replay<AppBuilder<Env<D, S, Jobs, A>, R>> for InlineGroup<L, M>
+where
+    M: Replay<JobGroup<Nil>, Out = JobGroup<N, G>>,
+{
+    type Out = AppBuilder<Env<D, S, G::AppendTo<Jobs>, A>, N::AppendTo<R>>;
+
+    fn replay(
+        (max, members): Self::Value,
+        builder: AppBuilder<Env<D, S, Jobs, A>, R>,
+    ) -> Self::Out {
+        builder
+            .with_proof::<(N, G, (), Nil)>()
+            .concurrency::<L>(max, |group| M::replay(members, group))
+    }
+}
+
+impl AppPlan {
+    #[doc(hidden)]
+    pub fn plan(self) -> Self {
+        self
+    }
+}
+
+impl<S: Step, const CAP: bool, P, Req: Store> AppPlan<S, CAP>
+where
+    Self: Lower<P = P, Req = Req>,
+{
+    /// Replay registrations into the low-level builder, closing any pending job slot.
+    pub fn into_builder<I>(self) -> AppBuilder<P, Req, I> {
+        self.lower().with_proof()
+    }
+
+    pub fn debug_fallback_dir<I>(&self) -> Option<&std::path::Path>
+    where
+        P: Satisfies<Req, I>,
+    {
+        self.app.debug_fallback_dir()
+    }
+
+    #[doc(hidden)]
+    pub fn domain<I, Q, N: Store, J, End>(
+        self,
+        name: &'static str,
+        install: impl FnOnce(AppBuilder<P, Req, I>) -> AppBuilder<Q, N, J, End>,
+    ) -> AppBuilder<Q, N, J> {
+        self.into_builder().domain(name, install)
+    }
+
+    pub fn housekeeping<I>(self, setting: crate::Housekeeping) -> AppBuilder<P, Req, I> {
+        self.into_builder().housekeeping(setting)
+    }
+
+    pub fn routes_with<T: crate::RouteTree + 'static, I>(
+        self,
+        make: impl FnOnce(&Boot<'_>) -> Result<T> + 'static,
+    ) -> App
+    where
+        P: Satisfies<Req, I>,
+    {
+        self.lower().finish::<T, Req, I>(make, true)
+    }
+
     /// Infer route requirements from the typed mounts after lowering the plan.
-    fn bind_routes<R, N, J>(self, bind: impl FnOnce(R) -> RouteSet<N> + 'static) -> App
+    pub fn bind_routes<R, N, I, J>(self, bind: impl FnOnce(R) -> RouteSet<N> + 'static) -> App
     where
         R: Default + 'static,
         N: List + 'static,
-        Self::P: Satisfies<Self::Req, I> + Satisfies<TagNeeds<N, R>, J>,
+        P: Satisfies<Req, I> + Satisfies<TagNeeds<N, R>, J>,
     {
         self.lower().finish_bindings::<R, N, I, J>(bind)
     }
 
+    /// Build a checked route tree using boot-time state.
+    pub fn routes_typed_with<R, I>(self, make: impl FnOnce(&Boot<'_>) -> Result<R> + 'static) -> App
+    where
+        R: TypedRouteTree + 'static,
+        P: Satisfies<WithRoutes<Req, R>, I>,
+    {
+        self.lower().routes_typed_with::<R, I>(make)
+    }
+}
+
+/// Check application and route inputs and construct the tree from `R::default()`.
+/// Infer the dependency proof at the route call, keeping it off the plan.
+pub trait PlanRoutes<I>: Lower + Sized {
     fn routes<R>(self) -> App
     where
         R: TypedRouteTree + Default + 'static,
         Self::P: Satisfies<WithRoutes<Self::Req, R>, I>,
     {
-        self.routes_typed_with(|_| Ok(R::default()))
-    }
-
-    fn routes_typed_with<R>(self, make: impl FnOnce(&Boot<'_>) -> Result<R> + 'static) -> App
-    where
-        R: TypedRouteTree + 'static,
-        Self::P: Satisfies<WithRoutes<Self::Req, R>, I>,
-    {
-        self.lower().routes_typed_with::<R, I>(make)
+        self.lower().routes_typed_with::<R, I>(|_| Ok(R::default()))
     }
 }
 

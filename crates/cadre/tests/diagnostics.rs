@@ -526,13 +526,15 @@ fn max_concurrent_requires_an_adjacent_uncapped_job() {
             "concurrency::<L>(4, |g| g.job::<J>(Priority::Low)).max_concurrent(1)",
         ),
     ] {
-        compile_fail(
-            case,
-            &format!(
-                "fn build<J: define::Job<Inputs = ()>, L: Limit>() {{ let _ = cadre::app!().{chain}; }}"
-            ),
-            &["error[E0599]", "no method named `max_concurrent`"],
-        );
+        for start in ["cadre::app!()", "cadre::app!().into_builder()"] {
+            compile_fail(
+                &format!("{case} on {start}"),
+                &format!(
+                    "fn build<J: define::Job<Inputs = ()>, L: Limit>() {{ let _ = {start}.{chain}; }}"
+                ),
+                &["error[E0599]", "no method named `max_concurrent`"],
+            );
+        }
     }
 }
 
@@ -758,7 +760,7 @@ impl<const N: usize> define::Service for Other<N> {
     fn boot(_: ()) -> Result<Self> { Ok(Self) }
 }
 fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
-    let app = cadre::app!()
+    let app = cadre::app!().into_builder()
 "#,
     );
     for n in 1..300 {
@@ -793,7 +795,7 @@ where
     TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + 'static,
 {
-    let app = cadre::app!().module::<Shipping<TrackingSweep>>();
+    let app = cadre::app!().into_builder().module::<Shipping<TrackingSweep>>();
     app.routes_typed_with(move |_| Ok(routes));
 }
 "#,
@@ -820,7 +822,7 @@ where
     SyncShipment: define::Job<Inputs = Service<CarrierClient>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().module::<Shipping<Carrier, SyncShipment>>();
+    let app = cadre::app!().into_builder().module::<Shipping<Carrier, SyncShipment>>();
     app.routes::<R>();
 }
 "#,
@@ -846,7 +848,7 @@ where
     RollupDayMetrics: define::Job<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().module::<Metrics<RollupDayMetrics>>();
+    let app = cadre::app!().into_builder().module::<Metrics<RollupDayMetrics>>();
     app.routes::<R>();
 }
 "#,
@@ -871,7 +873,7 @@ where
     CancelShipment: define::Job<Inputs = Delegated<B>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().module::<Shipping<CancelShipment>>();
+    let app = cadre::app!().into_builder().module::<Shipping<CancelShipment>>();
     app.routes::<R>();
 }
 "#,
@@ -896,7 +898,7 @@ impl Module for Empty {{ type Registrations = (); }}
 struct Shipping<J>(std::marker::PhantomData<J>);
 impl<J> Module for Shipping<J> {{ type Registrations = Job<J>; }}
 fn build<J: define::Job<Inputs = ()>>() {{
-    let app = cadre::app!().{chain};
+    let app = cadre::app!().into_builder().{chain};
     let _ = app.max_concurrent(2);
 }}
 "#
@@ -911,7 +913,7 @@ fn plan_missing_database_names_module_job() {
     missing_dependency(
         "plan_missing_database",
         r#"
-use cadre::blueprint::modules::{Job, Module, PlanRoutes};
+use cadre::blueprint::modules::{Job, Module};
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
 struct Metrics<J>(std::marker::PhantomData<J>);
@@ -923,7 +925,7 @@ where
     Rollup: define::Job<Inputs = Db<AnalyticsDb>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().plan().module::<Metrics<Rollup>>();
+    let app = cadre::app!().module::<Metrics<Rollup>>();
     app.routes::<R>();
 }
 "#,
@@ -937,7 +939,6 @@ fn direct_plan_service_names_missing_provider_and_owner() {
     missing_dependency(
         "direct_plan_missing_service",
         r#"
-use cadre::blueprint::modules::PlanRoutes;
 #[derive(Clone)]
 struct Audit;
 #[derive(Clone)]
@@ -947,7 +948,7 @@ impl define::Service for Ledger {
     fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
 }
 fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>() {
-    let plan = cadre::app!().plan().service::<Ledger>().provide(42_u32);
+    let plan = cadre::app!().service::<Ledger>().provide(42_u32);
     plan.routes::<R>();
 }
 "#,
@@ -961,7 +962,7 @@ fn plan_factory_missing_service_names_module_owner() {
     missing_dependency(
         "plan_factory_missing_service",
         r#"
-use cadre::blueprint::modules::{Module, PlanRoutes};
+use cadre::blueprint::modules::{Module};
 #[derive(Clone)]
 struct Audit;
 #[derive(Clone)]
@@ -975,7 +976,7 @@ impl Module for Billing {
     type Registrations = (Service<Ledger>,);
 }
 fn build<R: TypedRouteTree<Needs = cadre::Nil> + 'static>(routes: R) {
-    let app = cadre::app!().plan().module::<Billing>().provide(42_u32);
+    let app = cadre::app!().module::<Billing>().provide(42_u32);
     app.routes_typed_with(move |_| Ok(routes));
 }
 "#,
@@ -989,7 +990,7 @@ fn plan_primary_does_not_cover_analytics() {
     missing_dependency(
         "plan_primary_only",
         r#"
-use cadre::blueprint::modules::{Job, Module, PlanRoutes};
+use cadre::blueprint::modules::{Job, Module};
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
 struct Reporting<J>(std::marker::PhantomData<J>);
@@ -1001,7 +1002,7 @@ where
     Rollup: define::Job<Inputs = (Db<PrimaryDb>, Db<AnalyticsDb>)>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().plan()
+    let app = cadre::app!()
         .database::<PrimaryDb>(schema)
         .module::<Reporting<Rollup>>();
     app.routes::<R>();
@@ -1017,7 +1018,7 @@ fn plan_missing_job_names_shipping_routine() {
     missing_dependency(
         "plan_missing_sync",
         r#"
-use cadre::blueprint::modules::{Module, PlanRoutes, Routine};
+use cadre::blueprint::modules::{Module, Routine};
 struct Shipping<T>(std::marker::PhantomData<T>);
 impl<T> Module for Shipping<T> {
     type Registrations = Routine<T>;
@@ -1028,7 +1029,7 @@ where
     TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + 'static,
 {
-    let app = cadre::app!().plan().module::<Shipping<TrackingSweep>>();
+    let app = cadre::app!().module::<Shipping<TrackingSweep>>();
     app.routes_typed_with(move |_| Ok(routes));
 }
 "#,
@@ -1042,7 +1043,7 @@ fn plan_missing_managed_auth_names_shipping_job() {
     missing_dependency(
         "plan_missing_managed_auth",
         r#"
-use cadre::blueprint::modules::{Job, Module, PlanRoutes};
+use cadre::blueprint::modules::{Job, Module};
 struct Shipping<J>(std::marker::PhantomData<J>);
 impl<J> Module for Shipping<J> {
     type Registrations = Job<J>;
@@ -1053,7 +1054,7 @@ where
     CancelShipment: define::Job<Inputs = Delegated<ManagedAuth<L>>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
-    let app = cadre::app!().plan().module::<Shipping<CancelShipment>>();
+    let app = cadre::app!().module::<Shipping<CancelShipment>>();
     app.routes::<R>();
 }
 "#,
@@ -1089,7 +1090,7 @@ impl define::Module for Shipping {{
     type Registrations = Job<cadre::PurgeExpiredFlash>;
 }}
 fn build<J: define::Job<Inputs = ()>, R: define::Routine<Inputs = ()>>() {{
-    let _ = cadre::app!().plan().{chain};
+    let _ = cadre::app!().{chain};
 }}
 "#
             ),
@@ -1099,19 +1100,64 @@ fn build<J: define::Job<Inputs = ()>, R: define::Routine<Inputs = ()>>() {{
 }
 
 #[test]
+fn pending_group_member_cannot_be_capped_across_a_module() {
+    compile_fail(
+        "group_module_cap",
+        r#"
+struct Empty;
+impl define::Module for Empty { type Registrations = (); }
+fn build<J: define::Job<Inputs = ()>, L: Limit>() {
+    let app = cadre::app!()
+        .job::<cadre::PurgeExpiredFlash>()
+        .concurrency::<L>(3, |group| group.job::<J>(Priority::High))
+        .module::<Empty>();
+    let _ = app.max_concurrent(1);
+}
+"#,
+        &["error[E0599]", "no method named `max_concurrent`"],
+    );
+}
+
+#[test]
+fn pending_group_preserves_member_inputs_across_a_module() {
+    missing_dependency(
+        "group_module_missing_provider",
+        r#"
+struct Empty;
+impl define::Module for Empty { type Registrations = (); }
+#[derive(Clone)]
+struct MailClient;
+fn build<SendMail, Mailer, Routes>()
+where
+    SendMail: define::Job<Inputs = Service<MailClient>>,
+    Mailer: Limit,
+    Routes: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
+{
+    let app = cadre::app!()
+        .concurrency::<Mailer>(2, |g| g.job::<SendMail>(Priority::Normal))
+        .module::<Empty>()
+        .provide(42_u32);
+    app.routes::<Routes>();
+}
+"#,
+        "missing service `MailClient` required by `SendMail`",
+        ".service::<MailClient>() or .provide(...) or Service<MailClient> in a module",
+    );
+}
+
+#[test]
 fn direct_plan_preserves_missing_target_owner() {
     for (method, definition) in [("job", "Job"), ("routine", "Routine")] {
         missing_dependency(
             method,
             &format!(
                 r#"
-use cadre::blueprint::modules::PlanRoutes;
 fn build<Producer, R>()
 where
     Producer: define::{definition}<Inputs = Job<cadre::PurgeExpiredFlash>>,
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {{
-    cadre::app!().plan().{method}::<Producer>().routes::<R>();
+    cadre::app!().{method}::<Producer>().routes::<R>();
 }}
 "#
             ),
@@ -1197,17 +1243,11 @@ mod scope {{
 
 #[test]
 fn bind_routes_checks_modifier_under_real_owner() {
-    for (case, plan) in [("direct_bind", ""), ("plan_bind", ".plan()")] {
-        let import = if plan.is_empty() {
-            ""
-        } else {
-            "use cadre::blueprint::modules::PlanRoutes;"
-        };
+    for (case, plan) in [("direct_bind", ".into_builder()"), ("plan_bind", "")] {
         missing_dependency(
             case,
             &format!(
                 r#"
-{import}
 #[derive(Clone)]
 struct Gateway;
 struct Hooks(Scope);
@@ -1247,7 +1287,6 @@ fn bind_routes_keeps_existing_input_checks() {
     missing_dependency(
         "bind_missing_input",
         r#"
-use cadre::blueprint::modules::PlanRoutes;
 #[derive(Clone)]
 struct Client;
 impl define::Service for Client {
@@ -1255,7 +1294,7 @@ impl define::Service for Client {
     fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
 }
 fn build() {
-    let plan = cadre::app!().plan().service::<Client>();
+    let plan = cadre::app!().service::<Client>();
     plan.bind_routes(|_: ()| RouteSet::new(&Scope::root()));
 }
 "#,

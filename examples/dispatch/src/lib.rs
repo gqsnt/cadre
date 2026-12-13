@@ -88,7 +88,7 @@ pub use services::{
 use audit::Audit;
 use cadre::{
     Job, RouteSet, RouteWebhookExt, Routine, Service,
-    blueprint::modules::{Capped, Concurrency, High, Normal, PlanRoutes},
+    blueprint::modules::{Capped, Concurrency, High, Normal},
     define,
 };
 use shipping::Shipping;
@@ -100,7 +100,6 @@ pub fn app() -> cadre::App {
 
 fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::App {
     let app = cadre::app!()
-        .plan()
         .database::<cadre::PrimaryDb>(primary)
         .database::<AnalyticsDb>(analytics)
         .module::<Billing>();

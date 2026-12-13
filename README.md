@@ -16,6 +16,8 @@ Replace `describe` with `serve` to start the application with its development co
 
 ## Application declarations
 
+`cadre::app!()` returns an `AppPlan`. You can mix direct registrations with named modules in the same chain. [Dispatch](examples/dispatch/src/lib.rs) starts with two databases and `.module::<Billing>()`. The prelude brings `.concurrency::<Mailer>(2, |group| …)` and `.routes::<AppRoutes>()` into scope. The plan checks dependencies when you finalize routes, so a provider can come after its consumer.
+
 [Starter](examples/starter/src/lib.rs) shows the smallest declaration in the examples.
 
 ```rust
@@ -87,7 +89,7 @@ The prelude keeps HTTP request helpers and `cx.background()` available through `
 - Implement `define::Routine` for recurring work. Register it with `.routine::<R>()`. The routine defines its cadence, lease and cursor policy. For example, [Dispatch’s TrackingSweep](examples/dispatch/src/shipping/jobs.rs) runs every five minutes and enqueues a `SyncShipment` job for each labeled shipment in an atomic tick.
 - Use `cx.background()?.spawn("refresh", async move { refresh().await })?` for supervised, process-local work that can be lost on restart. The runtime can reject a spawn when capacity is full or shutdown has begun.
 
-Use `Service<S>` in handlers, jobs, routines, service boot inputs and HTTP extensions. It dereferences to `S` and `.into_inner()` moves out the value. Jobs and routines can receive `Self::Inputs` directly when every input resolves to itself. Register a service with `.service::<S>()` on the builder or compact plan, or list `Service<S>` in a module’s `Registrations`. A supplied value needs no service implementation.
+Use `Service<S>` in handlers, jobs, routines, service boot inputs and HTTP extensions. It dereferences to `S` and `.into_inner()` moves out the value. Jobs and routines can receive `Self::Inputs` directly when every input resolves to itself. Register a service with `.service::<S>()` on the plan, or list `Service<S>` in a module’s `Registrations`. A supplied value needs no service implementation.
 
 For example, Dispatch defines `type DispatchAuth = ManagedAuth<DispatchIdentity>` and registers it with `.auth_managed::<DispatchIdentity>()`. Handlers take `auth: Auth<DispatchAuth>`. Guests can extract this handle and call `auth.try_identity(cx)?`. The [refund job](examples/dispatch/src/jobs.rs) declares `type Inputs = (Service<PaymentGateway>, Delegated<DispatchAuth>)` and receives `(payments, auth): Self::Inputs`. Only jobs can request delegated authority. Authorization still reloads the actor and checks access at execution.
 
@@ -109,7 +111,7 @@ In Dispatch tests, import `cadre::define::Service as _` for `MailerService::boot
 
 ### Job concurrency
 
-Each standalone job type defaults to one running job per process. Two different types can run at the same time. Each worker process has its own limits, so adding replicas increases total capacity. On the builder or compact plan, use `.max_concurrent(n)` once, immediately after the job it caps. Zero pauses the job.
+Each standalone job type defaults to one running job per process. Two different types can run at the same time. Each worker process has its own limits, so adding replicas increases total capacity. Use `.max_concurrent(n)` once, immediately after the job it caps. Zero pauses the job.
 
 ```rust
 cadre::app!()

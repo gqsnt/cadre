@@ -8,7 +8,7 @@ pub mod cx_ext;
 pub mod database;
 /// Traits implemented to define application components.
 pub mod define {
-    /// Experimental trait for grouping typed registrations in an application plan.
+    /// Trait for grouping typed registrations in an application plan.
     pub use crate::blueprint::modules::Module;
     pub use crate::config::ConfigSection as Config;
     pub use crate::service::Service;
@@ -28,7 +28,9 @@ pub mod runtime;
 pub mod service;
 
 pub use app::{ConfigRuntimeBuilder, Runtime, RuntimeBuilder};
-pub use blueprint::modules::Routine;
+pub use blueprint::modules::{
+    AppPlan, CatalogWork, InlineGroup, PlanConcurrency, PlanGroup, PlanRoutes, Routine,
+};
 pub use blueprint::{
     App, AppBuilder, AuthSpec, Boot, HttpExtension, HttpPolicies, JobGroup, JobSlot, RouteSet,
 };
