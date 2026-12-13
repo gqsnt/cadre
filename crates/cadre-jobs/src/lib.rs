@@ -116,7 +116,7 @@ pub use catalog::{Catalog, CatalogVisitor, ContainsJob, ContainsQueue, Housekeep
 pub use schedules::{JobSchedules, SchedulePolicy};
 mod engine;
 mod enqueue;
-pub use enqueue::{Job as Enqueue, RequestJobProducer};
+pub use enqueue::{DelegatedJob, Job as Enqueue, RequestJobProducer};
 mod flash;
 mod idempotency;
 mod job;
@@ -144,7 +144,7 @@ pub type DelegatedFor<B> = Delegated<B>;
 pub use job::{
     DefaultQueue, Delegated, Delivery, EnqueueAuthority, Execution, Job, JobAuth, JobAuthKind,
     JobCx, JobCxUntypedExt, JobEnqueueOptions, JobError, JobId, JobInputs, JobNeeds, JobRegistry,
-    JobRegistryBuilder, Queue, Service, Shared, enqueue_in, request_service,
+    JobRegistryBuilder, PlainJob, Queue, Service, Shared, enqueue_in, request_service,
 };
 pub use supervisor::{
     DEFAULT_DRAIN_TIMEOUT, DEFAULT_READINESS_PROBE_TIMEOUT, DrainOutcome, ResponseFinalizer,

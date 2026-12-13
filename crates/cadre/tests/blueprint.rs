@@ -137,7 +137,7 @@ impl Mountable for Routes {
             self.0
                 .lit("check")
                 .get()
-                .route(check_auth)
+                .route(submit_reviews)
                 .protected(Guard::None, Access::Public)
                 .format(Format::Html),
         )
@@ -612,6 +612,27 @@ async fn check_auth(cx: &Cx) -> Result<&'static str> {
     Ok("ready")
 }
 
+async fn submit_reviews(cx: &Cx) -> Result<&'static str> {
+    use cadre::FromCx;
+
+    let response = check_auth(cx).await?;
+    let reviews = cadre::Job::<Review>::from_cx(cx)?.delegated(ActorId::new("7"));
+    let mut db = cx.db()?;
+    let mut tx = db.begin().await?;
+    reviews.enqueue(&mut tx, Review).await?;
+    tx.rollback().await?;
+
+    let mut tx = db.begin().await?;
+    reviews.enqueue(&mut tx, Review).await?;
+    // Inspect denies actor 8. Both committed reviews must execute as actor 7.
+    let opts = JobEnqueueOptions::default()
+        .delegated(ActorId::new("8"))
+        .max_attempts(2);
+    reviews.enqueue_with(&mut tx, Review, opts).await?;
+    tx.commit().await?;
+    Ok(response)
+}
+
 struct Record;
 
 impl Resource for Record {
@@ -658,6 +679,34 @@ impl define::Job for Review {
         assert_eq!(&*audit.label, "http");
         Ok(())
     }
+}
+
+#[test]
+fn producing_a_delegated_job_does_not_require_delegation() {
+    #[derive(Serialize, Deserialize)]
+    struct Forward;
+
+    impl define::Job for Forward {
+        type Inputs = (
+            (),
+            Db,
+            (Service<Audit>, (cadre::jobs::Shared<String>,)),
+            cadre::Job<Review>,
+        );
+        const NAME: &'static str = "blueprint.forward";
+
+        async fn run(
+            self,
+            _: &JobCx,
+            _: Delivery,
+            _: <Self::Inputs as cadre::JobInputs>::Values,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn accepts_plain<J: cadre::jobs::PlainJob>() {}
+    accepts_plain::<Forward>();
 }
 
 struct Extension;
@@ -752,16 +801,19 @@ async fn custom_auth_infers_backend_and_extension_receives_injected_inputs() {
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        let outcome = app
-            .worker_pool_for::<DefaultQueue>()
-            .unwrap()
-            .process_one(CancellationToken::new())
-            .await
-            .unwrap();
-        assert!(
-            matches!(outcome, ProcessOutcome::Acked { .. }),
-            "{outcome:?}"
-        );
+        let worker = app.worker_pool_for::<DefaultQueue>().unwrap();
+        // Two checked deliveries plus the low-level enqueue above.
+        for _ in 0..3 {
+            let outcome = worker.process_one(CancellationToken::new()).await.unwrap();
+            assert!(
+                matches!(outcome, ProcessOutcome::Acked { .. }),
+                "{outcome:?}"
+            );
+        }
+        assert!(matches!(
+            worker.process_one(CancellationToken::new()).await.unwrap(),
+            ProcessOutcome::Idle
+        ));
     }
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

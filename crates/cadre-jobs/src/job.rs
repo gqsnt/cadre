@@ -495,6 +495,7 @@ pub struct Shared<S>(PhantomData<S>);
 mod sealed {
     use super::*;
     pub struct InputsContext<'a>(pub(super) &'a JobCx);
+    pub trait PlainInputs {}
     pub trait Resolve: Sized {
         type Output: Send;
         fn resolve(cx: &InputsContext<'_>) -> Result<Self::Output>;
@@ -517,6 +518,25 @@ pub trait JobInputs: Resolve<Output = Self::Values> {
     #[doc(hidden)]
     fn describe(needs: &mut JobNeeds);
 }
+
+/// A job whose inputs contain no delegated authority. Inferred from the input
+/// tree, including nested tuples. Use this bound for generic plain enqueue helpers.
+#[diagnostic::on_unimplemented(
+    message = "cannot enqueue `{Self}` without proof that its inputs are delegation-free",
+    note = "for jobs with Delegated inputs, call .delegated(actor) before .enqueue or .enqueue_with",
+    note = "for a generic plain enqueue helper, require J: cadre::jobs::PlainJob"
+)]
+pub trait PlainJob: Job<Inputs: sealed::PlainInputs> {}
+
+#[diagnostic::do_not_recommend]
+impl<J: Job<Inputs: sealed::PlainInputs>> PlainJob for J {}
+
+impl sealed::PlainInputs for () {}
+impl<S> sealed::PlainInputs for Service<S> {}
+impl<S> sealed::PlainInputs for Shared<S> {}
+impl<D: Database> sealed::PlainInputs for Db<D> {}
+// A producer is a handle, not the target's execution inputs.
+impl<J: Job> sealed::PlainInputs for crate::Enqueue<J> {}
 
 impl<J: Job> Resolve for crate::Enqueue<J> {
     type Output = Self;
@@ -609,6 +629,7 @@ impl<B: AuthBackend> JobInputs for Delegated<B> {
 }
 macro_rules! tuple_inputs {
     ($($T:ident),+) => {
+        impl<$($T: sealed::PlainInputs),+> sealed::PlainInputs for ($($T,)+) {}
         impl<$($T: JobInputs),+> Resolve for ($($T,)+) {
             type Output = ($($T::Values,)+);
             fn resolve(cx: &InputsContext<'_>) -> Result<Self::Output> { Ok(($($T::resolve(cx)?,)+)) }

@@ -1168,13 +1168,73 @@ where
 }
 
 #[test]
+fn typed_producer_requires_explicit_delegation() {
+    for (shape, inputs, producer) in [
+        ("bare", "Delegated<B>", "Job<IssueRefund<B>>"),
+        (
+            "mixed",
+            "(Service<String>, Delegated<B>)",
+            "<Job<IssueRefund<B>> as JobInputs>::Values",
+        ),
+        (
+            "nested",
+            "(Db, ((), (Delegated<B>,)), Service<String>, ())",
+            "<Job<IssueRefund<B>> as RoutineInputs>::Values",
+        ),
+    ] {
+        for (method, call) in [
+            ("enqueue", "refunds.enqueue(tx, payload)"),
+            ("enqueue_with", "refunds.enqueue_with(tx, payload, opts)"),
+        ] {
+            compile_fail(
+                &format!("{shape}_{method}"),
+                &format!(
+                    r#"
+#[derive(cadre::serde::Serialize, cadre::serde::Deserialize)]
+#[serde(crate = "cadre::serde", bound = "")]
+struct IssueRefund<B>(std::marker::PhantomData<B>);
+impl<B: cadre::AuthBackend> define::Job for IssueRefund<B> {{
+    const NAME: &'static str = "refund";
+    type Inputs = {inputs};
+    async fn run(self, _: &JobCx, _: Delivery, _: Self::Inputs) -> Result<()> {{ Ok(()) }}
+}}
+async fn submit<B: cadre::AuthBackend>(refunds: {producer}, tx: &mut Tx<'_>, payload: IssueRefund<B>) {{
+    let _ = refunds.delegated(cadre::ActorId::new("7"));
+    let opts = JobEnqueueOptions::default().delegated(cadre::ActorId::new("8"));
+    let _ = {call}.await;
+}}
+"#
+                ),
+                &[
+                    "error[E0277]: cannot enqueue `IssueRefund",
+                    ".delegated(actor) before .enqueue or .enqueue_with",
+                ],
+            );
+        }
+    }
+}
+
+#[test]
+fn generic_plain_producer_needs_a_bound() {
+    compile_fail(
+        "generic_plain",
+        r#"
+async fn submit<J: define::Job>(jobs: Job<J>, tx: &mut Tx<'_>, payload: J) {
+    let _ = jobs.enqueue(tx, payload).await;
+}
+"#,
+        &["error[E0277]", "J: cadre::jobs::PlainJob"],
+    );
+}
+
+#[test]
 fn typed_producer_requires_primary_transaction_and_matching_payload() {
     compile_fail(
         "wrong_tx",
         r#"
 struct Analytics;
 impl define::Database for Analytics { const NAME: &'static str = "analytics"; }
-async fn submit<J: define::Job>(jobs: Job<J>, tx: &mut Tx<'_, Analytics>, payload: J) {
+async fn submit<J: cadre::jobs::PlainJob>(jobs: Job<J>, tx: &mut Tx<'_, Analytics>, payload: J) {
     let _ = jobs.enqueue(tx, payload).await;
 }
 "#,
@@ -1183,7 +1243,7 @@ async fn submit<J: define::Job>(jobs: Job<J>, tx: &mut Tx<'_, Analytics>, payloa
     compile_fail(
         "wrong_payload",
         r#"
-async fn submit<J: define::Job, K: define::Job>(jobs: Job<J>, tx: &mut Tx<'_>, payload: K) {
+async fn submit<J: cadre::jobs::PlainJob, K: define::Job>(jobs: Job<J>, tx: &mut Tx<'_>, payload: K) {
     let _ = jobs.enqueue(tx, payload).await;
 }
 "#,

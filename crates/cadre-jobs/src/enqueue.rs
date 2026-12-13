@@ -2,6 +2,7 @@ use crate::{ActorId, JobEnqueueOptions, JobId, JobProducer, JobRegistry};
 use cadre_core::env::{Cons, JobKey, Nil};
 use cadre_data::{PrimaryDb, Tx};
 use cadre_route::FromCx;
+use futures_util::future::BoxFuture;
 use std::{collections::HashMap, marker::PhantomData, sync::Arc};
 use tokio::sync::Notify;
 use topcoat::{
@@ -122,11 +123,41 @@ impl<J: crate::Job> Job<J> {
         Self(producer, PhantomData)
     }
 
+    /// Bind an actor for this enqueue without changing the original handle.
     #[must_use]
-    pub fn delegated(&self, actor: ActorId) -> Self {
-        Self(self.0.delegated(actor), PhantomData)
+    pub fn delegated(&self, actor: ActorId) -> DelegatedJob<J> {
+        DelegatedJob(self.0.delegated(actor), PhantomData)
     }
 
+    // A named future keeps the method bound off the opaque future type.
+    // Otherwise rustc repeats a missing PlainJob error at the call and await.
+    /// Write the payload to the outbox in the caller’s primary transaction.
+    pub fn enqueue<'a>(&'a self, tx: &'a mut Tx<'_>, job: J) -> BoxFuture<'a, Result<JobId>>
+    where
+        J: crate::PlainJob,
+    {
+        Box::pin(self.0.enqueue_in(tx, job))
+    }
+
+    /// Enqueue with explicit options in the same primary transaction.
+    pub fn enqueue_with<'a>(
+        &'a self,
+        tx: &'a mut Tx<'_>,
+        job: J,
+        opts: JobEnqueueOptions,
+    ) -> BoxFuture<'a, Result<JobId>>
+    where
+        J: crate::PlainJob,
+    {
+        Box::pin(self.0.enqueue_with(tx, job, opts))
+    }
+}
+
+/// A typed producer returned by [`Job::delegated`]. The bound actor takes
+/// precedence over enqueue options. Workers still recheck authority at delivery.
+pub struct DelegatedJob<J>(RequestJobProducer, PhantomData<fn() -> J>);
+
+impl<J: crate::Job> DelegatedJob<J> {
     /// Write the payload to the outbox in the caller’s primary transaction.
     pub async fn enqueue(&self, tx: &mut Tx<'_, PrimaryDb>, job: J) -> Result<JobId> {
         self.0.enqueue_in(tx, job).await
