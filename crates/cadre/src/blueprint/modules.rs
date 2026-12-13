@@ -15,7 +15,7 @@ use crate::{
 /// A named fragment whose registrations are applied in tuple order.
 pub trait Module {
     /// Nest tuples for more than ten registrations.
-    type Registrations: sealed::Registration;
+    type Registrations: sealed::Registration<true>;
 }
 
 pub use crate::{Auth, Job};
@@ -61,12 +61,21 @@ pub struct Capped<Member, const MAX: usize>(PhantomData<Member>);
 mod sealed {
     use super::{AppBuilder, Nil, Store};
 
-    #[diagnostic::on_unimplemented(
-        message = "`{Self}` is not a valid module registration",
-        label = "use Service<S>, Job<J>, Capped<Job<J>, N>, Routine<R> or Concurrency<L, N, Members>",
-        note = "implement the matching define::Service, define::Job, define::Routine or define::Limit trait. For more than 10 entries, nest tuples"
-    )]
-    pub trait Registration {}
+    // Keep declaration and builder errors consistent without listing internal Apply impls.
+    macro_rules! registration_diagnostic {
+        ($item:item) => {
+            #[diagnostic::on_unimplemented(
+                message = "`{Self}` is not a valid registration",
+                label = "use Service<S>, Job<J>, Capped<Job<J>, N> or Concurrency<L, N, Members>",
+                note = "implement define::Service, define::Job or define::Limit. Use High<J>, Normal<J> or Low<J> in Concurrency. Above 10 entries, nest tuples. For Routine<R>, use .routine::<R>() instead of .register"
+            )]
+            $item
+        };
+    }
+
+    registration_diagnostic! {
+        pub trait Registration<const ALLOW_ROUTINES: bool> {}
+    }
 
     #[diagnostic::on_unimplemented(
         message = "`{Self}` is not a valid Concurrency member",
@@ -75,10 +84,14 @@ mod sealed {
     )]
     pub trait Member {}
 
-    pub trait Apply<B> {
-        type Out;
-        fn apply(builder: B) -> Self::Out;
+    registration_diagnostic! {
+        pub trait Apply<B> {
+            type Out;
+            fn apply(builder: B) -> Self::Out;
+        }
     }
+
+    pub struct Group<T>(super::PhantomData<fn() -> T>);
 
     pub struct Domain<M>(super::PhantomData<M>);
 
@@ -111,17 +124,23 @@ use sealed::{Apply, Lower, Member, Push, Registration, Replay, Step};
 
 // Check only the declaration here. Providers may arrive later in the plan.
 #[diagnostic::do_not_recommend]
-impl<S: define::Service<Inputs: InputNeeds>> Registration for Service<S> {}
+impl<const ALLOW: bool, S: define::Service<Inputs: InputNeeds>> Registration<ALLOW> for Service<S> {}
 #[diagnostic::do_not_recommend]
-impl<J: define::Job<Inputs: InputNeeds>> Registration for Job<J> {}
+impl<const ALLOW: bool, J: define::Job<Inputs: InputNeeds>> Registration<ALLOW> for Job<J> {}
 #[diagnostic::do_not_recommend]
-impl<J: define::Job<Inputs: InputNeeds>, const MAX: usize> Registration for Capped<Job<J>, MAX> {}
+impl<const ALLOW: bool, J: define::Job<Inputs: InputNeeds>, const MAX: usize> Registration<ALLOW>
+    for Capped<Job<J>, MAX>
+{
+}
 #[diagnostic::do_not_recommend]
-impl<T: define::Routine<Inputs: InputNeeds>> Registration for Routine<T> {}
-impl<L: Limit, const MAX: usize, M: Member> Registration for Concurrency<L, MAX, M> {}
+impl<T: define::Routine<Inputs: InputNeeds>> Registration<true> for Routine<T> {}
+impl<const ALLOW: bool, L: Limit, const MAX: usize, M: Member> Registration<ALLOW>
+    for Concurrency<L, MAX, M>
+{
+}
 
 #[diagnostic::do_not_recommend]
-impl Registration for () {}
+impl<const ALLOW: bool> Registration<ALLOW> for () {}
 #[diagnostic::do_not_recommend]
 impl Member for () {}
 
@@ -136,6 +155,14 @@ impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
         }
     }
 
+    /// Apply registrations in order without changing the current domain.
+    pub fn register<T>(self) -> <sealed::Group<T> as Apply<Self>>::Out
+    where
+        sealed::Group<T>: Apply<Self>,
+    {
+        sealed::Group::<T>::apply(self)
+    }
+
     /// Install a named module, closing any pending standalone job slot.
     #[doc(hidden)]
     pub fn module<M: Module>(self) -> <sealed::Domain<M> as Apply<Self>>::Out
@@ -146,6 +173,21 @@ impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     }
 }
 
+#[diagnostic::do_not_recommend]
+impl<T, P, R: Store, I, Slot, Q, N: Store, J, End> Apply<AppBuilder<P, R, I, Slot>>
+    for sealed::Group<T>
+where
+    T: Registration<false> + Apply<AppBuilder<P, R, I>, Out = AppBuilder<Q, N, J, End>>,
+{
+    type Out = AppBuilder<Q, N, J>;
+
+    fn apply(builder: AppBuilder<P, R, I, Slot>) -> Self::Out {
+        // Close both job slots even for an empty group or a trailing job.
+        AppBuilder::wrap(T::apply(AppBuilder::wrap(builder.app)).app)
+    }
+}
+
+#[diagnostic::do_not_recommend]
 impl<M, P, R, I, Slot, Q, N, J, End> Apply<AppBuilder<P, R, I, Slot>> for sealed::Domain<M>
 where
     M: Module,
@@ -163,6 +205,7 @@ where
     }
 }
 
+#[diagnostic::do_not_recommend]
 impl<B> Apply<B> for () {
     type Out = B;
 
@@ -175,10 +218,11 @@ macro_rules! tuple_registrations {
     () => {};
     ($head:ident $(, $tail:ident)*) => {
         #[diagnostic::do_not_recommend]
-        impl<$head: Registration, $($tail: Registration,)*> Registration for ($head, $($tail,)*) {}
+        impl<const ALLOW: bool, $head: Registration<ALLOW>, $($tail: Registration<ALLOW>,)*> Registration<ALLOW> for ($head, $($tail,)*) {}
         #[diagnostic::do_not_recommend]
         impl<$head: Member, $($tail: Member,)*> Member for ($head, $($tail,)*) {}
 
+        #[diagnostic::do_not_recommend]
         impl<Builder, $head, $($tail,)*> Apply<Builder> for ($head, $($tail,)*)
         where
             $head: Apply<Builder>,
@@ -197,6 +241,7 @@ macro_rules! tuple_registrations {
 
 tuple_registrations!(A, B, C, D, E, F, G, H, I, J);
 
+#[diagnostic::do_not_recommend]
 impl<Dbs: Store, Svcs: Store, Jobs: Store, Auths: Store, R: Store, I, Slot, S>
     Apply<AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>> for Service<S>
 where
@@ -210,6 +255,7 @@ where
     }
 }
 
+#[diagnostic::do_not_recommend]
 impl<Dbs: Store, Svcs: Store, Jobs: Store, Auths: Store, R: Store, I, Slot, J>
     Apply<AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>> for Job<J>
 where
@@ -223,6 +269,7 @@ where
     }
 }
 
+#[diagnostic::do_not_recommend]
 impl<Dbs: Store, Svcs: Store, Jobs: Store, Auths: Store, R: Store, I, Slot, J, const MAX: usize>
     Apply<AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>> for Capped<Job<J>, MAX>
 where
@@ -237,6 +284,7 @@ where
     }
 }
 
+#[diagnostic::do_not_recommend]
 impl<P, R: Store, I, Slot, T> Apply<AppBuilder<P, R, I, Slot>> for Routine<T>
 where
     T: define::Routine,
@@ -249,6 +297,7 @@ where
     }
 }
 
+#[diagnostic::do_not_recommend]
 impl<Dbs, Svcs, Jobs: Store, Auths, R: Store, I, Slot, L, const MAX: usize, Members, N, G, End>
     Apply<AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>> for Concurrency<L, MAX, Members>
 where
@@ -276,6 +325,7 @@ macro_rules! group_member {
         {
         }
 
+        #[diagnostic::do_not_recommend]
         impl<R: Store, P: Store, Slot, J> Apply<JobGroup<R, P, Slot>> for $member<J>
         where
             J: define::Job,
@@ -288,6 +338,7 @@ macro_rules! group_member {
             }
         }
 
+        #[diagnostic::do_not_recommend]
         impl<R: Store, P: Store, Slot, J, const MAX: usize> Apply<JobGroup<R, P, Slot>>
             for Capped<$member<J>, MAX>
         where
@@ -330,6 +381,10 @@ pub struct Provide<S>(S);
 // nor owns M, so the plan inherits no auto-trait requirements from it.
 impl<M: Module> Step for M {
     type Value = PhantomData<fn() -> M>;
+}
+
+impl<T> Step for sealed::Group<T> {
+    type Value = PhantomData<fn() -> T>;
 }
 
 impl<T> Step for Service<T> {
@@ -414,6 +469,16 @@ impl<S: Step, const CAN_CAP: bool> AppPlan<S, CAN_CAP> {
         S: Push<CatalogWork<C>>,
     {
         self.append::<CatalogWork<C>>(housekeeping)
+    }
+
+    /// Register services, jobs and concurrency groups in tuple order.
+    /// Nest tuple aliases for larger groups. Add routines with [`Self::routine`].
+    /// Dependencies may be provided later, before routes are finalized.
+    pub fn register<T: Registration<false>>(self) -> AppPlan<S::Out>
+    where
+        S: Push<sealed::Group<T>>,
+    {
+        self.append::<sealed::Group<T>>(PhantomData)
     }
 
     pub fn module<M: Module>(self) -> AppPlan<S::Out>
@@ -569,6 +634,17 @@ where
 }
 
 impl<B, T> Replay<B> for Routine<T>
+where
+    Self: Apply<B>,
+{
+    type Out = <Self as Apply<B>>::Out;
+
+    fn replay(_: Self::Value, builder: B) -> Self::Out {
+        Self::apply(builder)
+    }
+}
+
+impl<B, T> Replay<B> for sealed::Group<T>
 where
     Self: Apply<B>,
 {

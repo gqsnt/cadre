@@ -1758,3 +1758,78 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Sche
     );
     assert!(success, "{stderr}");
 }
+
+#[test]
+fn register_checks_nested_entries_at_the_call() {
+    for start in ["cadre::app!()", "cadre::app!().into_builder()"] {
+        for (entry, hint) in [
+            ("Routine<cadre::PurgeExpiredFlash>", ".routine::<R>()"),
+            ("u32", "Service<S>"),
+            (
+                "Concurrency<Pool, 2, Job<cadre::PurgeExpiredFlash>>",
+                "High<J>, Normal<J> or Low<J>",
+            ),
+        ] {
+            compile_fail(
+                entry,
+                &format!(
+                    r#"
+struct Pool;
+impl Limit for Pool {{ const NAME: &'static str = "pool"; }}
+type Entries = ((), ({entry},));
+fn build() {{ let _ = {start}.register::<Entries>(); }}
+"#
+                ),
+                &["error[E0277]", "register::<Entries>", hint],
+            );
+        }
+    }
+}
+
+#[test]
+fn register_closes_pending_job_slots() {
+    for start in ["cadre::app!()", "cadre::app!().into_builder()"] {
+        for chain in ["job::<J>().register::<()>()", "register::<((Job<J>,),)>()"] {
+            compile_fail(
+                chain,
+                &format!(
+                    r#"
+fn build<J: define::Job<Inputs = ()>>() {{
+    let app = {start}.{chain};
+    let _ = app.max_concurrent(2);
+}}
+"#
+                ),
+                &["error[E0599]", "max_concurrent"],
+            );
+        }
+    }
+}
+
+#[test]
+fn register_names_missing_service_and_owner_at_routes() {
+    for start in ["cadre::app!()", "cadre::app!().into_builder()"] {
+        missing_dependency(
+            start,
+            &format!(
+                r#"
+#[derive(Clone)]
+struct Audit;
+#[derive(Clone)]
+struct Ledger;
+impl define::Service for Ledger {{
+    type Inputs = Service<Audit>;
+    fn boot(_: Self::Inputs) -> Result<Self> {{ Ok(Self) }}
+}}
+type Entries = ((Service<Ledger>,),);
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) {{
+    let app = {start}.register::<Entries>().database::<PrimaryDb>(schema);
+    app.routes::<R>();
+}}
+"#
+            ),
+            "missing service `Audit` required by `Ledger`",
+            ".service::<Audit>() or .provide(...) or Service<Audit> in a module",
+        );
+    }
+}

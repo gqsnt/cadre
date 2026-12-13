@@ -98,9 +98,10 @@ async fn reverse_wiring_and_group_inputs() {
     assert!(runtime.routine_runner().is_some());
 }
 
-struct Shipping;
-impl Module for Shipping {
-    type Registrations = (
+mod shipping {
+    use super::*;
+
+    pub(super) type Registrations = (
         Concurrency<
             Budget,
             4,
@@ -112,6 +113,13 @@ impl Module for Shipping {
                 ),
             ),
         >,
+    );
+}
+
+struct Shipping;
+impl Module for Shipping {
+    type Registrations = (
+        shipping::Registrations,
         Routine<Refresh>,
         Job<cadre::PurgeExpiredIdempotency>,
     );
@@ -233,33 +241,64 @@ async fn plan_replays_across_tuple_chunks() -> Result<()> {
 #[path = "support/test_dir.rs"]
 mod test_dir;
 
-#[tokio::test]
-async fn plan_preserves_registration_order_and_root_labels() -> Result<()> {
+async fn registration_tree(app: App) -> Result<serde_json::Value> {
     let dir = test_dir::TestDir::new();
     let config = dir.write(
         "cadre.toml",
         "[app]\nprofile='test'\n[databases.main]\nmemory=true\nauto_schema=true",
     );
     let mut output = Vec::new();
-    cadre::app!()
+    app.run_with(
+        [
+            "app",
+            "--config",
+            config.to_str().unwrap(),
+            "describe",
+            "--tree",
+            "--json",
+        ],
+        &mut output,
+    )
+    .await?;
+    Ok(serde_json::from_slice(&output)?)
+}
+
+#[tokio::test]
+async fn register_preserves_tuple_order_without_adding_domains() -> Result<()> {
+    let app = cadre::app!()
+        .register::<(
+            shipping::Registrations,
+            (Service<Client>, Job<cadre::PurgeExpiredIdempotency>),
+        )>()
+        .provide(String::from("fake"))
+        .database::<PrimaryDb>(SCHEMA)
+        .routes::<Routes>();
+    let tree = registration_tree(app).await?;
+    let nodes = tree["nodes"].as_array().unwrap();
+    assert!(nodes.iter().all(|node| node["domain"] == "root"));
+    let kinds: Vec<_> = nodes
+        .iter()
+        .map(|node| node["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "limit", "job", "job", "job", "service", "job", "provided", "database", "routes",
+            "routine", "routine"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn plan_preserves_registration_order_and_root_labels() -> Result<()> {
+    let app = cadre::app!()
         .database::<PrimaryDb>(SCHEMA)
         .module::<Shipping>()
         .module::<Clients>()
         .provide(String::from("fake"))
-        .routes::<Routes>()
-        .run_with(
-            [
-                "app",
-                "--config",
-                config.to_str().unwrap(),
-                "describe",
-                "--tree",
-                "--json",
-            ],
-            &mut output,
-        )
-        .await?;
-    let tree: serde_json::Value = serde_json::from_slice(&output)?;
+        .routes::<Routes>();
+    let tree = registration_tree(app).await?;
     let nodes = tree["nodes"].as_array().unwrap();
     let registrations: Vec<_> = nodes
         .iter()
@@ -351,6 +390,26 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
 #[tokio::test]
 async fn named_modules_compose_in_both_orders() -> Result<()> {
     for app in [
+        cadre::app!()
+            .register::<(
+                Service<Client>,
+                shipping::Registrations,
+                Capped<Job<cadre::PurgeExpiredIdempotency>, 1>,
+            )>()
+            .routine::<Refresh>()
+            .provide(String::from("fake"))
+            .database::<PrimaryDb>(SCHEMA)
+            .routes::<Routes>(),
+        cadre::app!()
+            .into_builder()
+            .register::<(
+                shipping::Registrations,
+                (Service<Client>, Job<cadre::PurgeExpiredIdempotency>),
+            )>()
+            .routine::<Refresh>()
+            .provide(String::from("fake"))
+            .database::<PrimaryDb>(SCHEMA)
+            .routes::<Routes>(),
         cadre::app!()
             .module::<Shipping>()
             .provide(String::from("fake"))
