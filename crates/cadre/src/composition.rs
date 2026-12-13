@@ -53,29 +53,19 @@ pub(crate) enum Domain {
     #[default]
     Root,
     Explicit(&'static str),
-    Module(&'static str),
 }
 
 impl Domain {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Root => "root",
-            Self::Explicit(name) | Self::Module(name) => name,
-        }
-    }
-
-    fn short(self) -> &'static str {
-        match self {
-            Self::Module(path) => label(path),
-            _ => self.name(),
+            Self::Explicit(name) => name,
         }
     }
 }
 
 #[derive(Serialize)]
 pub(crate) struct Node {
-    #[serde(skip)]
-    origin: Domain,
     domain: &'static str,
     kind: Kind,
     rust_type: &'static str,
@@ -138,7 +128,6 @@ pub(crate) struct Graph {
 impl Graph {
     pub(crate) fn add<T>(&mut self, kind: Kind, name: Option<&'static str>) -> &mut Node {
         self.nodes.push(Node {
-            origin: self.domain,
             domain: self.domain.name(),
             kind,
             rust_type: type_name::<T>(),
@@ -182,16 +171,7 @@ impl Graph {
     }
 
     fn resolve(&mut self, plan: &AppDescription) {
-        // Resolve labels once for both formats before assigning edge endpoints.
-        let domains = self.nodes.iter().map(|n| n.origin).collect::<BTreeSet<_>>();
         for node in &mut self.nodes {
-            let short = node.origin.short();
-            if !domains
-                .iter()
-                .any(|&other| other != node.origin && other.short() == short)
-            {
-                node.domain = short;
-            }
             match node.kind {
                 Kind::Job => {
                     if let Some(job) = plan

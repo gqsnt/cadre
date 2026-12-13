@@ -157,11 +157,8 @@ async fn validated_refund_and_notification_commit_together() -> Result<()> {
 }
 
 #[tokio::test]
-async fn checked_routes_accept_mixed_direct_and_module_registrations() -> Result<()> {
-    struct Cleanup;
-    impl define::Module for Cleanup {
-        type Registrations = Job<cadre::PurgeExpiredFlash>;
-    }
+async fn checked_routes_accept_mixed_direct_and_tuple_registrations() -> Result<()> {
+    type Cleanup = (Job<cadre::PurgeExpiredFlash>,);
 
     let plan = cadre::app!()
         .job::<cadre::PurgeExpiredIdempotency>()
@@ -169,17 +166,17 @@ async fn checked_routes_accept_mixed_direct_and_module_registrations() -> Result
         .concurrency::<Budget>(3, |group| {
             group.job::<Notify>(Priority::High).max_concurrent(2)
         })
-        .module::<Cleanup>()
+        .register::<Cleanup>()
         .service::<Brand>()
         .database::<PrimaryDb>(SCHEMA);
-    type Registrations = (
+    type Registrations<Group> = (
         Job<cadre::PurgeExpiredIdempotency>,
         cadre::InlineGroup<Budget, (Job<Notify>,)>,
-        Cleanup,
+        Group,
         Service<Brand>,
         Db<PrimaryDb>,
     );
-    let _: &AppPlan<Registrations> = &plan;
+    let _: &AppPlan<Registrations<_>> = &plan;
     let runtime = plan.routes::<AppRoutes>().test().open().await?;
     let description = runtime.describe();
     let jobs: Vec<_> = description

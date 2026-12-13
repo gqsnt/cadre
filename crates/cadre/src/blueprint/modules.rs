@@ -1,6 +1,6 @@
 //! Compact application plans and named fragments of typed registrations.
 
-use std::{any::type_name, marker::PhantomData};
+use std::marker::PhantomData;
 
 use super::{
     App, AppBuilder, Boot, JobGroup, WithAuth, WithDatabase, WithGroupJob, WithInputs, WithJob,
@@ -12,18 +12,12 @@ use crate::{
     env::{Env, Full, InputNeeds, JobKey, MountNeeds, Nil, Satisfies, Store, TagNeeds},
 };
 
-/// A named fragment whose registrations are applied in tuple order.
-pub trait Module {
-    /// Nest tuples for more than ten registrations.
-    type Registrations: sealed::Registration;
-}
-
 pub use crate::{Auth, Job};
 
 /// Plan step for a routine registered with [`AppPlan::routine`].
 pub struct Routine<T>(PhantomData<T>);
 
-/// Share up to `MAX` concurrent executions among a module's jobs.
+/// Share up to `MAX` concurrent executions among a group's jobs.
 ///
 /// Use [`High`], [`Normal`] or [`Low`] for each member and [`Capped`] to
 /// limit a single job. Each tuple accepts up to ten entries. Nest tuples
@@ -34,13 +28,11 @@ pub struct Routine<T>(PhantomData<T>);
 ///
 /// struct Cleanup;
 /// impl define::Limit for Cleanup { const NAME: &'static str = "cleanup"; }
-/// struct Maintenance;
-/// impl define::Module for Maintenance {
-///     type Registrations = Concurrency<Cleanup, 3, (
-///         High<PurgeExpiredFlash>,
-///         (Capped<Low<PurgeExpiredIdempotency>, 1>,),
-///     )>;
-/// }
+/// type Maintenance = (Concurrency<Cleanup, 3, (
+///     High<PurgeExpiredFlash>,
+///     (Capped<Low<PurgeExpiredIdempotency>, 1>,),
+/// )>,);
+/// let _plan = cadre::app!().register::<Maintenance>();
 /// ```
 pub struct Concurrency<L, const MAX: usize, Members>(PhantomData<(L, Members)>);
 
@@ -92,8 +84,6 @@ mod sealed {
     }
 
     pub struct Group<T>(super::PhantomData<fn() -> T>);
-
-    pub struct Domain<M>(super::PhantomData<M>);
 
     pub trait Step {
         type Value;
@@ -155,15 +145,6 @@ impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     {
         sealed::Group::<T>::apply(self)
     }
-
-    /// Install a named module, closing any pending standalone job slot.
-    #[doc(hidden)]
-    pub fn module<M: Module>(self) -> <sealed::Domain<M> as Apply<Self>>::Out
-    where
-        sealed::Domain<M>: Apply<Self>,
-    {
-        sealed::Domain::<M>::apply(self)
-    }
 }
 
 #[diagnostic::do_not_recommend]
@@ -177,24 +158,6 @@ where
     fn apply(builder: AppBuilder<P, R, I, Slot>) -> Self::Out {
         // Close both job slots even for an empty group or a trailing job.
         AppBuilder::wrap(T::apply(AppBuilder::wrap(builder.app)).app)
-    }
-}
-
-#[diagnostic::do_not_recommend]
-impl<M, P, R, I, Slot, Q, N, J, End> Apply<AppBuilder<P, R, I, Slot>> for sealed::Domain<M>
-where
-    M: Module,
-    R: Store,
-    N: Store,
-    M::Registrations: Apply<AppBuilder<P, R, I>, Out = AppBuilder<Q, N, J, End>>,
-{
-    type Out = AppBuilder<Q, N, J>;
-
-    fn apply(builder: AppBuilder<P, R, I, Slot>) -> Self::Out {
-        builder.install_domain(
-            super::Domain::Module(type_name::<M>()),
-            M::Registrations::apply,
-        )
     }
 }
 
@@ -244,7 +207,7 @@ where
     type Out = WithService<Dbs, Svcs, Jobs, Auths, R, I, S>;
 
     fn apply(builder: AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>) -> Self::Out {
-        builder.service::<S>()
+        AppBuilder::wrap(builder.app.register_service::<S>(false, ".register()"))
     }
 }
 
@@ -357,12 +320,6 @@ pub struct Extend<E>(PhantomData<E>);
 pub struct ErrorType<E>(PhantomData<E>);
 pub struct Provide<S>(S);
 
-// A module is only a type-level instruction. Its marker neither constructs
-// nor owns M, so the plan inherits no auto-trait requirements from it.
-impl<M: Module> Step for M {
-    type Value = PhantomData<fn() -> M>;
-}
-
 impl<T> Step for sealed::Group<T> {
     type Value = PhantomData<fn() -> T>;
 }
@@ -459,13 +416,6 @@ impl<S: Step, const CAN_CAP: bool> AppPlan<S, CAN_CAP> {
         S: Push<sealed::Group<T>>,
     {
         self.append::<sealed::Group<T>>(PhantomData)
-    }
-
-    pub fn module<M: Module>(self) -> AppPlan<S::Out>
-    where
-        S: Push<M>,
-    {
-        self.append::<M>(PhantomData)
     }
 
     /// Register a service at this position without constructing it until boot.
@@ -636,24 +586,15 @@ where
     }
 }
 
-impl<B, T> Replay<B> for Service<T>
+impl<D: Store, S: Store, J: Store, A: Store, R: Store, T: define::Service>
+    Replay<AppBuilder<Env<D, S, J, A>, R>> for Service<T>
 where
-    Self: Apply<B>,
+    T::Inputs: InputNeeds,
 {
-    type Out = <Self as Apply<B>>::Out;
+    type Out = WithService<D, S, J, A, R, Nil, T>;
 
-    fn replay(_: Self::Value, builder: B) -> Self::Out {
-        Self::apply(builder)
-    }
-}
-
-impl<B, M: Module> Replay<B> for M
-where
-    sealed::Domain<M>: Apply<B>,
-{
-    type Out = <sealed::Domain<M> as Apply<B>>::Out;
-    fn replay(_: Self::Value, builder: B) -> Self::Out {
-        sealed::Domain::<M>::apply(builder)
+    fn replay(_: Self::Value, builder: AppBuilder<Env<D, S, J, A>, R>) -> Self::Out {
+        builder.service::<T>()
     }
 }
 

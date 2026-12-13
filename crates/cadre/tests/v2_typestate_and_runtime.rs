@@ -2,7 +2,7 @@ use cadre::define::Job as _;
 use cadre::define::Routine as _;
 use cadre::{
     ConfigDocument, CxUntypedExt, DefaultQueue, On, Queue,
-    blueprint::modules::{Capped, Concurrency, High, Job, Low, Module, Normal},
+    blueprint::modules::{Capped, Concurrency, High, Job, Low, Normal},
     jobs::{JobAuthKind, ProcessOutcome},
     topcoat::router::{Body, request::Request},
 };
@@ -113,15 +113,9 @@ mod shipping {
     );
 }
 
-struct Shipping;
-impl Module for Shipping {
-    type Registrations = (shipping::Registrations, Job<cadre::PurgeExpiredIdempotency>);
-}
+type Shipping = (shipping::Registrations, Job<cadre::PurgeExpiredIdempotency>);
 
-enum Clients {}
-impl Module for Clients {
-    type Registrations = Service<Client>;
-}
+type Clients = (Service<Client>,);
 
 struct AnalyticsDb;
 impl Database for AnalyticsDb {
@@ -145,29 +139,12 @@ async fn plan_bindings_show_only_installed_steps() -> Result<()> {
         type_name_of_val(&app),
         type_name::<AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>)>>()
     );
-    let app = app.module::<Clients>();
-    assert_eq!(
-        type_name_of_val(&app),
-        type_name::<AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>, Clients)>>()
-    );
-    let app = app.module::<Shipping>();
-    assert_eq!(
-        type_name_of_val(&app),
-        type_name::<AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>, Clients, Shipping)>>()
-    );
+    let app = app.register::<Clients>();
+    let _: &AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>, _)> = &app;
+    let app = app.register::<Shipping>();
+    let _: &AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>, _, _)> = &app;
     let app = app.provide(String::from("fake"));
-    assert_eq!(
-        type_name_of_val(&app),
-        type_name::<
-            AppPlan<(
-                Db<PrimaryDb>,
-                Db<AnalyticsDb>,
-                Clients,
-                Shipping,
-                Provide<String>
-            )>,
-        >()
-    );
+    let _: &AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>, _, _, Provide<String>)> = &app;
     #[derive(Clone)]
     struct Stores;
     impl define::Service for Stores {
@@ -202,13 +179,10 @@ async fn plan_bindings_show_only_installed_steps() -> Result<()> {
 
 #[tokio::test]
 async fn plan_replays_across_tuple_chunks() -> Result<()> {
-    struct Services<T>(std::marker::PhantomData<T>);
-    impl<T: define::Service<Inputs: cadre::InputNeeds>> Module for Services<T> {
-        type Registrations = Service<T>;
-    }
+    type Services<T> = (Service<T>,);
 
     let app = cadre::app!()
-        .module::<Shipping>()
+        .register::<Shipping>()
         .routine::<Refresh>(Cadence::every_hours(1))
         .provide(1_u8)
         .provide(2_u16)
@@ -218,7 +192,7 @@ async fn plan_replays_across_tuple_chunks() -> Result<()> {
         .provide(6_i16)
         .provide(7_i32)
         .provide(8_i64)
-        .module::<Services<Client>>()
+        .register::<Services<Client>>()
         .provide(String::from("fake"))
         .database::<PrimaryDb>(SCHEMA);
     let runtime = app
@@ -291,9 +265,9 @@ async fn register_preserves_tuple_order_without_adding_domains() -> Result<()> {
 async fn plan_preserves_registration_order_and_root_labels() -> Result<()> {
     let app = cadre::app!()
         .database::<PrimaryDb>(SCHEMA)
-        .module::<Shipping>()
+        .register::<Shipping>()
         .routine::<Refresh>(Cadence::every_hours(1))
-        .module::<Clients>()
+        .register::<Clients>()
         .provide(String::from("fake"))
         .routes::<Routes>();
     let tree = registration_tree(app).await?;
@@ -311,13 +285,13 @@ async fn plan_preserves_registration_order_and_root_labels() -> Result<()> {
         registrations,
         [
             ("database", "root"),
-            ("limit", "Shipping"),
-            ("job", "Shipping"),
-            ("job", "Shipping"),
-            ("job", "Shipping"),
-            ("job", "Shipping"),
+            ("limit", "root"),
+            ("job", "root"),
+            ("job", "root"),
+            ("job", "root"),
+            ("job", "root"),
             ("routine", "root"),
-            ("service", "Clients"),
+            ("service", "root"),
             ("provided", "root"),
             ("routes", "root"),
             // Finalization adds the two default housekeeping routines.
@@ -329,7 +303,7 @@ async fn plan_preserves_registration_order_and_root_labels() -> Result<()> {
 }
 
 #[tokio::test]
-async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> {
+async fn direct_plan_service_and_alias_resolve_in_either_order() -> Result<()> {
     #[derive(Clone)]
     struct Report(String);
     impl define::Service for Report {
@@ -340,10 +314,7 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
         }
     }
 
-    struct Reporting;
-    impl define::Module for Reporting {
-        type Registrations = (Service<Report>, Job<Message>);
-    }
+    type Reporting = (Service<Report>, Job<Message>);
 
     let empty = cadre::app!();
     let size = std::mem::size_of_val(&empty);
@@ -351,7 +322,7 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
     assert_eq!(std::mem::size_of_val(&direct), size);
     let bound: App = cadre::app!()
         .service::<Client>()
-        .module::<Reporting>()
+        .register::<Reporting>()
         .routine::<Refresh>(Cadence::every_hours(1))
         .provide(String::from("fake"))
         .database::<PrimaryDb>(SCHEMA)
@@ -359,7 +330,7 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
     for app in [
         bound,
         direct
-            .module::<Reporting>()
+            .register::<Reporting>()
             .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
             .database::<PrimaryDb>(SCHEMA)
@@ -370,7 +341,7 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
         cadre::app!()
             .database::<PrimaryDb>(SCHEMA)
             .provide(String::from("fake"))
-            .module::<Reporting>()
+            .register::<Reporting>()
             .routine::<Refresh>(Cadence::every_hours(1))
             .service::<Client>()
             .routes::<Routes>(),
@@ -389,7 +360,7 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
 }
 
 #[tokio::test]
-async fn named_modules_compose_in_both_orders() -> Result<()> {
+async fn named_aliases_compose_in_both_orders() -> Result<()> {
     for app in [
         cadre::app!()
             .register::<(
@@ -412,16 +383,16 @@ async fn named_modules_compose_in_both_orders() -> Result<()> {
             .database::<PrimaryDb>(SCHEMA)
             .routes::<Routes>(),
         cadre::app!()
-            .module::<Shipping>()
+            .register::<Shipping>()
             .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
-            .module::<Clients>()
+            .register::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
             .routes::<Routes>(),
         cadre::app!()
-            .module::<Clients>()
+            .register::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
-            .module::<Shipping>()
+            .register::<Shipping>()
             .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
             .routes_typed_with(|boot| {
@@ -430,17 +401,17 @@ async fn named_modules_compose_in_both_orders() -> Result<()> {
             }),
         cadre::app!()
             .into_builder()
-            .module::<Shipping>()
+            .register::<Shipping>()
             .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
-            .module::<Clients>()
+            .register::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
             .routes::<Routes>(),
         cadre::app!()
             .into_builder()
-            .module::<Clients>()
+            .register::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
-            .module::<Shipping>()
+            .register::<Shipping>()
             .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
             .routes_typed_with(|boot| {
@@ -483,11 +454,8 @@ async fn named_modules_compose_in_both_orders() -> Result<()> {
 }
 
 #[tokio::test]
-async fn named_module_accepts_inline_service_before_or_after_and_provided_service() -> Result<()> {
-    struct GroupedMessage;
-    impl Module for GroupedMessage {
-        type Registrations = Concurrency<Budget, 4, (High<Message>,)>;
-    }
+async fn named_alias_accepts_inline_service_before_or_after_and_provided_service() -> Result<()> {
+    type GroupedMessage = (Concurrency<Budget, 4, (High<Message>,)>,);
     struct Cleanup;
     impl Limit for Cleanup {
         const NAME: &'static str = "cleanup";
@@ -496,20 +464,20 @@ async fn named_module_accepts_inline_service_before_or_after_and_provided_servic
     for app in [
         cadre::app!()
             .service::<Client>()
-            .module::<GroupedMessage>()
+            .register::<GroupedMessage>()
             .concurrency::<Cleanup>(3, |g| g.job::<Trace>(Priority::Low))
             .provide(String::from("fake"))
             .database::<PrimaryDb>(SCHEMA)
             .routes::<Routes>(),
         cadre::app!()
             .concurrency::<Cleanup>(3, |g| g.job::<Trace>(Priority::Low))
-            .module::<GroupedMessage>()
+            .register::<GroupedMessage>()
             .service::<Client>()
             .provide(String::from("fake"))
             .database::<PrimaryDb>(SCHEMA)
             .routes::<Routes>(),
         cadre::app!()
-            .module::<GroupedMessage>()
+            .register::<GroupedMessage>()
             .provide(Client("fake".into()))
             .job::<Trace>()
             .database::<PrimaryDb>(SCHEMA)
@@ -782,17 +750,14 @@ fn document(body: &str) -> ConfigDocument<'static> {
 }
 
 #[tokio::test]
-async fn repeated_module_rejects_duplicate_jobs_like_inline_registration() {
-    struct Tracing;
-    impl Module for Tracing {
-        type Registrations = Job<Trace>;
-    }
+async fn repeated_alias_rejects_duplicate_jobs_like_inline_registration() {
+    type Tracing = (Job<Trace>,);
 
     for app in [
         cadre::app!()
             .database::<PrimaryDb>(SCHEMA)
-            .module::<Tracing>()
-            .module::<Tracing>()
+            .register::<Tracing>()
+            .register::<Tracing>()
             .routes::<Routes>(),
         cadre::app!()
             .database::<PrimaryDb>(SCHEMA)
@@ -814,7 +779,7 @@ async fn toml_overrides_named_and_inline_group_limits_and_caps() -> Result<()> {
         cadre::app!()
             .database::<PrimaryDb>(SCHEMA)
             .provide(Client("fake".into()))
-            .module::<Shipping>()
+            .register::<Shipping>()
             .routine::<Refresh>(Cadence::every_hours(1))
             .routes::<Routes>(),
         cadre::app!()
@@ -858,11 +823,8 @@ async fn toml_overrides_named_and_inline_group_limits_and_caps() -> Result<()> {
 }
 
 #[tokio::test]
-async fn plan_caps_stay_on_their_jobs_across_chunks_and_modules() -> Result<()> {
-    struct Cleanup;
-    impl define::Module for Cleanup {
-        type Registrations = Capped<Job<cadre::PurgeExpiredFlash>, 2>;
-    }
+async fn plan_caps_stay_on_their_jobs_across_chunks_and_aliases() -> Result<()> {
+    type Cleanup = (Capped<Job<cadre::PurgeExpiredFlash>, 2>,);
 
     let plan = || {
         cadre::app!()
@@ -880,7 +842,7 @@ async fn plan_caps_stay_on_their_jobs_across_chunks_and_modules() -> Result<()> 
             .max_concurrent(0)
             .job::<Trace>()
             .max_concurrent(3)
-            .module::<Cleanup>()
+            .register::<Cleanup>()
             .job::<cadre::PurgeExpiredIdempotency>()
     };
 
@@ -908,19 +870,16 @@ async fn plan_caps_stay_on_their_jobs_across_chunks_and_modules() -> Result<()> 
 
 #[tokio::test]
 async fn named_standalone_caps_apply_only_to_their_jobs() -> Result<()> {
-    struct Standalone;
-    impl Module for Standalone {
-        type Registrations = (
-            Capped<Job<Message>, 0>,
-            Capped<Job<Trace>, 3>,
-            Job<cadre::PurgeExpiredFlash>,
-        );
-    }
+    type Standalone = (
+        Capped<Job<Message>, 0>,
+        Capped<Job<Trace>, 3>,
+        Job<cadre::PurgeExpiredFlash>,
+    );
 
     let runtime = cadre::app!()
         .database::<PrimaryDb>(SCHEMA)
         .provide(Client("fake".into()))
-        .module::<Standalone>()
+        .register::<Standalone>()
         .routes::<Routes>()
         .test()
         .open()
@@ -1135,40 +1094,37 @@ impl define::Job for SubmitCharge {
 mod definition_namespace {
     use cadre::prelude::*;
 
-    fn from_legacy<S, J, R, C, D, M, L>()
+    fn from_legacy<S, J, R, C, D, L>()
     where
         S: cadre::service::Service,
         J: cadre::jobs::Job,
         R: cadre::jobs::Routine,
         C: cadre::ConfigSection,
         D: cadre::Database,
-        M: cadre::blueprint::modules::Module,
         L: cadre::Limit,
     {
-        through_define::<S, J, R, C, D, M, L>();
+        through_define::<S, J, R, C, D, L>();
     }
 
-    fn through_define<S, J, R, C, D, M, L>()
+    fn through_define<S, J, R, C, D, L>()
     where
         S: define::Service,
         J: define::Job,
         R: define::Routine,
         C: define::Config,
         D: define::Database,
-        M: define::Module,
         L: define::Limit,
     {
-        to_legacy::<S, J, R, C, D, M, L>();
+        to_legacy::<S, J, R, C, D, L>();
     }
 
-    fn to_legacy<S, J, R, C, D, M, L>()
+    fn to_legacy<S, J, R, C, D, L>()
     where
         S: cadre::service::Service,
         J: cadre::jobs::Job,
         R: cadre::jobs::Routine,
         C: cadre::config::ConfigSection,
         D: cadre::data::Database,
-        M: cadre::blueprint::modules::Module,
         L: cadre::jobs::Limit,
     {
     }
@@ -1180,20 +1136,17 @@ mod definition_namespace {
         };
         use cadre::blueprint::modules::{Concurrency, Normal};
 
-        struct Definitions;
-        impl define::Module for Definitions {
-            type Registrations = (
-                Service<Client>,
-                Service<Payment>,
-                Concurrency<Budget, 1, Normal<Message>>,
-            );
-        }
+        type Definitions = (
+            Service<Client>,
+            Service<Payment>,
+            Concurrency<Budget, 1, Normal<Message>>,
+        );
 
-        from_legacy::<Payment, Message, Refresh, PaymentConfig, PrimaryDb, Definitions, Budget>();
+        from_legacy::<Payment, Message, Refresh, PaymentConfig, PrimaryDb, Budget>();
 
         let runtime = cadre::app!()
             .database::<PrimaryDb>(SCHEMA)
-            .module::<Definitions>()
+            .register::<Definitions>()
             .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
             .routes_typed_with(|boot| {

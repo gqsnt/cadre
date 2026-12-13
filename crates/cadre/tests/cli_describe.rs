@@ -532,17 +532,11 @@ async fn production_describe_loads_the_overlay_without_secrets_or_database_files
 }
 
 mod billing {
-    pub(super) struct Module;
-    impl cadre::define::Module for Module {
-        type Registrations = cadre::Service<super::WebhookKey>;
-    }
+    pub(super) type Registrations = (cadre::Service<super::WebhookKey>,);
 }
 
 mod shipping {
-    pub(super) struct Module;
-    impl cadre::define::Module for Module {
-        type Registrations = cadre::Service<Client>;
-    }
+    pub(super) type Registrations = (cadre::Service<Client>,);
 
     #[derive(Clone)]
     pub(super) struct Client;
@@ -555,7 +549,7 @@ mod shipping {
 }
 
 #[tokio::test]
-async fn tree_qualifies_colliding_modules_and_their_cross_domain_edge() -> Result<()> {
+async fn tree_preserves_colliding_domain_suffixes_and_their_cross_domain_edge() -> Result<()> {
     let dir = TestDir::new();
     let config = dir.write("cadre.toml", TEST_CONFIG);
     let args = [
@@ -566,22 +560,22 @@ async fn tree_qualifies_colliding_modules_and_their_cross_domain_edge() -> Resul
         "--tree",
         "--json",
     ];
+    let shipping = "shipping::Services";
+    let billing = "billing::Services";
     let app = || {
         cadre::app!()
             .database::<PrimaryDb>(EMPTY_SCHEMA)
-            .module::<shipping::Module>()
-            .module::<billing::Module>()
-            .domain("custom::Module", |app| app.provide(42u32))
+            .domain(shipping, |app| app.register::<shipping::Registrations>())
+            .domain(billing, |app| app.register::<billing::Registrations>())
+            .domain("custom::Values", |app| app.provide(42u32))
             .routes_unchecked_with(|_| Ok(Routes(Scope::root())))
     };
-    let shipping = std::any::type_name::<shipping::Module>();
-    let billing = std::any::type_name::<billing::Module>();
     let mut output = Vec::new();
     app().run_with(args, &mut output).await?;
     let tree: serde_json::Value = serde_json::from_slice(&output)?;
     assert_eq!(tree["nodes"][1]["domain"], shipping);
     assert_eq!(tree["nodes"][2]["domain"], billing);
-    assert_eq!(tree["nodes"][3]["domain"], "custom::Module");
+    assert_eq!(tree["nodes"][3]["domain"], "custom::Values");
     assert_eq!(tree["edges"][0]["owner_domain"], shipping);
     assert_eq!(tree["edges"][0]["target_domain"], billing);
 

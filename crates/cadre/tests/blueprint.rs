@@ -334,14 +334,11 @@ async fn reports_duplicate_services_and_deterministic_cycles() {
 
 #[tokio::test]
 async fn unused_duplicate_reports_both_providers_in_service_order() {
-    struct Notifications;
-    impl define::Module for Notifications {
-        type Registrations = Service<Mailer>;
-    }
+    type Notifications = (Service<Mailer>,);
 
     let error = cadre::app!()
         .database::<PrimaryDb>(EMPTY_SCHEMA)
-        .module::<Notifications>()
+        .register::<Notifications>()
         .provide(42u32)
         .provide(Mailer("test".into()))
         .routes_unchecked_with(|_| Ok(EmptyRoutes(Scope::root())))
@@ -351,10 +348,34 @@ async fn unused_duplicate_reports_both_providers_in_service_order() {
     assert_eq!(
         error.errors(),
         [format!(
-            "duplicate service declaration for `{}`: service registration #1 in {} via Registrations and service registration #3 in root via .provide()",
+            "duplicate service declaration for `{}`: service registration #1 in root via .register() and service registration #3 in root via .provide()",
             std::any::type_name::<Mailer>(),
-            std::any::type_name::<Notifications>(),
         )]
+    );
+}
+
+#[tokio::test]
+async fn duplicate_services_keep_methods_and_order_across_domains() {
+    type Notifications = (Service<Mailer>,);
+    let error = cadre::app!()
+        .database::<PrimaryDb>(EMPTY_SCHEMA)
+        .service::<Mailer>()
+        .domain("mail::outbound", |app| app.register::<Notifications>())
+        .provide(Mailer("test".into()))
+        .routes_unchecked_with(|_| Ok(EmptyRoutes(Scope::root())))
+        .build_with_config(ResolvedConfig::test(), ServiceOverrides::new())
+        .await
+        .unwrap_err();
+    let first = format!(
+        "duplicate service declaration for `{}`: service registration #1 in root via .service()",
+        std::any::type_name::<Mailer>()
+    );
+    assert_eq!(
+        error.errors(),
+        [
+            format!("{first} and service registration #2 in mail::outbound via .register()"),
+            format!("{first} and service registration #3 in root via .provide()"),
+        ]
     );
 }
 

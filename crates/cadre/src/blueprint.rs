@@ -140,7 +140,7 @@ impl<Dbs: Store, Svcs: Store, Jobs: Store, Auths: Store, R: Store, I, Slot>
     where
         S::Inputs: InputNeeds,
     {
-        AppBuilder::wrap(self.app.register_service::<S>(false))
+        AppBuilder::wrap(self.app.register_service::<S>(false, ".service()"))
     }
     pub fn provide<S: Clone + Send + Sync + 'static>(
         mut self,
@@ -190,18 +190,11 @@ impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     /// Label a private registration fragment. Both boundaries consume any pending job slot.
     #[doc(hidden)]
     pub fn domain<Q, N: Store, J, End>(
-        self,
+        mut self,
         name: &'static str,
         install: impl FnOnce(AppBuilder<P, R, I>) -> AppBuilder<Q, N, J, End>,
     ) -> AppBuilder<Q, N, J> {
-        self.install_domain(Domain::Explicit(name), install)
-    }
-
-    fn install_domain<Q, N: Store, J, End>(
-        mut self,
-        domain: Domain,
-        install: impl FnOnce(AppBuilder<P, R, I>) -> AppBuilder<Q, N, J, End>,
-    ) -> AppBuilder<Q, N, J> {
+        let domain = Domain::Explicit(name);
         let previous = std::mem::replace(&mut self.app.graph.domain, domain);
         let mut app = install(AppBuilder::wrap(self.app)).app;
         app.graph.domain = previous;
@@ -509,7 +502,7 @@ pub mod advanced {
         }
 
         pub fn service<S: define::Service>(self) -> Self {
-            Self(self.0.register_service::<S>(true))
+            Self(self.0.register_service::<S>(true, ".service()"))
         }
 
         pub fn work<C: Catalog>(self, housekeeping: Housekeeping) -> Self {
@@ -642,12 +635,8 @@ impl App {
         self
     }
 
-    fn register_service<S: define::Service>(mut self, opaque: bool) -> Self {
+    fn register_service<S: define::Service>(mut self, opaque: bool, method: &'static str) -> Self {
         self.graph.add::<S>(Kind::Service, None).opaque = opaque;
-        let method = match self.graph.domain {
-            Domain::Module(_) => "Registrations",
-            _ => ".service()",
-        };
         self.services
             .register_in::<S>(self.graph.domain.name(), method);
         self
