@@ -15,12 +15,12 @@ use crate::{
 /// A named fragment whose registrations are applied in tuple order.
 pub trait Module {
     /// Nest tuples for more than ten registrations.
-    type Registrations: sealed::Registration<true>;
+    type Registrations: sealed::Registration;
 }
 
 pub use crate::{Auth, Job};
 
-/// Register a recurring routine in a module or plan.
+/// Plan step for a routine registered with [`AppPlan::routine`].
 pub struct Routine<T>(PhantomData<T>);
 
 /// Share up to `MAX` concurrent executions among a module's jobs.
@@ -67,14 +67,14 @@ mod sealed {
             #[diagnostic::on_unimplemented(
                 message = "`{Self}` is not a valid registration",
                 label = "use Service<S>, Job<J>, Capped<Job<J>, N> or Concurrency<L, N, Members>",
-                note = "implement define::Service, define::Job or define::Limit. Use High<J>, Normal<J> or Low<J> in Concurrency. Above 10 entries, nest tuples. For Routine<R>, use .routine::<R>() instead of .register"
+                note = "implement define::Service, define::Job or define::Limit. Use High<J>, Normal<J> or Low<J> in Concurrency. Above 10 entries, nest tuples. For Routine<R>, use .routine::<R>(cadence) outside registration groups"
             )]
             $item
         };
     }
 
     registration_diagnostic! {
-        pub trait Registration<const ALLOW_ROUTINES: bool> {}
+        pub trait Registration {}
     }
 
     #[diagnostic::on_unimplemented(
@@ -124,23 +124,16 @@ use sealed::{Apply, Lower, Member, Push, Registration, Replay, Step};
 
 // Check only the declaration here. Providers may arrive later in the plan.
 #[diagnostic::do_not_recommend]
-impl<const ALLOW: bool, S: define::Service<Inputs: InputNeeds>> Registration<ALLOW> for Service<S> {}
+impl<S: define::Service<Inputs: InputNeeds>> Registration for Service<S> {}
 #[diagnostic::do_not_recommend]
-impl<const ALLOW: bool, J: define::Job<Inputs: InputNeeds>> Registration<ALLOW> for Job<J> {}
+impl<J: define::Job<Inputs: InputNeeds>> Registration for Job<J> {}
 #[diagnostic::do_not_recommend]
-impl<const ALLOW: bool, J: define::Job<Inputs: InputNeeds>, const MAX: usize> Registration<ALLOW>
-    for Capped<Job<J>, MAX>
-{
-}
+impl<J: define::Job<Inputs: InputNeeds>, const MAX: usize> Registration for Capped<Job<J>, MAX> {}
 #[diagnostic::do_not_recommend]
-impl<T: define::Routine<Inputs: InputNeeds>> Registration<true> for Routine<T> {}
-impl<const ALLOW: bool, L: Limit, const MAX: usize, M: Member> Registration<ALLOW>
-    for Concurrency<L, MAX, M>
-{
-}
+impl<L: Limit, const MAX: usize, M: Member> Registration for Concurrency<L, MAX, M> {}
 
 #[diagnostic::do_not_recommend]
-impl<const ALLOW: bool> Registration<ALLOW> for () {}
+impl Registration for () {}
 #[diagnostic::do_not_recommend]
 impl Member for () {}
 
@@ -177,7 +170,7 @@ impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
 impl<T, P, R: Store, I, Slot, Q, N: Store, J, End> Apply<AppBuilder<P, R, I, Slot>>
     for sealed::Group<T>
 where
-    T: Registration<false> + Apply<AppBuilder<P, R, I>, Out = AppBuilder<Q, N, J, End>>,
+    T: Registration + Apply<AppBuilder<P, R, I>, Out = AppBuilder<Q, N, J, End>>,
 {
     type Out = AppBuilder<Q, N, J>;
 
@@ -218,7 +211,7 @@ macro_rules! tuple_registrations {
     () => {};
     ($head:ident $(, $tail:ident)*) => {
         #[diagnostic::do_not_recommend]
-        impl<const ALLOW: bool, $head: Registration<ALLOW>, $($tail: Registration<ALLOW>,)*> Registration<ALLOW> for ($head, $($tail,)*) {}
+        impl<$head: Registration, $($tail: Registration,)*> Registration for ($head, $($tail,)*) {}
         #[diagnostic::do_not_recommend]
         impl<$head: Member, $($tail: Member,)*> Member for ($head, $($tail,)*) {}
 
@@ -281,19 +274,6 @@ where
 
     fn apply(builder: AppBuilder<Env<Dbs, Svcs, Jobs, Auths>, R, I, Slot>) -> Self::Out {
         builder.job::<J>().max_concurrent(MAX)
-    }
-}
-
-#[diagnostic::do_not_recommend]
-impl<P, R: Store, I, Slot, T> Apply<AppBuilder<P, R, I, Slot>> for Routine<T>
-where
-    T: define::Routine,
-    T::Inputs: InputNeeds,
-{
-    type Out = AppBuilder<P, WithInputs<R, T::Inputs, T>, I>;
-
-    fn apply(builder: AppBuilder<P, R, I, Slot>) -> Self::Out {
-        builder.routine::<T>()
     }
 }
 
@@ -396,7 +376,7 @@ impl<J> Step for Job<J> {
 }
 
 impl<T> Step for Routine<T> {
-    type Value = PhantomData<fn() -> T>;
+    type Value = crate::Cadence;
 }
 
 impl Step for () {
@@ -448,12 +428,12 @@ impl<S: Step, const CAN_CAP: bool> AppPlan<S, CAN_CAP> {
     }
 
     /// Register a routine and check its inputs when routes are finalized.
-    pub fn routine<T: define::Routine>(self) -> AppPlan<S::Out>
+    pub fn routine<T: define::Routine>(self, cadence: crate::Cadence) -> AppPlan<S::Out>
     where
         S: Push<Routine<T>>,
         T::Inputs: InputNeeds,
     {
-        self.append::<Routine<T>>(PhantomData)
+        self.append::<Routine<T>>(cadence)
     }
 
     pub fn database<D: Database>(self, schema: Schema) -> AppPlan<S::Out>
@@ -474,7 +454,7 @@ impl<S: Step, const CAN_CAP: bool> AppPlan<S, CAN_CAP> {
     /// Register services, jobs and concurrency groups in tuple order.
     /// Nest tuple aliases for larger groups. Add routines with [`Self::routine`].
     /// Dependencies may be provided later, before routes are finalized.
-    pub fn register<T: Registration<false>>(self) -> AppPlan<S::Out>
+    pub fn register<T: Registration>(self) -> AppPlan<S::Out>
     where
         S: Push<sealed::Group<T>>,
     {
@@ -633,14 +613,15 @@ where
     }
 }
 
-impl<B, T> Replay<B> for Routine<T>
+impl<P, R: Store, I, Slot, T> Replay<AppBuilder<P, R, I, Slot>> for Routine<T>
 where
-    Self: Apply<B>,
+    T: define::Routine,
+    T::Inputs: InputNeeds,
 {
-    type Out = <Self as Apply<B>>::Out;
+    type Out = AppBuilder<P, WithInputs<R, T::Inputs, T>, I>;
 
-    fn replay(_: Self::Value, builder: B) -> Self::Out {
-        Self::apply(builder)
+    fn replay(cadence: Self::Value, builder: AppBuilder<P, R, I, Slot>) -> Self::Out {
+        builder.routine::<T>(cadence)
     }
 }
 

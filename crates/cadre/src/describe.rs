@@ -112,6 +112,8 @@ pub struct RoutineDescription {
     pub lease: &'static str,
     pub cursor: String,
     pub cadence: String,
+    /// Installed automatically by the framework.
+    pub housekeeping: bool,
     pub lease_duration_secs: u64,
     pub enabled: bool,
 }
@@ -458,8 +460,17 @@ impl fmt::Display for AppDescription {
         for r in &self.routines {
             writeln!(
                 f,
-                "  {} lease {} cursor {} cadence {} enabled {}",
-                r.name, r.lease, r.cursor, r.cadence, r.enabled
+                "  {} lease {} cursor {} cadence {} enabled {}{}",
+                r.name,
+                r.lease,
+                r.cursor,
+                r.cadence,
+                r.enabled,
+                if r.housekeeping {
+                    " (framework housekeeping)"
+                } else {
+                    ""
+                }
             )?;
         }
         writeln!(f, "\nCrons ({})", self.crons.len())?;

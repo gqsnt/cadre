@@ -149,14 +149,14 @@ async fn registers_dispatch_limits_jobs_and_routines() -> Result<()> {
         ),
         (
             DailyRollupTrigger::NAME,
-            Cadence::cron("0 2 * * *", "America/New_York"),
+            Cadence::daily_at(2, 0, "America/New_York"),
             Cursor::Durable(MissedTickPolicy::CatchUp {
                 max: NonZeroU32::new(3).unwrap(),
             }),
         ),
         (
             PruneAuditTrail::NAME,
-            Cadence::cron("0 3 * * *", "Europe/Paris"),
+            Cadence::daily_at(3, 0, "Europe/Paris"),
             Cursor::Durable(MissedTickPolicy::RunLatest),
         ),
     ] {
@@ -778,7 +778,8 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
         "Shipping",
         "Audit",
         "needs service Audit::AuditSink",
-        "enqueues SyncShipment",
+        "enqueues Shipping::SyncShipment",
+        "enqueues Reporting::RollupDayMetrics",
         "limit Carrier (carrier) max=4",
         "priority=low cap=2 limit=carrier",
     ] {
@@ -829,15 +830,15 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
         (type_name::<CreateShippingLabel>(), "Shipping"),
         (type_name::<SyncShipment>(), "Shipping"),
         (type_name::<CancelShipment>(), "Shipping"),
-        ("dispatch::shipping::jobs::TrackingSweep", "Shipping"),
+        ("dispatch::shipping::jobs::TrackingSweep", "root"),
         (type_name::<MailerService>(), "Notifications"),
         (type_name::<Mailer>(), "Notifications"),
         (type_name::<SendShipmentAlert>(), "Notifications"),
         (type_name::<SendInvoiceEmail>(), "Notifications"),
         (type_name::<RollupDayMetrics>(), "Reporting"),
-        (type_name::<DailyRollupTrigger>(), "Reporting"),
+        (type_name::<DailyRollupTrigger>(), "root"),
         (type_name::<AuditSink>(), "Audit"),
-        (type_name::<PruneAuditTrail>(), "Audit"),
+        (type_name::<PruneAuditTrail>(), "root"),
     ] {
         assert_eq!(node(ty)["domain"], domain, "{ty}");
     }
@@ -864,14 +865,22 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
         )["target_domain"],
         "Audit"
     );
-    assert_eq!(
-        edge(
+    for (owner, target, domain) in [
+        (
             "dispatch::shipping::jobs::TrackingSweep",
-            "enqueue",
-            type_name::<SyncShipment>()
-        )["owner_domain"],
-        "Shipping"
-    );
+            type_name::<SyncShipment>(),
+            "Shipping",
+        ),
+        (
+            type_name::<DailyRollupTrigger>(),
+            type_name::<RollupDayMetrics>(),
+            "Reporting",
+        ),
+    ] {
+        let dependency = edge(owner, "enqueue", target);
+        assert_eq!(dependency["owner_domain"], "root");
+        assert_eq!(dependency["target_domain"], domain);
+    }
     assert_eq!(
         edge(
             type_name::<dispatch::DispatchHttp>(),
@@ -907,6 +916,7 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
     for (owner, domain) in [
         (type_name::<ProcessPaymentWebhook>(), "Billing"),
         (type_name::<RollupDayMetrics>(), "Reporting"),
+        (type_name::<PruneAuditTrail>(), "root"),
     ] {
         let dependency = edge(owner, "service", type_name::<AuditSink>());
         assert_eq!(dependency["owner_domain"], domain);

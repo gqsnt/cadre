@@ -30,7 +30,12 @@ struct Events {
     entered: Notify,
     finished: Notify,
 }
-fn runner<R: Routine>(db: &toasty::Db, clock: &TestClock, events: &Arc<Events>) -> RoutineRunner {
+fn runner<R: Routine>(
+    db: &toasty::Db,
+    clock: &TestClock,
+    events: &Arc<Events>,
+    cadence: Cadence,
+) -> RoutineRunner {
     let jobs = JobRegistry::builder()
         .register_on::<DefaultQueue, PurgeExpiredFlash>()
         .with_service(events.clone())
@@ -40,10 +45,32 @@ fn runner<R: Routine>(db: &toasty::Db, clock: &TestClock, events: &Arc<Events>) 
         db.clone(),
         clock.clone(),
         jobs,
-        RoutineRegistry::new().register::<R>(),
+        RoutineRegistry::new().register::<R>(cadence),
         CronConfig::default(),
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn registry_defaults_preserve_explicit_cadence() -> Result<()> {
+    let clock = TestClock::new(Timestamp::UNIX_EPOCH);
+    let routines = RoutineRegistry::new()
+        .register::<PurgeExpiredFlash>(Cadence::every_minutes(5))
+        .register_default::<PurgeExpiredFlash>(Cadence::every_hours(1))
+        .register_default::<PurgeExpiredIdempotency>(Cadence::every_hours(1));
+    let runner = RoutineRunner::new(
+        database().await,
+        clock.clone(),
+        JobRegistry::builder().build()?,
+        routines,
+        CronConfig::default(),
+    )?;
+    assert_eq!(runner.tick_once().await?, 0);
+    clock.advance(SignedDuration::from_secs(300));
+    assert_eq!(runner.tick_once().await?, 1);
+    clock.advance(SignedDuration::from_secs(3300));
+    assert_eq!(runner.tick_once().await?, 2);
+    Ok(())
 }
 
 struct Restart(Arc<Events>);
@@ -57,9 +84,6 @@ impl Routine for Restart {
         ((),),
     );
     const NAME: &'static str = "restart";
-    fn cadence() -> Cadence {
-        Cadence::continuous(Duration::from_millis(5))
-    }
     fn boot(
         (events, _, _, _, _, _): (Arc<Events>, DatabaseHandle<PrimaryDb>, (), (), (), ((),)),
     ) -> Result<Self> {
@@ -86,7 +110,12 @@ impl Routine for Restart {
 async fn memory_reboots_after_panic_and_drains_in_flight() {
     let mut db = database().await;
     let events = Arc::new(Events::default());
-    let runner = runner::<Restart>(&db, &TestClock::new(Timestamp::UNIX_EPOCH), &events);
+    let runner = runner::<Restart>(
+        &db,
+        &TestClock::new(Timestamp::UNIX_EPOCH),
+        &events,
+        Cadence::continuous(Duration::from_millis(5)),
+    );
     let supervisor = Supervisor::background_only(Default::default()).routines(runner);
     let report = tokio::time::timeout(
         Duration::from_secs(5),
@@ -106,9 +135,6 @@ impl Routine for Leader {
     type Inputs = Shared<Arc<Events>>;
     const NAME: &'static str = "leader";
     const LEASE: Lease = Lease::Exclusive;
-    fn cadence() -> Cadence {
-        Cadence::every_secs(60).run_on_startup()
-    }
     fn boot(events: Arc<Events>) -> Result<Self> {
         Ok(Self(events))
     }
@@ -124,8 +150,18 @@ async fn exclusive_fences_peer_and_prevents_local_overlap() {
     let db = database().await;
     let events = Arc::new(Events::default());
     let clock = TestClock::new(Timestamp::UNIX_EPOCH);
-    let a = runner::<Leader>(&db, &clock, &events);
-    let b = runner::<Leader>(&db, &clock, &events);
+    let a = runner::<Leader>(
+        &db,
+        &clock,
+        &events,
+        Cadence::every_secs(60).run_on_startup(),
+    );
+    let b = runner::<Leader>(
+        &db,
+        &clock,
+        &events,
+        Cadence::every_secs(60).run_on_startup(),
+    );
     let (first, ()) = tokio::join!(a.tick_once(), async {
         tokio::time::timeout(Duration::from_secs(3), events.entered.notified())
             .await
@@ -155,9 +191,6 @@ impl Routine for Fanout {
     const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::CatchUp {
         max: NonZeroU32::new(2).unwrap(),
     });
-    fn cadence() -> Cadence {
-        Cadence::every_minutes(1)
-    }
     fn boot((events, jobs): (Arc<Events>, Enqueue<PurgeExpiredFlash>)) -> Result<Self> {
         Ok(Self(events, jobs))
     }
@@ -179,7 +212,7 @@ async fn bounded_catchup_rollback_then_atomic_fanout() {
     let mut db = database().await;
     let start: Timestamp = "2026-03-04T00:00:00Z".parse().unwrap();
     let clock = TestClock::new(start);
-    let r = runner::<Fanout>(&db, &clock, &Arc::default());
+    let r = runner::<Fanout>(&db, &clock, &Arc::default(), Cadence::every_minutes(1));
     r.seed_cursor(Fanout::NAME, start).await.unwrap();
     clock.advance(SignedDuration::from_mins(10));
     assert!(r.tick_once().await.is_err());
@@ -226,13 +259,6 @@ impl<const SKIP: bool> Routine for Calendar<SKIP> {
     } else {
         MissedTickPolicy::RunLatest
     });
-    fn cadence() -> Cadence {
-        if SKIP {
-            Cadence::cron("30 2 * * *", "Europe/Paris")
-        } else {
-            Cadence::daily_at(2, 30, "Europe/Paris")
-        }
-    }
     fn boot(_: ()) -> Result<Self> {
         Ok(Self)
     }
@@ -251,9 +277,19 @@ async fn latest_uses_first_valid_gap_and_first_fold_and_skip_advances() {
             let clock = TestClock::new(now.parse().unwrap());
             let events = Arc::default();
             let r = if skip {
-                runner::<Calendar<true>>(&db, &clock, &events)
+                runner::<Calendar<true>>(
+                    &db,
+                    &clock,
+                    &events,
+                    Cadence::cron("30 2 * * *", "Europe/Paris"),
+                )
             } else {
-                runner::<Calendar<false>>(&db, &clock, &events)
+                runner::<Calendar<false>>(
+                    &db,
+                    &clock,
+                    &events,
+                    Cadence::daily_at(2, 30, "Europe/Paris"),
+                )
             };
             r.seed_cursor("calendar", clock.now_utc() - SignedDuration::from_hours(72))
                 .await
@@ -338,9 +374,6 @@ impl Routine for Stale {
     type Inputs = (Shared<Arc<Events>>, Enqueue<PurgeExpiredFlash>);
     const NAME: &'static str = "stale";
     const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::RunLatest);
-    fn cadence() -> Cadence {
-        Cadence::every_hours(1)
-    }
     fn boot((events, jobs): (Arc<Events>, Enqueue<PurgeExpiredFlash>)) -> Result<Self> {
         Ok(Self(events, jobs))
     }
@@ -362,8 +395,8 @@ async fn takeover_fences_stale_atomic_write() {
     let mut db = database().await;
     let events = Arc::new(Events::default());
     let clock = TestClock::new("2026-03-04T00:00:00Z".parse().unwrap());
-    let a = runner::<Stale>(&db, &clock, &events);
-    let b = runner::<Stale>(&db, &clock, &events);
+    let a = runner::<Stale>(&db, &clock, &events, Cadence::every_hours(1));
+    let b = runner::<Stale>(&db, &clock, &events, Cadence::every_hours(1));
     a.seed_cursor(Stale::NAME, clock.now_utc()).await.unwrap();
     clock.advance(SignedDuration::from_hours(1));
     let (stale, ()) = tokio::join!(a.tick_once(), async {

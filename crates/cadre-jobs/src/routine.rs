@@ -184,7 +184,6 @@ pub trait Routine: Send + Sync + Sized + 'static {
     const NAME: &'static str;
     const LEASE: Lease = Lease::PerReplica;
     const CURSOR: Cursor = Cursor::Memory;
-    fn cadence() -> Cadence;
     fn boot(values: <Self::Inputs as RoutineInputs>::Values) -> Result<Self>;
     fn tick(&self, cx: &RoutineCx, tick: &mut Tick<'_>) -> impl Future<Output = Result<()>> + Send;
 }
@@ -356,23 +355,23 @@ impl RoutineRegistry {
         Self::default()
     }
     #[must_use]
-    pub fn register_default<R: Routine>(self) -> Self {
+    pub fn register_default<R: Routine>(self, cadence: Cadence) -> Self {
         if self.0.iter().any(|d| d.marker == TypeId::of::<R>()) {
             self
         } else {
-            self.register::<R>()
+            self.register::<R>(cadence)
         }
     }
 
     #[must_use]
-    pub fn register<R: Routine>(mut self) -> Self {
+    pub fn register<R: Routine>(mut self, cadence: Cadence) -> Self {
         self.0.push(Declaration {
             marker: TypeId::of::<R>(),
             needs: R::Inputs::describe,
             name: R::NAME,
             lease: R::LEASE,
             cursor: R::CURSOR,
-            cadence: R::cadence(),
+            cadence,
             boot: |cx| {
                 let values = R::Inputs::resolve(&RoutineInputsContext(cx))?;
                 Ok(Box::new(R::boot(values)?))

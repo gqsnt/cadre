@@ -231,11 +231,12 @@ impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     }
     pub fn routine<T: cadre_jobs::Routine>(
         mut self,
+        cadence: crate::Cadence,
     ) -> AppBuilder<P, WithInputs<R, T::Inputs, T>, I>
     where
         T::Inputs: InputNeeds,
     {
-        self.app.add_routine::<T>(false);
+        self.app.add_routine::<T>(cadence, false);
         AppBuilder::wrap(self.app)
     }
     fn finish<T: RouteTree + 'static, Needs, Proof>(
@@ -279,8 +280,10 @@ impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     fn finish_routes<Owner>(mut self, make: RouteFactory, opaque: bool) -> App {
         self.app.graph.add::<Owner>(Kind::Routes, None).opaque = opaque;
         if self.app.routine_housekeeping != Some(Housekeeping::Disabled) {
-            self.app.add_routine::<PurgeExpiredFlash>(true);
-            self.app.add_routine::<PurgeExpiredIdempotency>(true);
+            self.app
+                .add_routine::<PurgeExpiredFlash>(crate::Cadence::every_hours(1), true);
+            self.app
+                .add_routine::<PurgeExpiredIdempotency>(crate::Cadence::every_hours(1), true);
         }
         self.app.register_routes::<Owner>(make)
     }
@@ -650,8 +653,12 @@ impl App {
         self
     }
 
-    fn add_routine<T: crate::define::Routine>(&mut self, default: bool) {
-        if default
+    fn add_routine<T: crate::define::Routine>(
+        &mut self,
+        cadence: crate::Cadence,
+        housekeeping: bool,
+    ) {
+        if housekeeping
             && self
                 .routine_decls
                 .iter()
@@ -659,13 +666,14 @@ impl App {
         {
             return;
         }
-        self.graph.add::<T>(Kind::Routine, Some(T::NAME)).opaque = default;
+        self.graph.add::<T>(Kind::Routine, Some(T::NAME)).opaque = housekeeping;
         self.routine_decls.push(RoutineDecl {
             marker: TypeId::of::<T>(),
             name: T::NAME,
             lease: T::LEASE,
             cursor: T::CURSOR,
-            cadence: T::cadence,
+            cadence,
+            housekeeping,
             install: RoutineRegistry::register::<T>,
         });
     }
@@ -915,7 +923,7 @@ impl App {
         only: &[String],
     ) -> Result<()> {
         let mut known = BTreeSet::new();
-        for r in &self.routine_decls {
+        for r in std::mem::take(&mut self.routine_decls) {
             if r.name.trim().is_empty() || !known.insert(r.name) {
                 return Err(Error::msg(format!(
                     "empty or duplicate routine name: {}",
@@ -928,9 +936,10 @@ impl App {
                 .and_then(|c| c.lease_duration_secs)
                 .or(routines.lease_duration_secs)
                 .unwrap_or(cron_lease_secs);
+            let cadence = format!("{:?}", r.cadence);
             if enabled && matches_only(only, "routine", r.name) {
                 let registry = self.routines.entry(lease).or_default();
-                *registry = (r.install)(std::mem::take(registry));
+                *registry = (r.install)(std::mem::take(registry), r.cadence);
             }
             self.inventory.routines.push(crate::RoutineDescription {
                 name: r.name,
@@ -939,7 +948,8 @@ impl App {
                     crate::Lease::Exclusive => "exclusive",
                 },
                 cursor: format!("{:?}", r.cursor).to_lowercase(),
-                cadence: format!("{:?}", (r.cadence)()),
+                cadence,
+                housekeeping: r.housekeeping,
                 lease_duration_secs: lease,
                 enabled,
             });
@@ -981,7 +991,8 @@ impl App {
             let one = std::slice::from_ref(selector);
             if !jobs.iter().any(|j| j.selected(one))
                 && !self
-                    .routine_decls
+                    .inventory
+                    .routines
                     .iter()
                     .any(|r| matches_only(one, "routine", r.name))
             {
@@ -1662,8 +1673,9 @@ struct RoutineDecl {
     name: &'static str,
     lease: crate::Lease,
     cursor: crate::Cursor,
-    cadence: fn() -> crate::Cadence,
-    install: fn(RoutineRegistry) -> RoutineRegistry,
+    cadence: crate::Cadence,
+    housekeeping: bool,
+    install: fn(RoutineRegistry, crate::Cadence) -> RoutineRegistry,
 }
 struct LimitDecl {
     name: &'static str,

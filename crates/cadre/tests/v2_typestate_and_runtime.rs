@@ -2,7 +2,7 @@ use cadre::define::Job as _;
 use cadre::define::Routine as _;
 use cadre::{
     ConfigDocument, CxUntypedExt, DefaultQueue, On, Queue,
-    blueprint::modules::{Capped, Concurrency, High, Job, Low, Module, Normal, Routine},
+    blueprint::modules::{Capped, Concurrency, High, Job, Low, Module, Normal},
     jobs::{JobAuthKind, ProcessOutcome},
     topcoat::router::{Body, request::Request},
 };
@@ -64,9 +64,6 @@ struct Refresh;
 impl define::Routine for Refresh {
     type Inputs = (Service<Client>, Job<Message>);
     const NAME: &'static str = "refresh";
-    fn cadence() -> Cadence {
-        Cadence::every_hours(1)
-    }
     fn boot((client, _): Self::Inputs) -> Result<Self> {
         assert_eq!(client.0, "fake");
         Ok(Self)
@@ -84,7 +81,7 @@ async fn reverse_wiring_and_group_inputs() {
                 .job::<cadre::PurgeExpiredFlash>(Priority::Low)
                 .max_concurrent(1)
         })
-        .routine::<Refresh>()
+        .routine::<Refresh>(Cadence::every_hours(1))
         .service::<Client>()
         .provide::<String>("fake".into())
         .database::<PrimaryDb>(SCHEMA)
@@ -118,11 +115,7 @@ mod shipping {
 
 struct Shipping;
 impl Module for Shipping {
-    type Registrations = (
-        shipping::Registrations,
-        Routine<Refresh>,
-        Job<cadre::PurgeExpiredIdempotency>,
-    );
+    type Registrations = (shipping::Registrations, Job<cadre::PurgeExpiredIdempotency>);
 }
 
 enum Clients {}
@@ -185,11 +178,14 @@ async fn plan_bindings_show_only_installed_steps() -> Result<()> {
             Ok(Self)
         }
     }
-    let app = app.service::<Stores>().routes_typed_with(|boot| {
-        boot.service::<Stores>()?;
-        assert_eq!(boot.service::<Client>()?.0, "fake");
-        Ok(Routes::default())
-    });
+    let app = app
+        .routine::<Refresh>(Cadence::every_hours(1))
+        .service::<Stores>()
+        .routes_typed_with(|boot| {
+            boot.service::<Stores>()?;
+            assert_eq!(boot.service::<Client>()?.0, "fake");
+            Ok(Routes::default())
+        });
     assert_eq!(app.debug_fallback_dir(), cadre::app!().debug_fallback_dir());
     assert_eq!(app.debug_fallback_dir().is_some(), cfg!(debug_assertions));
     let runtime = app
@@ -213,6 +209,7 @@ async fn plan_replays_across_tuple_chunks() -> Result<()> {
 
     let app = cadre::app!()
         .module::<Shipping>()
+        .routine::<Refresh>(Cadence::every_hours(1))
         .provide(1_u8)
         .provide(2_u16)
         .provide(3_u32)
@@ -295,6 +292,7 @@ async fn plan_preserves_registration_order_and_root_labels() -> Result<()> {
     let app = cadre::app!()
         .database::<PrimaryDb>(SCHEMA)
         .module::<Shipping>()
+        .routine::<Refresh>(Cadence::every_hours(1))
         .module::<Clients>()
         .provide(String::from("fake"))
         .routes::<Routes>();
@@ -317,8 +315,8 @@ async fn plan_preserves_registration_order_and_root_labels() -> Result<()> {
             ("job", "Shipping"),
             ("job", "Shipping"),
             ("job", "Shipping"),
-            ("routine", "Shipping"),
             ("job", "Shipping"),
+            ("routine", "root"),
             ("service", "Clients"),
             ("provided", "root"),
             ("routes", "root"),
@@ -344,7 +342,7 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
 
     struct Reporting;
     impl define::Module for Reporting {
-        type Registrations = (Service<Report>, Job<Message>, Routine<Refresh>);
+        type Registrations = (Service<Report>, Job<Message>);
     }
 
     let empty = cadre::app!();
@@ -354,6 +352,7 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
     let bound: App = cadre::app!()
         .service::<Client>()
         .module::<Reporting>()
+        .routine::<Refresh>(Cadence::every_hours(1))
         .provide(String::from("fake"))
         .database::<PrimaryDb>(SCHEMA)
         .bind_routes(|r: Routes| RouteSet::new(&r.0));
@@ -361,6 +360,7 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
         bound,
         direct
             .module::<Reporting>()
+            .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
             .database::<PrimaryDb>(SCHEMA)
             .routes_typed_with(|boot| {
@@ -371,6 +371,7 @@ async fn direct_plan_service_and_module_resolve_in_either_order() -> Result<()> 
             .database::<PrimaryDb>(SCHEMA)
             .provide(String::from("fake"))
             .module::<Reporting>()
+            .routine::<Refresh>(Cadence::every_hours(1))
             .service::<Client>()
             .routes::<Routes>(),
     ] {
@@ -396,7 +397,7 @@ async fn named_modules_compose_in_both_orders() -> Result<()> {
                 shipping::Registrations,
                 Capped<Job<cadre::PurgeExpiredIdempotency>, 1>,
             )>()
-            .routine::<Refresh>()
+            .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
             .database::<PrimaryDb>(SCHEMA)
             .routes::<Routes>(),
@@ -406,12 +407,13 @@ async fn named_modules_compose_in_both_orders() -> Result<()> {
                 shipping::Registrations,
                 (Service<Client>, Job<cadre::PurgeExpiredIdempotency>),
             )>()
-            .routine::<Refresh>()
+            .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
             .database::<PrimaryDb>(SCHEMA)
             .routes::<Routes>(),
         cadre::app!()
             .module::<Shipping>()
+            .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
             .module::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
@@ -420,6 +422,7 @@ async fn named_modules_compose_in_both_orders() -> Result<()> {
             .module::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
             .module::<Shipping>()
+            .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
             .routes_typed_with(|boot| {
                 assert_eq!(boot.service::<Client>()?.0, "fake");
@@ -428,6 +431,7 @@ async fn named_modules_compose_in_both_orders() -> Result<()> {
         cadre::app!()
             .into_builder()
             .module::<Shipping>()
+            .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
             .module::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
@@ -437,6 +441,7 @@ async fn named_modules_compose_in_both_orders() -> Result<()> {
             .module::<Clients>()
             .database::<PrimaryDb>(SCHEMA)
             .module::<Shipping>()
+            .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
             .routes_typed_with(|boot| {
                 assert_eq!(boot.service::<Client>()?.0, "fake");
@@ -524,6 +529,63 @@ async fn named_module_accepts_inline_service_before_or_after_and_provided_servic
 }
 
 #[tokio::test]
+async fn invalid_cadence_survives_plan_replay() {
+    let error = cadre::app!()
+        .database::<PrimaryDb>(SCHEMA)
+        .routine::<cadre::PurgeExpiredFlash>(Cadence::every_secs(0))
+        .routes::<Routes>()
+        .test()
+        .clock(cadre::TestClock::new(cadre::jiff::Timestamp::UNIX_EPOCH))
+        .open()
+        .await
+        .expect_err("an invalid explicit cadence must fail at startup");
+    assert!(
+        error
+            .to_string()
+            .contains("interval must be strictly positive"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_purge_replaces_only_its_automatic_schedule() -> Result<()> {
+    let clock = cadre::TestClock::new("2026-07-01T10:00:00Z".parse().unwrap());
+    let cadence = Cadence::every_minutes(7).run_on_startup();
+    let expected = format!("{cadence:?}");
+    let runtime = cadre::app!()
+        .database::<PrimaryDb>(SCHEMA)
+        .routine::<cadre::PurgeExpiredFlash>(cadence)
+        .routes::<Routes>()
+        .test()
+        .clock(clock.clone())
+        .open()
+        .await?;
+    let description = runtime.describe();
+    assert_eq!(description.routines.len(), 2);
+    let explicit = description
+        .routines
+        .iter()
+        .find(|r| r.name == <cadre::PurgeExpiredFlash as define::Routine>::NAME)
+        .unwrap();
+    assert!(!explicit.housekeeping);
+    assert_eq!(explicit.cadence, expected);
+    assert_eq!(
+        description
+            .to_string()
+            .matches("framework housekeeping")
+            .count(),
+        1
+    );
+    let runner = runtime.routine_runner().unwrap();
+    assert_eq!(runner.tick_once().await?, 1);
+    clock.advance(cadre::jiff::SignedDuration::from_secs(419));
+    assert_eq!(runner.tick_once().await?, 0);
+    clock.advance(cadre::jiff::SignedDuration::from_secs(1));
+    assert_eq!(runner.tick_once().await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn automatic_housekeeping_and_opt_out() {
     let clock = cadre::TestClock::new("2026-07-01T10:00:00Z".parse().unwrap());
     let runtime = cadre::app!()
@@ -534,6 +596,29 @@ async fn automatic_housekeeping_and_opt_out() {
         .open()
         .await
         .unwrap();
+    let description = runtime.describe();
+    assert_eq!(description.routines.len(), 2);
+    assert!(
+        description
+            .routines
+            .iter()
+            .all(|r| r.housekeeping && r.cadence == format!("{:?}", Cadence::every_hours(1)))
+    );
+    assert_eq!(
+        description
+            .to_string()
+            .matches("framework housekeeping")
+            .count(),
+        2
+    );
+    let json = serde_json::to_value(&description).unwrap();
+    assert!(
+        json["routines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["housekeeping"] == true)
+    );
     let runner = runtime.routine_runner().unwrap();
     assert_eq!(runner.tick_once().await.unwrap(), 0);
     clock.advance(cadre::jiff::SignedDuration::from_secs(3600));
@@ -553,6 +638,13 @@ async fn automatic_housekeeping_and_opt_out() {
         .await
         .unwrap();
     assert!(runtime.routine_runner().is_none());
+    let description = runtime.describe();
+    assert!(description.routines.is_empty());
+    assert!(!description.to_string().contains("framework housekeeping"));
+    assert_eq!(
+        serde_json::to_value(description).unwrap()["routines"],
+        serde_json::json!([])
+    );
     assert!(runtime.admission().is_some());
 }
 
@@ -675,7 +767,7 @@ fn configured() -> App {
         .concurrency::<Budget>(4, |g| {
             g.job::<Message>(Priority::High).job::<Trace>(Priority::Low)
         })
-        .routine::<Refresh>()
+        .routine::<Refresh>(Cadence::every_hours(1))
         .housekeeping(Housekeeping::Disabled)
         .routes::<Routes>()
 }
@@ -723,6 +815,7 @@ async fn toml_overrides_named_and_inline_group_limits_and_caps() -> Result<()> {
             .database::<PrimaryDb>(SCHEMA)
             .provide(Client("fake".into()))
             .module::<Shipping>()
+            .routine::<Refresh>(Cadence::every_hours(1))
             .routes::<Routes>(),
         cadre::app!()
             .database::<PrimaryDb>(SCHEMA)
@@ -734,7 +827,7 @@ async fn toml_overrides_named_and_inline_group_limits_and_caps() -> Result<()> {
                     .job::<cadre::PurgeExpiredFlash>(Priority::Normal)
                     .max_concurrent(0)
             })
-            .routine::<Refresh>()
+            .routine::<Refresh>(Cadence::every_hours(1))
             .job::<cadre::PurgeExpiredIdempotency>()
             .routes::<Routes>(),
     ] {
@@ -781,7 +874,7 @@ async fn plan_caps_stay_on_their_jobs_across_chunks_and_modules() -> Result<()> 
             .provide(4_u64)
             .provide(5_i8)
             .provide(6_i16)
-            .routine::<Refresh>()
+            .routine::<Refresh>(Cadence::every_hours(1))
             // Steps ten and eleven straddle the tuple boundary.
             .job::<Message>()
             .max_concurrent(0)
@@ -1085,7 +1178,7 @@ mod definition_namespace {
         use super::{
             Budget, Client, Message, Payment, PaymentConfig, Refresh, Routes, SCHEMA, document,
         };
-        use cadre::blueprint::modules::{Concurrency, Normal, Routine};
+        use cadre::blueprint::modules::{Concurrency, Normal};
 
         struct Definitions;
         impl define::Module for Definitions {
@@ -1093,7 +1186,6 @@ mod definition_namespace {
                 Service<Client>,
                 Service<Payment>,
                 Concurrency<Budget, 1, Normal<Message>>,
-                Routine<Refresh>,
             );
         }
 
@@ -1102,6 +1194,7 @@ mod definition_namespace {
         let runtime = cadre::app!()
             .database::<PrimaryDb>(SCHEMA)
             .module::<Definitions>()
+            .routine::<Refresh>(Cadence::every_hours(1))
             .provide(String::from("fake"))
             .routes_typed_with(|boot| {
                 boot.service::<Payment>()?;
@@ -1128,7 +1221,7 @@ async fn narrow_workers_skip_unused_secrets() -> Result<()> {
             .provide(Client("fake".into()))
             .concurrency::<Budget>(1, |g| g.job::<Message>(Priority::Normal))
             .job::<Charge>()
-            .routine::<Refresh>()
+            .routine::<Refresh>(Cadence::every_hours(1))
             .routes::<Routes>()
     };
     let config = document("[services.payment]\nkey='${secret:missing_payment}'");

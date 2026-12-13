@@ -87,7 +87,7 @@ pub use services::{
 
 use audit::Audit;
 use cadre::{
-    Capped, Concurrency, High, Job, Normal, RouteSet, RouteWebhookExt, Routine, Service, define,
+    Cadence, Capped, Concurrency, High, Job, Normal, RouteSet, RouteWebhookExt, Service, define,
 };
 use shipping::Shipping;
 
@@ -106,7 +106,10 @@ fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::
         .module::<Notifications>()
         .module::<Reporting>()
         .module::<Audit>();
-    app.auth_managed::<DispatchIdentity>()
+    app.routine::<shipping::TrackingSweep>(Cadence::every_minutes(5))
+        .routine::<DailyRollupTrigger>(Cadence::daily_at(2, 0, "America/New_York"))
+        .routine::<PruneAuditTrail>(Cadence::daily_at(3, 0, "Europe/Paris"))
+        .auth_managed::<DispatchIdentity>()
         .error_type::<DispatchError>()
         .extend::<DispatchHttp>()
         .bind_routes(|r: AppRoutes| {
@@ -156,10 +159,7 @@ impl define::Module for Notifications {
 struct Reporting;
 
 impl define::Module for Reporting {
-    type Registrations = (
-        Capped<Job<RollupDayMetrics>, 1>,
-        Routine<DailyRollupTrigger>,
-    );
+    type Registrations = Capped<Job<RollupDayMetrics>, 1>;
 }
 
 #[cfg(test)]

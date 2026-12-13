@@ -35,6 +35,8 @@ fn fragments_compose_in_either_order() {
     let app = cadre::app!().into_builder().module::<Shipping>();
     let _ = app
         .module::<Audit>()
+        .routine::<TrackingSweep>(Cadence::every_minutes(5))
+        .routine::<PruneAuditTrail>(Cadence::daily_at(3, 0, "Europe/Paris"))
         .auth_managed::<DispatchIdentity>()
         .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .routes::<Routes>();
@@ -42,6 +44,8 @@ fn fragments_compose_in_either_order() {
     let app = cadre::app!().into_builder().module::<Audit>();
     let _ = app
         .module::<Shipping>()
+        .routine::<TrackingSweep>(Cadence::every_minutes(5))
+        .routine::<PruneAuditTrail>(Cadence::daily_at(3, 0, "Europe/Paris"))
         .auth_managed::<DispatchIdentity>()
         .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .routes_typed_with(|_| Ok(Routes::default()));
@@ -52,6 +56,8 @@ fn compact_plan_accepts_audit_before_shipping_with_a_route_factory() {
     let _ = cadre::app!()
         .module::<Audit>()
         .module::<Shipping>()
+        .routine::<TrackingSweep>(Cadence::every_minutes(5))
+        .routine::<PruneAuditTrail>(Cadence::daily_at(3, 0, "Europe/Paris"))
         .auth_managed::<DispatchIdentity>()
         .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .routes_typed_with(|_| Ok(Routes::default()));
@@ -66,6 +72,7 @@ fn shipping_accepts_a_provided_sink() -> Result<()> {
     let _ = cadre::app!()
         .provide(sink)
         .module::<Shipping>()
+        .routine::<TrackingSweep>(Cadence::every_minutes(5))
         .auth_managed::<DispatchIdentity>()
         .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .routes::<Routes>();
@@ -95,7 +102,6 @@ fn inline_shipping() -> cadre::App {
                     .max_concurrent(2)
             })
             .job::<CancelShipment>()
-            .routine::<TrackingSweep>()
     });
     let app = app
         .domain("Notifications", |app| {
@@ -106,32 +112,31 @@ fn inline_shipping() -> cadre::App {
                 })
         })
         .domain("Reporting", |app| {
-            app.job::<RollupDayMetrics>()
-                .max_concurrent(1)
-                .routine::<DailyRollupTrigger>()
+            app.job::<RollupDayMetrics>().max_concurrent(1)
         });
-    app.domain("Audit", |app| {
-        app.service::<AuditSink>().routine::<PruneAuditTrail>()
-    })
-    .auth_managed::<DispatchIdentity>()
-    .error_type::<DispatchError>()
-    .extend::<DispatchHttp>()
-    .bind_routes(|r: AppRoutes| {
-        let cors = crate::routes::portal_cors();
-        RouteSet::new(&r.root)
-            .mount(r.health.clone().public())
-            .mount(r.login())
-            .mount(r.login_submit())
-            .mount(r.logout())
-            .mount(r.tenants.clone())
-            .mount(r.create_shipment(cors.clone()))
-            .mount(r.api_refund_invoice(cors))
-            .mount(r.api_tenant_analytics())
-            .mount(
-                r.payment_webhook()
-                    .webhook_from(PaymentGateway::webhook_verifier),
-            )
-    })
+    app.domain("Audit", |app| app.service::<AuditSink>())
+        .routine::<TrackingSweep>(Cadence::every_minutes(5))
+        .routine::<DailyRollupTrigger>(Cadence::daily_at(2, 0, "America/New_York"))
+        .routine::<PruneAuditTrail>(Cadence::daily_at(3, 0, "Europe/Paris"))
+        .auth_managed::<DispatchIdentity>()
+        .error_type::<DispatchError>()
+        .extend::<DispatchHttp>()
+        .bind_routes(|r: AppRoutes| {
+            let cors = crate::routes::portal_cors();
+            RouteSet::new(&r.root)
+                .mount(r.health.clone().public())
+                .mount(r.login())
+                .mount(r.login_submit())
+                .mount(r.logout())
+                .mount(r.tenants.clone())
+                .mount(r.create_shipment(cors.clone()))
+                .mount(r.api_refund_invoice(cors))
+                .mount(r.api_tenant_analytics())
+                .mount(
+                    r.payment_webhook()
+                        .webhook_from(PaymentGateway::webhook_verifier),
+                )
+        })
 }
 
 #[tokio::test]

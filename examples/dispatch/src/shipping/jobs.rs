@@ -1,6 +1,6 @@
 use cadre::{
-    Cadence, Cursor, Delegated, Delivery, Job, JobCx, JobError, Lease, MissedTickPolicy, Result,
-    RoutineCx, Service, Tick, define,
+    Cursor, Delegated, Delivery, Job, JobCx, JobError, Lease, MissedTickPolicy, Result, RoutineCx,
+    Service, Tick, define,
 };
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
@@ -61,9 +61,6 @@ impl define::Routine for TrackingSweep {
     const LEASE: Lease = Lease::Exclusive;
     const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::Skip);
 
-    fn cadence() -> Cadence {
-        Cadence::every_minutes(5)
-    }
     fn boot(jobs: Self::Inputs) -> Result<Self> {
         Ok(Self(jobs))
     }

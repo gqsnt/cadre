@@ -424,7 +424,7 @@ where
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = cadre::app!().database::<PrimaryDb>(schema);
-    app.routine::<T>().routes::<R>();
+    app.routine::<T>(cadre::Cadence::every_minutes(5)).routes::<R>();
 }
 "#,
         "missing service `std::string::String` required by `T`",
@@ -445,7 +445,7 @@ where
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = cadre::app!().database::<PrimaryDb>(schema);
-    app.routine::<T>().routes::<R>();
+    app.routine::<T>(cadre::Cadence::every_minutes(5)).routes::<R>();
 }
 "#,
         "missing database `AnalyticsDb` required by `T`",
@@ -681,7 +681,7 @@ where
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {
     let app = cadre::app!().database::<PrimaryDb>(schema);
-    app.routine::<Producer>().routes::<R>();
+    app.routine::<Producer>(cadre::Cadence::every_minutes(5)).routes::<R>();
 }
 "#,
         "unregistered job `PurgeExpiredFlash` required by `Producer`",
@@ -770,7 +770,7 @@ mod shipping {
         ($app:expr) => {
             ($app).provide($crate::CarrierClient)
                 .concurrency::<Carrier>(4, |g| g.job::<SyncShipment>(Priority::Low).max_concurrent(2))
-                .routine::<TrackingSweep>()
+                .routine::<TrackingSweep>(cadre::Cadence::every_minutes(5))
         };
     }
     pub(crate) use install;
@@ -842,7 +842,7 @@ fn shipping_without_sync_names_the_producing_routine() {
         r#"
 mod shipping {
     macro_rules! install {
-        ($app:expr) => { ($app).routine::<TrackingSweep>() };
+        ($app:expr) => { ($app).routine::<TrackingSweep>(cadre::Cadence::every_minutes(5)) };
     }
     pub(crate) use install;
 }
@@ -904,10 +904,9 @@ fn named_shipping_missing_sync_names_tracking_sweep() {
     missing_dependency(
         "named_shipping_missing_sync",
         r#"
-use cadre::blueprint::modules::{Module, Routine};
-struct Shipping<T>(std::marker::PhantomData<T>);
-impl<T: define::Routine<Inputs: cadre::InputNeeds>> Module for Shipping<T> {
-    type Registrations = Routine<T>;
+struct Shipping;
+impl define::Module for Shipping {
+    type Registrations = Job<cadre::PurgeExpiredFlash>;
 }
 fn build<SyncShipment, TrackingSweep, R>(schema: Schema, routes: R)
 where
@@ -915,7 +914,7 @@ where
     TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + 'static,
 {
-    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().module::<Shipping<TrackingSweep>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).into_builder().module::<Shipping>().routine::<TrackingSweep>(cadre::Cadence::every_minutes(5));
     app.routes_typed_with(move |_| Ok(routes));
 }
 "#,
@@ -1138,10 +1137,9 @@ fn plan_missing_job_names_shipping_routine() {
     missing_dependency(
         "plan_missing_sync",
         r#"
-use cadre::blueprint::modules::{Module, Routine};
-struct Shipping<T>(std::marker::PhantomData<T>);
-impl<T: define::Routine<Inputs: cadre::InputNeeds>> Module for Shipping<T> {
-    type Registrations = Routine<T>;
+struct Shipping;
+impl define::Module for Shipping {
+    type Registrations = Job<cadre::PurgeExpiredFlash>;
 }
 fn build<SyncShipment, TrackingSweep, R>(schema: Schema, routes: R)
 where
@@ -1149,7 +1147,7 @@ where
     TrackingSweep: define::Routine<Inputs = Job<SyncShipment>>,
     R: TypedRouteTree<Needs = cadre::Nil> + 'static,
 {
-    let app = cadre::app!().database::<PrimaryDb>(schema).module::<Shipping<TrackingSweep>>();
+    let app = cadre::app!().database::<PrimaryDb>(schema).module::<Shipping>().routine::<TrackingSweep>(cadre::Cadence::every_minutes(5));
     app.routes_typed_with(move |_| Ok(routes));
 }
 "#,
@@ -1194,7 +1192,7 @@ fn plan_caps_require_an_adjacent_uncapped_job() {
         ("plan_provider", "job::<J>().provide(42).max_concurrent(2)"),
         (
             "plan_routine",
-            "job::<J>().routine::<R>().max_concurrent(2)",
+            "job::<J>().routine::<R>(cadre::Cadence::every_minutes(5)).max_concurrent(2)",
         ),
         (
             "plan_module",
@@ -1267,7 +1265,10 @@ where
 
 #[test]
 fn direct_plan_preserves_missing_target_owner() {
-    for (method, definition) in [("job", "Job"), ("routine", "Routine")] {
+    for (method, definition, argument) in [
+        ("job", "Job", ""),
+        ("routine", "Routine", "cadre::Cadence::every_minutes(5)"),
+    ] {
         missing_dependency(
             method,
             &format!(
@@ -1278,7 +1279,7 @@ where
     R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static,
 {{
     let app = cadre::app!().database::<PrimaryDb>(schema);
-    app.{method}::<Producer>().routes::<R>();
+    app.{method}::<Producer>({argument}).routes::<R>();
 }}
 "#
             ),
@@ -1690,6 +1691,10 @@ fn module_registration_errors_point_to_the_declaration() {
         ("Mail", "Service<S>"),
         ("Job<Mail>", "define::Job"),
         (
+            "Routine<cadre::PurgeExpiredFlash>",
+            ".routine::<R>(cadence)",
+        ),
+        (
             "cadre::blueprint::modules::Concurrency<Pool, 2, Job<cadre::PurgeExpiredFlash>>",
             "High<J>, Normal<J> or Low<J>",
         ),
@@ -1763,7 +1768,10 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Sche
 fn register_checks_nested_entries_at_the_call() {
     for start in ["cadre::app!()", "cadre::app!().into_builder()"] {
         for (entry, hint) in [
-            ("Routine<cadre::PurgeExpiredFlash>", ".routine::<R>()"),
+            (
+                "Routine<cadre::PurgeExpiredFlash>",
+                ".routine::<R>(cadence)",
+            ),
             ("u32", "Service<S>"),
             (
                 "Concurrency<Pool, 2, Job<cadre::PurgeExpiredFlash>>",

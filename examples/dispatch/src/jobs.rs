@@ -1,8 +1,8 @@
 //! Dispatch's typed outbox jobs, shared limits, and routines.
 
 use cadre::{
-    Cadence, Cursor, Db, Delegated, Delivery, Job, JobCx, JobError, Lease, MissedTickPolicy,
-    Result, RoutineCx, Service, TenantOwned, Tick, define,
+    Cursor, Db, Delegated, Delivery, Job, JobCx, JobError, Lease, MissedTickPolicy, Result,
+    RoutineCx, Service, TenantOwned, Tick, define,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -231,9 +231,6 @@ impl define::Routine for DailyRollupTrigger {
         max: NonZeroU32::new(3).unwrap(),
     });
 
-    fn cadence() -> Cadence {
-        Cadence::cron("0 2 * * *", "America/New_York")
-    }
     fn boot(jobs: Self::Inputs) -> Result<Self> {
         Ok(Self(jobs))
     }
@@ -290,9 +287,6 @@ impl define::Routine for PruneAuditTrail {
     const LEASE: Lease = Lease::Exclusive;
     const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::RunLatest);
 
-    fn cadence() -> Cadence {
-        Cadence::cron("0 3 * * *", "Europe/Paris")
-    }
     fn boot(audit: Self::Inputs) -> Result<Self> {
         Ok(Self(audit.into_inner()))
     }

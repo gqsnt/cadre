@@ -26,9 +26,6 @@ impl crate::Routine for PurgeExpiredFlash {
     const NAME: &'static str = <Self as Job>::NAME;
     const LEASE: crate::Lease = crate::Lease::Exclusive;
 
-    fn cadence() -> crate::Cadence {
-        crate::Cadence::every_hours(1)
-    }
     fn boot(_: ()) -> Result<Self> {
         Ok(Self)
     }

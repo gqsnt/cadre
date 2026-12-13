@@ -6,10 +6,11 @@ mod jobs;
 pub(crate) mod routes;
 
 use crate::FraudScorer;
-use cadre::{Capped, Concurrency, High, Job, Low, Routine, Service, define};
+use cadre::{Capped, Concurrency, High, Job, Low, Service, define};
 use carrier::CarrierClient;
+use jobs::Carrier;
+pub(crate) use jobs::TrackingSweep;
 pub use jobs::{CancelShipment, CreateShippingLabel, SyncShipment};
-use jobs::{Carrier, TrackingSweep};
 
 pub(crate) struct Shipping;
 
@@ -19,7 +20,6 @@ impl define::Module for Shipping {
         Service<CarrierClient>,
         Concurrency<Carrier, 4, (High<CreateShippingLabel>, Capped<Low<SyncShipment>, 2>)>,
         Job<CancelShipment>,
-        Routine<TrackingSweep>,
     );
 }
 
