@@ -127,14 +127,30 @@ impl Graph {
     }
 
     pub(crate) fn collect<P: Satisfies<R, I>, R, I>(&mut self) {
+        P::visit_needs(&mut |owner, kind, target| self.push_edge(owner, kind, target));
+    }
+
+    // Only coalesce edges from this set, even if another registration
+    // has the same Rust owner.
+    pub(crate) fn collect_bindings<P: Satisfies<R, I>, R, I>(&mut self) {
+        let start = self.edges.len();
         P::visit_needs(&mut |owner, kind, target| {
-            self.edges.push(Edge {
-                owner,
-                kind,
-                target,
-                owner_domain: None,
-                target_domain: None,
-            });
+            if !self.edges[start..]
+                .iter()
+                .any(|e| e.kind == kind && e.target == target)
+            {
+                self.push_edge(owner, kind, target);
+            }
+        });
+    }
+
+    fn push_edge(&mut self, owner: &'static str, kind: DependencyKind, target: &'static str) {
+        self.edges.push(Edge {
+            owner,
+            kind,
+            target,
+            owner_domain: None,
+            target_domain: None,
         });
     }
 

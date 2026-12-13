@@ -1194,3 +1194,72 @@ mod scope {{
         );
     }
 }
+
+#[test]
+fn bind_routes_checks_modifier_under_real_owner() {
+    for (case, plan) in [("direct_bind", ""), ("plan_bind", ".plan()")] {
+        let import = if plan.is_empty() {
+            ""
+        } else {
+            "use cadre::blueprint::modules::PlanRoutes;"
+        };
+        missing_dependency(
+            case,
+            &format!(
+                r#"
+{import}
+#[derive(Clone)]
+struct Gateway;
+struct Hooks(Scope);
+impl Default for Hooks {{
+    fn default() -> Self {{ Self(Scope::root()) }}
+}}
+async fn receive(_: &Cx) -> Result<&'static str> {{ Ok("ok") }}
+fn build() {{
+    cadre::app!(){plan}.bind_routes(|r: Hooks| {{
+        let hook = r.0.post().route(receive).webhook_from::<Gateway>(|_| unreachable!());
+        RouteSet::new(&r.0).mount(hook)
+    }});
+}}
+"#
+            ),
+            "missing service `Gateway` required by `Hooks`",
+            ".service::<Gateway>() or .provide(...) or Service<Gateway> in a module",
+        );
+    }
+}
+
+#[test]
+fn bind_routes_rejects_untyped_mounts() {
+    compile_fail(
+        "raw_mount",
+        r#"
+fn build<Raw: Mountable>(item: Raw) {
+    let _ = RouteSet::new(&Scope::root()).mount(item);
+}
+"#,
+        &["error[E0277]", "Raw", "TypedMountable"],
+    );
+}
+
+#[test]
+fn bind_routes_keeps_existing_input_checks() {
+    missing_dependency(
+        "bind_missing_input",
+        r#"
+use cadre::blueprint::modules::PlanRoutes;
+#[derive(Clone)]
+struct Client;
+impl define::Service for Client {
+    type Inputs = Service<String>;
+    fn boot(_: Self::Inputs) -> Result<Self> { Ok(Self) }
+}
+fn build() {
+    let plan = cadre::app!().plan().service::<Client>();
+    plan.bind_routes(|_: ()| RouteSet::new(&Scope::root()));
+}
+"#,
+        "missing service `std::string::String` required by `Client`",
+        ".service::<std::string::String>() or .provide(...) or Service<std::string::String> in a module",
+    );
+}

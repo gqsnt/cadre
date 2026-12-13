@@ -97,7 +97,7 @@ pub use crate::{
     Flashable, Format, FromCx, Get, HealthRoutes, Housekeeping, HttpExtension, Identity,
     IdentityLoader, IntoProblem, Job, JobCx, JobEnqueueOptions, JobInputs, JobNeeds, Lease, Limit,
     ManagedAuth, Mountable, Post, PrimaryDb, Priority, Problem, Result, RouteBodyLimitExt,
-    RouteCorsExt, RouteLimitExt, RouteNeeds, RouteTree, RouteUrl, RouteWebhookExt,
+    RouteCorsExt, RouteLimitExt, RouteNeeds, RouteSet, RouteTree, RouteUrl, RouteWebhookExt,
     RouterBuilderExt, Routine, RoutineCx, RoutineInputs, SafeRedirect, Schema, Scope, Service,
     SpawnRejected, TenantOwned, Tick, Tx, TypedMountable, TypedRouteTree, Validated, ValidatedForm,
     ValidatedJson, ValidatedQuery, define, flash_fields, id_types, load_in_tenant, now_utc,

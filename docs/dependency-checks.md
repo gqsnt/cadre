@@ -1,9 +1,13 @@
 # Dependency checks
 
+[Starter](../examples/starter/src/lib.rs) uses `.bind_routes(|r: AppRoutes| RouteSet::new(&r.root).mount(...))`. The set owns a clone of the root scope and takes each `TypedMountable` by value. Each mount appends its requirements in order, including those from typed children and modifiers such as `webhook_from`. No root `type Needs` is required. The builder checks every occurrence against registrations and reports missing keys under `AppRoutes`. In `describe --tree`, each distinct route dependency appears once in first-use order.
+
+Cadre constructs the default root and invokes the closure only when opening the routes. The set replays the bindings in mount order, retaining their state and policies. In an authenticated app, give public probes an explicit public policy. Including a health subtree does not override authentication.
+
 When a dependency is missing, the point of failure tells you where to fix it.
 
-1. **At mount**, rustc checks what the tree declares. In [scope.rs](../crates/cadre-route/src/scope.rs), `route_deps`, `page_deps`, `route_with_deps` and `page_with_deps` carry the dependency argument's `FromCx::Needs`. Tuples combine needs. Both `CheckedRouter::mount` and `mount_sub` require the enclosing list to cover the item's `TypedMountable::Needs`. Add missing keys to `type Needs = RouteNeeds<...>` in the child and each enclosing tree. Mounting never grows that list.
-2. **At finalization**, rustc checks what the app provides. [AppBuilder](../crates/cadre/src/blueprint.rs) accumulates inputs from services, jobs (including group members), routines and HTTP extensions. Both `.routes::<R>()` and `.routes_typed_with(...)` add the root tree's needs. [Satisfies](../crates/cadre-core/src/env.rs) checks the combined list against registrations in any order. Diagnostics name the root or input owner and suggest a registration. The factory version accepts boot state instead of requiring `Default`.
+1. **At mount**, a fixed `TypedRouteTree` checks what the tree declares. In [scope.rs](../crates/cadre-route/src/scope.rs), `route_deps`, `page_deps`, `route_with_deps` and `page_with_deps` carry the dependency argument's `FromCx::Needs`. Tuples combine needs. Both `CheckedRouter::mount` and `mount_sub` require the enclosing list to cover the item's `TypedMountable::Needs`. Add missing keys to `type Needs = RouteNeeds<...>` in the child and each enclosing tree. Mounting never grows that list.
+2. **At finalization**, rustc checks what the app provides. [AppBuilder](../crates/cadre/src/blueprint.rs) accumulates inputs from services, jobs (including group members), routines and HTTP extensions. `.bind_routes(...)` adds the inferred needs. `.routes::<R>()` and `.routes_typed_with(...)` add the root tree's declared needs. [Satisfies](../crates/cadre-core/src/env.rs) checks the combined list against registrations in any order. Diagnostics name the root or input owner and suggest a registration. The factory version accepts boot state instead of requiring `Default`.
 3. **At runtime**, Cadre builds or looks up the values. The typed checks cover declared keys only. At request time, `FromCx::from_cx` retrieves handles and services from the request context. Rust does not infer dependencies from function bodies, captured state or policy metadata.
 
 ### How the builder checks large applications
@@ -37,7 +41,7 @@ Use `cadre::Auth<B>` from the prelude in handler signatures and `RouteNeeds`. Al
 
 ### D13 experiment in Dispatch composition
 
-[Dispatch's root](../examples/dispatch/src/lib.rs) opts into the experimental [AppPlan](../crates/cadre/src/blueprint/modules.rs) with `cadre::app!().plan()` before any registrations. Import `use cadre::blueprint::modules::PlanRoutes;` explicitly for `.routes::<AppRoutes>()` or `.routes_typed_with(...)`. The trait is outside the prelude. Starter and Backroom keep their fluent builders.
+[Dispatch's root](../examples/dispatch/src/lib.rs) opts into the experimental [AppPlan](../crates/cadre/src/blueprint/modules.rs) with `cadre::app!().plan()` before any registrations. Import `use cadre::blueprint::modules::PlanRoutes;` explicitly for `.bind_routes(...)`, `.routes::<AppRoutes>()` or `.routes_typed_with(...)`. The trait is outside the prelude. Starter and Backroom keep their fluent builders.
 
 Each binding's type records the steps installed so far. The first two steps are `.database::<cadre::PrimaryDb>(primary)` and `.database::<AnalyticsDb>(analytics)`. Their markers are distinct keys. The plan carries the caller's actual `Schema` values at runtime, so tests can substitute schemas without changing the type. The proof checks marker registration only. It cannot verify model ownership or database configuration.
 

@@ -135,7 +135,11 @@ fn check_sources(dir: &Path, example: &str) {
             "const OPEN_DATABASES",
         ]);
         if path.ends_with("src/lib.rs") {
-            let finalize = ".routes::<AppRoutes>()";
+            let finalize = if example == "starter" {
+                ".bind_routes(|r:AppRoutes|"
+            } else {
+                ".routes::<AppRoutes>()"
+            };
             assert!(
                 code.contains(finalize),
                 "{example} must finalize with {finalize}"

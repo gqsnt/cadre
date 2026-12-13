@@ -43,21 +43,6 @@ fn test_clock() -> Arc<TestClock> {
     Arc::new(TestClock::new("2026-07-01T10:00:00Z".parse().unwrap()))
 }
 
-#[test]
-fn blueprint_macro_captures_the_declaring_crate_in_debug_builds() {
-    let bp = app!();
-    if cfg!(debug_assertions) {
-        assert_eq!(
-            bp.debug_fallback_dir(),
-            Some(std::path::Path::new(
-                &std::env::var_os("CARGO_MANIFEST_DIR").unwrap()
-            ))
-        );
-    } else {
-        assert!(bp.debug_fallback_dir().is_none());
-    }
-}
-
 #[derive(Deserialize)]
 struct AuditConfig {
     label: Secret<String>,

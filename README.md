@@ -19,14 +19,18 @@ Replace `describe` with `serve` to start the application with its development co
 [Starter](examples/starter/src/lib.rs) shows the smallest declaration in the examples.
 
 ```rust
-pub fn app() -> cadre::App {
-    cadre::app!()
-        .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
-        .routes::<AppRoutes>()
-}
+cadre::app!()
+    .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
+    .bind_routes(|r: AppRoutes| {
+        RouteSet::new(&r.root)
+            .mount(r.home.page_with_deps(r.clone(), handlers::home).format(Format::Html))
+            .mount(r.create_note.route_with_deps(r.clone(), handlers::create_note).format(Format::Html))
+            .mount(r.api_notes.route_deps(handlers::api_notes).format(Format::Json))
+            .mount(r.health)
+    })
 ```
 
-The typestate builder `AppBuilder<Provided, Required>` tracks the databases, services, jobs and managed auth you provide and the dependencies declared by typed inputs. Rust infers an additional proof parameter. Finalizing with `.routes::<AppRoutes>()` requires all declared inputs to be satisfied at compile time and builds the route tree using `Default`.
+With `use cadre::prelude::*;`, start a `RouteSet` from the root scope and mount typed bindings or children in order. Rust infers their requirements, including keys added by modifiers. The builder checks them together with application inputs at compile time. Cadre calls `AppRoutes::default()` and runs the closure when it needs the routes. Existing `TypedRouteTree` roots can still use `.routes::<AppRoutes>()`.
 
 Choose a driver and migrations in Rust with `Schema::sqlite(models, migrations)` or `Schema::postgres(models, migrations)`. Use `.database::<D>(schema)` for both the primary database and named databases such as Dispatch’s `AnalyticsDb`. The corresponding configuration section supplies the path or connection URL.
 

@@ -1139,3 +1139,116 @@ async fn mixed_policy_limit_survives_transient_claim_failure() -> Result<()> {
     assert!(report.drained_cleanly());
     Ok(())
 }
+
+struct BoundRoutes(Scope);
+
+impl Default for BoundRoutes {
+    fn default() -> Self {
+        Self(Scope::root())
+    }
+}
+
+#[tokio::test]
+async fn bind_routes_reports_checked_owner_and_first_use_order() -> Result<()> {
+    async fn read(_: &Cx, _: Db) -> Result<&'static str> {
+        Ok("ok")
+    }
+    async fn receive(_: &Cx) -> Result<&'static str> {
+        Ok("ok")
+    }
+    #[derive(Clone)]
+    struct Gateway;
+
+    let dir = test_dir::TestDir::new();
+    let config = dir.write(
+        "cadre.toml",
+        "[app]\nprofile='test'\n[databases.main]\nmemory=true\nauto_schema=true",
+    );
+    let bind = |r: BoundRoutes| {
+        let hook =
+            r.0.lit("hook")
+                .post()
+                .route(receive)
+                .webhook_from::<Gateway>(|_| unreachable!());
+        let set = RouteSet::new(&r.0)
+            .mount(r.0.get().route_deps(read))
+            .mount(hook)
+            .mount(SubmitRoutes(Routes(r.0)));
+        // Both database occurrences survive in the proof, including the child's.
+        fn check(_: &impl TypedMountable<Needs = RouteNeeds<(Db, Service<Gateway>, Db)>>) {}
+        check(&set);
+        set
+    };
+    let direct = cadre::app!()
+        .database::<PrimaryDb>(SCHEMA)
+        .provide(Gateway)
+        .bind_routes(bind);
+    let compact = cadre::app!()
+        .plan()
+        .database::<PrimaryDb>(SCHEMA)
+        .provide(Gateway)
+        .bind_routes(bind);
+    for app in [direct, compact] {
+        let mut output = Vec::new();
+        app.run_with(
+            [
+                "app",
+                "--config",
+                config.to_str().unwrap(),
+                "describe",
+                "--tree",
+                "--json",
+            ],
+            &mut output,
+        )
+        .await?;
+        let tree: serde_json::Value = serde_json::from_slice(&output)?;
+        let owner = std::any::type_name::<BoundRoutes>();
+        let routes = tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["kind"] == "routes")
+            .unwrap();
+        assert_eq!(routes["rust_type"], owner);
+        assert_eq!(routes["opaque"], false);
+        let edges = tree["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 2);
+        assert!(edges.iter().all(|edge| edge["owner"] == owner));
+        assert_eq!(edges[0]["target"], std::any::type_name::<PrimaryDb>());
+        assert_eq!(edges[1]["target"], std::any::type_name::<Gateway>());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bind_routes_replays_nested_mounts_lazily_in_order() -> Result<()> {
+    use cadre::topcoat::router::RouterBuilder;
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Record(Rc<RefCell<Vec<u8>>>, u8);
+    impl TypedMountable for Record {
+        type Needs = cadre::Nil;
+        fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
+            self.0.borrow_mut().push(self.1);
+            builder
+        }
+    }
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let events = log.clone();
+    let app = cadre::app!()
+        .database::<PrimaryDb>(SCHEMA)
+        .bind_routes(move |r: BoundRoutes| {
+            events.borrow_mut().push(0);
+            let child = RouteSet::new(&r.0).mount(Record(events.clone(), 2));
+            RouteSet::new(&r.0)
+                .mount(Record(events.clone(), 1))
+                .mount(child)
+                .mount(Record(events, 3))
+        });
+    assert!(log.borrow().is_empty());
+    let _runtime = app.test().open().await?;
+    assert_eq!(*log.borrow(), [0, 1, 2, 3]);
+    Ok(())
+}

@@ -8,7 +8,10 @@ pub use handlers::{CreateNoteForm, api_notes, create_note, home};
 pub use models::{Note, NoteId};
 pub use routes::AppRoutes;
 
-use cadre::{MigrationFile, MigrationSet, Result, begin_write_raw, toasty::Db as RawDb};
+use cadre::{
+    BindingFormatExt, Format, MigrationFile, MigrationSet, Result, RouteSet, begin_write_raw,
+    toasty::Db as RawDb,
+};
 use jiff::Timestamp;
 
 pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema::sqlite(|| toasty::models!(Note), {
@@ -20,7 +23,25 @@ pub const PRIMARY_SCHEMA: cadre::Schema = cadre::Schema::sqlite(|| toasty::model
 pub fn app() -> cadre::App {
     cadre::app!()
         .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
-        .routes::<AppRoutes>()
+        .bind_routes(|r: AppRoutes| {
+            RouteSet::new(&r.root)
+                .mount(
+                    r.home
+                        .page_with_deps(r.clone(), handlers::home)
+                        .format(Format::Html),
+                )
+                .mount(
+                    r.create_note
+                        .route_with_deps(r.clone(), handlers::create_note)
+                        .format(Format::Html),
+                )
+                .mount(
+                    r.api_notes
+                        .route_deps(handlers::api_notes)
+                        .format(Format::Json),
+                )
+                .mount(r.health)
+        })
 }
 
 /// Installs the welcome note once.

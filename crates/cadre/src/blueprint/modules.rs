@@ -8,8 +8,8 @@ use super::{
 };
 use crate::{
     Database, Db, HttpExtension, IdentityLoader, IntoProblem, Limit, ManagedAuth, Priority, Result,
-    Schema, Service, TypedRouteTree, define,
-    env::{Env, InputNeeds, JobKey, Nil, Satisfies, Store},
+    RouteSet, Schema, Service, TypedRouteTree, define,
+    env::{Env, InputNeeds, JobKey, List, Nil, Satisfies, Store, TagNeeds},
 };
 
 /// A named fragment whose registrations are applied in tuple order.
@@ -560,6 +560,16 @@ where
 
 /// Infer the dependency proof at the route call, keeping it off the plan.
 pub trait PlanRoutes<I>: Lower + Sized {
+    /// Infer route requirements from the typed mounts after lowering the plan.
+    fn bind_routes<R, N, J>(self, bind: impl FnOnce(R) -> RouteSet<N> + 'static) -> App
+    where
+        R: Default + 'static,
+        N: List + 'static,
+        Self::P: Satisfies<Self::Req, I> + Satisfies<TagNeeds<N, R>, J>,
+    {
+        self.lower().finish_bindings::<R, N, I, J>(bind)
+    }
+
     fn routes<R>(self) -> App
     where
         R: TypedRouteTree + Default + 'static,

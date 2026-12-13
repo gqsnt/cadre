@@ -11,10 +11,10 @@ use std::{
     sync::Arc,
 };
 
-use crate::{RouterBuilderExt, TypedRouteTree};
+use crate::{RouterBuilderExt, Scope, TypedMountable, TypedRouteTree};
 use cadre_jobs::{JobInputs, JobSchedules};
 use jiff::SignedDuration;
-use topcoat::router::TrustedProxies;
+use topcoat::router::{RouterBuilder, TrustedProxies};
 
 use crate::{
     AuthBackend, Clock, ConfigDocument, ConfigRuntimeBuilder, Database, DefaultQueue,
@@ -34,9 +34,52 @@ use crate::{
 
 use crate::composition::{Graph, Kind};
 use crate::env::{
-    AuthKey, DbKey, Env, InputNeeds, JobKey, Nil, Satisfies, Store, SvcKey, TagNeeds,
+    AuthKey, DbKey, Env, InputNeeds, JobKey, List, Nil, Satisfies, Store, SvcKey, TagNeeds,
 };
 use cadre_jobs::{Limit, Priority, RoutineRegistry, WorkPlan};
+
+type Mount = Box<dyn FnOnce(RouterBuilder) -> RouterBuilder>;
+
+/// Owned typed mounts in declaration order. The compiler infers the combined
+/// requirements from each binding or subtree passed to [`Self::mount`].
+#[must_use]
+pub struct RouteSet<N: List = Nil> {
+    root: Scope,
+    mounts: Vec<Mount>,
+    needs: PhantomData<fn() -> N>,
+}
+
+impl RouteSet {
+    pub fn new(root: &Scope) -> Self {
+        Self {
+            root: root.clone(),
+            mounts: Vec::new(),
+            needs: PhantomData,
+        }
+    }
+}
+
+impl<N: List> RouteSet<N> {
+    pub fn mount<M: TypedMountable + 'static>(mut self, item: M) -> RouteSet<N::Join<M::Needs>> {
+        self.mounts
+            .push(Box::new(move |builder| item.mount_into_builder(builder)));
+        RouteSet {
+            root: self.root,
+            mounts: self.mounts,
+            needs: PhantomData,
+        }
+    }
+}
+
+impl<N: List> TypedMountable for RouteSet<N> {
+    type Needs = N;
+
+    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
+        self.mounts
+            .into_iter()
+            .fold(builder, |builder, mount| mount(builder))
+    }
+}
 
 /// The third parameter is inferred from the final dependency proof and the
 /// result of each shared group. This keeps the turbofish free for user types.
@@ -192,17 +235,56 @@ impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     where
         P: Satisfies<Needs, Proof>,
     {
-        self.app.graph.add::<T>(Kind::Routes, None).opaque = opaque;
         self.app.graph.collect::<P, Needs, Proof>();
+        self.finish_routes::<T>(route_factory(make), opaque)
+    }
+
+    fn finish_bindings<Owner, N, AppProof, RouteProof>(
+        mut self,
+        bind: impl FnOnce(Owner) -> RouteSet<N> + 'static,
+    ) -> App
+    where
+        Owner: Default + 'static,
+        N: List + 'static,
+        P: Satisfies<R, AppProof> + Satisfies<TagNeeds<N, Owner>, RouteProof>,
+    {
+        self.app.graph.collect::<P, R, AppProof>();
+        self.app
+            .graph
+            .collect_bindings::<P, TagNeeds<N, Owner>, RouteProof>();
+        self.finish_routes::<Owner>(
+            Box::new(move |_| {
+                let set = bind(Owner::default());
+                Ok(DeclaredRoutes {
+                    root: set.root.clone(),
+                    mount: Box::new(move |builder| set.mount_into_builder(builder)),
+                })
+            }),
+            false,
+        )
+    }
+
+    fn finish_routes<Owner>(mut self, make: RouteFactory, opaque: bool) -> App {
+        self.app.graph.add::<Owner>(Kind::Routes, None).opaque = opaque;
         if self.app.routine_housekeeping != Some(Housekeeping::Disabled) {
             self.app.add_routine::<PurgeExpiredFlash>(true);
             self.app.add_routine::<PurgeExpiredIdempotency>(true);
         }
-        self.app.register_routes(make)
+        self.app.register_routes::<Owner>(make)
     }
 }
 
 impl<P, Req: Store, I, Slot> AppBuilder<P, Req, I, Slot> {
+    /// Build routes lazily from `R::default()`, checking every mount and application input.
+    pub fn bind_routes<R, N, J>(self, bind: impl FnOnce(R) -> RouteSet<N> + 'static) -> App
+    where
+        R: Default + 'static,
+        N: List + 'static,
+        P: Satisfies<Req, I> + Satisfies<TagNeeds<N, R>, J>,
+    {
+        self.finish_bindings::<R, N, I, J>(bind)
+    }
+
     /// Check both application inputs and the route tree's dependencies.
     /// Legacy trees can still be built with [`Self::routes_with`].
     ///
@@ -338,9 +420,21 @@ trait AuthSetup {
 }
 
 type RouteFactory = Box<dyn FnOnce(&Boot<'_>) -> Result<DeclaredRoutes>>;
+fn route_factory<R: RouteTree + 'static>(
+    make: impl FnOnce(&Boot<'_>) -> Result<R> + 'static,
+) -> RouteFactory {
+    Box::new(move |boot| {
+        let routes = make(boot)?;
+        Ok(DeclaredRoutes {
+            root: routes.root_scope().clone(),
+            mount: Box::new(move |builder| builder.mount(routes)),
+        })
+    })
+}
+
 struct DeclaredRoutes {
     root: crate::Scope,
-    mount: Box<dyn FnOnce(topcoat::router::RouterBuilder) -> topcoat::router::RouterBuilder>,
+    mount: Mount,
 }
 impl crate::Mountable for DeclaredRoutes {
     fn mount_into(self, builder: topcoat::router::RouterBuilder) -> topcoat::router::RouterBuilder {
@@ -605,23 +699,12 @@ impl App {
         routes: impl FnOnce(&Boot<'_>) -> Result<R> + 'static,
     ) -> Self {
         self.graph.add::<R>(Kind::Routes, None).opaque = true;
-        self.register_routes(routes)
+        self.register_routes::<R>(route_factory(routes))
     }
 
-    fn register_routes<R: RouteTree + 'static>(
-        mut self,
-        routes: impl FnOnce(&Boot<'_>) -> Result<R> + 'static,
-    ) -> Self {
-        self.http.push(HttpDeclaration::Routes(
-            type_name::<R>(),
-            Box::new(move |boot| {
-                let routes = routes(boot)?;
-                Ok(DeclaredRoutes {
-                    root: routes.root_scope().clone(),
-                    mount: Box::new(move |builder| builder.mount(routes)),
-                })
-            }),
-        ));
+    fn register_routes<Owner>(mut self, make: RouteFactory) -> Self {
+        self.http
+            .push(HttpDeclaration::Routes(type_name::<Owner>(), make));
         self
     }
 
@@ -1345,6 +1428,20 @@ fn startup_error(error: impl std::fmt::Display) -> StartupErrors {
 }
 
 /// Declares an App and captures the calling crate's manifest directory in debug builds.
+///
+/// ```
+/// let bp = cadre::app!();
+/// if cfg!(debug_assertions) {
+///     assert_eq!(
+///         bp.debug_fallback_dir(),
+///         Some(std::path::Path::new(
+///             &std::env::var_os("CARGO_MANIFEST_DIR").unwrap()
+///         ))
+///     );
+/// } else {
+///     assert!(bp.debug_fallback_dir().is_none());
+/// }
+/// ```
 #[macro_export]
 macro_rules! app {
     () => {{
