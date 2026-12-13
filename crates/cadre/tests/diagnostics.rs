@@ -906,7 +906,7 @@ fn named_shipping_missing_sync_names_tracking_sweep() {
         r#"
 use cadre::blueprint::modules::{Module, Routine};
 struct Shipping<T>(std::marker::PhantomData<T>);
-impl<T> Module for Shipping<T> {
+impl<T: define::Routine<Inputs: cadre::InputNeeds>> Module for Shipping<T> {
     type Registrations = Routine<T>;
 }
 fn build<SyncShipment, TrackingSweep, R>(schema: Schema, routes: R)
@@ -933,7 +933,7 @@ use cadre::blueprint::modules::{Capped, Concurrency, Low, Module};
 #[derive(Clone)]
 struct CarrierClient;
 struct Shipping<L, J>(std::marker::PhantomData<(L, J)>);
-impl<L, J> Module for Shipping<L, J> {
+impl<L: Limit, J: define::Job<Inputs: cadre::InputNeeds>> Module for Shipping<L, J> {
     type Registrations = Concurrency<L, 4, Capped<Low<J>, 2>>;
 }
 fn build<Carrier, SyncShipment, R>(schema: Schema)
@@ -960,7 +960,7 @@ use cadre::blueprint::modules::{Capped, Job, Module};
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
 struct Metrics<J>(std::marker::PhantomData<J>);
-impl<J> Module for Metrics<J> {
+impl<J: define::Job<Inputs: cadre::InputNeeds>> Module for Metrics<J> {
     type Registrations = Capped<Job<J>, 3>;
 }
 fn build<RollupDayMetrics, R>(schema: Schema)
@@ -984,7 +984,7 @@ fn named_shipping_missing_auth() {
         r#"
 use cadre::blueprint::modules::{Job, Module};
 struct Shipping<J>(std::marker::PhantomData<J>);
-impl<J> Module for Shipping<J> {
+impl<J: define::Job<Inputs: cadre::InputNeeds>> Module for Shipping<J> {
     type Registrations = Job<J>;
 }
 fn build<B, CancelShipment, R>(schema: Schema)
@@ -1016,7 +1016,7 @@ use cadre::blueprint::modules::{{Job, Module}};
 struct Empty;
 impl Module for Empty {{ type Registrations = (); }}
 struct Shipping<J>(std::marker::PhantomData<J>);
-impl<J> Module for Shipping<J> {{ type Registrations = Job<J>; }}
+impl<J: define::Job<Inputs: cadre::InputNeeds>> Module for Shipping<J> {{ type Registrations = Job<J>; }}
 fn build<J: define::Job<Inputs = ()>>() {{
     let app = cadre::app!().into_builder().{chain};
     let _ = app.max_concurrent(2);
@@ -1037,7 +1037,7 @@ use cadre::blueprint::modules::{Job, Module};
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
 struct Metrics<J>(std::marker::PhantomData<J>);
-impl<J> Module for Metrics<J> {
+impl<J: define::Job<Inputs: cadre::InputNeeds>> Module for Metrics<J> {
     type Registrations = (Job<J>,);
 }
 fn build<Rollup, R>(schema: Schema)
@@ -1114,7 +1114,7 @@ use cadre::blueprint::modules::{Job, Module};
 struct AnalyticsDb;
 impl Database for AnalyticsDb { const NAME: &'static str = "analytics"; }
 struct Reporting<J>(std::marker::PhantomData<J>);
-impl<J> Module for Reporting<J> {
+impl<J: define::Job<Inputs: cadre::InputNeeds>> Module for Reporting<J> {
     type Registrations = Job<J>;
 }
 fn build<Rollup, R>(schema: cadre::Schema)
@@ -1140,7 +1140,7 @@ fn plan_missing_job_names_shipping_routine() {
         r#"
 use cadre::blueprint::modules::{Module, Routine};
 struct Shipping<T>(std::marker::PhantomData<T>);
-impl<T> Module for Shipping<T> {
+impl<T: define::Routine<Inputs: cadre::InputNeeds>> Module for Shipping<T> {
     type Registrations = Routine<T>;
 }
 fn build<SyncShipment, TrackingSweep, R>(schema: Schema, routes: R)
@@ -1165,7 +1165,7 @@ fn plan_missing_managed_auth_names_shipping_job() {
         r#"
 use cadre::blueprint::modules::{Job, Module};
 struct Shipping<J>(std::marker::PhantomData<J>);
-impl<J> Module for Shipping<J> {
+impl<J: define::Job<Inputs: cadre::InputNeeds>> Module for Shipping<J> {
     type Registrations = Job<J>;
 }
 fn build<L, CancelShipment, R>(schema: Schema)
@@ -1591,5 +1591,80 @@ fn schedule<B: cadre::AuthBackend>(s: &mut cadre::JobSchedules<Report<B>>, expr:
         });
         "#,
     ));
+    assert!(success, "{stderr}");
+}
+
+#[test]
+fn module_registration_errors_point_to_the_declaration() {
+    for (registration, hint) in [
+        ("Mail", "Service<S>"),
+        ("Job<Mail>", "define::Job"),
+        (
+            "cadre::blueprint::modules::Concurrency<Pool, 2, Job<cadre::PurgeExpiredFlash>>",
+            "High<J>, Normal<J> or Low<J>",
+        ),
+        (
+            "((), (), (), (), (), (), (), (), (), (), ())",
+            "nest tuples",
+        ),
+    ] {
+        compile_fail(
+            registration,
+            &format!(
+                r#"
+#[derive(Clone)]
+struct Mail;
+impl define::Service for Mail {{
+    type Inputs = ();
+    fn boot(_: ()) -> Result<Self> {{ Ok(Self) }}
+}}
+struct Pool;
+impl Limit for Pool {{ const NAME: &'static str = "pool"; }}
+struct MailModule;
+impl define::Module for MailModule {{
+    type Registrations = {registration};
+}}
+"#
+            ),
+            &["error[E0277]", "type Registrations =", hint],
+        );
+    }
+}
+
+#[test]
+fn get_handler_dependency_suggests_typed_bindings() {
+    compile_fail(
+        "get_handler_dependency",
+        r#"
+async fn inbox(_: &Cx, _: Service<String>) -> Result<String> { Ok(String::new()) }
+fn mount(scope: Scope) { let _ = scope.get().route(inbox); }
+"#,
+        &[
+            "Service<String>",
+            ".route_deps",
+            ".page_deps",
+            ".route_with_deps",
+            ".page_with_deps",
+        ],
+    );
+}
+
+#[test]
+fn nested_module_and_member_tuples_accept_ten_entries_per_level() {
+    let (success, stderr) = compile(
+        r#"
+use cadre::blueprint::modules::{Capped, Concurrency, High};
+struct Pool;
+impl Limit for Pool { const NAME: &'static str = "pool"; }
+type Ten = ((), (), (), (), (), (), (), (), (), ());
+struct Maintenance;
+impl define::Module for Maintenance {
+    type Registrations = (Ten, Concurrency<Pool, 2, (Ten, Capped<High<cadre::PurgeExpiredFlash>, 1>)>);
+}
+fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Schema) {
+    cadre::app!().module::<Maintenance>().database::<PrimaryDb>(schema).routes::<R>();
+}
+"#,
+    );
     assert!(success, "{stderr}");
 }

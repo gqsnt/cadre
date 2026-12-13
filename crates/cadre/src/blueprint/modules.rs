@@ -14,8 +14,8 @@ use crate::{
 
 /// A named fragment whose registrations are applied in tuple order.
 pub trait Module {
-    /// A registration or a tuple of registrations. Tuples can be nested.
-    type Registrations;
+    /// Nest tuples for more than ten registrations.
+    type Registrations: sealed::Registration;
 }
 
 pub use crate::{Auth, Job};
@@ -34,6 +34,20 @@ pub struct Capped<Member, const MAX: usize>(PhantomData<Member>);
 // registrations can advance a builder or contribute a dependency proof.
 mod sealed {
     use super::{AppBuilder, Nil, Store};
+
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` is not a valid module registration",
+        label = "use Service<S>, Job<J>, Capped<Job<J>, N>, Routine<R> or Concurrency<L, N, Members>",
+        note = "implement the matching define::Service, define::Job, define::Routine or define::Limit trait. For more than 10 entries, nest tuples"
+    )]
+    pub trait Registration {}
+
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` is not a valid Concurrency member",
+        label = "use High<J>, Normal<J> or Low<J> with J: define::Job",
+        note = "use Capped<High<J>, N> for a cap. Nest tuples above 10 members"
+    )]
+    pub trait Member {}
 
     pub trait Apply<B> {
         type Out;
@@ -67,7 +81,23 @@ mod sealed {
     }
 }
 
-use sealed::{Apply, Lower, Push, Replay, Step};
+use sealed::{Apply, Lower, Member, Push, Registration, Replay, Step};
+
+// Check only the declaration here. Providers may arrive later in the plan.
+#[diagnostic::do_not_recommend]
+impl<S: define::Service<Inputs: InputNeeds>> Registration for Service<S> {}
+#[diagnostic::do_not_recommend]
+impl<J: define::Job<Inputs: InputNeeds>> Registration for Job<J> {}
+#[diagnostic::do_not_recommend]
+impl<J: define::Job<Inputs: InputNeeds>, const MAX: usize> Registration for Capped<Job<J>, MAX> {}
+#[diagnostic::do_not_recommend]
+impl<T: define::Routine<Inputs: InputNeeds>> Registration for Routine<T> {}
+impl<L: Limit, const MAX: usize, M: Member> Registration for Concurrency<L, MAX, M> {}
+
+#[diagnostic::do_not_recommend]
+impl Registration for () {}
+#[diagnostic::do_not_recommend]
+impl Member for () {}
 
 impl<P, R: Store, I, Slot> AppBuilder<P, R, I, Slot> {
     // Inline groups on the low-level builder consume a proof parameter.
@@ -121,6 +151,11 @@ impl<B> Apply<B> for () {
 macro_rules! tuple_registrations {
     () => {};
     ($head:ident $(, $tail:ident)*) => {
+        #[diagnostic::do_not_recommend]
+        impl<$head: Registration, $($tail: Registration,)*> Registration for ($head, $($tail,)*) {}
+        #[diagnostic::do_not_recommend]
+        impl<$head: Member, $($tail: Member,)*> Member for ($head, $($tail,)*) {}
+
         impl<Builder, $head, $($tail,)*> Apply<Builder> for ($head, $($tail,)*)
         where
             $head: Apply<Builder>,
@@ -210,6 +245,14 @@ where
 
 macro_rules! group_member {
     ($member:ident) => {
+        #[diagnostic::do_not_recommend]
+        impl<J: define::Job<Inputs: InputNeeds>> Member for $member<J> {}
+        #[diagnostic::do_not_recommend]
+        impl<J: define::Job<Inputs: InputNeeds>, const MAX: usize> Member
+            for Capped<$member<J>, MAX>
+        {
+        }
+
         impl<R: Store, P: Store, Slot, J> Apply<JobGroup<R, P, Slot>> for $member<J>
         where
             J: define::Job,

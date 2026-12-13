@@ -61,6 +61,8 @@ Private Rust types implement the `define::Module` trait with a concrete `Registr
 - `.module::<Reporting>()` owns `RollupDayMetrics` and `DailyRollupTrigger`.
 - `.module::<Audit>()` owns the audit sink and its retention routine.
 
+Rust checks the shape of `Registrations` at the module declaration. Wrap services in `Service<S>` and use `High<J>`, `Normal<J>` or `Low<J>` inside `Concurrency`. Each tuple holds up to ten entries. For eleven registrations or group members, nest them as `((A, B, C, D, E, F, G, H, I, J), K)`. Nesting preserves order. Provider checks wait until route finalization.
+
 Each module labels its registrations in `describe --tree` through the same named domain on the ordinary builder. Labels impose no scheduling or visibility rules. Both databases, managed auth, the HTTP extension and routes belong to the root. The error type is set between auth and the extension.
 
 After Shipping the inferred type is `AppPlan<(Db<PrimaryDb>, Db<AnalyticsDb>, Billing, Shipping)>`. A module contributes only its type. Even an empty enum works without a constructor or `Default`. The plan stores actual schemas and provided values alongside zero-sized markers. After ten steps it nests the completed tuple as the next tuple's first element.

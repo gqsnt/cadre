@@ -774,6 +774,15 @@ pub trait FromQuery: Sized + Send + 'static {
     fn from_query_cx(cx: &Cx) -> Result<Self>;
 }
 
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a FromQuery extractor",
+    label = "for dependencies use .route_deps(handler) or .page_deps(handler), or .route_with_deps(state, handler) or .page_with_deps(state, handler) with state"
+)]
+trait QueryArgument: FromQuery {}
+
+#[diagnostic::do_not_recommend]
+impl<Q: FromQuery> QueryArgument for Q {}
+
 /// Marker for handlers taking no body/query extractor parameter.
 #[doc(hidden)]
 pub enum NoExtract {}
@@ -897,7 +906,7 @@ macro_rules! route_handler {
 macro_rules! page_handler {
     ($handler:ident, [$($T:ident),*], $params:ident $(, $capture:ident: $value:ty)?,
      [$($state:ident: $S:ident)?], [$($dep:ident)?], $marker:ty $(, $query:ident)?) => {
-        impl<F, $($T: ParamSegment,)* $($S,)? $($dep: FromCx,)? $($query: FromQuery,)?>
+        impl<F, $($T: ParamSegment,)* $($S,)? $($dep: FromCx,)? $($query: QueryArgument,)?>
             $handler<($($T,)*), $($S,)? $marker $(, CxExtract<$dep>)?> for F
         where
             F: for<'a> Fn(&'a Cx, $($value,)? $($S,)? $($dep,)? $($query,)?) -> BoxView<'a>
@@ -922,7 +931,7 @@ macro_rules! handler_inputs {
     ($route:ident, $page:ident, $($args:tt)*) => {
         route_handler!($route, $($args)*, NoBody, NoExtract, cx, _body);
         route_handler!($route, $($args)*, WithBody, NoExtract, cx, _body);
-        route_handler!($route, $($args)*, NoBody, QueryExtract<Q>, cx, _body, Q: FromQuery = Q::from_query_cx(cx)?);
+        route_handler!($route, $($args)*, NoBody, QueryExtract<Q>, cx, _body, Q: QueryArgument = Q::from_query_cx(cx)?);
         route_handler!($route, $($args)*, WithBody, BodyExtract<X>, cx, body, X: FromRequest = X::from_request(cx, body).await?);
         page_handler!($page, $($args)*, NoExtract);
         page_handler!($page, $($args)*, QueryExtract<Q>, Q);

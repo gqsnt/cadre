@@ -199,7 +199,7 @@ async fn plan_bindings_show_only_installed_steps() -> Result<()> {
 #[tokio::test]
 async fn plan_replays_across_tuple_chunks() -> Result<()> {
     struct Services<T>(std::marker::PhantomData<T>);
-    impl<T> Module for Services<T> {
+    impl<T: define::Service<Inputs: cadre::InputNeeds>> Module for Services<T> {
         type Registrations = Service<T>;
     }
 
