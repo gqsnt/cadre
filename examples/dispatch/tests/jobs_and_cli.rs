@@ -12,9 +12,9 @@ use std::{
 };
 
 use cadre::{
-    ActorId, BearerLabel, Cadence, CancellationToken, Clock, ConfigDocument, Cursor,
-    JobEnqueueOptions, JobId, MissedTickPolicy, PrimaryDb, PurgeExpiredFlash,
-    PurgeExpiredIdempotency, ResolvedConfig, Result, Runtime, RuntimeScope, TestClock, TestLoader,
+    BearerLabel, Cadence, Clock, ConfigDocument, Cursor, JobEnqueueOptions, MissedTickPolicy,
+    PrimaryDb, PurgeExpiredFlash, PurgeExpiredIdempotency, Result, Runtime, RuntimeScope,
+    TestClock,
     auth::BearerHash,
     data::{CadreBearerToken, OutboxEntry, OutboxState},
     define::Job as _,
@@ -23,37 +23,19 @@ use cadre::{
     jobs::ProcessOutcome,
 };
 use dispatch::{
-    Account, AnalyticsDb, AuditSink, CancelShipment, CarrierClient, ChargeInvoice,
-    CreateShippingLabel, DailyMetric, DailyRollupTrigger, Invoice, InvoiceStatus, IssueRefund,
-    MailerService, Membership, PaymentGateway, PaymentOperation, ProcessPaymentWebhook,
-    PruneAuditTrail, Role, RollupDayMetrics, SendInvoiceEmail, SendShipmentAlert, Shipment,
-    ShipmentStatus, SyncShipment, Tenant, TrackingStatus, TrackingSweep, app, audit_summary,
-    backfill_metrics, enqueue_sync, rotate_api_key,
+    AnalyticsDb, AuditSink, CancelShipment, ChargeInvoice, CreateShippingLabel, DailyMetric,
+    DailyRollupTrigger, InvoiceStatus, IssueRefund, MailerService, Membership, PaymentGateway,
+    ProcessPaymentWebhook, PruneAuditTrail, Role, RollupDayMetrics, SendInvoiceEmail,
+    SendShipmentAlert, SyncShipment, Tenant, app, audit_summary, backfill_metrics, enqueue_sync,
+    rotate_api_key,
 };
 use jiff::{SignedDuration, Timestamp};
 
-fn now() -> Timestamp {
-    "2026-03-05T12:00:00Z".parse().unwrap()
-}
+#[path = "support/worker_fixtures.rs"]
+mod worker_fixtures;
+use worker_fixtures::*;
 
-const CONFIG: &str = include_str!("../cadre.toml");
-
-fn config() -> Result<ResolvedConfig> {
-    Ok(ResolvedConfig::from_toml_str_with_env(
-        CONFIG,
-        None,
-        |_| None,
-    )?)
-}
-
-fn fixture(url: &str, clock: impl Clock) -> Result<TestLoader<'static>> {
-    let document = ConfigDocument::from_toml_str_with_env(CONFIG, None, |_| None)?;
-    Ok(app()
-        .test()
-        .postgres(url)
-        .clock(clock)
-        .config_document(document))
-}
+const TRACKING_SWEEP: &str = "dispatch.tracking_sweep";
 
 async fn open_ops(app_runtime: &Runtime, clock: TestClock) -> Result<RuntimeScope> {
     let source = test_config::for_runtime(app_runtime);
@@ -69,6 +51,24 @@ async fn open_ops(app_runtime: &Runtime, clock: TestClock) -> Result<RuntimeScop
         .clock(clock)
         .open()
         .await
+}
+
+#[test]
+fn shipping_payloads_preserve_public_paths_and_outbox_formats() -> Result<()> {
+    use serde_json::{from_value, json, to_value};
+
+    let legacy = json!({"shipment_id": 7});
+    let label: CreateShippingLabel =
+        from_value::<dispatch::jobs::CreateShippingLabel>(legacy.clone())?;
+    let cancel: CancelShipment = from_value::<dispatch::jobs::CancelShipment>(legacy.clone())?;
+    assert_eq!(to_value(label)?, legacy);
+    assert_eq!(to_value(cancel)?, legacy);
+
+    let scoped = json!({"tenant_id": 3, "shipment_id": 7});
+    let sync: SyncShipment = from_value::<dispatch::jobs::SyncShipment>(scoped.clone())?;
+    assert_eq!(to_value(sync)?, scoped);
+    assert!(from_value::<SyncShipment>(legacy).is_err());
+    Ok(())
 }
 
 #[tokio::test]
@@ -143,7 +143,7 @@ async fn registers_dispatch_limits_jobs_and_routines() -> Result<()> {
             Cursor::Memory,
         ),
         (
-            TrackingSweep::NAME,
+            TRACKING_SWEEP,
             Cadence::every_minutes(5),
             Cursor::Durable(MissedTickPolicy::Skip),
         ),
@@ -170,310 +170,6 @@ async fn registers_dispatch_limits_jobs_and_routines() -> Result<()> {
     Ok(())
 }
 
-async fn records(app: &Runtime) -> Result<(Tenant, Account, Shipment, Invoice)> {
-    let mut main = app.db();
-    let tenant = Tenant::create()
-        .name("Dispatch test")
-        .exec(&mut main)
-        .await?;
-    let owner = Account::create()
-        .email("owner@dispatch.example")
-        .name("Dispatch owner")
-        .password_hash("fixture")
-        .exec(&mut main)
-        .await?;
-    Membership::create()
-        .tenant_id(tenant.id)
-        .account_id(owner.id)
-        .role(Role::Owner)
-        .exec(&mut main)
-        .await?;
-    let yesterday = now() - SignedDuration::from_hours(24);
-    let shipment = Shipment::create()
-        .tenant_id(tenant.id)
-        .reference("SHIP-1")
-        .status(ShipmentStatus::Pending)
-        .created_at(yesterday)
-        .exec(&mut main)
-        .await?;
-    let invoice = Invoice::create()
-        .tenant_id(tenant.id)
-        .reference("INV-1")
-        .status(InvoiceStatus::Open)
-        .total_cents(1250)
-        .created_at(yesterday)
-        .exec(&mut main)
-        .await?;
-    Ok((tenant, owner, shipment, invoice))
-}
-
-async fn enqueue<J: cadre::define::Job>(
-    app: &Runtime,
-    job: J,
-    options: JobEnqueueOptions,
-) -> Result<JobId> {
-    let mut main = app.db();
-    let mut tx = main.begin().await?;
-    let id = app
-        .admission()
-        .unwrap()
-        .producer()
-        .enqueue_with(&mut tx, job, options)
-        .await?;
-    tx.commit().await?;
-    Ok(id)
-}
-
-async fn process(app: &Runtime) -> Result<ProcessOutcome> {
-    for arbiter in app.admissions() {
-        let outcome = arbiter.process_one(CancellationToken::new()).await?;
-        if outcome != ProcessOutcome::Idle {
-            return Ok(outcome);
-        }
-    }
-    Ok(ProcessOutcome::Idle)
-}
-
-fn rollup() -> RollupDayMetrics {
-    RollupDayMetrics {
-        end: "2026-03-05T00:00:00Z".parse().unwrap(),
-    }
-}
-
-async fn execute<J: cadre::define::Job>(
-    app: &Runtime,
-    job: J,
-    options: JobEnqueueOptions,
-) -> Result<()> {
-    let id = enqueue(app, job, options).await?;
-    let outcome = process(app).await?;
-    if outcome != (ProcessOutcome::Acked { id }) {
-        let row = outbox(app, id).await?;
-        panic!("{} returned {outcome:?}: {:?}", J::NAME, row.last_error);
-    }
-    Ok(())
-}
-
-async fn outbox(app: &Runtime, id: JobId) -> Result<OutboxEntry> {
-    Ok(OutboxEntry::filter(OutboxEntry::fields().id().eq(id))
-        .first()
-        .exec(&mut app.db())
-        .await?
-        .unwrap())
-}
-
-#[tokio::test]
-async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
-    let Some(pg) = support::Postgres::start()? else {
-        return Ok(());
-    };
-    let config = config()?;
-    let payments = PaymentGateway::boot(cadre::Config(config.require()?))?;
-    let carrier = CarrierClient::boot(cadre::Config(config.require()?))?;
-    let mailer = MailerService::boot(cadre::Config(config.require()?))?;
-    let audit = AuditSink::boot(cadre::Config(config.require()?))?;
-    let app = fixture(&pg.url, TestClock::new(now()))?
-        .replace(payments.clone())
-        .replace(carrier.clone())
-        .replace(mailer.clone())
-        .replace(audit.clone())
-        .open()
-        .await?;
-    let (tenant, owner, shipment, invoice) = records(&app).await?;
-    let mut main = app.db();
-    let invoice_id = invoice.id;
-    let shipment_id = shipment.id;
-    let default = JobEnqueueOptions::default();
-    let delegated = default
-        .clone()
-        .delegated(ActorId::new(owner.id.to_string()));
-
-    let mismatched = enqueue(
-        &app,
-        ProcessPaymentWebhook {
-            tenant_id: Some(dispatch::TenantId::new(i64::MAX)?),
-            invoice_id,
-        },
-        default.clone(),
-    )
-    .await?;
-    assert_eq!(
-        process(&app).await?,
-        ProcessOutcome::DeadLettered { id: mismatched }
-    );
-    assert_eq!(
-        Invoice::get_by_id(&mut main, invoice_id).await?.status,
-        InvoiceStatus::Open
-    );
-
-    execute(
-        &app,
-        ChargeInvoice {
-            tenant_id: Some(invoice.tenant_id),
-            invoice_id,
-        },
-        default.clone(),
-    )
-    .await?;
-    execute(
-        &app,
-        ProcessPaymentWebhook {
-            tenant_id: Some(invoice.tenant_id),
-            invoice_id,
-        },
-        default.clone(),
-    )
-    .await?;
-    assert_eq!(
-        Invoice::get_by_id(&mut main, invoice_id).await?.status,
-        InvoiceStatus::Paid
-    );
-    let unauthorized = enqueue(
-        &app,
-        IssueRefund {
-            tenant_id: Some(invoice.tenant_id),
-            invoice_id,
-        },
-        default.clone(),
-    )
-    .await?;
-    assert_eq!(
-        process(&app).await?,
-        ProcessOutcome::DeadLettered { id: unauthorized }
-    );
-    execute(
-        &app,
-        IssueRefund {
-            tenant_id: Some(invoice.tenant_id),
-            invoice_id,
-        },
-        delegated.clone(),
-    )
-    .await?;
-    execute(
-        &app,
-        IssueRefund {
-            tenant_id: Some(invoice.tenant_id),
-            invoice_id,
-        },
-        delegated.clone(),
-    )
-    .await?;
-    let refunded = Invoice::get_by_id(&mut main, invoice_id).await?;
-    assert_eq!(refunded.status, InvoiceStatus::Refunded);
-    assert_eq!(refunded.version, invoice.version + 2);
-    let receipts = payments.receipts();
-    assert_eq!(receipts.len(), 2);
-    for operation in [PaymentOperation::Charge, PaymentOperation::Refund] {
-        assert!(receipts.iter().any(|receipt| receipt.operation == operation
-            && receipt.invoice_id == invoice_id
-            && receipt.amount_cents == 1250));
-    }
-
-    execute(
-        &app,
-        CreateShippingLabel {
-            tenant_id: Some(shipment.tenant_id),
-            shipment_id,
-        },
-        default.clone(),
-    )
-    .await?;
-    let labeled = Shipment::get_by_id(&mut main, shipment_id).await?;
-    assert_eq!(labeled.status, ShipmentStatus::Labeled);
-    let tracking = labeled.tracking_number.unwrap();
-    assert_eq!(carrier.labels()[0].tracking_number, tracking);
-    carrier.set_tracking_status(&tracking, TrackingStatus::InTransit)?;
-    let runner = app.routine_runner().unwrap();
-    assert_eq!(runner.tick_once().await?, 1);
-    let sync = OutboxEntry::filter(OutboxEntry::fields().job_name().eq(SyncShipment::NAME))
-        .first()
-        .exec(&mut main)
-        .await?
-        .unwrap();
-    assert_eq!(process(&app).await?, ProcessOutcome::Acked { id: sync.id });
-    execute(
-        &app,
-        CancelShipment {
-            tenant_id: Some(shipment.tenant_id),
-            shipment_id,
-        },
-        delegated,
-    )
-    .await?;
-    let cancelled = Shipment::get_by_id(&mut main, shipment_id).await?;
-    assert_eq!(cancelled.status, ShipmentStatus::Cancelled);
-    assert_eq!(cancelled.version, shipment.version + 2);
-
-    let to = owner.email;
-    execute(
-        &app,
-        SendInvoiceEmail {
-            tenant_id: Some(invoice.tenant_id),
-            invoice_id,
-            to: to.clone(),
-        },
-        default.clone(),
-    )
-    .await?;
-    execute(
-        &app,
-        SendShipmentAlert {
-            tenant_id: Some(shipment.tenant_id),
-            shipment_id,
-            to: to.clone(),
-        },
-        default.clone(),
-    )
-    .await?;
-    assert_eq!(mailer.sent_messages().len(), 2);
-    assert!(
-        mailer
-            .sent_messages()
-            .iter()
-            .all(|message| message.to == to)
-    );
-
-    execute(&app, rollup(), default.clone()).await?;
-    runner
-        .seed_cursor(
-            PruneAuditTrail::NAME,
-            now() - SignedDuration::from_hours(24),
-        )
-        .await?;
-    assert_eq!(runner.tick_once().await?, 1);
-    let events = audit.events();
-    assert_eq!(events.len(), 4);
-    assert_eq!(events[0].tenant_id, Some(tenant.id));
-    assert_eq!(events[1].detail["status"], "InTransit");
-    assert_eq!(events[2].detail["shipment_count"], 1);
-    assert_eq!(events[2].detail["invoice_count"], 1);
-    assert_eq!(events[3].detail["retention_days"], 30);
-
-    let mut analytics = app.db_for::<AnalyticsDb>()?;
-    let metric = DailyMetric::all()
-        .first()
-        .exec(&mut analytics)
-        .await?
-        .unwrap();
-    assert_eq!(metric.tenant_id, tenant.id);
-    assert_eq!(metric.day, "2026-03-04");
-    assert_eq!(metric.shipment_count, 1);
-    assert_eq!(metric.revenue_cents, 0);
-    let mut refunded = refunded;
-    refunded
-        .update()
-        .status(InvoiceStatus::Paid)
-        .exec(&mut main)
-        .await?;
-    execute(&app, rollup(), JobEnqueueOptions::default()).await?;
-    let metrics = DailyMetric::all().exec(&mut analytics).await?;
-    assert_eq!(metrics.len(), 1);
-    assert_eq!(metrics[0].id, metric.id);
-    assert_eq!(metrics[0].revenue_cents, 1250);
-    Ok(())
-}
-
 #[tokio::test]
 async fn rollup_catch_up_uses_the_scheduled_day() -> Result<()> {
     let Some(pg) = support::Postgres::start()? else {
@@ -482,7 +178,7 @@ async fn rollup_catch_up_uses_the_scheduled_day() -> Result<()> {
     let app = fixture(&pg.url, TestClock::new(now()))?.open().await?;
     let (tenant, _, _, _) = records(&app).await?;
     let runner = app.routine_runner().unwrap();
-    runner.seed_cursor(TrackingSweep::NAME, now()).await?;
+    runner.seed_cursor(TRACKING_SWEEP, now()).await?;
     runner
         .seed_cursor(
             DailyRollupTrigger::NAME,
@@ -1018,7 +714,7 @@ async fn tracking_sweep_records_a_cursor_with_only_the_primary_database() -> Res
             config.to_str().unwrap(),
             "worker",
             "--only",
-            TrackingSweep::NAME,
+            TRACKING_SWEEP,
         ],
         Vec::new(),
     );
@@ -1038,7 +734,7 @@ async fn tracking_sweep_records_a_cursor_with_only_the_primary_database() -> Res
 
 #[tokio::test]
 async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<()> {
-    use dispatch::{AppRoutes, Carrier, DispatchHttp, FraudScorer, Mailer, Payments};
+    use dispatch::{AppRoutes, DispatchHttp, FraudScorer, Mailer, Payments};
     use std::any::type_name;
 
     let dir = tempfile::tempdir()?;
@@ -1110,12 +806,12 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
         (type_name::<IssueRefund>(), "Billing"),
         (type_name::<ChargeInvoice>(), "Billing"),
         (type_name::<FraudScorer>(), "Shipping"),
-        (type_name::<CarrierClient>(), "Shipping"),
-        (type_name::<Carrier>(), "Shipping"),
+        ("dispatch::shipping::carrier::CarrierClient", "Shipping"),
+        ("dispatch::shipping::jobs::Carrier", "Shipping"),
         (type_name::<CreateShippingLabel>(), "Shipping"),
         (type_name::<SyncShipment>(), "Shipping"),
         (type_name::<CancelShipment>(), "Shipping"),
-        (type_name::<TrackingSweep>(), "Shipping"),
+        ("dispatch::shipping::jobs::TrackingSweep", "Shipping"),
         (type_name::<MailerService>(), "Notifications"),
         (type_name::<Mailer>(), "Notifications"),
         (type_name::<SendShipmentAlert>(), "Notifications"),
@@ -1127,7 +823,7 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
     ] {
         assert_eq!(node(ty)["domain"], domain, "{ty}");
     }
-    assert_eq!(node(type_name::<dispatch::Carrier>())["max"], 7);
+    assert_eq!(node("dispatch::shipping::jobs::Carrier")["max"], 7);
     assert_eq!(node(type_name::<CreateShippingLabel>())["cap"], 7);
     let sync = node(type_name::<SyncShipment>());
     assert_eq!(sync["domain"], "Shipping");
@@ -1152,7 +848,7 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
     );
     assert_eq!(
         edge(
-            type_name::<TrackingSweep>(),
+            "dispatch::shipping::jobs::TrackingSweep",
             "enqueue",
             type_name::<SyncShipment>()
         )["owner_domain"],

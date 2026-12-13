@@ -11,20 +11,16 @@ use std::num::NonZeroU32;
 use toasty::Executor;
 
 use crate::{
-    AnalyticsDb, ApproveRefund, AuditEvent, AuditSink, CancelShipmentAction, CarrierClient,
-    DispatchAuth, Invoice, InvoiceId, InvoiceStatus, MailerService, PaymentGateway, Shipment,
-    ShipmentId, ShipmentStatus, Tenant, TenantId,
+    AnalyticsDb, ApproveRefund, AuditEvent, AuditSink, DispatchAuth, Invoice, InvoiceId,
+    InvoiceStatus, MailerService, PaymentGateway, Shipment, ShipmentId, Tenant, TenantId,
     metrics::{utc_midnight, write_daily_metric},
 };
+
+pub use crate::shipping::{CancelShipment, CreateShippingLabel, SyncShipment};
 
 pub struct Payments;
 impl define::Limit for Payments {
     const NAME: &'static str = "payments";
-}
-
-pub struct Carrier;
-impl define::Limit for Carrier {
-    const NAME: &'static str = "carrier";
 }
 
 pub struct Mailer;
@@ -144,142 +140,6 @@ impl define::Job for IssueRefund {
             .version(next_version);
         if !cadre::update_one(&mut tx, update).await? {
             return Err(JobError::retryable("invoice_changed").into());
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateShippingLabel {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<TenantId>,
-    pub shipment_id: ShipmentId,
-}
-
-impl define::Job for CreateShippingLabel {
-    type Inputs = Service<CarrierClient>;
-    const NAME: &'static str = "dispatch.create_shipping_label";
-    const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(12));
-
-    async fn run(self, cx: &JobCx, delivery: Delivery, carrier: Self::Inputs) -> Result<()> {
-        let mut shipment = load_shipment(&mut cx.db(), self.tenant_id, self.shipment_id).await?;
-        if shipment.status != ShipmentStatus::Pending {
-            return Ok(());
-        }
-        let key = delivery.idempotency_key();
-        delivery.ensure_before_deadline(cx)?;
-        let label = carrier.create_label_idempotent(&key, shipment.id)?;
-        shipment
-            .update()
-            .tracking_number(Some(label.tracking_number))
-            .status(ShipmentStatus::Labeled)
-            .exec(&mut cx.db())
-            .await?;
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncShipment {
-    pub tenant_id: TenantId,
-    pub shipment_id: ShipmentId,
-}
-
-pub struct TrackingSweep(Job<SyncShipment>);
-
-impl define::Routine for TrackingSweep {
-    type Inputs = Job<SyncShipment>;
-    const NAME: &'static str = "dispatch.tracking_sweep";
-    const LEASE: Lease = Lease::Exclusive;
-    const CURSOR: Cursor = Cursor::Durable(MissedTickPolicy::Skip);
-
-    fn cadence() -> Cadence {
-        Cadence::every_minutes(5)
-    }
-    fn boot(jobs: Self::Inputs) -> Result<Self> {
-        Ok(Self(jobs))
-    }
-
-    async fn tick(&self, _: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
-        tick.atomic(async |tx| {
-            let fields = Shipment::fields();
-            let shipments = Shipment::filter(fields.status().eq(ShipmentStatus::Labeled))
-                .select((fields.tenant_id(), fields.id()))
-                .exec(tx)
-                .await?;
-            for (tenant_id, shipment_id) in shipments {
-                self.0
-                    .enqueue(
-                        tx,
-                        SyncShipment {
-                            tenant_id,
-                            shipment_id,
-                        },
-                    )
-                    .await?;
-            }
-            Ok(())
-        })
-        .await
-    }
-}
-
-impl define::Job for SyncShipment {
-    type Inputs = (Service<CarrierClient>, Service<AuditSink>);
-    const NAME: &'static str = "dispatch.sync_shipment";
-
-    async fn run(self, cx: &JobCx, _: Delivery, (carrier, audit): Self::Inputs) -> Result<()> {
-        let shipment = load_shipment(&mut cx.db(), Some(self.tenant_id), self.shipment_id).await?;
-        let status = shipment
-            .tracking_number
-            .as_deref()
-            .and_then(|number| carrier.sync_tracking(number));
-        audit.record(audit_event(
-            cx.now_utc(),
-            Some(shipment.tenant_id),
-            "carrier_tracking_sync",
-            json!({
-                "shipment_id": shipment.id,
-                "status": status.map(|value| format!("{value:?}")),
-            }),
-        ));
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CancelShipment {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<TenantId>,
-    pub shipment_id: ShipmentId,
-}
-
-impl define::Job for CancelShipment {
-    type Inputs = Delegated<DispatchAuth>;
-    const NAME: &'static str = "dispatch.cancel_shipment";
-    const MAX_ATTEMPTS: u32 = 3;
-
-    async fn run(self, cx: &JobCx, _: Delivery, auth: Self::Inputs) -> Result<()> {
-        let mut db = cx.db();
-        let mut tx = db.begin().await?;
-        let shipment = load_shipment(&mut tx, self.tenant_id, self.shipment_id).await?;
-        auth.authorize_action_in(&mut tx, CancelShipmentAction, &shipment)
-            .await?;
-        let next_version = shipment
-            .version
-            .checked_add(1)
-            .ok_or_else(|| JobError::dead_letter("shipment_version_overflow"))?;
-        let fields = Shipment::fields();
-        let update = Shipment::filter(fields.tenant_id().eq(shipment.tenant_id))
-            .filter(fields.id().eq(shipment.id))
-            .filter(fields.version().eq(shipment.version))
-            .filter(fields.status().eq(shipment.status))
-            .update()
-            .status(ShipmentStatus::Cancelled)
-            .version(next_version);
-        if !cadre::update_one(&mut tx, update).await? {
-            return Err(JobError::retryable("shipment_changed").into());
         }
         tx.commit().await?;
         Ok(())
@@ -471,7 +331,7 @@ async fn load_invoice(
         .ok_or_else(|| JobError::dead_letter("invoice_not_found").into())
 }
 
-async fn load_shipment(
+pub(crate) async fn load_shipment(
     exec: &mut dyn Executor,
     tenant: Option<TenantId>,
     id: ShipmentId,
@@ -494,7 +354,7 @@ async fn load_shipment(
         .ok_or_else(|| JobError::dead_letter("shipment_not_found").into())
 }
 
-fn audit_event(
+pub(crate) fn audit_event(
     occurred_at: Timestamp,
     tenant_id: Option<TenantId>,
     action: &str,

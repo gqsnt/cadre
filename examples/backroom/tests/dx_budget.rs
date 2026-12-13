@@ -183,12 +183,22 @@ fn check_sources(dir: &Path, example: &str) {
             if path.ends_with("src/handlers.rs") {
                 assert!(code.contains(&extractor));
             }
-            if path.ends_with("src/jobs.rs") {
+            let shipping_jobs = example == "dispatch" && path.ends_with("src/shipping/jobs.rs");
+            if path.ends_with("src/jobs.rs") || shipping_jobs {
                 assert!(code.contains("impldefine::Jobfor"));
                 assert!(code.contains(&format!("Delegated<{app}Auth>")));
-                assert!(code.contains("auth:Self::Inputs"));
-                if example == "dispatch" {
+                if example == "dispatch" && !shipping_jobs {
+                    assert!(
+                        code.contains(
+                            "typeInputs=(Service<PaymentGateway>,Delegated<DispatchAuth>);"
+                        )
+                    );
                     assert!(code.contains("(payments,auth):Self::Inputs"));
+                } else {
+                    assert!(code.contains("auth:Self::Inputs"));
+                    if shipping_jobs {
+                        assert!(code.contains("typeInputs=Delegated<DispatchAuth>;"));
+                    }
                 }
                 forbid(&["impl Job for", "auth:Delegated<"]);
             }

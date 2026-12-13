@@ -14,10 +14,9 @@ use cadre::{
     verify_framework_migrations_applied, verify_migrations_applied,
 };
 use dispatch::{
-    Account, AnalyticsDb, ApproveRefund, AuditSink, CarrierClient, DeviceSessionMeta, DispatchAuth,
+    Account, AnalyticsDb, ApproveRefund, AuditSink, DeviceSessionMeta, DispatchAuth,
     DispatchIdentity, DispatchScopes, FraudScorer, Invoice, InvoiceStatus, MailerConfig,
-    MailerService, Membership, PaymentGateway, PaymentsConfig, Role, ShipmentId, Tenant,
-    TrackingStatus, app,
+    MailerService, Membership, PaymentGateway, PaymentsConfig, Role, Tenant, app,
 };
 use jiff::{SignedDuration, Timestamp};
 use topcoat::session::TokenHash;
@@ -262,59 +261,6 @@ fn providers_boot_from_typed_settings() -> Result<()> {
     let mut payments = config.require::<PaymentsConfig>()?;
     payments.webhook_secret = String::from("short").into();
     assert!(PaymentGateway::boot(cadre::Config(payments)).is_err());
-    Ok(())
-}
-
-#[tokio::test]
-async fn payment_and_carrier_retries_reuse_provider_results() -> Result<()> {
-    let runtime = app()
-        .runtime()
-        .config_document(ConfigDocument::from_toml_str_with_env(
-            include_str!("../cadre.toml"),
-            None,
-            |_| None,
-        )?)
-        .service::<PaymentGateway>()
-        .service::<CarrierClient>()
-        .open()
-        .await?;
-    let payments = runtime.service::<PaymentGateway>()?;
-    let carrier = runtime.service::<CarrierClient>()?;
-    assert!(runtime.primary_db().is_err());
-    assert!(runtime.jobs().is_err());
-    assert!(runtime.service::<AuditSink>().is_err());
-    let payment =
-        payments.charge_idempotent("charge", dispatch::InvoiceId::new(1).unwrap(), 500)?;
-    assert_eq!(
-        payment,
-        payments
-            .clone()
-            .charge_idempotent("charge", payment.invoice_id, 500)?
-    );
-    assert!(
-        payments
-            .charge_idempotent("charge", payment.invoice_id, 600)
-            .is_err()
-    );
-    assert_eq!(payments.receipts().len(), 1);
-    let verifier = payments.webhook_verifier();
-    let signature = verifier.sign(0, b"event");
-    assert!(
-        verifier
-            .verify("0", &signature, b"event", Timestamp::UNIX_EPOCH)
-            .is_ok()
-    );
-
-    let label = carrier.create_label_idempotent("label", ShipmentId::new(1).unwrap())?;
-    assert_eq!(
-        label,
-        carrier.create_label_idempotent("label", ShipmentId::new(1).unwrap())?
-    );
-    carrier.set_tracking_status(&label.tracking_number, TrackingStatus::InTransit)?;
-    assert_eq!(
-        carrier.sync_tracking(&label.tracking_number),
-        Some(TrackingStatus::InTransit)
-    );
     Ok(())
 }
 

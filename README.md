@@ -84,7 +84,7 @@ The prelude keeps HTTP request helpers and `cx.background()` available through `
 ### Choosing background work
 
 - Implement `define::Job` for durable work. Register it with `.job::<J>()` and declare dependencies in `define::Job::Inputs`. In a handler with `jobs: Job<J>`, `jobs.enqueue(&mut tx, job).await?` writes to the outbox in the same transaction as the business change. Both commit or roll back together.
-- Implement `define::Routine` for recurring work. Register it with `.routine::<R>()`. The routine defines its cadence, lease and cursor policy. For example, [Dispatch’s TrackingSweep](examples/dispatch/src/jobs.rs) runs every five minutes and enqueues a `SyncShipment` job for each labeled shipment in an atomic tick.
+- Implement `define::Routine` for recurring work. Register it with `.routine::<R>()`. The routine defines its cadence, lease and cursor policy. For example, [Dispatch’s TrackingSweep](examples/dispatch/src/shipping/jobs.rs) runs every five minutes and enqueues a `SyncShipment` job for each labeled shipment in an atomic tick.
 - Use `cx.background()?.spawn("refresh", async move { refresh().await })?` for supervised, process-local work that can be lost on restart. The runtime can reject a spawn when capacity is full or shutdown has begun.
 
 Use `Service<S>` in handlers, jobs, routines, service boot inputs and HTTP extensions. It dereferences to `S` and `.into_inner()` moves out the value. Jobs and routines can receive `Self::Inputs` directly when every input resolves to itself. Register a service with `.service::<S>()` on the builder or compact plan, or list `Service<S>` in a module’s `Registrations`. A supplied value needs no service implementation.
@@ -117,7 +117,7 @@ cadre::app!()
     .job::<RollupDayMetrics>().max_concurrent(1)
 ```
 
-Use a named `Limit` when jobs compete for the same resource. In [Dispatch](examples/dispatch/src/lib.rs), shipping labels and shipment syncs share four slots per process.
+Use a named `Limit` when jobs compete for the same resource. In [Dispatch Shipping](examples/dispatch/src/shipping.rs), shipping labels and shipment syncs share four slots per process. Handlers enqueue work through `Job<dispatch::CreateShippingLabel>`. Only Shipping can call the carrier adapter.
 
 ```rust
 use cadre::prelude::*;

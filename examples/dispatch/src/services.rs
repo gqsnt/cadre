@@ -9,7 +9,7 @@ use cadre::{Config, Delivery, Error, JobCx, Result, Secret, WebhookVerifier, def
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use crate::models::{InvoiceId, ShipmentId, TenantId};
+use crate::models::{InvoiceId, TenantId};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,109 +187,6 @@ impl PaymentGateway {
         self.receipts
             .lock()
             .expect("payments state mutex")
-            .values()
-            .cloned()
-            .collect()
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CarrierConfig {
-    pub base_url: String,
-    pub token: Secret<String>,
-}
-
-impl define::Config for CarrierConfig {
-    const PATH: &'static str = "services.carrier";
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CarrierLabel {
-    pub shipment_id: ShipmentId,
-    pub tracking_number: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrackingStatus {
-    LabelCreated,
-    InTransit,
-    Delivered,
-}
-
-#[derive(Default)]
-struct CarrierState {
-    labels: HashMap<String, CarrierLabel>,
-    tracking: HashMap<String, TrackingStatus>,
-}
-
-#[derive(Clone)]
-pub struct CarrierClient {
-    state: Arc<Mutex<CarrierState>>,
-}
-
-impl define::Service for CarrierClient {
-    type Inputs = Config<CarrierConfig>;
-
-    fn boot(_: Self::Inputs) -> Result<Self> {
-        Ok(Self {
-            state: Arc::default(),
-        })
-    }
-}
-
-impl CarrierClient {
-    pub fn create_label_idempotent(
-        &self,
-        key: &str,
-        shipment_id: ShipmentId,
-    ) -> Result<CarrierLabel> {
-        if key.is_empty() {
-            return Err(Error::msg("carrier label requires an idempotency key"));
-        }
-        let mut state = self.state.lock().expect("carrier state mutex");
-        if let Some(label) = state.labels.get(key) {
-            if label.shipment_id != shipment_id {
-                return Err(Error::msg("carrier idempotency key already used"));
-            }
-            return Ok(label.clone());
-        }
-        let label = CarrierLabel {
-            shipment_id,
-            tracking_number: format!("DSP-{}-{}", shipment_id, state.labels.len() + 1),
-        };
-        state
-            .tracking
-            .insert(label.tracking_number.clone(), TrackingStatus::LabelCreated);
-        state.labels.insert(key.to_owned(), label.clone());
-        Ok(label)
-    }
-
-    pub fn sync_tracking(&self, tracking_number: &str) -> Option<TrackingStatus> {
-        self.state
-            .lock()
-            .expect("carrier state mutex")
-            .tracking
-            .get(tracking_number)
-            .copied()
-    }
-
-    /// Sets the simulated provider's tracking status for a known label.
-    pub fn set_tracking_status(&self, tracking_number: &str, status: TrackingStatus) -> Result<()> {
-        let mut state = self.state.lock().expect("carrier state mutex");
-        let current = state
-            .tracking
-            .get_mut(tracking_number)
-            .ok_or_else(|| Error::msg("unknown tracking number"))?;
-        *current = status;
-        Ok(())
-    }
-
-    pub fn labels(&self) -> Vec<CarrierLabel> {
-        self.state
-            .lock()
-            .expect("carrier state mutex")
-            .labels
             .values()
             .cloned()
             .collect()

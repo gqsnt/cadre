@@ -9,7 +9,6 @@ use cadre::{
     App, ConfigDocument, Result, Schema,
     data::{CronCursor, OutboxEntry, OutboxState},
     define::Job as _,
-    define::Routine as _,
 };
 
 fn app() -> App {
@@ -90,7 +89,7 @@ async fn selected_worker_and_tracking_sweep_resolve_only_their_inputs() -> Resul
         .tenant_id(tenant.id)
         .reference("SHIP-1")
         .status(ShipmentStatus::Labeled)
-        .created_at(jiff::Timestamp::now())
+        .created_at(jiff::Timestamp::UNIX_EPOCH)
         .exec(&mut main)
         .await?;
     crate::enqueue_sync(scope.db()?, scope.jobs()?, shipment.id).await?;
@@ -118,7 +117,7 @@ async fn selected_worker_and_tracking_sweep_resolve_only_their_inputs() -> Resul
     }
     let sweep = app().run_with(
         args.into_iter()
-            .chain(["worker", "--only", crate::TrackingSweep::NAME]),
+            .chain(["worker", "--only", "dispatch.tracking_sweep"]),
         Vec::new(),
     );
     let cursor = async {

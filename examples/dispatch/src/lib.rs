@@ -1,4 +1,47 @@
 //! Dispatch fulfillment and billing example.
+//!
+//! Producers can enqueue shipping work in their transaction.
+//!
+//! ```
+//! use cadre::prelude::*;
+//! use dispatch::{CreateShippingLabel, ShipmentId, TenantId};
+//!
+//! async fn submit(tx: &mut Tx<'_>, labels: Job<CreateShippingLabel>,
+//!                 tenant_id: TenantId, shipment_id: ShipmentId) -> Result<()> {
+//!     labels.enqueue(tx, CreateShippingLabel { tenant_id: Some(tenant_id), shipment_id }).await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! Shipping owns the carrier adapter.
+//!
+//! ```compile_fail,E0432
+//! use dispatch::CarrierClient;
+//! ```
+//!
+//! ```compile_fail,E0432
+//! use dispatch::services::CarrierClient;
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use dispatch::shipping::carrier::CarrierClient;
+//! ```
+//!
+//! Projecting a worker's inputs confers no access to carrier operations.
+//!
+//! ```compile_fail,E0624
+//! use dispatch::{CreateShippingLabel, ShipmentId};
+//! fn bypass(input: <CreateShippingLabel as cadre::define::Job>::Inputs, id: ShipmentId) {
+//!     let _ = input.create_label_idempotent("key", id);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0624
+//! use dispatch::SyncShipment;
+//! fn bypass(input: <SyncShipment as cadre::define::Job>::Inputs) {
+//!     let _ = input.0.sync_tracking("number");
+//! }
+//! ```
 
 mod audit;
 pub mod auth;
@@ -26,9 +69,9 @@ pub use handlers::{
     logout, payment_webhook, shipment_create_form, shipment_label, shipments_index,
 };
 pub use jobs::{
-    CancelShipment, Carrier, ChargeInvoice, CreateShippingLabel, DailyRollupTrigger, IssueRefund,
-    Mailer, Payments, ProcessPaymentWebhook, PruneAuditTrail, RollupDayMetrics, SendInvoiceEmail,
-    SendShipmentAlert, SyncShipment, TrackingSweep,
+    CancelShipment, ChargeInvoice, CreateShippingLabel, DailyRollupTrigger, IssueRefund, Mailer,
+    Payments, ProcessPaymentWebhook, PruneAuditTrail, RollupDayMetrics, SendInvoiceEmail,
+    SendShipmentAlert, SyncShipment,
 };
 pub use models::{
     ANALYTICS_SCHEMA, Account, AccountId, AnalyticsDb, DailyMetric, DailyMetricId, Invoice,
@@ -38,9 +81,8 @@ pub use models::{
 pub use ops::{audit_summary, backfill_metrics, enqueue_sync, rotate_api_key, seed_demo};
 pub use routes::{AppRoutes, TenantsRoutes};
 pub use services::{
-    AuditConfig, AuditEvent, AuditSink, CarrierClient, CarrierConfig, CarrierLabel, FraudConfig,
-    FraudScorer, MailerConfig, MailerService, PaymentGateway, PaymentOperation, PaymentReceipt,
-    PaymentsConfig, SentMail, TrackingStatus,
+    AuditConfig, AuditEvent, AuditSink, FraudConfig, FraudScorer, MailerConfig, MailerService,
+    PaymentGateway, PaymentOperation, PaymentReceipt, PaymentsConfig, SentMail,
 };
 
 use audit::Audit;
@@ -115,9 +157,3 @@ mod test_postgres;
 #[cfg(test)]
 #[path = "../tests/support/catalog_sqlite.rs"]
 mod catalog_sqlite;
-
-#[cfg(test)]
-mod composition {
-    use cadre::define::Service as _;
-    include!("../tests/support/composition.rs");
-}
