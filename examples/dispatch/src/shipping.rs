@@ -1,7 +1,9 @@
 //! Shipping owns the carrier limit and its members as a unit.
 
 mod carrier;
+pub(crate) mod handlers;
 mod jobs;
+pub(crate) mod routes;
 
 use crate::FraudScorer;
 use cadre::{

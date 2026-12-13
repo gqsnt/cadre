@@ -862,7 +862,7 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
         )["target_domain"],
         "Audit"
     );
-    for (kind, target, domain) in [
+    let route_edges = [
         ("database", type_name::<PrimaryDb>(), "root"),
         ("database", type_name::<AnalyticsDb>(), "root"),
         ("auth", type_name::<dispatch::DispatchAuth>(), "root"),
@@ -871,7 +871,17 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
         ("enqueue", type_name::<ProcessPaymentWebhook>(), "Billing"),
         ("service", type_name::<FraudScorer>(), "Shipping"),
         ("enqueue", type_name::<CreateShippingLabel>(), "Shipping"),
-    ] {
+    ];
+    assert_eq!(
+        tree["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|edge| edge["owner"] == type_name::<AppRoutes>())
+            .count(),
+        route_edges.len()
+    );
+    for (kind, target, domain) in route_edges {
         let dependency = edge(type_name::<AppRoutes>(), kind, target);
         assert_eq!(dependency["owner_domain"], "root");
         assert_eq!(dependency["target_domain"], domain, "{target}");

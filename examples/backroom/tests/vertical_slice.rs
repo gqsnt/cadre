@@ -162,6 +162,36 @@ async fn cli_checks_describes_and_seeds_backroom() {
             .any(|route| { route["method"] == "GET" && route["path"] == "/login" })
     );
 
+    use std::any::type_name;
+    let tree = backroom_command(
+        cwd,
+        ["--config", "backroom.toml", "describe", "--tree", "--json"],
+    );
+    let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+    let edges: Vec<_> = tree["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edge| edge["owner"] == type_name::<AppRoutes>())
+        .map(|edge| {
+            (
+                edge["kind"].as_str().unwrap(),
+                edge["target"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let expected = [
+        ("service", type_name::<backroom::BrandService>()),
+        ("auth", type_name::<BackroomAuth>()),
+        ("database", type_name::<PrimaryDb>()),
+        ("enqueue", type_name::<SendWelcomeEmail>()),
+        ("enqueue", type_name::<NotifyRefund>()),
+    ];
+    assert_eq!(edges.len(), expected.len());
+    for edge in expected {
+        assert!(edges.contains(&edge), "missing {edge:?} in {edges:?}");
+    }
+
     for _ in 0..2 {
         let output = Command::new(example_bin("backroom-seed"))
             .current_dir(cwd)

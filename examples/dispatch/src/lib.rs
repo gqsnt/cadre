@@ -87,7 +87,7 @@ pub use services::{
 
 use audit::Audit;
 use cadre::{
-    Job, Routine, Service,
+    Job, RouteSet, RouteWebhookExt, Routine, Service,
     blueprint::modules::{Capped, Concurrency, High, Normal, PlanRoutes},
     define,
 };
@@ -112,7 +112,22 @@ fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::
     app.auth_managed::<DispatchIdentity>()
         .error_type::<DispatchError>()
         .extend::<DispatchHttp>()
-        .routes::<AppRoutes>()
+        .bind_routes(|r: AppRoutes| {
+            let cors = crate::routes::portal_cors();
+            RouteSet::new(&r.root)
+                .mount(crate::routes::PublicHealth(r.health.clone()))
+                .mount(r.login())
+                .mount(r.login_submit())
+                .mount(r.logout())
+                .mount(r.tenants.clone())
+                .mount(r.create_shipment(cors.clone()))
+                .mount(r.api_refund_invoice(cors))
+                .mount(r.api_tenant_analytics())
+                .mount(
+                    r.payment_webhook()
+                        .webhook_from(PaymentGateway::webhook_verifier),
+                )
+        })
 }
 
 struct Billing;

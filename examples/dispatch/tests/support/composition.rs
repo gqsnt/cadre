@@ -114,7 +114,22 @@ fn inline_shipping() -> cadre::App {
     .auth_managed::<DispatchIdentity>()
     .error_type::<DispatchError>()
     .extend::<DispatchHttp>()
-    .routes_typed_with(|_| Ok(AppRoutes::default()))
+    .bind_routes(|r: AppRoutes| {
+        let cors = crate::routes::portal_cors();
+        RouteSet::new(&r.root)
+            .mount(crate::routes::PublicHealth(r.health.clone()))
+            .mount(r.login())
+            .mount(r.login_submit())
+            .mount(r.logout())
+            .mount(r.tenants.clone())
+            .mount(r.create_shipment(cors.clone()))
+            .mount(r.api_refund_invoice(cors))
+            .mount(r.api_tenant_analytics())
+            .mount(
+                r.payment_webhook()
+                    .webhook_from(PaymentGateway::webhook_verifier),
+            )
+    })
 }
 
 #[tokio::test]

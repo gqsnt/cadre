@@ -7,87 +7,21 @@ use cadre::{
     auth::{Access, TenantScope},
     http::LimitKey,
     prelude::*,
+    route::{PageBinding, RouteBinding},
 };
 use topcoat::router::RouterBuilder;
 
-use crate::{
-    AnalyticsDb, CreateShippingLabel, DispatchAuth, FraudScorer, InvoiceId, IssueRefund,
-    PaymentGateway, ProcessPaymentWebhook, ShipmentId, TenantId, handlers,
-};
+pub use crate::shipping::routes::TenantsRoutes;
+use crate::{InvoiceId, TenantId, handlers};
 
 const TENANT_ID: &str = "tenant_id";
-const SHIPMENT_ID: &str = "shipment_id";
 const INVOICE_ID: &str = "invoice_id";
-
-/// HTML shipments under a caller-supplied tenant scope.
-#[derive(Clone, Debug)]
-pub struct TenantsRoutes {
-    tenant: TenantScope,
-    pub shipments_index: Endpoint<Get, (TenantId,)>,
-    pub shipment_create_form: Endpoint<Post, (TenantId,)>,
-    pub shipment_label: Endpoint<Get, (TenantId, ShipmentId)>,
-}
-
-impl TenantsRoutes {
-    pub fn under(scope: &Scope<(TenantId,)>) -> Self {
-        let shipments = scope.lit("shipments");
-        Self {
-            tenant: TenantScope::new(scope),
-            shipments_index: shipments.get(),
-            shipment_create_form: shipments.post(),
-            shipment_label: shipments
-                .param::<ShipmentId>(SHIPMENT_ID)
-                .lit("label")
-                .get(),
-        }
-    }
-}
-
-impl TypedMountable for TenantsRoutes {
-    type Needs = RouteNeeds<(
-        Auth<DispatchAuth>,
-        Db,
-        Service<FraudScorer>,
-        Job<CreateShippingLabel>,
-    )>;
-
-    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
-        (&self).mount_into_builder(builder)
-    }
-}
-
-impl TypedMountable for &TenantsRoutes {
-    type Needs = <TenantsRoutes as TypedMountable>::Needs;
-
-    fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
-        CheckedRouter::<Self::Needs>::new(builder)
-            .mount(
-                self.shipments_index
-                    .page_with_deps(self.clone(), handlers::shipments_index)
-                    .protected(Guard::Session, Access::tenant(&self.tenant))
-                    .format(Format::Html),
-            )
-            .mount(
-                self.shipment_create_form
-                    .route_with_deps(self.clone(), handlers::shipment_create_form)
-                    .protected(Guard::Session, Access::tenant(&self.tenant))
-                    .format(Format::Html),
-            )
-            .mount(
-                self.shipment_label
-                    .page_deps(handlers::shipment_label)
-                    .protected(Guard::None, Access::signed_url("shipments.label"))
-                    .format(Format::Html),
-            )
-            .into_inner()
-    }
-}
 
 /// Dispatch's complete typed route tree.
 #[derive(Clone)]
 pub struct AppRoutes {
-    root: Scope,
-    api_tenant: TenantScope,
+    pub(crate) root: Scope,
+    pub(crate) api_tenant: TenantScope,
     pub health: HealthRoutes,
     pub login: Endpoint<Get>,
     pub login_submit: Endpoint<Post>,
@@ -140,7 +74,7 @@ impl AppRoutes {
 }
 
 // Managed auth requires an explicit public policy on health endpoints.
-struct PublicHealth(HealthRoutes);
+pub(crate) struct PublicHealth(pub(crate) HealthRoutes);
 
 impl TypedMountable for PublicHealth {
     type Needs = <HealthRoutes as TypedMountable>::Needs;
@@ -150,88 +84,71 @@ impl TypedMountable for PublicHealth {
     }
 }
 
-impl TypedRouteTree for AppRoutes {
-    type Needs = RouteNeeds<(
-        Auth<DispatchAuth>,
-        Db,
-        Db<AnalyticsDb>,
-        Service<FraudScorer>,
-        Service<PaymentGateway>,
-        Job<CreateShippingLabel>,
-        Job<IssueRefund>,
-        Job<ProcessPaymentWebhook>,
-    )>;
+pub(crate) fn portal_cors() -> CorsPolicy {
+    CorsPolicy::origins(["https://portal.dispatch.example"])
+        .allow_headers(["authorization", "content-type", "idempotency-key"])
+        .max_age(Duration::from_secs(600))
+}
 
-    fn root_scope(&self) -> &Scope {
-        &self.root
+impl AppRoutes {
+    pub(crate) fn login(&self) -> PageBinding<(), Self> {
+        self.login
+            .page_with_deps(self.clone(), handlers::login_page)
+            .protected(Guard::None, Access::Public)
+            .format(Format::Html)
     }
 
-    fn mount_typed(self, router: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
-        let cors = CorsPolicy::origins(["https://portal.dispatch.example"])
-            .allow_headers(["authorization", "content-type", "idempotency-key"])
-            .max_age(Duration::from_secs(600));
-        router
-            .mount(PublicHealth(self.health.clone()))
-            .mount(
-                self.login
-                    .page_with_deps(self.clone(), handlers::login_page)
-                    .protected(Guard::None, Access::Public)
-                    .format(Format::Html),
-            )
-            .mount(
-                self.login_submit
-                    .route_with_deps(self.clone(), handlers::login_submit)
-                    .guest_csrf()
-                    .protected(Guard::None, Access::Public)
-                    .format(Format::Html)
-                    .pre_auth_rate_limited("dispatch.login", quota(5, 5, LimitKey::Ip)),
-            )
-            .mount(
-                self.logout
-                    .route_with_deps(self.clone(), handlers::logout)
-                    .protected(Guard::Session, Access::Authenticated)
-                    .format(Format::Html),
-            )
-            .mount(&self.tenants)
-            .mount(
-                self.api_create_shipment
-                    .route_deps(handlers::api_create_shipment)
-                    .protected(Guard::Bearer, Access::tenant(&self.api_tenant))
-                    .format(Format::Json)
-                    .body_limit(32 * 1024)
-                    .cors(cors.clone())
-                    .rate_limited(
-                        "dispatch.api.shipments",
-                        RateLimit::both(
-                            quota(30, 10, LimitKey::ApiToken),
-                            quota(60, 20, LimitKey::Ip),
-                        ),
-                    ),
-            )
-            .mount(
-                self.api_refund_invoice
-                    .route_deps(handlers::api_refund_invoice)
-                    .protected(Guard::Bearer, Access::tenant(&self.api_tenant))
-                    .format(Format::Json)
-                    .cors(cors),
-            )
-            .mount(
-                self.api_tenant_analytics
-                    .route_deps(handlers::api_tenant_analytics)
-                    .protected(Guard::Bearer, Access::tenant(&self.api_tenant))
-                    .format(Format::Json),
-            )
-            .mount(
-                self.payment_webhook
-                    .route_deps(handlers::payment_webhook)
-                    .protected(Guard::None, Access::Public)
-                    .format(Format::Json)
-                    .webhook_from(PaymentGateway::webhook_verifier),
-            )
+    pub(crate) fn login_submit(
+        &self,
+    ) -> RouteBinding<Post, (), Self, RouteNeeds<handlers::SessionInputs>> {
+        self.login_submit
+            .route_with_deps(self.clone(), handlers::login_submit)
+            .guest_csrf()
+            .protected(Guard::None, Access::Public)
+            .format(Format::Html)
+            .pre_auth_rate_limited("dispatch.login", quota(5, 5, LimitKey::Ip))
+    }
+
+    pub(crate) fn logout(
+        &self,
+    ) -> RouteBinding<Post, (), Self, RouteNeeds<handlers::SessionInputs>> {
+        self.logout
+            .route_with_deps(self.clone(), handlers::logout)
+            .protected(Guard::Session, Access::Authenticated)
+            .format(Format::Html)
+    }
+
+    pub(crate) fn api_refund_invoice(
+        &self,
+        cors: CorsPolicy,
+    ) -> RouteBinding<Post, (TenantId, InvoiceId), (), RouteNeeds<handlers::RefundInputs>> {
+        self.api_refund_invoice
+            .route_deps(handlers::api_refund_invoice)
+            .protected(Guard::Bearer, Access::tenant(&self.api_tenant))
+            .format(Format::Json)
+            .cors(cors)
+    }
+
+    pub(crate) fn api_tenant_analytics(
+        &self,
+    ) -> RouteBinding<Get, (TenantId,), (), RouteNeeds<handlers::AnalyticsInputs>> {
+        self.api_tenant_analytics
+            .route_deps(handlers::api_tenant_analytics)
+            .protected(Guard::Bearer, Access::tenant(&self.api_tenant))
+            .format(Format::Json)
+    }
+
+    pub(crate) fn payment_webhook(
+        &self,
+    ) -> RouteBinding<Post, (), (), RouteNeeds<handlers::WebhookInputs>> {
+        self.payment_webhook
+            .route_deps(handlers::payment_webhook)
+            .protected(Guard::None, Access::Public)
+            .format(Format::Json)
     }
 }
 
-fn quota(per_min: u32, burst: u32, key: LimitKey) -> RateLimit {
+pub(crate) fn quota(per_min: u32, burst: u32, key: LimitKey) -> RateLimit {
     RateLimit::per_min(NonZeroU32::new(per_min).expect("positive Dispatch quota"))
         .burst(NonZeroU32::new(burst).expect("positive Dispatch burst"))
         .by(key)

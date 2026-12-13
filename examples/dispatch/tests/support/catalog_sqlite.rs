@@ -19,6 +19,22 @@ fn app() -> App {
 }
 
 #[tokio::test]
+async fn checked_router_mounts_every_dispatch_endpoint() -> Result<()> {
+    // Opening the real app verifies every endpoint against its original scope's route IDs.
+    let config =
+        ConfigDocument::from_toml_str_with_env(include_str!("../../cadre.toml"), None, |_| None)?;
+    let runtime = app().test().config_document(config).open().await?;
+    for path in ["/livez", "/readyz"] {
+        let request = http::Request::get(path).body(topcoat::router::Body::empty())?;
+        assert_eq!(
+            runtime.router().handle(request).await.status(),
+            http::StatusCode::OK
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn selected_worker_and_tracking_sweep_resolve_only_their_inputs() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let config = dir.path().join("cadre.toml");

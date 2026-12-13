@@ -5,20 +5,17 @@
 //! so it mounts cleanly under both `/orgs/{org_id}` and `/legacy/orgs/{org_id}`
 //! with isolated `RouteId`s, tenant membership checks, links, forms, and redirects.
 
-use std::num::NonZeroU32;
-
 use cadre::{
-    Guard, GuestCsrfExt, RateLimit,
+    Guard,
     auth::{Access, TenantScope},
-    http::LimitKey,
     prelude::*,
     route::UnmountedEndpoints,
 };
 use topcoat::router::{Router, RouterBuilder};
 
 use crate::{
-    BackroomAuth, BrandService, handlers,
-    jobs::{NotifyRefund, SendWelcomeEmail},
+    BackroomAuth, handlers,
+    jobs::NotifyRefund,
     models::{OrderId, OrgId},
 };
 
@@ -108,8 +105,8 @@ impl TypedMountable for &OrdersRoutes {
 /// Complete typed route tree for Backroom.
 #[derive(Clone, Debug)]
 pub struct AppRoutes {
-    root: Scope,
-    api_tenant: TenantScope,
+    pub(crate) root: Scope,
+    pub(crate) api_tenant: TenantScope,
     pub home: Endpoint<Get>,
     pub health: HealthRoutes,
     pub signup: Endpoint<Post>,
@@ -173,91 +170,12 @@ impl AppRoutes {
 }
 
 // The default HealthRoutes mount omits the policy required by managed auth.
-struct PublicHealth(HealthRoutes);
+pub(crate) struct PublicHealth(pub(crate) HealthRoutes);
 
 impl TypedMountable for PublicHealth {
     type Needs = <HealthRoutes as TypedMountable>::Needs;
 
     fn mount_into_builder(self, builder: RouterBuilder) -> RouterBuilder {
         self.0.mount_public(builder)
-    }
-}
-
-impl TypedRouteTree for AppRoutes {
-    type Needs = RouteNeeds<(
-        Auth<BackroomAuth>,
-        Db,
-        Service<BrandService>,
-        Job<SendWelcomeEmail>,
-        Job<NotifyRefund>,
-    )>;
-
-    fn root_scope(&self) -> &Scope<()> {
-        &self.root
-    }
-
-    fn mount_typed(self, router: CheckedRouter<Self::Needs>) -> CheckedRouter<Self::Needs> {
-        router
-            .mount(PublicHealth(self.health.clone()))
-            .mount(
-                self.home
-                    .page_with_deps(self.clone(), handlers::home)
-                    .protected(Guard::Session, Access::Public)
-                    .format(Format::Html),
-            )
-            .mount(
-                self.signup
-                    .route_with_deps(self.clone(), handlers::signup)
-                    .guest_csrf()
-                    .protected(Guard::None, Access::Public)
-                    .format(Format::Html)
-                    .pre_auth_rate_limited(
-                        "backroom.signup",
-                        RateLimit::per_min(NonZeroU32::new(5).unwrap())
-                            .burst(NonZeroU32::new(5).unwrap())
-                            .by(LimitKey::Ip),
-                    ),
-            )
-            .mount(
-                self.login
-                    .page_with(self.clone(), handlers::login_page)
-                    .protected(Guard::None, Access::Public)
-                    .format(Format::Html),
-            )
-            .mount(
-                self.session_reset
-                    .route_with_deps(self.clone(), handlers::session_reset)
-                    .csrf_exempt()
-                    .protected(Guard::None, Access::Public)
-                    .format(Format::Html),
-            )
-            .mount(
-                self.login_submit
-                    .route_with_deps(self.clone(), handlers::login)
-                    .guest_csrf()
-                    .protected(Guard::None, Access::Public)
-                    .format(Format::Html)
-                    .pre_auth_rate_limited(
-                        "backroom.login",
-                        RateLimit::per_min(NonZeroU32::new(5).unwrap())
-                            .burst(NonZeroU32::new(5).unwrap())
-                            .by(LimitKey::Ip),
-                    ),
-            )
-            .mount(
-                self.logout
-                    .route_with_deps(self.clone(), handlers::logout)
-                    .protected(Guard::Session, Access::Authenticated)
-                    .format(Format::Html),
-            )
-            .mount(&self.orders)
-            .mount(&self.legacy_orders)
-            .mount(
-                self.api_refund_json
-                    .route_deps(handlers::api_refund_json)
-                    .body_limit(16 * 1024)
-                    .protected(Guard::Bearer, Access::tenant(&self.api_tenant))
-                    .format(Format::Json),
-            )
     }
 }

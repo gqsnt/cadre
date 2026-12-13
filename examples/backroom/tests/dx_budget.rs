@@ -135,17 +135,16 @@ fn check_sources(dir: &Path, example: &str) {
             "const OPEN_DATABASES",
         ]);
         if path.ends_with("src/lib.rs") {
-            let finalize = if example == "starter" {
-                ".bind_routes(|r:AppRoutes|"
-            } else {
-                ".routes::<AppRoutes>()"
-            };
-            assert!(
-                code.contains(finalize),
-                "{example} must finalize with {finalize}"
+            assert_eq!(
+                code.matches(".bind_routes(|r:AppRoutes|").count(),
+                1,
+                "{example} must finalize with checked bind_routes"
             );
+            assert!(code.contains("RouteSet::new(&r.root).mount("));
         }
-        if path.ends_with("src/handlers.rs") {
+        let shipping_handlers = example == "dispatch" && path.ends_with("src/shipping/handlers.rs");
+        let handlers = path.ends_with("src/handlers.rs") || shipping_handlers;
+        if handlers {
             forbid(&[
                 "Conn<",
                 ":Conn",
@@ -180,7 +179,7 @@ fn check_sources(dir: &Path, example: &str) {
                 );
                 forbid(&["type AppAuth="]);
             }
-            if path.ends_with("src/handlers.rs") {
+            if handlers {
                 assert!(code.contains(&extractor));
             }
             let shipping_jobs = example == "dispatch" && path.ends_with("src/shipping/jobs.rs");
@@ -202,14 +201,31 @@ fn check_sources(dir: &Path, example: &str) {
                 }
                 forbid(&["impl Job for", "auth:Delegated<"]);
             }
-            if path.ends_with("src/routes.rs") {
-                let needs = code
-                    .split_once("implTypedRouteTreeforAppRoutes{typeNeeds=RouteNeeds<")
-                    .and_then(|(_, rest)| rest.split_once(';'));
+            forbid(&[
+                "impl TypedRouteTree for AppRoutes",
+                "impl TypedMountable for AppRoutes",
+                "AppRoutes::Needs",
+                ".routes::<AppRoutes>",
+                ".routes_with(",
+            ]);
+            // No single route needs jobs from both of these independent handlers.
+            // Check aliases and helper signatures as well as associated types.
+            let (first, second) = if example == "dispatch" {
+                ("Job<CreateShippingLabel>", "Job<IssueRefund>")
+            } else {
+                ("Job<SendWelcomeEmail>", "Job<NotifyRefund>")
+            };
+            for declaration in code.split([';', '{', '}']) {
                 assert!(
-                    needs.is_some_and(|(inputs, _)| inputs.contains(&extractor)),
-                    "{example} must declare {extractor} in AppRoutes::Needs"
+                    !(declaration.contains(&extractor)
+                        && declaration.contains(first)
+                        && declaration.contains(second)),
+                    "{} repeats the root route requirements",
+                    path.display()
                 );
+            }
+            if path.ends_with("src/shipping/routes.rs") {
+                assert!(code.contains("typeNeeds=RouteNeeds<handlers::CreateInputs>;"));
             }
         }
         if path.ends_with("main.rs") {
@@ -231,8 +247,11 @@ fn check_sources(dir: &Path, example: &str) {
                 "SyncCarrierTracking",
                 "RollupDailyMetrics",
             ]);
-            if path.ends_with("src/handlers.rs") {
-                assert_eq!(code.matches(".enqueue(").count(), 3);
+            if shipping_handlers {
+                assert_eq!(code.matches(".enqueue(").count(), 1);
+                assert!(code.contains("labels.enqueue("));
+            } else if handlers {
+                assert_eq!(code.matches(".enqueue(").count(), 2);
                 assert_eq!(
                     code.matches(
                         "refunds.delegated(ActorId::from_display(proof.user().id)).enqueue("
@@ -258,7 +277,7 @@ fn check_sources(dir: &Path, example: &str) {
                 ".housekeeping(",
                 "JobEnqueueOptions",
             ]);
-            if path.ends_with("src/handlers.rs") {
+            if handlers {
                 assert_eq!(code.matches(".enqueue(").count(), 2);
             }
             if path.ends_with("src/lib.rs") {
