@@ -174,6 +174,34 @@ fn check_sources(dir: &Path, example: &str) {
             } else {
                 "Dispatch"
             };
+            if path.ends_with("src/lib.rs") {
+                assert_eq!(code.matches(".register::<").count(), 1, "{example}");
+                let (databases, registrations) = code
+                    .split_once(".register::<(")
+                    .expect("register an inline tuple after the databases");
+                assert!(databases.contains(".database::<"));
+                assert!(!registrations.contains(".database::<"));
+                let (_, schedules) = registrations
+                    .split_once(")>()")
+                    .expect("close the registration tuple");
+                let (cadences, _) = schedules
+                    .split_once(".auth_managed::<")
+                    .expect("keep routines before managed auth");
+                if example == "dispatch" {
+                    assert_eq!(
+                        cadences,
+                        concat!(
+                            ".routine::<shipping::TrackingSweep>(Cadence::every_minutes(5))",
+                            ".routine::<DailyRollupTrigger>(Cadence::daily_at(2,0,\"America/New_York\"))",
+                            ".routine::<PruneAuditTrail>(Cadence::daily_at(3,0,\"Europe/Paris\"))",
+                        )
+                    );
+                }
+                forbid(&[".module::<", ".domain(", "impl define::Module"]);
+            }
+            if path.ends_with("src/shipping.rs") {
+                assert!(code.contains("pub(crate)typeRegistrations=("));
+            }
             let extractor = format!("Auth<{app}Auth>");
             if path.ends_with("src/auth.rs") {
                 let alias = format!("type{app}Auth=ManagedAuth<{app}Identity>;");

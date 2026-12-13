@@ -1,10 +1,10 @@
-use super::{Carrier, CarrierClient, Shipping, TrackingSweep};
+use super::{Carrier, CarrierClient, Registrations, TrackingSweep};
 use crate::{
     ANALYTICS_SCHEMA, AnalyticsDb, AppRoutes, AuditConfig, AuditSink, CancelShipment,
     ChargeInvoice, CreateShippingLabel, DailyRollupTrigger, DispatchError, DispatchHttp,
     DispatchIdentity, FraudScorer, IssueRefund, Mailer, MailerService, PRIMARY_SCHEMA,
     PaymentGateway, Payments, ProcessPaymentWebhook, PruneAuditTrail, RollupDayMetrics,
-    SendInvoiceEmail, SendShipmentAlert, SyncShipment, audit::Audit,
+    SendInvoiceEmail, SendShipmentAlert, SyncShipment,
 };
 use cadre::Priority::{High, Low, Normal};
 use cadre::prelude::*;
@@ -32,18 +32,18 @@ impl TypedRouteTree for Routes {
 
 #[test]
 fn fragments_compose_in_either_order() {
-    let app = cadre::app!().into_builder().module::<Shipping>();
-    let _ = app
-        .module::<Audit>()
+    let _ = cadre::app!()
+        .into_builder()
+        .register::<(Service<FraudScorer>, Registrations, Service<AuditSink>)>()
         .routine::<TrackingSweep>(Cadence::every_minutes(5))
         .routine::<PruneAuditTrail>(Cadence::daily_at(3, 0, "Europe/Paris"))
         .auth_managed::<DispatchIdentity>()
         .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .routes::<Routes>();
 
-    let app = cadre::app!().into_builder().module::<Audit>();
-    let _ = app
-        .module::<Shipping>()
+    let _ = cadre::app!()
+        .into_builder()
+        .register::<(Service<AuditSink>, Service<FraudScorer>, Registrations)>()
         .routine::<TrackingSweep>(Cadence::every_minutes(5))
         .routine::<PruneAuditTrail>(Cadence::daily_at(3, 0, "Europe/Paris"))
         .auth_managed::<DispatchIdentity>()
@@ -54,8 +54,7 @@ fn fragments_compose_in_either_order() {
 #[test]
 fn compact_plan_accepts_audit_before_shipping_with_a_route_factory() {
     let _ = cadre::app!()
-        .module::<Audit>()
-        .module::<Shipping>()
+        .register::<(Service<AuditSink>, Service<FraudScorer>, Registrations)>()
         .routine::<TrackingSweep>(Cadence::every_minutes(5))
         .routine::<PruneAuditTrail>(Cadence::daily_at(3, 0, "Europe/Paris"))
         .auth_managed::<DispatchIdentity>()
@@ -71,7 +70,7 @@ fn shipping_accepts_a_provided_sink() -> Result<()> {
     }))?;
     let _ = cadre::app!()
         .provide(sink)
-        .module::<Shipping>()
+        .register::<(Service<FraudScorer>, Registrations)>()
         .routine::<TrackingSweep>(Cadence::every_minutes(5))
         .auth_managed::<DispatchIdentity>()
         .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
@@ -79,42 +78,34 @@ fn shipping_accepts_a_provided_sink() -> Result<()> {
     Ok(())
 }
 
-fn inline_shipping() -> cadre::App {
-    let app = cadre::app!()
+fn fluent_app() -> cadre::App {
+    cadre::app!()
         .into_builder()
         .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
         .database::<AnalyticsDb>(ANALYTICS_SCHEMA)
-        .domain("Billing", |app| {
-            app.service::<PaymentGateway>()
-                .concurrency::<Payments>(2, |p| {
-                    p.job::<ProcessPaymentWebhook>(High)
-                        .job::<IssueRefund>(High)
-                        .job::<ChargeInvoice>(Normal)
-                })
-        });
-    let app = app.domain("Shipping", |app| {
-        app.service::<FraudScorer>()
-            .service::<CarrierClient>()
-            .concurrency::<Carrier>(4, |group| {
-                group
-                    .job::<CreateShippingLabel>(High)
-                    .job::<SyncShipment>(Low)
-                    .max_concurrent(2)
-            })
-            .job::<CancelShipment>()
-    });
-    let app = app
-        .domain("Notifications", |app| {
-            app.service::<MailerService>()
-                .concurrency::<Mailer>(2, |m| {
-                    m.job::<SendShipmentAlert>(High)
-                        .job::<SendInvoiceEmail>(Normal)
-                })
+        .service::<PaymentGateway>()
+        .concurrency::<Payments>(2, |p| {
+            p.job::<ProcessPaymentWebhook>(High)
+                .job::<IssueRefund>(High)
+                .job::<ChargeInvoice>(Normal)
         })
-        .domain("Reporting", |app| {
-            app.job::<RollupDayMetrics>().max_concurrent(1)
-        });
-    app.domain("Audit", |app| app.service::<AuditSink>())
+        .service::<FraudScorer>()
+        .service::<CarrierClient>()
+        .concurrency::<Carrier>(4, |group| {
+            group
+                .job::<CreateShippingLabel>(High)
+                .job::<SyncShipment>(Low)
+                .max_concurrent(2)
+        })
+        .job::<CancelShipment>()
+        .service::<MailerService>()
+        .concurrency::<Mailer>(2, |m| {
+            m.job::<SendShipmentAlert>(High)
+                .job::<SendInvoiceEmail>(Normal)
+        })
+        .job::<RollupDayMetrics>()
+        .max_concurrent(1)
+        .service::<AuditSink>()
         .routine::<TrackingSweep>(Cadence::every_minutes(5))
         .routine::<DailyRollupTrigger>(Cadence::daily_at(2, 0, "America/New_York"))
         .routine::<PruneAuditTrail>(Cadence::daily_at(3, 0, "Europe/Paris"))
@@ -140,7 +131,7 @@ fn inline_shipping() -> cadre::App {
 }
 
 #[tokio::test]
-async fn named_and_inline_shipping_describe_the_same_app() -> Result<()> {
+async fn tuple_and_fluent_declarations_describe_the_same_app() -> Result<()> {
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
         .filter(|dir| !dir.is_empty())
         .expect("Cargo must supply CARGO_MANIFEST_DIR at test runtime");
@@ -154,14 +145,14 @@ async fn named_and_inline_shipping_describe_the_same_app() -> Result<()> {
         OsStr::new("describe"),
     ];
     for flags in [&["--json"][..], &["--tree", "--json"]] {
-        let mut named = Vec::new();
-        let mut inline = Vec::new();
+        let mut registered = Vec::new();
+        let mut fluent = Vec::new();
         let args = args.into_iter().chain(flags.iter().map(OsStr::new));
-        crate::app().run_with(args.clone(), &mut named).await?;
-        inline_shipping().run_with(args, &mut inline).await?;
+        crate::app().run_with(args.clone(), &mut registered).await?;
+        fluent_app().run_with(args, &mut fluent).await?;
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&named)?,
-            serde_json::from_slice::<serde_json::Value>(&inline)?
+            serde_json::from_slice::<serde_json::Value>(&registered)?,
+            serde_json::from_slice::<serde_json::Value>(&fluent)?
         );
     }
     Ok(())

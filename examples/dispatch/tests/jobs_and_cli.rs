@@ -775,11 +775,12 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
     app().run_with(args, &mut human).await?;
     let human = String::from_utf8(human)?;
     for expected in [
-        "Shipping",
-        "Audit",
-        "needs service Audit::AuditSink",
-        "enqueues Shipping::SyncShipment",
-        "enqueues Reporting::RollupDayMetrics",
+        "\nroot\n",
+        "job CreateShippingLabel",
+        "service AuditSink",
+        "needs service AuditSink",
+        "enqueues SyncShipment",
+        "enqueues RollupDayMetrics",
         "limit Carrier (carrier) max=4",
         "priority=low cap=2 limit=carrier",
     ] {
@@ -814,90 +815,70 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
             .find(|n| n["rust_type"] == ty)
             .unwrap()
     };
-    for (ty, domain) in [
-        (type_name::<PrimaryDb>(), "root"),
-        (type_name::<AnalyticsDb>(), "root"),
-        (type_name::<AppRoutes>(), "root"),
-        (type_name::<DispatchHttp>(), "root"),
-        (type_name::<PaymentGateway>(), "Billing"),
-        (type_name::<Payments>(), "Billing"),
-        (type_name::<ProcessPaymentWebhook>(), "Billing"),
-        (type_name::<IssueRefund>(), "Billing"),
-        (type_name::<ChargeInvoice>(), "Billing"),
-        (type_name::<FraudScorer>(), "Shipping"),
-        ("dispatch::shipping::carrier::CarrierClient", "Shipping"),
-        ("dispatch::shipping::jobs::Carrier", "Shipping"),
-        (type_name::<CreateShippingLabel>(), "Shipping"),
-        (type_name::<SyncShipment>(), "Shipping"),
-        (type_name::<CancelShipment>(), "Shipping"),
-        ("dispatch::shipping::jobs::TrackingSweep", "root"),
-        (type_name::<MailerService>(), "Notifications"),
-        (type_name::<Mailer>(), "Notifications"),
-        (type_name::<SendShipmentAlert>(), "Notifications"),
-        (type_name::<SendInvoiceEmail>(), "Notifications"),
-        (type_name::<RollupDayMetrics>(), "Reporting"),
-        (type_name::<DailyRollupTrigger>(), "root"),
-        (type_name::<AuditSink>(), "Audit"),
-        (type_name::<PruneAuditTrail>(), "root"),
+    for ty in [
+        type_name::<PrimaryDb>(),
+        type_name::<AnalyticsDb>(),
+        type_name::<AppRoutes>(),
+        type_name::<DispatchHttp>(),
+        type_name::<PaymentGateway>(),
+        type_name::<Payments>(),
+        type_name::<ProcessPaymentWebhook>(),
+        type_name::<IssueRefund>(),
+        type_name::<ChargeInvoice>(),
+        type_name::<FraudScorer>(),
+        "dispatch::shipping::carrier::CarrierClient",
+        "dispatch::shipping::jobs::Carrier",
+        type_name::<CreateShippingLabel>(),
+        type_name::<SyncShipment>(),
+        type_name::<CancelShipment>(),
+        "dispatch::shipping::jobs::TrackingSweep",
+        type_name::<MailerService>(),
+        type_name::<Mailer>(),
+        type_name::<SendShipmentAlert>(),
+        type_name::<SendInvoiceEmail>(),
+        type_name::<RollupDayMetrics>(),
+        type_name::<DailyRollupTrigger>(),
+        type_name::<AuditSink>(),
+        type_name::<PruneAuditTrail>(),
     ] {
-        assert_eq!(node(ty)["domain"], domain, "{ty}");
+        assert_eq!(node(ty)["domain"], "root", "{ty}");
     }
     assert_eq!(node("dispatch::shipping::jobs::Carrier")["max"], 7);
     assert_eq!(node(type_name::<CreateShippingLabel>())["cap"], 7);
     let sync = node(type_name::<SyncShipment>());
-    assert_eq!(sync["domain"], "Shipping");
+    assert_eq!(sync["domain"], "root");
     assert_eq!(sync["priority"], "low");
     assert_eq!(sync["cap"], 3);
     assert_eq!(sync["limit"], "carrier");
-    let edge = |owner: &str, kind: &str, target: &str| {
-        tree["edges"]
+    let assert_edge = |owner: &str, kind: &str, target: &str| {
+        let dependency = tree["edges"]
             .as_array()
             .unwrap()
             .iter()
             .find(|e| e["owner"] == owner && e["kind"] == kind && e["target"] == target)
-            .unwrap()
+            .unwrap_or_else(|| panic!("missing edge {owner} {kind} {target}"));
+        assert_eq!(dependency["owner_domain"], "root", "{owner}");
+        assert_eq!(dependency["target_domain"], "root", "{target}");
     };
-    assert_eq!(
-        edge(
-            type_name::<SyncShipment>(),
-            "service",
-            type_name::<AuditSink>()
-        )["target_domain"],
-        "Audit"
+    assert_edge(
+        "dispatch::shipping::jobs::TrackingSweep",
+        "enqueue",
+        type_name::<SyncShipment>(),
     );
-    for (owner, target, domain) in [
-        (
-            "dispatch::shipping::jobs::TrackingSweep",
-            type_name::<SyncShipment>(),
-            "Shipping",
-        ),
-        (
-            type_name::<DailyRollupTrigger>(),
-            type_name::<RollupDayMetrics>(),
-            "Reporting",
-        ),
-    ] {
-        let dependency = edge(owner, "enqueue", target);
-        assert_eq!(dependency["owner_domain"], "root");
-        assert_eq!(dependency["target_domain"], domain);
-    }
-    assert_eq!(
-        edge(
-            type_name::<dispatch::DispatchHttp>(),
-            "service",
-            type_name::<AuditSink>()
-        )["target_domain"],
-        "Audit"
+    assert_edge(
+        type_name::<DailyRollupTrigger>(),
+        "enqueue",
+        type_name::<RollupDayMetrics>(),
     );
     let route_edges = [
-        ("database", type_name::<PrimaryDb>(), "root"),
-        ("database", type_name::<AnalyticsDb>(), "root"),
-        ("auth", type_name::<dispatch::DispatchAuth>(), "root"),
-        ("service", type_name::<PaymentGateway>(), "Billing"),
-        ("enqueue", type_name::<IssueRefund>(), "Billing"),
-        ("enqueue", type_name::<ProcessPaymentWebhook>(), "Billing"),
-        ("service", type_name::<FraudScorer>(), "Shipping"),
-        ("enqueue", type_name::<CreateShippingLabel>(), "Shipping"),
+        ("database", type_name::<PrimaryDb>()),
+        ("database", type_name::<AnalyticsDb>()),
+        ("auth", type_name::<dispatch::DispatchAuth>()),
+        ("service", type_name::<PaymentGateway>()),
+        ("enqueue", type_name::<IssueRefund>()),
+        ("enqueue", type_name::<ProcessPaymentWebhook>()),
+        ("service", type_name::<FraudScorer>()),
+        ("enqueue", type_name::<CreateShippingLabel>()),
     ];
     assert_eq!(
         tree["edges"]
@@ -908,19 +889,17 @@ async fn describe_tree_tracks_checked_dispatch_dependencies_offline() -> Result<
             .count(),
         route_edges.len()
     );
-    for (kind, target, domain) in route_edges {
-        let dependency = edge(type_name::<AppRoutes>(), kind, target);
-        assert_eq!(dependency["owner_domain"], "root");
-        assert_eq!(dependency["target_domain"], domain, "{target}");
+    for (kind, target) in route_edges {
+        assert_edge(type_name::<AppRoutes>(), kind, target);
     }
-    for (owner, domain) in [
-        (type_name::<ProcessPaymentWebhook>(), "Billing"),
-        (type_name::<RollupDayMetrics>(), "Reporting"),
-        (type_name::<PruneAuditTrail>(), "root"),
+    for owner in [
+        type_name::<SyncShipment>(),
+        type_name::<DispatchHttp>(),
+        type_name::<ProcessPaymentWebhook>(),
+        type_name::<RollupDayMetrics>(),
+        type_name::<PruneAuditTrail>(),
     ] {
-        let dependency = edge(owner, "service", type_name::<AuditSink>());
-        assert_eq!(dependency["owner_domain"], domain);
-        assert_eq!(dependency["target_domain"], "Audit");
+        assert_edge(owner, "service", type_name::<AuditSink>());
     }
     Ok(())
 }

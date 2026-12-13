@@ -43,7 +43,6 @@
 //! }
 //! ```
 
-mod audit;
 pub mod auth;
 pub mod extensions;
 pub mod handlers;
@@ -85,11 +84,7 @@ pub use services::{
     PaymentGateway, PaymentOperation, PaymentReceipt, PaymentsConfig, SentMail,
 };
 
-use audit::Audit;
-use cadre::{
-    Cadence, Capped, Concurrency, High, Job, Normal, RouteSet, RouteWebhookExt, Service, define,
-};
-use shipping::Shipping;
+use cadre::{Cadence, Capped, Concurrency, High, Job, Normal, RouteSet, RouteWebhookExt, Service};
 
 /// Declares Dispatch's databases, services, jobs, routines, and HTTP application.
 pub fn app() -> cadre::App {
@@ -97,16 +92,28 @@ pub fn app() -> cadre::App {
 }
 
 fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::App {
-    let app = cadre::app!()
+    cadre::app!()
         .database::<cadre::PrimaryDb>(primary)
         .database::<AnalyticsDb>(analytics)
-        .module::<Billing>();
-    let app = app.module::<Shipping>();
-    let app = app
-        .module::<Notifications>()
-        .module::<Reporting>()
-        .module::<Audit>();
-    app.routine::<shipping::TrackingSweep>(Cadence::every_minutes(5))
+        .register::<(
+            Service<PaymentGateway>,
+            Concurrency<
+                Payments,
+                2,
+                (
+                    High<ProcessPaymentWebhook>,
+                    High<IssueRefund>,
+                    Normal<ChargeInvoice>,
+                ),
+            >,
+            Service<FraudScorer>,
+            shipping::Registrations,
+            Service<MailerService>,
+            Concurrency<Mailer, 2, (High<SendShipmentAlert>, Normal<SendInvoiceEmail>)>,
+            Capped<Job<RollupDayMetrics>, 1>,
+            Service<AuditSink>,
+        )>()
+        .routine::<shipping::TrackingSweep>(Cadence::every_minutes(5))
         .routine::<DailyRollupTrigger>(Cadence::daily_at(2, 0, "America/New_York"))
         .routine::<PruneAuditTrail>(Cadence::daily_at(3, 0, "Europe/Paris"))
         .auth_managed::<DispatchIdentity>()
@@ -128,38 +135,6 @@ fn app_with_schemas(primary: cadre::Schema, analytics: cadre::Schema) -> cadre::
                         .webhook_from(PaymentGateway::webhook_verifier),
                 )
         })
-}
-
-struct Billing;
-
-impl define::Module for Billing {
-    type Registrations = (
-        Service<PaymentGateway>,
-        Concurrency<
-            Payments,
-            2,
-            (
-                High<ProcessPaymentWebhook>,
-                High<IssueRefund>,
-                Normal<ChargeInvoice>,
-            ),
-        >,
-    );
-}
-
-struct Notifications;
-
-impl define::Module for Notifications {
-    type Registrations = (
-        Service<MailerService>,
-        Concurrency<Mailer, 2, (High<SendShipmentAlert>, Normal<SendInvoiceEmail>)>,
-    );
-}
-
-struct Reporting;
-
-impl define::Module for Reporting {
-    type Registrations = Capped<Job<RollupDayMetrics>, 1>;
 }
 
 #[cfg(test)]

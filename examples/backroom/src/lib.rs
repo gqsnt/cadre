@@ -49,13 +49,12 @@ fn pre_auth_quota() -> RateLimit {
 pub fn app() -> cadre::App {
     cadre::app!()
         .database::<cadre::PrimaryDb>(PRIMARY_SCHEMA)
-        .service::<MailProvider>()
-        .service::<BrandService>()
-        .job::<ArchiveOrder>()
-        .concurrency::<Mailer>(2, |mail| {
-            mail.job::<NotifyRefund>(Priority::High)
-                .job::<SendWelcomeEmail>(Priority::Normal)
-        })
+        .register::<(
+            Service<MailProvider>,
+            Service<BrandService>,
+            Job<ArchiveOrder>,
+            Concurrency<Mailer, 2, (High<NotifyRefund>, Normal<SendWelcomeEmail>)>,
+        )>()
         .auth_managed::<BackroomIdentity>()
         .error_type::<BackroomError>()
         .bind_routes(|r: AppRoutes| {
