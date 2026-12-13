@@ -2642,7 +2642,7 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
         };
         let mut tx = db.begin().await.unwrap();
         let arbiter = app.admission().unwrap();
-        let id = arbiter
+        let result = arbiter
             .producer()
             .enqueue_with(
                 &mut tx,
@@ -2652,10 +2652,23 @@ async fn m5_archive_order_requires_live_delegated_admin_authority() {
                 },
                 options,
             )
-            .await
-            .unwrap();
+            .await;
         tx.commit().await.unwrap();
 
+        if matches!(authority, Authority::Service) {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected_error.unwrap()), "{error}");
+            assert!(OutboxEntry::all().exec(&mut db).await.unwrap().is_empty());
+            let stored = Order::filter(Order::fields().id().eq(order.id))
+                .exec(&mut db)
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(stored.status, order.status);
+            assert_eq!(stored.version, order.version);
+            continue;
+        }
+        let id = result.unwrap();
         if matches!(authority, Authority::DemotedAfterEnqueue) {
             let changed = toasty::sql::statement(
                 "UPDATE memberships SET role = 'staff' WHERE user_id = ?1 AND org_id = ?2",

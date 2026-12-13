@@ -524,7 +524,8 @@ pub trait JobInputs: Resolve<Output = Self::Values> {
 #[diagnostic::on_unimplemented(
     message = "cannot enqueue `{Self}` without proof that its inputs are delegation-free",
     note = "for jobs with Delegated inputs, call .delegated(actor) before .enqueue or .enqueue_with",
-    note = "for a generic plain enqueue helper, require J: cadre::jobs::PlainJob"
+    note = "for a generic plain enqueue helper, require J: cadre::jobs::PlainJob",
+    note = "actorless schedules require PlainJob. Use CronSchedule::new_with_options with .delegated(actor)"
 )]
 pub trait PlainJob: Job<Inputs: sealed::PlainInputs> {}
 
@@ -604,6 +605,9 @@ impl<D: Database> JobInputs for Db<D> {
 impl<B: AuthBackend> Resolve for Delegated<B> {
     type Output = Self;
     fn resolve(cx: &InputsContext<'_>) -> Result<Self::Output> {
+        if matches!(cx.0.auth.kind(), JobAuthKind::Service) {
+            return Err(JobError::dead_letter("delegated_authority_required").into());
+        }
         Ok(Self {
             auth: cx.0.auth.clone(),
             slot: cx
@@ -1024,6 +1028,7 @@ type JobDispatchFn = Arc<
 pub(crate) struct RegisteredJob {
     pub(crate) execution: Execution,
     database: TypeId,
+    requires_delegation: bool,
     pub(crate) type_id: TypeId,
     pub(crate) name: &'static str,
     pub(crate) queue: &'static str,
@@ -1188,6 +1193,13 @@ impl JobRegistry {
             )));
         }
 
+        if spec.requires_delegation && matches!(options.authority, EnqueueAuthority::Service) {
+            return Err(Error::msg(format!(
+                "delegated_authority_required: job `{}@v{}` requires a delegated actor. Use JobEnqueueOptions::default().delegated(actor)",
+                spec.name, spec.version
+            )));
+        }
+
         let max_attempts = options.max_attempts.unwrap_or(spec.max_attempts);
         if max_attempts == 0 {
             return Err(Error::msg("job max_attempts must be at least 1"));
@@ -1322,6 +1334,8 @@ impl JobRegistryBuilder {
             ));
             return self;
         }
+        let mut needs = JobNeeds::default();
+        J::Inputs::describe(&mut needs);
         let dispatch: JobDispatchFn = Arc::new(|payload_json, cx, delivery| {
             Box::pin(async move {
                 let job: J = serde_json::from_str(&payload_json).map_err(|e| {
@@ -1339,6 +1353,7 @@ impl JobRegistryBuilder {
             key,
             RegisteredJob {
                 execution: J::EXECUTION,
+                requires_delegation: !needs.delegated_auth.is_empty(),
                 database: TypeId::of::<Q::Db>(),
                 type_id: TypeId::of::<J>(),
                 name: J::NAME,

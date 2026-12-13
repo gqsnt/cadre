@@ -1,6 +1,6 @@
 use std::{marker::PhantomData, num::NonZeroU32};
 
-use crate::{CronPattern, CronSchedule, Job, MissedTickPolicy, ScheduleExpr};
+use crate::{CronPattern, CronSchedule, Job, MissedTickPolicy, PlainJob, ScheduleExpr};
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use topcoat::{Error, Result};
 
@@ -33,7 +33,10 @@ impl<J: Job> JobSchedules<'_, J> {
         id: impl Into<String>,
         mins: i64,
         make_job: impl Fn(Timestamp) -> J + Send + Sync + 'static,
-    ) -> SchedulePolicy<'_> {
+    ) -> SchedulePolicy<'_>
+    where
+        J: PlainJob,
+    {
         self.schedules.add_minutes(id, mins, make_job)
     }
 
@@ -42,7 +45,10 @@ impl<J: Job> JobSchedules<'_, J> {
         id: impl Into<String>,
         seconds: i64,
         make_job: impl Fn(Timestamp) -> J + Send + Sync + 'static,
-    ) -> SchedulePolicy<'_> {
+    ) -> SchedulePolicy<'_>
+    where
+        J: PlainJob,
+    {
         self.schedules.add(
             id,
             ScheduleExpr::every(SignedDuration::from_secs(seconds)),
@@ -58,7 +64,10 @@ impl<J: Job> JobSchedules<'_, J> {
         second: u8,
         tz: &str,
         make_job: impl Fn(Timestamp) -> J + Send + Sync + 'static,
-    ) -> SchedulePolicy<'_> {
+    ) -> SchedulePolicy<'_>
+    where
+        J: PlainJob,
+    {
         self.schedules.add(
             id,
             ScheduleExpr::daily_at(hour, minute, second, tz),
@@ -72,7 +81,10 @@ impl<J: Job> JobSchedules<'_, J> {
         expr: &str,
         tz: &str,
         make_job: impl Fn(Timestamp) -> J + Send + Sync + 'static,
-    ) -> SchedulePolicy<'_> {
+    ) -> SchedulePolicy<'_>
+    where
+        J: PlainJob,
+    {
         self.schedules.add_cron(id, expr, tz, make_job)
     }
 }

@@ -158,10 +158,9 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
         default.clone(),
     )
     .await?;
-    assert_eq!(
-        Invoice::get_by_id(&mut main, invoice_id).await?.status,
-        InvoiceStatus::Paid
-    );
+    let paid = Invoice::get_by_id(&mut main, invoice_id).await?;
+    assert_eq!(paid.status, InvoiceStatus::Paid);
+    let receipts_before = payments.receipts().len();
     let unauthorized = enqueue(
         &app,
         IssueRefund {
@@ -170,11 +169,24 @@ async fn workers_apply_provider_and_delegated_changes() -> Result<()> {
         },
         default.clone(),
     )
-    .await?;
-    assert_eq!(
-        process(&app).await?,
-        ProcessOutcome::DeadLettered { id: unauthorized }
+    .await
+    .unwrap_err();
+    assert!(
+        unauthorized
+            .to_string()
+            .contains("delegated_authority_required"),
+        "{unauthorized}"
     );
+    assert!(
+        OutboxEntry::filter(OutboxEntry::fields().job_name().eq(IssueRefund::NAME))
+            .exec(&mut main)
+            .await?
+            .is_empty()
+    );
+    let unchanged = Invoice::get_by_id(&mut main, invoice_id).await?;
+    assert_eq!(unchanged.status, paid.status);
+    assert_eq!(unchanged.version, paid.version);
+    assert_eq!(payments.receipts().len(), receipts_before);
     execute(
         &app,
         IssueRefund {

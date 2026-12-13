@@ -1273,7 +1273,7 @@ impl Job for ServiceCheckJob {
 
 #[tokio::test]
 async fn jobcx_service_and_delegated_authority_reloads_fresh_grants() {
-    let db = fresh_db().await;
+    let mut db = fresh_db().await;
     let clock = TestClock::new(t0());
     let auth = MemAuthBackend::default();
     auth.users.lock().unwrap().insert(10, TestUser { id: 10 });
@@ -1313,20 +1313,22 @@ async fn jobcx_service_and_delegated_authority_reloads_fresh_grants() {
         ProcessOutcome::Acked { id: sid }
     );
 
-    // 2. Service-authorized row trying to call authorize_delegated fails closed -> dead-letter!
-    let bad_svc = {
-        let mut tx = handle.begin().await.unwrap();
-        let id = registry
-            .enqueue_in(
-                &mut tx,
-                DelegatedArchiveJob { record_tenant: 1 },
-                JobEnqueueOptions::default(), // Service, NOT Delegated!
-            )
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
-        id
-    };
+    // 2. Reject new service enqueues, and fail closed for pre-existing rows.
+    let mut tx = handle.begin().await.unwrap();
+    let error = registry
+        .enqueue_in(
+            &mut tx,
+            DelegatedArchiveJob { record_tenant: 1 },
+            JobEnqueueOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("delegated_authority_required"));
+    tx.commit().await.unwrap();
+    assert_eq!(OutboxEntry::all().exec(&mut db).await.unwrap().len(), 1);
+    let bad_svc = legacy_service_row(&mut db, DelegatedArchiveJob { record_tenant: 1 })
+        .await
+        .id;
     assert_eq!(
         pool.process_one(CancellationToken::new()).await.unwrap(),
         ProcessOutcome::DeadLettered { id: bad_svc }
@@ -1484,4 +1486,116 @@ async fn worker_reads_and_writes_the_registered_secondary_database() {
             2
         );
     }
+}
+
+// Simulate an older producer that persisted service authority without checking job inputs.
+async fn legacy_service_row<J: Job>(db: &mut toasty::Db, job: J) -> OutboxEntry {
+    OutboxEntry::create()
+        .queue("default")
+        .state(OutboxState::Ready)
+        .job_name(J::NAME)
+        .job_version(i64::from(J::VERSION))
+        .payload_json(serde_json::to_string(&job).unwrap())
+        .auth_kind("service")
+        .generation(0)
+        .attempt(1)
+        .max_attempts(i64::from(J::MAX_ATTEMPTS))
+        .run_at(t0())
+        .created_at(t0())
+        .exec(db)
+        .await
+        .unwrap()
+}
+
+#[derive(Serialize, Deserialize)]
+struct CountRuns;
+
+impl Job for CountRuns {
+    type Inputs = (
+        cadre_jobs::Shared<Arc<AtomicUsize>>,
+        ((), (cadre_jobs::Delegated<MemAuthBackend>,)),
+    );
+    const NAME: &'static str = "test.count_runs";
+
+    async fn run(
+        self,
+        _: &JobCx,
+        _: Delivery,
+        (calls, _): <Self::Inputs as cadre_jobs::JobInputs>::Values,
+    ) -> Result<()> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn nested_delegation_checked_at_cron_enqueue_and_before_user_code() -> Result<()> {
+    use cadre_jobs::{CronConfig, CronSchedule, CronScheduler, ScheduleExpr};
+
+    let mut db = fresh_db().await;
+    let clock = TestClock::new(t0());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = JobRegistry::builder()
+        .register_on::<DefaultQueue, CountRuns>()
+        .with_service(calls.clone())
+        .with_delegated_auth::<MemAuthBackend, _>(MemAuthBackend::default())
+        .build()?;
+    let pool = WorkerPool::new(
+        db.clone(),
+        clock.clone(),
+        registry.clone(),
+        WorkerConfig::default(),
+    )?;
+
+    let legacy = legacy_service_row(&mut db, CountRuns).await;
+    assert_eq!(
+        pool.process_one(CancellationToken::new()).await?,
+        ProcessOutcome::DeadLettered { id: legacy.id }
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let dead = OutboxEntry::all().exec(&mut db).await?.remove(0);
+    assert_eq!(dead.state, OutboxState::Dead);
+    assert!(
+        dead.last_error
+            .unwrap()
+            .contains("delegated_authority_required")
+    );
+
+    let schedule = CronSchedule::new_with_options(
+        "count",
+        ScheduleExpr::every(SignedDuration::from_mins(1))?,
+        |ts| {
+            let options = JobEnqueueOptions::default();
+            if ts == t0() + SignedDuration::from_mins(1) {
+                (CountRuns, options)
+            } else {
+                (CountRuns, options.delegated(ActorId::new("10")))
+            }
+        },
+    );
+    let scheduler = CronScheduler::new(
+        db.clone(),
+        clock.clone(),
+        registry,
+        vec![schedule],
+        CronConfig::default(),
+    )?;
+    scheduler.seed_cursor("count", t0()).await?;
+    clock.advance(SignedDuration::from_mins(1));
+    let error = scheduler.tick_once().await.unwrap_err().to_string();
+    assert!(error.contains("delegated_authority_required"), "{error}");
+    assert_eq!(OutboxEntry::all().exec(&mut db).await?.len(), 1);
+    assert!(cadre_data::CronTick::all().exec(&mut db).await?.is_empty());
+
+    clock.advance(SignedDuration::from_mins(1));
+    let report = scheduler.tick_once().await?;
+    assert_eq!(report.committed.len(), 1);
+    assert_eq!(
+        pool.process_one(CancellationToken::new()).await?,
+        ProcessOutcome::Acked {
+            id: report.committed[0].2
+        }
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
 }

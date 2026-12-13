@@ -27,7 +27,7 @@ use crate::{
     flash::PurgeExpiredFlash,
     idempotency::PurgeExpiredIdempotency,
     job::{
-        DefaultQueue, Job, JobEnqueueOptions, JobId, JobRegistry, JobRegistryBuilder,
+        DefaultQueue, Job, JobEnqueueOptions, JobId, JobRegistry, JobRegistryBuilder, PlainJob,
         redacted_error_string,
     },
 };
@@ -751,7 +751,7 @@ impl CronSchedule {
     #[must_use]
     pub fn new<J, F>(id: impl Into<String>, expr: ScheduleExpr, make_job: F) -> Self
     where
-        J: Job,
+        J: PlainJob,
         F: Fn(Timestamp) -> J + Send + Sync + 'static,
     {
         Self::new_with_options(id, expr, move |ts| {

@@ -1425,3 +1425,54 @@ async fn late(_: &Cx, _: LateInputs) -> Result<&'static str> {{ Ok("ok") }}
         ".service::<Late>() or .provide(...) or Service<Late> in a module",
     );
 }
+
+#[test]
+fn actorless_schedules_require_plain_jobs() {
+    let calls = [
+        ("minutes", r#"s.every_minutes("m", 1, make)"#),
+        ("seconds", r#"s.every_seconds("s", 1, make)"#),
+        ("daily", r#"s.daily_at("d", 0, 0, 0, "UTC", make)"#),
+        ("cron", r#"s.cron("c", "* * * * *", "UTC", make)"#),
+        ("new", r#"cadre::CronSchedule::new("n", expr, make)"#),
+    ];
+    let source = |inputs: &str, body: &str| {
+        format!(
+            r#"
+#[derive(cadre::serde::Serialize, cadre::serde::Deserialize)]
+#[serde(crate = "cadre::serde", bound = "")]
+struct Report<B>(std::marker::PhantomData<B>);
+impl<B: cadre::AuthBackend> define::Job for Report<B> {{
+    const NAME: &'static str = "report";
+    type Inputs = {inputs};
+    async fn run(self, _: &JobCx, _: Delivery, _: Self::Inputs) -> Result<()> {{ Ok(()) }}
+}}
+fn schedule<B: cadre::AuthBackend>(s: &mut cadre::JobSchedules<Report<B>>, expr: cadre::ScheduleExpr) {{
+    let make = |_| Report::<B>(std::marker::PhantomData);
+    {body}
+}}
+"#
+        )
+    };
+    let delegated = "(Service<String>, ((), (Delegated<B>,)))";
+    for (name, call) in calls {
+        compile_fail(
+            name,
+            &source(delegated, &format!("let _ = {call};")),
+            &["error[E0277]", "PlainJob", "CronSchedule::new_with_options"],
+        );
+    }
+    let body = calls.map(|(_, call)| format!("let _ = {call};")).join("\n");
+    let (success, stderr) = compile(&source("(Service<String>, ((), Db))", &body));
+    assert!(success, "{stderr}");
+
+    let (success, stderr) = compile(&source(
+        delegated,
+        r#"
+        let _ = cadre::JobSchedules::<Report<B>>::collect();
+        let _ = cadre::CronSchedule::new_with_options("delegated", expr, move |ts| {
+            (make(ts), JobEnqueueOptions::default().delegated(cadre::ActorId::new("7")))
+        });
+        "#,
+    ));
+    assert!(success, "{stderr}");
+}

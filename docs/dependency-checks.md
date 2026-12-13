@@ -118,6 +118,8 @@ Generic helpers that enqueue directly can require `J: cadre::jobs::PlainJob`. Ca
 
 This check proves that the typed caller supplied an actor ID when the input tree requires one. It cannot verify the ID's source, current membership or permission. Low-level `RequestJobProducer`, `JobProducer` and registry calls remain dynamic, including in scripts. Workers still enforce authority at execution.
 
+The four `JobSchedules` factories and `CronSchedule::new` require `PlainJob`. For scheduled work with even a nested `Delegated<B>`, use `CronSchedule::new_with_options` and return `(job, JobEnqueueOptions::default().delegated(actor))` on each tick. Dynamic schedules and raw enqueue calls reject service authority before inserting an outbox row. Workers dead-letter legacy service rows for these jobs before calling `run`.
+
 Both `authorize_action` and `authorize_action_in` require `DelegatedAction<B, R>` for the exact backend and resource, as does [the direct helper](../crates/cadre-auth/src/delegated.rs). The marker extends `Action<B, R>` and requires matching tenant ID types. It permits a runtime check. Only an allow decision after reloading the actor and any tenant membership grants access.
 
 [App::background](../crates/cadre/src/blueprint.rs) plans selected work at startup. A narrow worker (`--only`) still comes from the fully checked builder. It checks selectors and work settings, collects selected job and routine needs, checks delegated backend compatibility and follows transitive service dependencies. It opens primary plus needed databases and resolves requested services without booting the HTTP tree. Success here does not validate unrelated service configuration.
