@@ -1,0 +1,49 @@
+[package]
+name = "dispatch-next"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+default-run = "dispatch-next"
+
+[dependencies]
+cadre = { path = "../../crates/cadre" }
+garde = { workspace = true, features = ["derive", "email"] }
+getrandom = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+jiff = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+toasty = { workspace = true, features = ["default", "postgresql", "jiff"] }
+topcoat = { workspace = true, features = ["cookie", "router", "session", "view"] }
+
+[dev-dependencies]
+http-body-util = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+
+[[bin]]
+name = "dispatch-next-seed"
+path = "src/bin/seed.rs"
+
+[[bin]]
+name = "dispatch-next-reconcile-dead"
+path = "src/bin/reconcile_dead.rs"
+
+[[bin]]
+name = "dispatch-next-backfill-metrics"
+path = "src/bin/backfill_metrics.rs"
+
+[[bin]]
+name = "dispatch-next-audit-summary"
+path = "src/bin/audit_summary.rs"
+
+[[bin]]
+name = "dispatch-next-rotate-api-key"
+path = "src/bin/rotate_api_key.rs"
+
+[[bin]]
+name = "dispatch-next-enqueue-sync"
+path = "src/bin/enqueue_sync.rs"

@@ -1,0 +1,168 @@
+/* Starter Kit theme — customized from the built-in Topcoat Neutral theme (MIT).
+   Supports explicit Light (`data-theme="light"`), explicit Dark (`class="dark"` /
+   `data-theme="dark"`), and OS-following System (`data-theme="system"`) without JavaScript. */
+
+@import "tailwindcss" source(none);
+
+@source "./src/**/*.rs";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-surface-muted: var(--surface-muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-border: var(--border);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --shadow-xs: var(--shadow-xs);
+  --shadow-sm: var(--shadow-sm);
+}
+
+:root {
+  /* Warm paper surfaces + deep slate ink */
+  --background: oklch(0.985 0.004 85);
+  --foreground: oklch(0.22 0.015 260);
+  --card: oklch(0.998 0.002 85);
+  --card-foreground: oklch(0.22 0.015 260);
+  --popover: oklch(0.998 0.002 85);
+  --popover-foreground: oklch(0.22 0.015 260);
+  --surface-muted: oklch(0.958 0.006 85);
+  --muted-foreground: oklch(0.47 0.015 260);
+  --primary: oklch(0.26 0.032 258);
+  --primary-foreground: oklch(0.985 0.004 85);
+  --destructive: oklch(0.54 0.195 26);
+  --destructive-foreground: oklch(0.99 0.008 26);
+  --success: oklch(0.48 0.125 152);
+  --warning: oklch(0.56 0.135 72);
+  --border: oklch(0.89 0.008 85);
+  --ring: oklch(0.36 0.045 258);
+  --sidebar: oklch(0.995 0.003 85);
+  --sidebar-foreground: oklch(0.22 0.015 260);
+  --sidebar-primary: oklch(0.26 0.032 258);
+  --sidebar-primary-foreground: oklch(0.985 0.004 85);
+  --sidebar-accent: color-mix(in oklab, var(--sidebar-foreground) 8%, var(--sidebar));
+  --sidebar-accent-foreground: oklch(0.22 0.015 260);
+  --sidebar-border: oklch(0.89 0.008 85);
+  --sidebar-ring: oklch(0.36 0.045 258);
+  --shadow-xs: 0 1px 2px oklch(0.22 0.02 260 / 6%);
+  --shadow-sm:
+    0 1px 2px oklch(0.22 0.02 260 / 7%),
+    0 4px 12px -4px oklch(0.22 0.02 260 / 6%);
+}
+
+.dark {
+  --background: oklch(0.165 0.014 260);
+  --foreground: oklch(0.935 0.006 85);
+  --card: oklch(0.21 0.015 260);
+  --card-foreground: oklch(0.935 0.006 85);
+  --popover: oklch(0.21 0.015 260);
+  --popover-foreground: oklch(0.935 0.006 85);
+  --surface-muted: oklch(0.255 0.016 260);
+  --muted-foreground: oklch(0.71 0.012 260);
+  --primary: oklch(0.92 0.01 85);
+  --primary-foreground: oklch(0.19 0.016 260);
+  --destructive: oklch(0.66 0.18 25);
+  --destructive-foreground: oklch(0.14 0.02 25);
+  --success: oklch(0.72 0.13 152);
+  --warning: oklch(0.78 0.13 78);
+  --border: oklch(0.31 0.015 260);
+  --ring: oklch(0.68 0.03 258);
+  --sidebar: oklch(0.21 0.015 260);
+  --sidebar-foreground: oklch(0.935 0.006 85);
+  --sidebar-primary: oklch(0.92 0.01 85);
+  --sidebar-primary-foreground: oklch(0.19 0.016 260);
+  --sidebar-accent: color-mix(in oklab, var(--sidebar-foreground) 10%, var(--sidebar));
+  --sidebar-accent-foreground: oklch(0.935 0.006 85);
+  --sidebar-border: oklch(0.31 0.015 260);
+  --sidebar-ring: oklch(0.68 0.03 258);
+  --shadow-xs: 0 1px 2px oklch(0 0 0 / 28%);
+  --shadow-sm:
+    0 1px 2px oklch(0 0 0 / 32%),
+    0 6px 16px -6px oklch(0 0 0 / 36%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] {
+    --background: oklch(0.165 0.014 260);
+    --foreground: oklch(0.935 0.006 85);
+    --card: oklch(0.21 0.015 260);
+    --card-foreground: oklch(0.935 0.006 85);
+    --popover: oklch(0.21 0.015 260);
+    --popover-foreground: oklch(0.935 0.006 85);
+    --surface-muted: oklch(0.255 0.016 260);
+    --muted-foreground: oklch(0.71 0.012 260);
+    --primary: oklch(0.92 0.01 85);
+    --primary-foreground: oklch(0.19 0.016 260);
+    --destructive: oklch(0.66 0.18 25);
+    --destructive-foreground: oklch(0.14 0.02 25);
+    --success: oklch(0.72 0.13 152);
+    --warning: oklch(0.78 0.13 78);
+    --border: oklch(0.31 0.015 260);
+    --ring: oklch(0.68 0.03 258);
+    --sidebar: oklch(0.21 0.015 260);
+    --sidebar-foreground: oklch(0.935 0.006 85);
+    --sidebar-primary: oklch(0.92 0.01 85);
+    --sidebar-primary-foreground: oklch(0.19 0.016 260);
+    --sidebar-accent: color-mix(in oklab, var(--sidebar-foreground) 10%, var(--sidebar));
+    --sidebar-accent-foreground: oklch(0.935 0.006 85);
+    --sidebar-border: oklch(0.31 0.015 260);
+    --sidebar-ring: oklch(0.68 0.03 258);
+    --shadow-xs: 0 1px 2px oklch(0 0 0 / 28%);
+    --shadow-sm:
+      0 1px 2px oklch(0 0 0 / 32%),
+      0 6px 16px -6px oklch(0 0 0 / 36%);
+  }
+}
+
+@layer base {
+  body {
+    @apply bg-background font-sans text-foreground;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+}
+
+.welcome {
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  align-items: center;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 1.25rem;
+  overflow: hidden;
+  margin-block: 4vh;
+  box-shadow: var(--shadow-sm);
+}
+.welcome-copy { padding: clamp(1.6rem, 5vw, 3.25rem); grid-area: 1/1; min-width: 0 }
+.welcome-copy h1 { font-size: clamp(2.4rem, 5vw, 3.75rem); line-height: 1.08; letter-spacing: -.055em; font-weight: 650; margin-block: 1.25rem; overflow-wrap: anywhere }
+.welcome-copy h1 + p { color: var(--muted-foreground); line-height: 1.65; margin-bottom: 1.6rem }
+.welcome-art { width: 100%; height: 100%; background: #192d49; grid-area: 1/2 }
+@media (max-width: 720px) {
+  .welcome { grid-template-columns: 1fr; margin: 0 }
+  .welcome-copy { grid-area: 2/1 }
+  .welcome-art { grid-area: 1/1; height: 15rem }
+}

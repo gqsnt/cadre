@@ -1,0 +1,175 @@
+/* Neutral, the built-in Topcoat theme.
+
+   The theme is a small set of design tokens. Components refer to tokens only,
+   never to raw colors, so a project restyles itself by editing the values in
+   `:root` and `.dark` below.
+
+     --background              the page background
+     --foreground              text and iconography on the background
+     --card                    cards and panel backgrounds
+     --card-foreground         text and iconography on cards and panels
+     --popover                 floating menu and popover backgrounds
+     --popover-foreground      text and iconography on floating surfaces
+     --muted-foreground        secondary text: captions, descriptions, placeholders
+     --primary                 the emphasis color: primary actions, selection, highlights
+     --primary-foreground      text on a primary-filled surface
+     --destructive             destructive actions and error states
+     --destructive-foreground  text on a destructive-filled surface
+     --border                  hairline borders and dividers
+     --ring                    the focus ring
+     --sidebar                 the sidebar background
+     --sidebar-foreground      sidebar text and icons
+     --sidebar-primary         primary actions inside the sidebar
+     --sidebar-primary-foreground  text on sidebar primary actions
+     --sidebar-accent          sidebar hover and selected backgrounds
+     --sidebar-accent-foreground   text on sidebar accents
+     --sidebar-border          sidebar borders and dividers
+     --sidebar-ring            sidebar focus rings
+     --shadow-xs               a subtle shadow for raised controls
+     --shadow-sm               a shadow for raised surfaces: cards, menus
+
+   Shadows are disabled by default. To enable them, replace the shadow values
+   in `:root` and `.dark` with the commented values beside them. Use `0 0 #0000`
+   to disable a shadow. Tailwind combines shadows and focus rings in one
+   `box-shadow`, so `none` would also break the ring.
+
+   Components derive hover and press states from their fill or foreground
+   color at reduced opacity. The sidebar has its own accent token for
+   interactive rows, so it can be themed independently.
+
+   The Geist font is not bundled here; provide it with topcoat-font. */
+
+@import "tailwindcss" source(none);
+
+/* Scan the project's Rust sources for the Tailwind classes they use. This
+   file is installed at the project root, so `./src` is the crate's source. */
+@source "./src/**/*.rs";
+
+/* Dark mode is opted into by putting the `dark` class on an ancestor,
+   typically <html>. */
+@custom-variant dark (&:is(.dark *));
+
+/* Expose the tokens as Tailwind utilities (`bg-background`, `text-primary`,
+   `border-border`, ...). The indirection through plain variables on `:root`
+   and `.dark` is what lets the values swap when the color scheme changes. */
+@theme inline {
+  --font-sans: ui-sans-serif, system-ui, sans-serif;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --shadow-xs: var(--shadow-xs);
+  --shadow-sm: var(--shadow-sm);
+}
+
+:root {
+  /* Atelier: warm clay, paper and ink. Contrast checked for body text (>= 7:1)
+     and muted text (>= 4.5:1) on the paper background. */
+  --background: oklch(0.975 0.014 75);
+  --foreground: oklch(0.25 0.03 45);
+  --card: oklch(0.993 0.008 80);
+  --card-foreground: oklch(0.25 0.03 45);
+  --popover: oklch(0.993 0.008 80);
+  --popover-foreground: oklch(0.25 0.03 45);
+  --muted-foreground: oklch(0.47 0.035 50);
+  --primary: oklch(0.52 0.14 40);
+  --primary-foreground: oklch(0.99 0.01 80);
+  --destructive: oklch(0.5 0.18 27);
+  --destructive-foreground: oklch(0.99 0.012 27);
+  --border: oklch(0.88 0.03 70);
+  --ring: oklch(0.52 0.14 40);
+  --sidebar: oklch(0.95 0.025 75);
+  --sidebar-foreground: oklch(0.25 0.03 45);
+  --sidebar-primary: oklch(0.52 0.14 40);
+  --sidebar-primary-foreground: oklch(0.99 0.01 80);
+  --sidebar-accent: color-mix(in oklab, var(--sidebar-foreground) 10%, var(--sidebar));
+  --sidebar-accent-foreground: oklch(0.25 0.03 45);
+  --sidebar-border: oklch(0.88 0.03 70);
+  --sidebar-ring: oklch(0.52 0.14 40);
+  --clay: oklch(0.9 0.05 60);
+  --sage: oklch(0.45 0.06 145);
+  --sage-soft: oklch(0.93 0.04 145);
+  --ochre: oklch(0.88 0.09 80);
+  --shadow-xs: 0 1px 2px oklch(0.3 0.04 45 / 12%);
+  --shadow-sm:
+    0 1px 2px oklch(0.3 0.04 45 / 10%),
+    0 4px 14px -4px oklch(0.3 0.04 45 / 16%);
+}
+
+@theme inline {
+  --font-serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  --color-clay: var(--clay);
+  --color-sage: var(--sage);
+  --color-sage-soft: var(--sage-soft);
+  --color-ochre: var(--ochre);
+  --shadow-card: var(--shadow-sm);
+}
+
+@layer base {
+  body {
+    @apply bg-background font-sans text-foreground antialiased;
+  }
+  h1, h2, h3 {
+    @apply font-serif tracking-tight;
+  }
+  a {
+    @apply underline-offset-4;
+  }
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-ring;
+  }
+}
+
+@layer components {
+  .field {
+    @apply flex flex-col gap-1 text-sm font-medium;
+  }
+  .input {
+    @apply h-10 rounded-lg border border-border bg-card px-3 text-base font-normal text-foreground;
+  }
+  .textarea {
+    @apply min-h-24 rounded-lg border border-border bg-card px-3 py-2 text-base font-normal;
+  }
+  .panel {
+    @apply rounded-2xl border border-border bg-card p-5 shadow-card;
+  }
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-full border border-border bg-card px-3 py-1 text-sm;
+  }
+  .chip-on {
+    @apply border-primary bg-primary text-primary-foreground;
+  }
+  .badge {
+    @apply inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold;
+  }
+  .badge-open { @apply bg-sage-soft text-sage; }
+  .badge-few { @apply bg-ochre text-foreground; }
+  .badge-full { @apply bg-clay text-foreground; }
+  .badge-cancelled { @apply bg-destructive/10 text-destructive line-through decoration-1; }
+  .field-error {
+    @apply text-sm font-medium text-destructive;
+  }
+  .notice {
+    @apply rounded-xl border-l-4 border-primary bg-clay/60 px-4 py-3 text-sm;
+  }
+  .table-row {
+    @apply grid gap-2 border-b border-border py-3 sm:grid-cols-[1fr_auto] sm:items-center;
+  }
+}

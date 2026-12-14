@@ -214,6 +214,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "atelier"
+version = "0.1.0"
+dependencies = [
+ "cadre",
+ "garde",
+ "http",
+ "http-body-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tempfile",
+ "toasty",
+ "tokio",
+ "topcoat",
+]
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -285,6 +303,26 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
+name = "beacon"
+version = "0.1.0"
+dependencies = [
+ "cadre",
+ "garde",
+ "getrandom 0.4.4",
+ "hex",
+ "http",
+ "http-body-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toasty",
+ "tokio",
+ "topcoat",
+]
 
 [[package]]
 name = "bigdecimal"
@@ -386,6 +424,25 @@ checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
 dependencies = [
  "hybrid-array",
  "zeroize",
+]
+
+[[package]]
+name = "borrow"
+version = "0.1.0"
+dependencies = [
+ "cadre",
+ "garde",
+ "getrandom 0.4.4",
+ "http",
+ "http-body-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tempfile",
+ "toasty",
+ "tokio",
+ "topcoat",
 ]
 
 [[package]]
@@ -802,6 +859,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "commons"
+version = "0.1.0"
+dependencies = [
+ "cadre",
+ "garde",
+ "http",
+ "http-body-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tempfile",
+ "toasty",
+ "tokio",
+ "topcoat",
+]
+
+[[package]]
 name = "compact_str"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1109,6 +1184,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dispatch-next"
+version = "0.1.0"
+dependencies = [
+ "cadre",
+ "garde",
+ "getrandom 0.4.4",
+ "hex",
+ "http",
+ "http-body-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toasty",
+ "tokio",
+ "topcoat",
+]
+
+[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1257,6 +1352,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "forge"
+version = "0.1.0"
+dependencies = [
+ "cadre",
+ "garde",
+ "hex",
+ "http",
+ "http-body-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toasty",
+ "tokio",
+ "topcoat",
+]
+
+[[package]]
 name = "form_urlencoded"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1366,6 +1480,27 @@ dependencies = [
  "quote",
  "regex",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "gazette"
+version = "0.1.0"
+dependencies = [
+ "cadre",
+ "garde",
+ "getrandom 0.4.4",
+ "hex",
+ "http",
+ "http-body-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.10.9",
+ "tempfile",
+ "toasty",
+ "tokio",
+ "topcoat",
 ]
 
 [[package]]
@@ -2354,6 +2489,26 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "onsale"
+version = "0.1.0"
+dependencies = [
+ "cadre",
+ "garde",
+ "getrandom 0.4.4",
+ "hex",
+ "http",
+ "http-body-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toasty",
+ "tokio",
+ "topcoat",
+]
 
 [[package]]
 name = "opaque-debug"
@@ -3477,6 +3632,29 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "tempfile",
+ "toasty",
+ "tokio",
+ "topcoat",
+]
+
+[[package]]
+name = "starter-kit"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "cadre",
+ "garde",
+ "getrandom 0.4.4",
+ "hex",
+ "http",
+ "http-body-util",
+ "jiff",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.10.9",
  "tempfile",
  "toasty",
  "tokio",

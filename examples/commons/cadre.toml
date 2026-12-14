@@ -1,0 +1,17 @@
+[app]
+name = "commons"
+profile = "development"
+public_origin = "http://127.0.0.1:4103"
+
+[server]
+bind = "127.0.0.1:4103"
+
+[databases.main]
+path = "commons.db"
+auto_schema = true
+
+[auth]
+cookie_base = "commons_session"
+
+[flash]
+enabled = true

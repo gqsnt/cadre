@@ -1,0 +1,25 @@
+[package]
+name = "onsale"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+default-run = "onsale"
+
+[dependencies]
+cadre = { path = "../../crates/cadre" }
+garde = { workspace = true, features = ["derive", "email"] }
+getrandom = { workspace = true }
+hex = { workspace = true }
+jiff = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+toasty = { workspace = true, features = ["default", "postgresql", "jiff"] }
+topcoat = { workspace = true, features = ["cookie", "router", "session", "view"] }
+
+[dev-dependencies]
+http = { workspace = true }
+http-body-util = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }

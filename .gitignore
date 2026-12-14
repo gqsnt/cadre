@@ -2,3 +2,5 @@
 *.db
 *.db-shm
 *.db-wal
+starter_kit_mailbox.jsonl
+starter_kit_mailbox.jsonl.key

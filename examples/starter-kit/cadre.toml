@@ -1,0 +1,25 @@
+[app]
+name = "starter_kit"
+profile = "development"
+public_origin = "http://127.0.0.1:4100"
+
+[server]
+bind = "127.0.0.1:4100"
+
+[databases.main]
+path = "starter_kit.db"
+auto_schema = true
+
+[auth]
+cookie_base = "starter_kit_session"
+
+[flash]
+enabled = true
+
+[jobs]
+lease_duration_secs = 60
+
+[services.mail]
+from = "Starter <no-reply@starter.local>"
+mailbox_path = "starter_kit_mailbox.jsonl"
+public_origin = "http://127.0.0.1:4100"

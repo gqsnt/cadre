@@ -1,0 +1,27 @@
+[package]
+name = "atelier"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+default-run = "atelier"
+
+[dependencies]
+cadre = { path = "../../crates/cadre" }
+garde = { workspace = true, features = ["derive", "email"] }
+http = { workspace = true }
+jiff = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+toasty = { workspace = true, features = ["default", "sqlite", "jiff"] }
+topcoat = { workspace = true, features = ["cookie", "router", "session", "view"] }
+
+[dev-dependencies]
+http-body-util = { workspace = true }
+serde_json = { workspace = true }
+serde_urlencoded = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[[bin]]
+name = "atelier-seed"
+path = "src/bin/seed.rs"

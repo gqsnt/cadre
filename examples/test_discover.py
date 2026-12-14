@@ -9,7 +9,7 @@ NAME = "dispatch::services::Sink"
 
 
 def candidate(name=NAME, kind="service", line=10):
-    return {"rust_type": name, "kind": kind, "line": line, "path": "examples/dispatch/src/lib.rs"}
+    return {"rust_type": name, "kind": kind, "line": line, "path": "fixtures/dispatch/src/lib.rs"}
 
 
 class DiscoveryTests(unittest.TestCase):

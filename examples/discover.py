@@ -220,7 +220,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog="cargo run --offline -p dispatch -- describe --tree --json | "
-               "python3 -B examples/discover.py --app examples/dispatch",
+               "python3 -B examples/discover.py --app fixtures/dispatch",
     )
     parser.add_argument("--app", action="append", required=True, help="package directory (repeatable)")
     parser.add_argument("--tree", "--inventory", default="-",

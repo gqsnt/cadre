@@ -1,0 +1,17 @@
+[app]
+name = "atelier"
+profile = "development"
+public_origin = "http://127.0.0.1:4101"
+
+[server]
+bind = "127.0.0.1:4101"
+
+[databases.main]
+path = "atelier.db"
+auto_schema = true
+
+[auth]
+cookie_base = "atelier_session"
+
+[flash]
+enabled = true

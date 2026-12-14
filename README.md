@@ -2,23 +2,41 @@
 
 Cadre is a Rust application framework built on Topcoat for HTTP and Toasty for persistence. In v2, one pure-Rust declaration defines the databases, services, routes, and background work for a `cadre::App`. The same declaration drives HTTP serving, workers, migrations, and integration tests.
 
-## Run an example
+## Run a site
 
-The workspace requires Rust 1.99 or later. These examples use Rust 1.100.1 with dependencies cached for offline use. Run them from the workspace root. Each command prints the application's route and runtime plan without opening a database.
+For the Linux launcher, run from the repository root with Rust 1.100.1, Python 3.11+ and a populated Cargo cache (`cargo fetch --locked` once). Start with an empty account database or explore a seeded product.
 
-| Example | What to look for | Command |
-| --- | --- | --- |
-| [Starter](examples/starter) | Start with SQLite, a validated notes form, flash feedback, and a JSON endpoint. Starter needs no application jobs or routines. | `cargo run --offline -p starter -- describe` |
-| [Backroom](examples/backroom) | Follow a tenant-authorized, idempotent refund into the SQLite outbox. Refund and welcome emails share the Mailer limit. | `cargo run --offline -p backroom -- describe` |
-| [Dispatch](examples/dispatch) | Explore two PostgreSQL databases, shared payment, carrier and mail limits, and routines for shipment tracking, daily rollups and audit pruning. | `cargo run --offline -p dispatch -- describe` |
+```sh
+python3 examples/demo.py starter
+python3 examples/demo.py atelier
+python3 examples/demo.py beacon
+```
 
-Replace `describe` with `serve` to start the application with its development configuration. Starter and Backroom both default to port 3000. Dispatch uses port 4000. The debug binaries find their example's `cadre.toml` when run from the workspace root. The [raw Backroom baseline](examples/backroom-raw) shows the original Topcoat and Toasty implementation used to derive the framework boundaries.
+Choose one name per command. The launcher prints a local URL and starts HTTP and workers together. Ctrl+C discards that run's data. For Starter, follow the mailbox command in your terminal after registering. For another site, open its README below for the demo users and walkthrough. Each app includes its compiled Tailwind stylesheet and editable Topcoat UI source.
+
+| Site | Try this | Port |
+|---|---|---|
+| [Starter](examples/starter-kit/README.md) | Create an account, verify email, sign in on a second device and end that session. | 4100 |
+| [Atelier](examples/atelier/README.md) | Reserve the last pottery seat, then let the next student off the waitlist. | 4101 |
+| [Gazette](examples/gazette/README.md) | Revise a published story and compare the editor’s desk with what a reader sees. | 4102 |
+| [Commons](examples/commons/README.md) | Join a conversation and moderate a report in a private group. | 4103 |
+| [Borrow](examples/borrow/README.md) | Reserve a camera, then deal with a damaged return. | 4104 |
+| [Onsale](examples/onsale/README.md) | Buy two tickets and scan one at the door. | 4105 |
+| [Beacon](examples/beacon/README.md) | Acknowledge a page and publish a customer update. | 4106 |
+| [Forge](examples/forge/README.md) | Review a build, approve its release and follow a deployment. | 4107 |
+| [Dispatch](examples/dispatch-next/README.md) | Compare shipping quotes and reconcile a missing carrier response. | 4108 |
+
+Starter and the four standard sites through Borrow use SQLite. The last four use PostgreSQL 18. Install its server tools in `/usr/lib/postgresql/18/bin` or set `PG18_BIN`. Run as a regular user. The launcher starts a private cluster for the selected site. External services such as email, payments, carriers and deployment targets run as local simulations.
+
+Run `python3 examples/demo.py all --check` to smoke-test every site, or `cargo run --offline -p atelier -- describe --json` to inspect one application plan without a database. See the [product briefs and evaluation guide](docs/examples/README.md) for what each app is designed to test.
+
+The framework examples in the sections below use the original [regression fixtures](fixtures/README.md). Their Cargo packages remain `starter`, `backroom` and `dispatch`. For the new account and shipping sites use `starter-kit` and `dispatch-next`. The [raw Backroom baseline](examples/backroom-raw) remains frozen.
 
 ## Application declarations
 
-`cadre::app!()` returns an `AppPlan`. In [Backroom](examples/backroom/src/lib.rs) and [Dispatch](examples/dispatch/src/lib.rs), declare the databases first, then list services, jobs and concurrency groups in one inline `.register::<(...)>()`. The prelude brings `.concurrency::<Mailer>(2, |group| …)` and `.routes::<AppRoutes>()` into scope. The plan checks dependencies when you finalize routes, so a provider can come after its consumer. Every full application requires `.database::<PrimaryDb>(schema)` before finalization, even with an empty HTTP root or `.routes_unchecked_with(...)`.
+`cadre::app!()` returns an `AppPlan`. In [Backroom](fixtures/backroom/src/lib.rs) and [Dispatch](fixtures/dispatch/src/lib.rs), declare the databases first, then list services, jobs and concurrency groups in one inline `.register::<(...)>()`. The prelude brings `.concurrency::<Mailer>(2, |group| …)` and `.routes::<AppRoutes>()` into scope. The plan checks dependencies when you finalize routes, so a provider can come after its consumer. Every full application requires `.database::<PrimaryDb>(schema)` before finalization, even with an empty HTTP root or `.routes_unchecked_with(...)`.
 
-[Starter](examples/starter/src/lib.rs) shows the smallest declaration in the examples.
+[Starter](fixtures/starter/src/lib.rs) shows a small declaration for the notes fixture.
 
 ```rust
 cadre::app!()
@@ -38,7 +56,7 @@ Choose a driver and migrations in Rust with `Schema::sqlite(models, migrations)`
 
 ### Register capabilities and schedule routines
 
-[Backroom](examples/backroom/src/lib.rs) keeps its whole list at the root.
+[Backroom](fixtures/backroom/src/lib.rs) keeps its whole list at the root.
 
 ```rust
 cadre::app!()
@@ -52,7 +70,7 @@ cadre::app!()
     .auth_managed::<BackroomIdentity>()
 ```
 
-Use a Rust type alias only when it encapsulates a unit like [shipping::Registrations](examples/dispatch/src/shipping.rs), which keeps the carrier client and its limit group together. Nest tuples beyond ten entries. You can also mix in `.service::<S>()`, `.provide(value)`, `.job::<J>()` and `.concurrency::<L>(...)`.
+Use a Rust type alias only when it encapsulates a unit like [shipping::Registrations](fixtures/dispatch/src/shipping.rs), which keeps the carrier client and its limit group together. Nest tuples beyond ten entries. You can also mix in `.service::<S>()`, `.provide(value)`, `.job::<J>()` and `.concurrency::<L>(...)`.
 
 **Breaking change.** Replace `define::Module` implementations and `.module()` calls with ordinary tuple registrations. Move each routine’s cadence to a root `.routine::<T>(cadence)` call after the tuple and before managed auth. Keep `LEASE` and `CURSOR` on `define::Routine`. `Routine<T>` only records a plan step. Cadre does not discover application work. An omitted routine leaves no inputs to check, so verify the intended schedules with `describe` and tests. See [Dispatch composition](docs/dependency-checks.md#composing-dispatch).
 
@@ -84,7 +102,7 @@ The facade and prelude export the checked HTTP extractor `Auth<B>`. Low-level in
 
 Implement `define::Config` on a deserializable settings type and set `PATH` to its exact TOML path, such as `"services.mail"`. In a service or HTTP extension, use `Config<MailConfig>` for required settings or `Option<Config<BrandConfig>>` for optional settings. Only an absent section yields `None`. Invalid fields and missing secrets still fail startup.
 
-For example, [Backroom’s mail provider](examples/backroom/src/jobs.rs) takes `config: Self::Inputs` in `boot`. Read fields through dereferencing or move them with `config.into_inner().from`. For the complete runtime configuration, migrate `cadre::Config` to `cadre::ResolvedConfig`. Its `app()` method returns the application settings, `AppConfig`. Use `ConfigDocument` for scoped loading.
+For example, [Backroom’s mail provider](fixtures/backroom/src/jobs.rs) takes `config: Self::Inputs` in `boot`. Read fields through dereferencing or move them with `config.into_inner().from`. For the complete runtime configuration, migrate `cadre::Config` to `cadre::ResolvedConfig`. Its `app()` method returns the application settings, `AppConfig`. Use `ConfigDocument` for scoped loading.
 
 ### Compile-checked HTTP handlers
 
@@ -97,9 +115,9 @@ In Starter, Backroom and Dispatch, all HTTP handler database, service, job and a
 | `Job<J>` | `Job<J>` in the tuple, `.job::<J>()` or a shared limit group |
 | `Auth<B>` | Auth backend `B`, such as `ManagedAuth<L>` registered via `.auth_managed::<L>()` |
 
-For example, [Backroom’s orders subtree](examples/backroom/src/routes.rs) declares `type Needs = RouteNeeds<(Auth<BackroomAuth>, Db, Job<NotifyRefund>)>;` in its `TypedMountable` implementation. Its `CheckedRouter` checks each child against that list. [Backroom’s root](examples/backroom/src/lib.rs) mounts both orders subtrees by value in `.bind_routes(...)`. Rust infers the root requirements from the mounts. Removing the refund job registration breaks the build even if no request ever reaches that handler.
+For example, [Backroom’s orders subtree](fixtures/backroom/src/routes.rs) declares `type Needs = RouteNeeds<(Auth<BackroomAuth>, Db, Job<NotifyRefund>)>;` in its `TypedMountable` implementation. Its `CheckedRouter` checks each child against that list. [Backroom’s root](fixtures/backroom/src/lib.rs) mounts both orders subtrees by value in `.bind_routes(...)`. Rust infers the root requirements from the mounts. Removing the refund job registration breaks the build even if no request ever reaches that handler.
 
-[Dispatch’s payment route](examples/dispatch/src/lib.rs) uses `.webhook_from(PaymentGateway::webhook_verifier)`. Mounting the resulting binding adds `Service<PaymentGateway>` to the handler’s existing requirements. Dispatch registers the service at the root. A supplied verifier via `.webhook(verifier)` adds no service requirement. Both handlers must call `verify_webhook_body` before processing the payload.
+[Dispatch’s payment route](fixtures/dispatch/src/lib.rs) uses `.webhook_from(PaymentGateway::webhook_verifier)`. Mounting the resulting binding adds `Service<PaymentGateway>` to the handler’s existing requirements. Dispatch registers the service at the root. A supplied verifier via `.webhook(verifier)` adds no service requirement. Both handlers must call `verify_webhook_body` before processing the payload.
 
 See [Dependency checks](docs/dependency-checks.md) for what Rust checks at each step, what Cadre validates at startup, and which lookups can fail during execution.
 
@@ -110,12 +128,12 @@ The prelude keeps HTTP request helpers and `cx.background()` available through `
 ### Choosing background work
 
 - Implement `define::Job` for durable work. Register it with `.job::<J>()` and declare dependencies in `define::Job::Inputs`. In a handler with `jobs: Job<J>`, `jobs.enqueue(&mut tx, job).await?` writes to the outbox in the same transaction as the business change. Both commit or roll back together.
-- Implement `define::Routine` for recurring work. Dispatch schedules [TrackingSweep](examples/dispatch/src/shipping/jobs.rs) with `.routine::<shipping::TrackingSweep>(Cadence::every_minutes(5))`. Each tick enqueues a `SyncShipment` job for each labeled shipment atomically.
+- Implement `define::Routine` for recurring work. Dispatch schedules [TrackingSweep](fixtures/dispatch/src/shipping/jobs.rs) with `.routine::<shipping::TrackingSweep>(Cadence::every_minutes(5))`. Each tick enqueues a `SyncShipment` job for each labeled shipment atomically.
 - Use `cx.background()?.spawn("refresh", async move { refresh().await })?` for supervised, process-local work that can be lost on restart. The runtime can reject a spawn when capacity is full or shutdown has begun.
 
 Use `Service<S>` in handlers, jobs, routines, service boot inputs and HTTP extensions. It dereferences to `S` and `.into_inner()` moves out the value. Jobs and routines can receive `Self::Inputs` directly when every input resolves to itself. Register a service with `.service::<S>()` on the plan, or list `Service<S>` in `.register::<(...)>()`. A supplied value needs no service implementation.
 
-For example, Dispatch defines `type DispatchAuth = ManagedAuth<DispatchIdentity>` and registers it with `.auth_managed::<DispatchIdentity>()`. Handlers take `auth: Auth<DispatchAuth>`. Guests can extract this handle and call `auth.try_identity(cx)?`. The [refund job](examples/dispatch/src/jobs.rs) declares `type Inputs = (Service<PaymentGateway>, Delegated<DispatchAuth>)` and receives `(payments, auth): Self::Inputs`. To enqueue it, use `refunds.delegated(actor).enqueue(&mut tx, payload).await?` or `refunds.delegated(actor).enqueue_with(&mut tx, payload, opts).await?`. A `Delegated<B>` input anywhere in a tuple requires this step even when the options contain an actor. For jobs such as `SendWelcomeEmail` without that input, delegation stays optional. Authorization still reloads the actor and checks access at execution.
+For example, Dispatch defines `type DispatchAuth = ManagedAuth<DispatchIdentity>` and registers it with `.auth_managed::<DispatchIdentity>()`. Handlers take `auth: Auth<DispatchAuth>`. Guests can extract this handle and call `auth.try_identity(cx)?`. The [refund job](fixtures/dispatch/src/jobs.rs) declares `type Inputs = (Service<PaymentGateway>, Delegated<DispatchAuth>)` and receives `(payments, auth): Self::Inputs`. To enqueue it, use `refunds.delegated(actor).enqueue(&mut tx, payload).await?` or `refunds.delegated(actor).enqueue_with(&mut tx, payload, opts).await?`. A `Delegated<B>` input anywhere in a tuple requires this step even when the options contain an actor. For jobs such as `SendWelcomeEmail` without that input, delegation stays optional. Authorization still reloads the actor and checks access at execution.
 
 The same `Job<J>` works in HTTP handlers, `define::Job::Inputs` and `define::Routine::Inputs`, including tuples. Receive it in `run` or store it at routine boot and call `enqueue` inside `Tick::atomic`. Finalizing the builder checks that each declared target is registered, including jobs in shared limit groups. Follow-ups carry the request ID when available. Delegation is explicit. Typed job and routine producers keep the existing worker polling behavior. Scripts can import the raw `cadre::JobProducer` explicitly. See [dependency checks](docs/dependency-checks.md) for migration from unchecked context methods and the limits of these checks.
 
@@ -123,7 +141,7 @@ By default, the hourly flash and idempotency purges use exclusive leases and in-
 
 ### Authorizing an operation
 
-The [action](examples/backroom/src/auth.rs) names its backend, resource and kind. Handlers import `Proof` and `TenantProof` from `cadre::prelude::*`. An operation takes the permission it requires.
+The [action](fixtures/backroom/src/auth.rs) names its backend, resource and kind. Handlers import `Proof` and `TenantProof` from `cadre::prelude::*`. An operation takes the permission it requires.
 
 ```rust
 async fn apply_refund(
@@ -138,11 +156,11 @@ async fn apply_refund(
 }
 ```
 
-[Backroom](examples/backroom/src/handlers.rs) shares this operation between the form and API. Retrieving an existing API receipt requires live `RefundAccess`. Only a new refund needs `RefundOrder` and runs the operation. [Dispatch shipping](examples/dispatch/src/shipping/handlers.rs) takes `TenantProof<'_, CreateShipmentAction>` before inserting a shipment. It checks the resulting record and passes `Proof<'_, CreateShipmentAction>` to the label producer.
+[Backroom](fixtures/backroom/src/handlers.rs) shares this operation between the form and API. Retrieving an existing API receipt requires live `RefundAccess`. Only a new refund needs `RefundOrder` and runs the operation. [Dispatch shipping](fixtures/dispatch/src/shipping/handlers.rs) takes `TenantProof<'_, CreateShipmentAction>` before inserting a shipment. It checks the resulting record and passes `Proof<'_, CreateShipmentAction>` to the label producer.
 
 ### Migrating actions and example services
 
-This is a breaking API change. Move the parameters of `impl Action<B, R>` into `type Backend = B;` and `type Resource = R;` inside `impl Action`. For `TenantAction`, move only the backend. Keep `type Kind = Read;` or `type Kind = Write;`. Give distinct backend or record policies separate action types. An action can implement both traits, as [Dispatch](examples/dispatch/src/auth.rs) does.
+This is a breaking API change. Move the parameters of `impl Action<B, R>` into `type Backend = B;` and `type Resource = R;` inside `impl Action`. For `TenantAction`, move only the backend. Keep `type Kind = Read;` or `type Kind = Write;`. Give distinct backend or record policies separate action types. An action can implement both traits, as [Dispatch](fixtures/dispatch/src/auth.rs) does.
 
 | Previous signature | Current signature |
 | --- | --- |
@@ -165,7 +183,7 @@ cadre::app!()
     .job::<RollupDayMetrics>().max_concurrent(1)
 ```
 
-Use a named `Limit` when jobs compete for the same resource. In [Dispatch Shipping](examples/dispatch/src/shipping.rs), shipping labels and shipment syncs share four slots per process. Handlers enqueue work through `Job<dispatch::CreateShippingLabel>`. Only Shipping can call the carrier adapter.
+Use a named `Limit` when jobs compete for the same resource. In [Dispatch Shipping](fixtures/dispatch/src/shipping.rs), shipping labels and shipment syncs share four slots per process. Handlers enqueue work through `Job<dispatch::CreateShippingLabel>`. Only Shipping can call the carrier adapter.
 
 ```rust
 use cadre::prelude::*;
@@ -191,7 +209,7 @@ In TOML, `concurrency` under `[jobs.policy.<job>]` overrides the individual cap.
 
 Declare `HealthRoutes::under(&root)` alongside the application's typed endpoints. Starter mounts `.mount(r.health)`, leaving the access policy unspecified. Backroom and Dispatch explicitly opt into public JSON probes at `/livez` and `/readyz` with `.mount(r.health.clone().public())`. On a raw router builder, use `health.mount_public(builder)` or supply a policy with `health.mount_protected(builder, guard, access)`.
 
-For pages that only need route state and the request context, use `page_with` as in [Dispatch’s login page](examples/dispatch/src/routes.rs). Use `page_with_deps` when the handler also needs a checked extractor.
+For pages that only need route state and the request context, use `page_with` as in [Dispatch’s login page](fixtures/dispatch/src/routes.rs). Use `page_with_deps` when the handler also needs a checked extractor.
 
 For a form with a string field named `title`, `flash_fields!(NoteForm { title => TITLE });` declares the raw-input allowlist and old-input writer together. Use `NoteForm::TITLE` for the HTML control’s `name`, `flash.old(NoteForm::TITLE)`, and `flash.errors(NoteForm::TITLE)`. Numeric or optional fields can supply a conversion such as `count => COUNT = count.map(|n| n.to_string())`. The macro exhaustively destructures the form, so adding a field requires choosing whether to flash or skip it.
 

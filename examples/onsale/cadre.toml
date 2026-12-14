@@ -1,0 +1,24 @@
+[app]
+name = "onsale"
+profile = "development"
+public_origin = "http://127.0.0.1:4105"
+
+[server]
+bind = "127.0.0.1:4105"
+
+[databases.main]
+url = "postgresql://localhost/onsale_main"
+auto_schema = true
+
+[databases.analytics]
+url = "postgresql://localhost/onsale_analytics"
+auto_schema = true
+
+[auth]
+cookie_base = "onsale_session"
+
+[flash]
+enabled = true
+
+[services.gateway]
+secret = "onsale-development-payments-only-4105"

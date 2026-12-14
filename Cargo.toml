@@ -9,13 +9,23 @@ members = [
     "crates/cadre-http",
     "crates/cadre-jobs",
     "crates/cadre-route",
-    "examples/backroom",
+    "fixtures/backroom",
     "examples/backroom-raw",
-    "examples/dispatch",
-    "examples/starter",
+    "fixtures/dispatch",
+    "fixtures/starter",
+    "examples/starter-kit",
+    "examples/atelier",
+    "examples/gazette",
+    "examples/commons",
+    "examples/borrow",
+    "examples/onsale",
+    "examples/beacon",
+    "examples/forge",
+    "examples/dispatch-next",
 ]
 
 [workspace.dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 base64 = "0.22"
 form_urlencoded = "1.2"
 garde = "0.22"

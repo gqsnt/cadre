@@ -1,0 +1,220 @@
+/* Neutral, the built-in Topcoat theme.
+
+   The theme is a small set of design tokens. Components refer to tokens only,
+   never to raw colors, so a project restyles itself by editing the values in
+   `:root` and `.dark` below.
+
+     --background              the page background
+     --foreground              text and iconography on the background
+     --card                    cards and panel backgrounds
+     --card-foreground         text and iconography on cards and panels
+     --popover                 floating menu and popover backgrounds
+     --popover-foreground      text and iconography on floating surfaces
+     --muted-foreground        secondary text: captions, descriptions, placeholders
+     --primary                 the emphasis color: primary actions, selection, highlights
+     --primary-foreground      text on a primary-filled surface
+     --destructive             destructive actions and error states
+     --destructive-foreground  text on a destructive-filled surface
+     --border                  hairline borders and dividers
+     --ring                    the focus ring
+     --sidebar                 the sidebar background
+     --sidebar-foreground      sidebar text and icons
+     --sidebar-primary         primary actions inside the sidebar
+     --sidebar-primary-foreground  text on sidebar primary actions
+     --sidebar-accent          sidebar hover and selected backgrounds
+     --sidebar-accent-foreground   text on sidebar accents
+     --sidebar-border          sidebar borders and dividers
+     --sidebar-ring            sidebar focus rings
+     --shadow-xs               a subtle shadow for raised controls
+     --shadow-sm               a shadow for raised surfaces: cards, menus
+
+   Shadows are disabled by default. To enable them, replace the shadow values
+   in `:root` and `.dark` with the commented values beside them. Use `0 0 #0000`
+   to disable a shadow. Tailwind combines shadows and focus rings in one
+   `box-shadow`, so `none` would also break the ring.
+
+   Components derive hover and press states from their fill or foreground
+   color at reduced opacity. The sidebar has its own accent token for
+   interactive rows, so it can be themed independently.
+
+   The Geist font is not bundled here; provide it with topcoat-font. */
+
+@import "tailwindcss" source(none);
+
+/* Scan the project's Rust sources for the Tailwind classes they use. This
+   file is installed at the project root, so `./src` is the crate's source. */
+@source "./src/**/*.rs";
+
+/* Dark mode is opted into by putting the `dark` class on an ancestor,
+   typically <html>. */
+@custom-variant dark (&:is(.dark *));
+
+/* Expose the tokens as Tailwind utilities (`bg-background`, `text-primary`,
+   `border-border`, ...). The indirection through plain variables on `:root`
+   and `.dark` is what lets the values swap when the color scheme changes. */
+@theme inline {
+  --font-sans: ui-sans-serif, system-ui, sans-serif;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --shadow-xs: var(--shadow-xs);
+  --shadow-sm: var(--shadow-sm);
+}
+
+:root {
+  --background: oklch(0.9875 0.003 260);
+  --foreground: oklch(0.24 0.012 260);
+  --card: oklch(0.995 0.003 260);
+  --card-foreground: oklch(0.24 0.012 260);
+  --popover: oklch(0.995 0.003 260);
+  --popover-foreground: oklch(0.24 0.012 260);
+  --muted-foreground: oklch(0.51 0.014 260);
+  --primary: #075b51;
+  --primary-foreground: oklch(0.985 0.003 260);
+  --destructive: oklch(0.55 0.2 27);
+  --destructive-foreground: oklch(0.99 0.012 27);
+  --border: oklch(0.9 0.008 260);
+  --ring: #c94d16;
+  --sidebar: oklch(0.995 0.003 260);
+  --sidebar-foreground: oklch(0.24 0.012 260);
+  --sidebar-primary: oklch(0.21 0.02 260);
+  --sidebar-primary-foreground: oklch(0.985 0.003 260);
+  --sidebar-accent: color-mix(in oklab, var(--sidebar-foreground) 10%, var(--sidebar));
+  --sidebar-accent-foreground: oklch(0.24 0.012 260);
+  --sidebar-border: oklch(0.9 0.008 260);
+  --sidebar-ring: oklch(0.32 0.02 260);
+  /* Use these values to enable shadows:
+  --shadow-xs: 0 1px 2px oklch(0.24 0.02 260 / 12%);
+  --shadow-sm:
+    0 1px 2px oklch(0.24 0.02 260 / 10%),
+    0 2px 8px -2px oklch(0.24 0.02 260 / 9%); */
+  --shadow-xs: 0 0 #0000;
+  --shadow-sm: 0 0 #0000;
+}
+
+.dark {
+  --background: oklch(0.17 0.012 260);
+  --foreground: oklch(0.93 0.006 260);
+  --card: oklch(0.22 0.012 260);
+  --card-foreground: oklch(0.93 0.006 260);
+  --popover: oklch(0.22 0.012 260);
+  --popover-foreground: oklch(0.93 0.006 260);
+  --muted-foreground: oklch(0.68 0.012 260);
+  --primary: oklch(0.92 0.008 260);
+  --primary-foreground: oklch(0.21 0.015 260);
+  --destructive: oklch(0.66 0.18 25);
+  --destructive-foreground: oklch(0.14 0.02 25);
+  --border: oklch(0.3 0.012 260);
+  --ring: oklch(0.6 0.02 260);
+  --sidebar: oklch(0.22 0.012 260);
+  --sidebar-foreground: oklch(0.93 0.006 260);
+  --sidebar-primary: oklch(0.92 0.008 260);
+  --sidebar-primary-foreground: oklch(0.21 0.015 260);
+  --sidebar-accent: color-mix(in oklab, var(--sidebar-foreground) 10%, var(--sidebar));
+  --sidebar-accent-foreground: oklch(0.93 0.006 260);
+  --sidebar-border: oklch(0.3 0.012 260);
+  --sidebar-ring: oklch(0.6 0.02 260);
+  /* Use these values to enable shadows:
+  --shadow-xs: 0 1px 2px oklch(0 0 0 / 35%);
+  --shadow-sm:
+    0 1px 2px oklch(0 0 0 / 35%),
+    0 2px 8px -2px oklch(0 0 0 / 30%); */
+  --shadow-xs: 0 0 #0000;
+  --shadow-sm: 0 0 #0000;
+}
+
+@layer base {
+  body {
+    @apply bg-background font-sans text-foreground;
+  }
+}
+
+:root { --ink:#142e2b; --paper:#f6f5ee; --line:#d4dcd4; --muted:#52645f; --orange:#ffbb67 }
+body{background:var(--paper);color:var(--ink);font:16px/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
+header{background:#123a36;color:white}
+main,nav,.brand,.notice{width:min(1140px,92%);margin:auto}
+.brand,.row,.bar,nav{display:flex;align-items:center;gap:1.2rem;flex-wrap:wrap}
+.brand{padding:1.15rem 0}.brand b,.poster b{letter-spacing:-.05em;font-size:1.5rem;color:var(--orange)}
+.brand form{margin:0 0 0 auto}.brand small{color:#def0da}
+nav{gap:1.6rem}nav a{font-size:.94rem;text-decoration:none;padding:.45rem 0 .75rem;color:#c5dcd5;border-bottom:3px solid transparent}
+nav a.here,nav a:hover{color:white;border-color:var(--orange)}
+main{padding:2.6rem 0 6rem}
+a,summary,.link{font-weight:650;color:#075b51;text-underline-offset:.22em;text-decoration:underline;cursor:pointer}
+a:hover,summary:hover{color:#933911}
+small{font:700 .77rem/1.4 ui-monospace,monospace;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
+h1,h2{font-weight:720;letter-spacing:-.045em;line-height:1.12;text-wrap:balance}
+h1{font-size:clamp(2.2rem,4vw,3.8rem);margin:.35rem 0 1.8rem}
+h2{font-size:1.5rem;margin:.75rem 0 1.15rem}
+strong{font-size:1.05rem}
+p{font-size:.91rem;color:var(--muted);margin:.4rem 0}
+.split{display:grid;grid-template-columns:minmax(0,1.66fr) minmax(355px,1fr);align-items:start;gap:1.6rem}
+.split>*{min-width:0}
+section,aside{background:white;border:1px solid var(--line);border-radius:1rem;padding:clamp(1rem,2.4vw,1.8rem);margin-bottom:1.5rem}
+aside{background:#e5eee5}
+.row{padding:1rem 0;border-bottom:1px solid var(--line);text-decoration:none;color:var(--ink)}
+.row>div:first-child{flex:1;min-width:8rem}
+a.row:hover{background:#fff7eb}
+.row p{margin:0;font-weight:400}.row form{margin:0}
+.tag{background:#ddf1e7;color:#154a40;padding:.25rem .74rem;border-radius:2rem;font-size:.84rem;font-weight:650;display:inline-block}
+.bar{margin:.5rem 0 1rem;gap:.8rem;align-items:end}.bar label{flex:1;min-width:7rem}
+.row+.bar{margin:1rem 0 0}
+label{display:block;color:#304e47;font-size:.85rem;font-weight:650}
+input,select{display:block;color:var(--ink);background:white;border:1px solid #9faea8;border-radius:.45rem;min-height:2.75rem;padding:.55rem .65rem;width:100%;margin-top:.25rem;font:normal 1rem system-ui}
+input[type=hidden]{display:none}
+button{padding:.68rem 1rem;color:white;background:var(--primary);cursor:pointer;font-size:.92rem;font-weight:650;border-radius:.55rem;min-height:2.75rem}
+button:hover{background:#103d37}button.link{background:transparent;color:white;padding:0;min-height:2rem}
+button.danger{background:#982e1c}
+:focus-visible{outline:3px solid #ce5f22;outline-offset:3px}
+form{margin-top:1rem}form:not(.bar)>label{margin-bottom:1rem}
+.dims{display:grid;grid-template-columns:repeat(4,1fr);gap:.5rem}
+.parcel button,.signin button{width:100%;margin-top:.6rem}
+.parcel p{font-size:.82rem;margin-top:.85rem}
+.notice{background:#ffe5bd;padding:1rem;border-radius:.6rem;color:#452708;margin-top:1rem}
+svg{display:block;height:9rem;width:100%;margin:auto}
+aside svg{background-image:radial-gradient(#b1c8b9 .8px,transparent .8px);background-size:13px 13px}
+.entry{background:#123a36;display:grid;min-height:100svh;place-items:center}
+.welcome{display:grid;grid-template-columns:1fr 1fr;width:min(960px,92%);padding:3rem 0}
+.welcome section{border:0;border-radius:0;margin:0;padding:clamp(1.6rem,5vw,4rem)}
+.welcome h1{font-size:clamp(2.5rem,5vw,4.2rem);margin-top:2rem}
+.poster{background:#d9eada;border-radius:1rem 0 0 1rem!important}.poster b{color:#0a4d44}
+.poster svg{height:13rem;margin:1.75rem auto}.poster p{max-width:22rem}
+.signin{align-content:center;border-radius:0 1rem 1rem 0!important}.signin h2{font-size:2.4rem}
+.signin p{margin-top:2rem;font-size:.8rem}
+.paper{border:2px solid #141414;box-shadow:6px 6px #dedcd0;padding:1.5rem;margin:1rem 0 1.8rem;background:#fff;color:#111}
+.paper .row{border-bottom:3px solid #111;margin-bottom:1.6rem}
+.paper h2{font-size:2rem;max-width:16ch}
+.barcode{height:4rem;background:repeating-linear-gradient(90deg,black 0 3px,white 3px 6px,black 6px 8px,white 8px 10px,black 10px 15px,white 15px 20px,black 20px 21px,white 21px 23px);margin:2rem 0 .35rem}
+.rail{margin:1rem .5rem;border-left:2px solid #a8c0b3}.rail li{padding:0 0 1rem 1.1rem;position:relative}
+.rail li:before{content:"";position:absolute;top:.35rem;left:-.38rem;width:.65rem;height:.65rem;background:var(--primary);border-radius:100%}
+.rail li:first-child:before{background:#d76523;box-shadow:0 0 0 3px #ffd598}
+.rail p{font-size:.8rem}.track{max-width:31rem}
+.invoice details{margin-top:1rem}.invoice{margin-bottom:.8rem}
+@media(max-width:850px){
+.split,.welcome{grid-template-columns:minmax(0,1fr)}.split{gap:0}
+.welcome{max-width:32rem}.poster{border-radius:1rem 1rem 0 0!important}.signin{border-radius:0 0 1rem 1rem!important}
+.poster svg{height:7rem;margin:.75rem 0}.welcome h1{margin:.7rem 0;font-size:2.2rem}
+nav,.brand,.row{gap:.65rem}nav{column-gap:1rem;row-gap:0}.brand{font-size:.8rem}.brand b{font-size:1.2rem}
+main{padding-top:1.6rem}.bar label{min-width:6.5rem}
+}
+@media(max-width:460px){.dims{grid-template-columns:1fr 1fr}.row>div:first-child{min-width:100%}.bar>*{max-width:100%}nav a{font-size:.84rem}.brand small{display:none}}
+@media print{
+body{background:white}body *{visibility:hidden}.paper,.paper *{visibility:visible}.paper{position:absolute;inset:0 auto auto 0;width:100mm;box-shadow:none;margin:0}.barcode{print-color-adjust:exact}
+}

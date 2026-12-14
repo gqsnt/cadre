@@ -1,0 +1,40 @@
+[package]
+name = "starter-kit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+default-run = "starter-kit"
+
+[[bin]]
+name = "starter-kit"
+path = "src/main.rs"
+
+[[bin]]
+name = "starter-kit-seed"
+path = "src/bin/seed.rs"
+
+[[bin]]
+name = "starter-kit-mailbox"
+path = "src/bin/mailbox.rs"
+
+[dependencies]
+aes-gcm = { workspace = true }
+base64 = { workspace = true }
+cadre = { path = "../../crates/cadre" }
+garde = { workspace = true, features = ["derive", "email"] }
+getrandom = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+jiff = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+toasty = { workspace = true, features = ["default", "sqlite", "jiff"] }
+topcoat = { workspace = true, features = ["cookie", "router", "session", "view"] }
+
+[dev-dependencies]
+http-body-util = { workspace = true }
+serde_urlencoded = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

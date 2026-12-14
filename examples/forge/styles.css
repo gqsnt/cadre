@@ -1,0 +1,214 @@
+@import "tailwindcss" source(none);
+
+/* Scan the project's Rust sources for the Tailwind classes they use. This
+   file is installed at the project root, so `./src` is the crate's source. */
+@source "./src/**/*.rs";
+
+/* Dark mode is opted into by putting the `dark` class on an ancestor,
+   typically <html>. */
+@custom-variant dark (&:is(.dark *));
+
+/* Expose the tokens as Tailwind utilities (`bg-background`, `text-primary`,
+   `border-border`, ...). The indirection through plain variables on `:root`
+   and `.dark` is what lets the values swap when the color scheme changes. */
+@theme inline {
+  --font-sans: ui-sans-serif, system-ui, sans-serif;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --shadow-xs: var(--shadow-xs);
+  --shadow-sm: var(--shadow-sm);
+}
+
+:root {
+  --background: oklch(0.9875 0.003 260);
+  --foreground: oklch(0.24 0.012 260);
+  --card: oklch(0.995 0.003 260);
+  --card-foreground: oklch(0.24 0.012 260);
+  --popover: oklch(0.995 0.003 260);
+  --popover-foreground: oklch(0.24 0.012 260);
+  --muted-foreground: oklch(0.51 0.014 260);
+  --primary: oklch(0.21 0.02 260);
+  --primary-foreground: oklch(0.985 0.003 260);
+  --destructive: oklch(0.55 0.2 27);
+  --destructive-foreground: oklch(0.99 0.012 27);
+  --border: oklch(0.9 0.008 260);
+  --ring: oklch(0.32 0.02 260);
+  --sidebar: oklch(0.995 0.003 260);
+  --sidebar-foreground: oklch(0.24 0.012 260);
+  --sidebar-primary: oklch(0.21 0.02 260);
+  --sidebar-primary-foreground: oklch(0.985 0.003 260);
+  --sidebar-accent: color-mix(in oklab, var(--sidebar-foreground) 10%, var(--sidebar));
+  --sidebar-accent-foreground: oklch(0.24 0.012 260);
+  --sidebar-border: oklch(0.9 0.008 260);
+  --sidebar-ring: oklch(0.32 0.02 260);
+  /* Use these values to enable shadows:
+  --shadow-xs: 0 1px 2px oklch(0.24 0.02 260 / 12%);
+  --shadow-sm:
+    0 1px 2px oklch(0.24 0.02 260 / 10%),
+    0 2px 8px -2px oklch(0.24 0.02 260 / 9%); */
+  --shadow-xs: 0 0 #0000;
+  --shadow-sm: 0 0 #0000;
+}
+
+.dark {
+  --background: oklch(0.17 0.012 260);
+  --foreground: oklch(0.93 0.006 260);
+  --card: oklch(0.22 0.012 260);
+  --card-foreground: oklch(0.93 0.006 260);
+  --popover: oklch(0.22 0.012 260);
+  --popover-foreground: oklch(0.93 0.006 260);
+  --muted-foreground: oklch(0.68 0.012 260);
+  --primary: oklch(0.92 0.008 260);
+  --primary-foreground: oklch(0.21 0.015 260);
+  --destructive: oklch(0.66 0.18 25);
+  --destructive-foreground: oklch(0.14 0.02 25);
+  --border: oklch(0.3 0.012 260);
+  --ring: oklch(0.6 0.02 260);
+  --sidebar: oklch(0.22 0.012 260);
+  --sidebar-foreground: oklch(0.93 0.006 260);
+  --sidebar-primary: oklch(0.92 0.008 260);
+  --sidebar-primary-foreground: oklch(0.21 0.015 260);
+  --sidebar-accent: color-mix(in oklab, var(--sidebar-foreground) 10%, var(--sidebar));
+  --sidebar-accent-foreground: oklch(0.93 0.006 260);
+  --sidebar-border: oklch(0.3 0.012 260);
+  --sidebar-ring: oklch(0.6 0.02 260);
+  /* Use these values to enable shadows:
+  --shadow-xs: 0 1px 2px oklch(0 0 0 / 35%);
+  --shadow-sm:
+    0 1px 2px oklch(0 0 0 / 35%),
+    0 2px 8px -2px oklch(0 0 0 / 30%); */
+  --shadow-xs: 0 0 #0000;
+  --shadow-sm: 0 0 #0000;
+}
+
+@layer base {
+  body {
+    @apply bg-background font-sans text-foreground;
+  }
+}
+
+/* Forge · indigo ink, warm paper and vermilion revision marks */
+:root {
+  --background:#f6f6f1; --foreground:#1c2335;
+  --primary:#303da1; --primary-foreground:white; --border:#d6d8df;
+  --ring:#db4d16; --muted-foreground:#505969;
+  --mono:ui-monospace,"Liberation Mono",monospace;
+}
+body {font: 16px/1.55 system-ui,sans-serif; text-rendering:optimizeLegibility}
+header {background:#151e33; color:white}
+header nav,main,footer {width:min(1060px,91%);margin:auto}
+header nav,.line,.release,.fields,header form,.hero {display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header nav {min-height:70px;font-size:14px;gap:24px;padding:12px 0}
+a,.link {color:var(--primary);font-weight:620;cursor:pointer;text-underline-offset:4px}
+a:hover,.link:hover {text-decoration:underline}
+header a,header .link {color:#ebecfc}
+.brand {display:flex;align-items:center;gap:10px;font-size:23px;letter-spacing:-.7px;font-weight:780;color:white}
+.mark {width:23px;height:26px;display:inline-block;background:linear-gradient(white 0 23%,transparent 23% 38%,#ff835c 38% 61%,transparent 61% 76%,#ff835c 76%);transform:skewX(-18deg);clip-path:polygon(0 0,100% 0,100% 25%,76% 25%,76% 62%,32% 62%,32% 100%,0 100%)}
+.who {color:#c1c6df}
+.push {margin-left:auto}
+main {padding:48px 0 72px;min-height:84vh;overflow-wrap:anywhere}
+footer {padding:22px 0 32px;border-top:1px solid var(--border);font:13px var(--mono);color:#545866}
+h1,h2,h3 {font-weight:720;letter-spacing:-.035em;line-height:1.2}
+h1 {font-size:clamp(34px,4vw,48px);margin:7px 0 14px}
+h2 {font-size:24px}
+h3 {font-size:17px;margin:22px 0 9px}
+.eyebrow,time,.badge,code,.versions,.crumb,.muted,.who {font:14px/1.5 var(--mono)}
+.eyebrow {color:#a53614;font-weight:bold;text-transform:uppercase;letter-spacing:.11em;font-size:12px;margin:0 0 8px}
+.muted,time,.crumb {color:var(--muted-foreground);font-size:13px}
+.crumb {display:inline-block;margin-bottom:20px}
+.hero {padding:25px 0 42px;justify-content:space-between;border-bottom:1px solid var(--border);margin-bottom:20px}
+.hero h1 {font-size:clamp(42px,6.6vw,74px);line-height:1;letter-spacing:-.057em;margin:12px 0 0}
+.graph {width:34%;color:var(--primary);background:radial-gradient(#c0c6d9 .8px,transparent 1px) 0 0/14px 14px}
+.log,.desk {display:grid;grid-template-columns: minmax(0,1fr) minmax(0,2.5fr);gap:7%;align-items:start;padding-top:32px}
+.log aside {position:sticky;top:24px}
+.log aside p {color:var(--muted-foreground);margin:8px 0 23px}
+.versions {display:flex;gap:9px;flex-wrap:wrap}
+.versions a {padding:4px 11px;background:#e6e7ef;border-radius:4px}
+.timeline {border-left:1px solid #afb6ce;padding-left:34px}
+article {position:relative;padding:0 0 40px;margin-bottom:35px;border-bottom:1px solid var(--border);scroll-margin-top:22px}
+article::before {position:absolute;content:"";top:10px;left:-42px;background:#f6f6f1;border:3px solid #56649d;width:15px;height:15px;border-radius:100%}
+article:first-child::before,article:target::before {background:#e25929;border-color:#e25929;box-shadow:0 0 0 5px #ffe2cc}
+article h2 {font:700 29px/1.2 var(--mono);letter-spacing:-.04em}
+article h3 {font-size:23px;margin-top:24px}
+article:last-child {margin:0;border-bottom:0}
+.notes {white-space:pre-wrap;line-height:1.7;margin-top:10px}
+article .notes {font-size:17px;color:#424956}
+.badge {font-size:12px;border-radius:4px;padding:3px 8px;color:#3e4881;background:#e7e9f8;font-weight:600}
+[data-state=published],[data-state=delivered],[data-state=success],.ok {color:#00634c;background:#d3f3e5}
+[data-state=blocked],[data-state=failed],[data-state=failure],.banner,.blockers {color:#80290f;background:#ffeadc}
+.warn,.danger {color:#9e341b}
+.panel {background:white;border:1px solid var(--border);border-radius:11px;padding:clamp(16px,2.6vw,30px);margin-top:22px}
+.panel>p,.entry p {margin-top:8px}
+.login {max-width:440px;margin:5vh auto}
+.stack {display:grid;gap:16px;margin-top:20px}
+label {display:grid;gap:6px;min-width:0;font-size:14px;font-weight:600}
+.fields {align-items:flex-start}
+.fields>* {flex:1 1 155px}
+input,select,textarea,.plain {min-width:0;border:1px solid #b7bfcc;padding:8px 11px;border-radius:7px;background:white;font:400 15px/1.5 system-ui,sans-serif;color:var(--foreground)}
+input,textarea {width:100%}
+input[name=commit],input[name=version] {font-family:var(--mono)}
+button,summary {cursor:pointer}
+.solid,.plain {padding:8px 14px;font-size:14px;font-weight:570;border-radius:7px}
+.solid {background:var(--primary);color:white}
+.solid:hover {background:#1b2676}
+.plain:hover,.release:hover {background:#eff0fa}
+:focus-visible {outline:3px solid var(--ring);outline-offset:3px}
+details {margin:21px 0;border-top:1px solid var(--border);padding-top:16px}
+summary {font-weight:650;color:var(--primary)}
+.release {display:grid;grid-template-columns:1fr 1.6fr 1fr 100px 20px;gap:16px;padding:15px 0;border-top:1px solid var(--border);font-size:14px}
+.release code,.release span:not(.badge) {color:var(--muted-foreground)}
+.release .badge {justify-self:start}
+.release strong {font:600 16px var(--mono)}
+.desk {grid-template-columns:minmax(0,1.8fr) minmax(0,1fr);gap:24px;padding-top:0}
+.panel code+h2 {margin-top:23px}
+meter {width:100%;height:14px}
+.entry {border-top:1px solid var(--border);padding-top:14px;margin-top:14px;font-size:14px}
+.entry time {font-size:12px}
+.diff {display:grid;gap:4px;white-space:pre-wrap;font:14px/1.55 var(--mono)}
+.diff del,.diff ins,.banner,.blockers,.ok {padding:11px 15px;border-radius:5px;text-decoration:none}
+.diff del {background:#feebe6;color:#81230f}
+.diff ins {background:#dff5e8;color:#005542}
+.blockers,.ok {font-size:14px;margin-top:15px}
+.blockers li+li {margin-top:8px}
+@media (max-width:760px) {
+  header nav {gap:11px;font-size:13px}
+  .brand {font-size:20px}
+  .who {display:none}
+  main {padding:26px 0 52px}
+  .graph {width:100%;max-width:200px;margin-top:10px}
+  .hero {padding:15px 0 24px}
+  .log,.desk {grid-template-columns:minmax(0,1fr);gap:0}
+  .log {padding-top:14px}
+  .log aside {position:static;margin-bottom:35px}
+  .timeline {padding-left:20px;margin-left:7px}
+  article::before {left:-28px}
+  article time {width:100%;margin-left:0}
+  article .notes {font-size:16px}
+  article .line {gap:8px}
+  .release {grid-template-columns:1fr 1fr;gap:8px}
+  .release span:last-child {display:none}
+  .fields {display:grid;grid-template-columns:1fr}
+  .desk .panel {margin-top:16px}
+  .line {gap:10px}
+  .entry select {max-width:130px}
+  input,textarea,select {font-size:16px}
+}

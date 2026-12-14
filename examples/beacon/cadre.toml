@@ -1,0 +1,28 @@
+[app]
+name = "beacon"
+profile = "development"
+public_origin = "http://127.0.0.1:4106"
+
+[server]
+bind = "127.0.0.1:4106"
+
+[databases.main]
+url = "postgresql://localhost/beacon_main"
+auto_schema = true
+
+[databases.analytics]
+url = "postgresql://localhost/beacon_analytics"
+auto_schema = true
+
+[auth]
+cookie_base = "beacon_session"
+
+[flash]
+enabled = true
+
+[services.relay]
+inbound = "beacon-dev-monitor-inbound-secret-0001"
+outbound = "beacon-dev-local-outbound-secret-0001"
+
+[secrets]
+master_key = "beacon-local-only-keys-0123456789-abcdefgh"

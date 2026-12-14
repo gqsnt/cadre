@@ -46,9 +46,9 @@ routes! {
 }
 ```
 
-The [shipping paths](../examples/dispatch/src/shipping/routes.rs) and [API paths](../examples/dispatch/src/routes.rs) use different credentials. A signed label is a sibling of the session group. The webhook verifies the original body and uses its verified replay key. It has no bearer requirement or client-supplied idempotency key.
+The [shipping paths](../fixtures/dispatch/src/shipping/routes.rs) and [API paths](../fixtures/dispatch/src/routes.rs) use different credentials. A signed label is a sibling of the session group. The webhook verifies the original body and uses its verified replay key. It has no bearer requirement or client-supplied idempotency key.
 
-`tenant(tenant_id)` binds membership to a capture. `[tenant CreateShipmentAction]` requests permission for the collection. This distinction matters because [the same action](../examples/dispatch/src/auth.rs) also checks individual shipments. After insertion the application must obtain the record proof before calling `enqueue_label`. The route cannot authorize a row that does not exist yet.
+`tenant(tenant_id)` binds membership to a capture. `[tenant CreateShipmentAction]` requests permission for the collection. This distinction matters because [the same action](../fixtures/dispatch/src/auth.rs) also checks individual shipments. After insertion the application must obtain the record proof before calling `enqueue_label`. The route cannot authorize a row that does not exist yet.
 
 ## Backroom
 
@@ -83,9 +83,9 @@ routes! {
 }
 ```
 
-The [order page](../examples/backroom/src/handlers.rs) uses membership to grant admission. Its `can(RefundOrder, &order)` call controls whether to render the refund form. The POST requires its own live authorization. The form redirects after commit. The JSON adapter returns a receipt. Both call `apply_refund` with the exact same proof type.
+The [order page](../fixtures/backroom/src/handlers.rs) uses membership to grant admission. Its `can(RefundOrder, &order)` call controls whether to render the refund form. The POST requires its own live authorization. The form redirects after commit. The JSON adapter returns a receipt. Both call `apply_refund` with the exact same proof type.
 
-These sketches omit health routes and show the orders subtree at one mount. Keep ordinary Rust mounting for reusable trees. Backroom's [legacy mount](../examples/backroom/src/routes.rs) must reuse the subtree with distinct route IDs, typed URLs and the separate `legacy_orders.receipt` signing name. A function rename must never silently change a signature name, rate bucket or receipt scope.
+These sketches omit health routes and show the orders subtree at one mount. Keep ordinary Rust mounting for reusable trees. Backroom's [legacy mount](../fixtures/backroom/src/routes.rs) must reuse the subtree with distinct route IDs, typed URLs and the separate `legacy_orders.receipt` signing name. A function rename must never silently change a signature name, rate bucket or receipt scope.
 
 ## Rules for expansion
 

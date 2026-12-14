@@ -1,0 +1,155 @@
+/* Commons theme: warm paper, deep evergreen ink and a marigold accent, adapted from
+   the Topcoat Neutral theme (topcoat-ui-registry 0.12.1, MIT). Components refer to the
+   tokens only; the four emblem colours tint each group's drawn mark.
+
+   Typography uses locally installed faces only (no network fonts): a book serif for
+   display headings and the system sans for reading. */
+
+@import "tailwindcss" source(none);
+
+/* Scan the project's Rust sources for the Tailwind classes they use. This
+   file is installed at the project root, so `./src` is the crate's source. */
+@source "./src/**/*.rs";
+
+/* Dark mode is opted into by putting the `dark` class on an ancestor,
+   typically <html>. */
+@custom-variant dark (&:is(.dark *));
+
+/* Expose the tokens as Tailwind utilities (`bg-background`, `text-primary`,
+   `border-border`, ...). The indirection through plain variables on `:root`
+   and `.dark` is what lets the values swap when the color scheme changes. */
+@theme inline {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-display: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, ui-serif, serif;
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-sprout: var(--sprout);
+  --color-keystone: var(--keystone);
+  --color-lantern: var(--lantern);
+  --color-lantern-ink: var(--lantern-ink);
+  --color-kettle: var(--kettle);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --shadow-xs: var(--shadow-xs);
+  --shadow-sm: var(--shadow-sm);
+}
+
+:root {
+  --background: oklch(0.975 0.012 85);
+  --foreground: oklch(0.25 0.02 160);
+  --card: oklch(0.99 0.006 85);
+  --card-foreground: oklch(0.25 0.02 160);
+  --popover: oklch(0.99 0.006 85);
+  --popover-foreground: oklch(0.25 0.02 160);
+  --muted-foreground: oklch(0.47 0.02 150);
+  --primary: oklch(0.42 0.08 165);
+  --primary-foreground: oklch(0.985 0.01 85);
+  --accent: oklch(0.8 0.15 75);
+  --accent-foreground: oklch(0.25 0.04 60);
+  --destructive: oklch(0.52 0.19 28);
+  --destructive-foreground: oklch(0.99 0.012 27);
+  --border: oklch(0.88 0.018 85);
+  --ring: oklch(0.42 0.08 165);
+  --sprout: oklch(0.5 0.12 145);
+  --keystone: oklch(0.45 0.08 255);
+  --lantern: oklch(0.78 0.14 80);
+  --lantern-ink: oklch(0.45 0.1 65);
+  --kettle: oklch(0.52 0.14 40);
+  --sidebar: oklch(0.99 0.006 85);
+  --sidebar-foreground: oklch(0.25 0.02 160);
+  --sidebar-primary: oklch(0.42 0.08 165);
+  --sidebar-primary-foreground: oklch(0.985 0.01 85);
+  --sidebar-accent: color-mix(in oklab, var(--sidebar-foreground) 10%, var(--sidebar));
+  --sidebar-accent-foreground: oklch(0.25 0.02 160);
+  --sidebar-border: oklch(0.88 0.018 85);
+  --sidebar-ring: oklch(0.42 0.08 165);
+  --shadow-xs: 0 1px 2px oklch(0.3 0.03 90 / 10%);
+  --shadow-sm:
+    0 1px 2px oklch(0.3 0.03 90 / 8%),
+    0 2px 8px -2px oklch(0.3 0.03 90 / 8%);
+}
+
+.dark {
+  --background: oklch(0.2 0.015 160);
+  --foreground: oklch(0.93 0.01 85);
+  --card: oklch(0.24 0.015 160);
+  --card-foreground: oklch(0.93 0.01 85);
+  --popover: oklch(0.24 0.015 160);
+  --popover-foreground: oklch(0.93 0.01 85);
+  --muted-foreground: oklch(0.72 0.015 120);
+  --primary: oklch(0.78 0.1 165);
+  --primary-foreground: oklch(0.2 0.02 160);
+  --accent: oklch(0.8 0.15 75);
+  --accent-foreground: oklch(0.22 0.04 60);
+  --destructive: oklch(0.66 0.18 25);
+  --destructive-foreground: oklch(0.14 0.02 25);
+  --border: oklch(0.34 0.015 160);
+  --ring: oklch(0.78 0.1 165);
+  --sprout: oklch(0.72 0.13 145);
+  --keystone: oklch(0.72 0.09 255);
+  --lantern: oklch(0.8 0.14 80);
+  --lantern-ink: oklch(0.85 0.12 80);
+  --kettle: oklch(0.7 0.13 40);
+  --sidebar: oklch(0.24 0.015 160);
+  --sidebar-foreground: oklch(0.93 0.01 85);
+  --sidebar-primary: oklch(0.78 0.1 165);
+  --sidebar-primary-foreground: oklch(0.2 0.02 160);
+  --sidebar-accent: color-mix(in oklab, var(--sidebar-foreground) 10%, var(--sidebar));
+  --sidebar-accent-foreground: oklch(0.93 0.01 85);
+  --sidebar-border: oklch(0.34 0.015 160);
+  --sidebar-ring: oklch(0.78 0.1 165);
+  --shadow-xs: 0 0 #0000;
+  --shadow-sm: 0 0 #0000;
+}
+
+@layer base {
+  body {
+    @apply bg-background font-sans text-foreground;
+  }
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
+  :focus-visible {
+    outline-color: var(--ring);
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) {
+    --background: oklch(0.2 0.015 160);
+    --foreground: oklch(0.93 0.01 85);
+    --card: oklch(0.24 0.015 160);
+    --card-foreground: oklch(0.93 0.01 85);
+    --muted-foreground: oklch(0.72 0.015 120);
+    --primary: oklch(0.78 0.1 165);
+    --primary-foreground: oklch(0.2 0.02 160);
+    --accent-foreground: oklch(0.22 0.04 60);
+    --destructive: oklch(0.66 0.18 25);
+    --destructive-foreground: oklch(0.14 0.02 25);
+    --border: oklch(0.34 0.015 160);
+    --ring: oklch(0.78 0.1 165);
+    --sprout: oklch(0.72 0.13 145);
+    --keystone: oklch(0.72 0.09 255);
+    --lantern-ink: oklch(0.85 0.12 80);
+    --kettle: oklch(0.7 0.13 40);
+  }
+}

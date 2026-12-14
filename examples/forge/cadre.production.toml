@@ -1,0 +1,14 @@
+# Prevent production from inheriting development credentials.
+[app]
+profile = "production"
+public_origin = "https://forge.example"
+
+[databases.main]
+url = "${secret:forge_db_url}"
+auto_schema = false
+
+[secrets]
+master_key = "${secret:forge_master}"
+
+[services.repository]
+webhook_secret = "${secret:forge_repository_key}"

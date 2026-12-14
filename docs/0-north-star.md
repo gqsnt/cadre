@@ -154,4 +154,4 @@ Every abstraction is validated against the **raw hand-written Topcoat + Toasty b
 
 LOC is a health indicator. A growing count prompts a review for duplicated framework plumbing. Prioritize readable code and compiler-enforced guarantees over hitting a line count.
 
-The [budget test](../examples/backroom/tests/dx_budget.rs) checks the direct Cadre dependency count, delegated authorization type inference, concrete clock handles, and environment reads in `main.rs`. It reports physical lines in `examples/backroom/src/*.rs`, including comments and blank lines, and retains broad regression bounds. The [raw Backroom](../examples/backroom-raw) is the behavioral comparison baseline.
+The [budget test](../fixtures/backroom/tests/dx_budget.rs) checks the direct Cadre dependency count, delegated authorization type inference, concrete clock handles, and environment reads in `main.rs`. It reports physical lines in `fixtures/backroom/src/*.rs`, including comments and blank lines, and retains broad regression bounds. The [raw Backroom](../examples/backroom-raw) is the behavioral comparison baseline.

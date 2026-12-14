@@ -1,0 +1,21 @@
+[app]
+name = "forge"
+profile = "development"
+public_origin = "http://127.0.0.1:4107"
+
+[server]
+bind = "127.0.0.1:4107"
+
+[databases.main]
+url = "postgresql://localhost/forge_main"
+auto_schema = true
+
+[auth]
+cookie_base = "forge_session"
+
+[flash]
+enabled = true
+max_payload_bytes = 32768
+
+[services.repository]
+webhook_secret = "forge-development-repository-only-key"
