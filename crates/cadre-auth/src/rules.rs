@@ -19,14 +19,9 @@ impl<U, T> MemberOf<U, T> for () {
 pub struct Request;
 /// Opt a record write into worker rechecks. Delegation never implies a live session.
 pub struct AllowJobs;
-/// Load the record in a request command. Use `ByKey<R>` for a scoped record or
-/// `ByKey<Global<B, R>>` for one without a tenant. Borrowed checks and delegated
-/// workers take supplied records and cannot use this policy.
-pub struct ByKey<R>(PhantomData<R>);
 #[doc(hidden)]
 pub struct Supplied;
-#[doc(hidden)]
-pub struct Key;
+
 #[doc(hidden)]
 pub struct Scoped;
 #[doc(hidden)]
@@ -56,80 +51,91 @@ pub trait Bound {
     type Auth: AuthBackend;
     type Item;
     type Scope;
-    type Source;
 }
 impl<B: AuthBackend, R: Resource<TenantId = B::TenantId>> Bound for Global<B, R> {
     type Auth = B;
     type Item = R;
-    type Source = Supplied;
     type Scope = Unscoped;
 }
 impl<R: ScopedResource> Bound for R {
     type Auth = R::Backend;
     type Scope = Scoped;
     type Item = R;
-    type Source = Supplied;
 }
 impl<B: AuthBackend> Bound for Within<B> {
     type Auth = B;
     type Scope = Scoped;
     type Item = TenantScope;
-    type Source = Supplied;
 }
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
-    message = "invalid write policy for `{Self}`",
-    note = "ByKey requires a record and a request command. AllowJobs requires a supplied record."
+    message = "invalid write policy `{Self}` for `{T}`",
+    note = "use ByKey<Key> for a record lookup or AllowJobs for a supplied record"
 )]
-pub trait Permission<P>: Bound {
-    type Target;
+pub trait Permission<T: Bound> {
+    type Source;
 }
-impl<T: Bound> Permission<Request> for T {
-    type Target = T::Item;
+impl<T: Bound> Permission<T> for Request {
+    type Source = Supplied;
 }
-// Workers currently receive records supplied by the job.
-#[diagnostic::do_not_recommend]
-impl<T: Bound<Source = Supplied, Item: Resource>> Permission<AllowJobs> for T {
-    type Target = T::Item;
+impl<T: Bound<Item: Resource>> Permission<T> for AllowJobs {
+    type Source = Supplied;
 }
 
-// A key changes only how the record enters a command. Keep its original
-// backend and membership rules. Collections and nested keys are not records.
-impl<T: Bound<Source = Supplied>> Bound for ByKey<T>
-where
-    T::Item: Resource,
-{
-    type Auth = T::Auth;
-    type Scope = T::Scope;
-    type Item = T::Item;
-    type Source = Key;
-}
-
+// Separate the argument type from the loader obligation. Even when the loader
+// is missing, callers can still type-check the key and the command independently.
+// The facade supplies the transaction type without an ORM dependency here.
 #[doc(hidden)]
-pub trait Readable: Bound {
-    type Record;
+pub trait Spec<A: Action> {
+    type Input: Send;
+    type Tx<'a>;
 }
-impl<T: Bound<Source = Supplied>> Readable for T {
-    type Record = T::Item;
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "no loader for `{A}` on `{R}`",
+    label = "this action needs a transactional lookup",
+    note = "implement Load<{A}> for {R}"
+)]
+pub trait Checked<A: Action, R = <<A as Action>::On as Binding>::Target>: Spec<A> {
+    fn resolve(
+        tx: &mut Self::Tx<'_>,
+        actor: &<<A::On as Binding>::Backend as AuthBackend>::User,
+        action: A,
+        input: Self::Input,
+    ) -> impl Future<Output = topcoat::Result<R>> + Send;
+}
+impl<A: Action> Spec<A> for Supplied {
+    type Input = <A::On as Binding>::Target;
+    type Tx<'a> = ();
+}
+impl<A: Action<On: Binding<Target = R>>, R: Send> Checked<A, R> for Supplied {
+    async fn resolve(
+        _: &mut Self::Tx<'_>,
+        _: &<<A::On as Binding>::Backend as AuthBackend>::User,
+        _: A,
+        row: Self::Input,
+    ) -> topcoat::Result<R> {
+        Ok(row)
+    }
 }
 /// Read a borrowed record or a tenant collection.
-/// Check the request identity against a borrowed record or a tenant.
 pub type Read<T> = Rule<
     <T as Bound>::Auth,
     crate::Read,
-    <T as Readable>::Record,
+    <T as Bound>::Item,
     Request,
     Supplied,
     <T as Bound>::Scope,
 >;
 /// Write a supplied record, a keyed target, or a tenant collection.
-/// Check live authority in a transaction. Record writes can opt in to jobs.
+/// Use `Write<Record, ByKey<Key>>` for a transactional lookup or
+/// `Write<Record, AllowJobs>` for a supplied record eligible for worker rechecks.
 pub type Write<T, P = Request> = Rule<
     <T as Bound>::Auth,
     crate::Write,
-    <T as Permission<P>>::Target,
+    <T as Bound>::Item,
     P,
-    <T as Bound>::Source,
+    <P as Permission<T>>::Source,
     <T as Bound>::Scope,
 >;
 pub(crate) mod eligible {
@@ -174,6 +180,7 @@ where
 }
 #[doc(hidden)]
 pub trait Binding {
+    type Kind: ActionKind;
     type Source;
     type Backend: AuthBackend;
     type Scope;
@@ -183,6 +190,7 @@ impl<B: AuthBackend, K: ActionKind, T: Subject<B, M>, P, S, M> Binding for Rule<
 where
     B::Membership: MemberOf<B::User, B::TenantId>,
 {
+    type Kind = K;
     type Scope = M;
     type Source = S;
     type Backend = B;
@@ -190,14 +198,19 @@ where
 }
 /// Select the input and operation once. The check receives the validated subject.
 pub trait Action: Copy + Send + Sync + 'static {
-    type On: Binding;
+    type On: Binding<Source: Checked<Self>>;
     /// Choose an explicit action for a record, key or enum operation.
-    fn on<T>(self, target: T) -> (Self, T) {
+    fn on<'a>(self, target: ActionInput<'a, Self>) -> (Self, ActionInput<'a, Self>) {
         (self, target)
     }
 
     fn decide(self, check: &Check<'_, Self>) -> Decision;
 }
+#[doc(hidden)]
+pub type ActionInput<'a, A> = <<<A as Action>::On as Binding>::Kind as ActionKind>::Argument<
+    'a,
+    <<<A as Action>::On as Binding>::Source as Spec<A>>::Input,
+>;
 pub type Check<'a, A> = Input<'a, <A as Action>::On>;
 pub type Input<'a, S> =
     Context<'a, <S as Binding>::Backend, <S as Binding>::Target, <S as Binding>::Scope>;

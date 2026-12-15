@@ -1,4 +1,4 @@
-use crate::models::*;
+use crate::{handlers::Path, models::*};
 use cadre::{
     AuthUser, Decision,
     prelude::*,
@@ -120,11 +120,7 @@ pub struct DraftTarget {
     release: Release,
 }
 impl DraftTarget {
-    async fn lookup(
-        tx: &mut Tx<'_>,
-        actor: &Account,
-        (org, project, id): crate::handlers::Path,
-    ) -> Result<Self> {
+    async fn lookup(tx: &mut Tx<'_>, actor: &Account, (org, project, id): Path) -> Result<Self> {
         let access = crate::domain::writer(tx, org, project, actor.id).await?;
         let release = Release::filter_by_id(id)
             .filter(Release::fields().project().eq(project))
@@ -139,9 +135,9 @@ impl DraftTarget {
     }
 }
 // These commands all authorize the same locked aggregate.
-impl<A: Action<On = Write<ByKey<DraftTarget>>>> Load<A> for DraftTarget {
-    type Input = crate::handlers::Path;
-    async fn load(tx: &mut Tx<'_>, actor: &Account, _: A, path: Self::Input) -> Result<Self> {
+type DraftWrite = Write<DraftTarget, ByKey<Path>>;
+impl<A: Action<On = DraftWrite>> Load<A> for DraftTarget {
+    async fn load(tx: &mut Tx<'_>, actor: &Account, _: A, path: Path) -> Result<Self> {
         Self::lookup(tx, actor, path).await
     }
 }
@@ -163,7 +159,7 @@ impl ScopedResource for DraftTarget {
 #[derive(Clone, Copy, Default)]
 pub struct EditDraft;
 impl Action for EditDraft {
-    type On = Write<ByKey<DraftTarget>>;
+    type On = DraftWrite;
 
     fn decide(self, cx: &Check<Self>) -> Decision {
         let DraftTarget { access, release } = cx.target;
@@ -180,7 +176,7 @@ impl Action for EditDraft {
 #[derive(Clone, Copy, Default)]
 pub struct CastReview;
 impl Action for CastReview {
-    type On = Write<ByKey<DraftTarget>>;
+    type On = DraftWrite;
 
     fn decide(self, cx: &Check<Self>) -> Decision {
         let DraftTarget { access, release } = cx.target;
@@ -220,7 +216,7 @@ impl Action for ManageRelease {
 #[derive(Clone, Copy, Default)]
 pub struct PlanRelease;
 impl Action for PlanRelease {
-    type On = Write<ByKey<DraftTarget>>;
+    type On = DraftWrite;
     fn decide(self, cx: &Check<Self>) -> Decision {
         cx.target.access.manage(cx.user, cx.is_session())
     }

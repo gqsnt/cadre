@@ -1833,12 +1833,11 @@ macro_rules! policy {
     }
 }
 policy!(Browse,Read<Incident>);
-policy!(Edit,Write<ByKey<Incident>>);
+policy!(Edit,Write<Incident,ByKey<u64>>);
 policy!(Create,Write<Within<Backend>>);
 policy!(Access,Write<Incident>);
 policy!(Approve,Write<Incident, AllowJobs>);
 impl Load<Edit> for Incident {
-    type Input=u64;
     async fn load(_:&mut Tx<'_>,_:&User,_:Edit,_:u64)->Result<Self>{Ok(Incident)}
 }
 action_cases! {
@@ -1879,16 +1878,88 @@ impl cadre::Resource for Slot {
     type TenantId=u64;
     fn tenant_id(&self)->Option<&u64>{None}
 }
-policy!(Reserve, Write<ByKey<Global<Backend,Slot>>>);
+policy!(Reserve, Write<Global<Backend,Slot>,ByKey<u64>>);
 impl Load<Reserve> for Slot {
-    type Input=u64;
     async fn load(_:&mut Tx<'_>,_:&User,_:Reserve,_:u64)->Result<Self>{Ok(Slot)}
+}
+policy!(Archive, Write<Global<Backend,Slot>,ByKey<String, OtherDb>>);
+impl Load<Archive> for Slot {
+    async fn load(_:&mut Tx<'_, OtherDb>,_:&User,_:Archive,_:String)->Result<Self>{Ok(Slot)}
+}
+// This tests proof inference only. Managed auth cannot recheck on OtherDb.
+fn archive(g:Proof<'_,'_,Archive>){
+    let (tx,slot,user) = g.into_parts();
+    let _: (&mut Tx<'_,OtherDb>, Slot, User) = (tx,slot,user);
 }
 async fn reserve(g:Proof<'_,'_,Reserve>,_:())->Result<()>{let _=g.into_parts();Ok(())}
 async fn global_command(cx:&Cx,auth:&Auth<Backend>,db:&mut Db)->Result<()> {
     auth.execute(cx,db,7,reserve,()).await
 }
 "#;
+
+#[test]
+fn keyed_write_diagnostics() {
+    // Check an action used twice and another with no handler. A failed
+    // declaration must not generate extra errors at the call sites.
+    for (action, target) in [
+        ("Edit", "Incident"),
+        ("Reserve", "Slot"),
+        ("Archive", "Slot"),
+    ] {
+        let loader = format!("impl Load<{action}> for {target}");
+        let source = AUTH_COMMANDS.replace(&loader, &format!("#[cfg(any())] {loader}"));
+        compile_fail(
+            action,
+            &source,
+            &[
+                &format!("error[E0277]: no loader for `{action}` on `{target}`"),
+                &format!("policy!({action},"),
+                &format!("implement Load<{action}> for {target}"),
+            ],
+        );
+    }
+    for (name, old, new, expected) in [
+        (
+            "wrong key",
+            "Edit.on(7)",
+            "Edit.on(Incident)",
+            "expected `u64`, found `Incident`",
+        ),
+        (
+            "wrong global key",
+            "auth.execute(cx,db,7,reserve,())",
+            "auth.execute(cx,db,Slot,reserve,())",
+            "u64",
+        ),
+        (
+            "wrong loader parameter",
+            "_:Reserve,_:u64",
+            "_:Reserve,_:String",
+            "method `load` has an incompatible type",
+        ),
+        (
+            "wrong command database",
+            "global_command(cx:&Cx,auth:&Auth<Backend>,db:&mut Db)",
+            "global_command(cx:&Cx,auth:&Auth<Backend>,db:&mut Db<OtherDb>)",
+            "OtherDb",
+        ),
+        (
+            "wrong transaction database",
+            "in_tx(cx:&Cx,auth:&Auth<Backend>,db:&mut Db)",
+            "in_tx(cx:&Cx,auth:&Auth<Backend>,db:&mut Db<OtherDb>)",
+            "OtherDb",
+        ),
+        (
+            "wrong inferred proof database",
+            "let _: (&mut Tx<'_,OtherDb>, Slot, User)",
+            "let _: (&mut Tx<'_>, Slot, User)",
+            "OtherDb",
+        ),
+    ] {
+        assert!(AUTH_COMMANDS.contains(old));
+        compile_fail(name, &AUTH_COMMANDS.replacen(old, new, 1), &[expected]);
+    }
+}
 
 #[test]
 fn command_proof_contracts() {
@@ -1937,30 +2008,11 @@ fn command_proof_contracts() {
             "worker::<Access>();",
             "not enabled for delegated jobs",
         ),
-        ("wrong key", "Edit.on(7)", "Edit.on(Incident)", "ByKey"),
-        (
-            "wrong global key",
-            "auth.execute(cx,db,7,reserve,())",
-            "auth.execute(cx,db,Slot,reserve,())",
-            "u64",
-        ),
-        (
-            "missing global loader",
-            "impl Load<Reserve> for Slot",
-            "#[cfg(any())] impl Load<Reserve> for Slot",
-            "no loader for `Reserve` on `Slot` in `PrimaryDb`",
-        ),
         (
             "wrong backend",
             "auth:&Auth<Backend>",
             "auth:&Auth<ManagedAuth<Loader<1>>>",
-            "Backend",
-        ),
-        (
-            "missing lookup",
-            "impl Load<Edit> for Incident",
-            "#[cfg(any())] impl Load<Edit> for Incident",
-            "no loader for `Edit`",
+            "type mismatch resolving `<Edit as Action>::Backend",
         ),
         (
             "wildcard",
@@ -1977,21 +2029,8 @@ fn command_proof_contracts() {
     ] {
         assert!(AUTH_COMMANDS.contains(old));
         let source = AUTH_COMMANDS.replacen(old, new, 1);
-        // Only exercise the execute call when there is no loader at all.
-        let source = if name == "missing lookup" {
-            source.split_once("async fn in_tx").unwrap().0
-        } else {
-            &source
-        };
-        let (ok, errors) = compile(source);
+        let (ok, errors) = compile(&source);
         assert!(!ok && errors.contains(expected), "{name}: {errors}");
-        if matches!(name, "missing lookup" | "missing global loader") {
-            assert!(
-                errors.lines().next().unwrap().contains(expected),
-                "{errors}"
-            );
-            assert!(errors.contains("implement Load<"), "{errors}");
-        }
         if name == "new operation" {
             assert_eq!(errors.matches("error[E0004]").count(), 2, "{errors}");
         }
@@ -2002,15 +2041,19 @@ fn command_proof_contracts() {
             "not enabled for delegated jobs",
         ),
         (
-            "policy!(Invalid, Write<ByKey<Incident>, AllowJobs>);",
-            "AllowJobs requires a supplied record",
+            "policy!(Invalid, Write<Incident, (ByKey<u64>, AllowJobs)>);",
+            "invalid write policy",
         ),
         (
-            "policy!(Nested, Write<ByKey<ByKey<Incident>>>);",
-            "Supplied",
+            "impl Load<Access> for Incident {async fn load(_:&mut Tx<'_>,_:&User,_:Access,_:Incident)->Result<Self>{Ok(Incident)}}",
+            "Keyed",
         ),
         (
-            "policy!(Collection, Write<ByKey<Within<Backend>>>);",
+            "policy!(Nested, Write<ByKey<Incident>, ByKey<u64>>);",
+            "Bound",
+        ),
+        (
+            "policy!(Collection, Write<Within<Backend>, ByKey<u64>>);",
             "Resource",
         ),
         (

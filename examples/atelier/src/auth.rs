@@ -95,22 +95,23 @@ fn roster_rule(user: &User, session: &TaughtSession) -> Decision {
     }
 }
 
+type Class = Global<AtelierAuth, TaughtSession>;
+
 /// Opening a class roster: the assigned instructor or a manager. Never members.
 #[derive(Debug, Clone, Copy)]
 pub struct ViewRoster;
 
 impl Action for ViewRoster {
-    type On = Read<Global<AtelierAuth, TaughtSession>>;
+    type On = Read<Class>;
     fn decide(self, cx: &Check<Self>) -> Decision {
         roster_rule(cx.user, cx.target)
     }
 }
 
-type ClassWrite = Write<ByKey<Global<AtelierAuth, TaughtSession>>>;
+type ClassWrite = Write<Class, ByKey<SessionId>>;
 
 impl<A: Action<On = ClassWrite>> Load<A> for TaughtSession {
-    type Input = SessionId;
-    async fn load(tx: &mut Tx<'_>, _: &User, _: A, id: Self::Input) -> Result<Self> {
+    async fn load(tx: &mut Tx<'_>, _: &User, _: A, id: SessionId) -> Result<Self> {
         crate::catalog::taught_session(tx, id)
             .await?
             .ok_or_else(|| topcoat::router::error::not_found().into())

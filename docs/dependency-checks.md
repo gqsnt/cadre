@@ -159,8 +159,8 @@ Import `cadre::prelude::*`. Implement [Action](../crates/cadre-auth/src/rules.rs
 | Read a tenant collection | `Read<Within<B>>` | `auth.read(cx, Browse)?.tenant_id()` |
 | Create before a record exists | `Write<Within<B>>` | `auth.write(cx, &mut tx, CreateShipment).await?` |
 | Check a supplied record | `Write<Incident>` | `auth.write(cx, &mut tx, action.on(incident)).await?` |
-| Require transactional lookup | `Write<ByKey<DraftTarget>>` | `auth.execute(cx, &mut db, path, revise, edit).await?` |
-| Look up a global record | `Write<ByKey<Global<AtelierAuth, TaughtSession>>>` | `auth.execute(cx, &mut db, session_id, booking::reserve, &notices).await?` |
+| Require transactional lookup | `Write<DraftTarget, ByKey<Path>>` | `auth.execute(cx, &mut db, path, revise, edit).await?` |
+| Look up a global record | `Write<Class, ByKey<SessionId>>` | `auth.execute(cx, &mut db, session_id, booking::reserve, &notices).await?` |
 | Recheck in a worker | `Write<Invoice, AllowJobs>` | `auth.authorize_action_in(&mut tx, ApproveRefund, &invoice).await?` |
 | Check an owner without a tenant | `Write<Global<StarterAuth, Account>>` | [Starter Kit](../examples/starter-kit/src/auth.rs) |
 
@@ -170,13 +170,28 @@ Implement `ScopedResource` once for a tenant record. Its backend and tenant must
 
 [Forge](../examples/forge/src/auth.rs) uses one `Load<A>` implementation for commands on the same release aggregate. Its loader locks the project and finds the requested release. The command accepts `Proof<'_, '_, EditDraft>`. With `auth.execute`, Rust infers the default action from the command. Cadre starts the transaction and commits only on success. Use `auth.write(cx, &mut tx, CastReview.on(path)).await?` for an explicit action inside a larger transaction. The caller owns commit and rollback there.
 
-Use `ByKey` when the command must run its own lookup. It preserves the target's backend and scope. The loader receives the transaction and admitted user before the live authorization check. Keep it to lookup, relationship checks and locks. Perform mutations in the command after authorization.
+Use `ByKey<Key>` when the command must run its own lookup. Rust checks the loader at the action declaration even before the first handler uses it. To migrate, move the key type from `Load::Input` to `ByKey<Key>`, remove the associated type and use the key type in the loader signature. Import `ByKey` from the Cadre prelude.
+
+```rust
+type Class = Global<AtelierAuth, TaughtSession>;
+type ClassWrite = Write<Class, ByKey<SessionId>>;
+
+impl<A: Action<On = ClassWrite>> Load<A> for TaughtSession {
+    async fn load(tx: &mut Tx<'_>, _: &User, _: A, id: SessionId) -> Result<Self> {
+        crate::catalog::taught_session(tx, id)
+            .await?
+            .ok_or_else(|| topcoat::router::error::not_found().into())
+    }
+}
+```
+
+A keyed write preserves the target's backend and scope. The loader receives the transaction and admitted user before the live authorization check. Keep it to lookup, relationship checks and locks. Perform mutations in the command after authorization.
 
 - [Atelier](../examples/atelier/src/auth.rs) shares one loader between booking, cancellation and attendance. Booking and joining the queue share `BookSeat`. [The commands](../examples/atelier/src/booking.rs) enforce capacity and order.
 - [Onsale](../examples/onsale/src/forms.rs) locks the ticket first and checks that it belongs to the event. The manager policy runs on the pair. Even a manager of both events cannot refund the ticket through the other event.
 - [Starter Kit](../examples/starter-kit/src/handlers/account.rs) already has the session row in its transaction. Its revoke command consumes the supplied target and live account and checks the current browser session separately.
 
-A write proof owns the checked target and actor. Calling `into_parts()` consumes it and returns the exclusive transaction borrow, the target (or tenant ID) and the actor. A read proof borrows its inputs and cannot yield a writer. The database defaults to `PrimaryDb`. A secondary command needs `Proof<'_, '_, A, D>`, a matching `AuthRecheck<Tx<'_, D>>` and, for keyed writes, `Load<A, D>`. Cadre checks that the transaction belongs to this request and database. Each database commits independently.
+A write proof owns the checked target and actor. Calling `into_parts()` consumes it and returns the exclusive transaction borrow, the target (or tenant ID) and the actor. A read proof borrows its inputs and cannot yield a writer. The database defaults to `PrimaryDb`. A keyed action selects one database. For a secondary database, use `ByKey<Key, D>` and implement `Load<A>` with `&mut Tx<'_, D>`. The command's `Proof<'_, '_, A>` infers `D`. For a supplied target on a secondary database, specify `Proof<'_, '_, A, D>` explicitly. Both require a backend implementing `AuthRecheck<Tx<'_, D>>`. Managed auth supports this check on `PrimaryDb` only. Cadre checks that the transaction belongs to this request and database. Each database commits independently.
 
 Rust checks action, database, target type, lifetime and single consumption. A supplied row may be stale. The application still owns lookup correctness, resource privacy, conditional updates, transaction isolation and which SQL runs after unpacking a proof. Forge keeps its revision comparison and uniqueness constraint. A proof cannot validate a message body or make an external service transactionally atomic.
 

@@ -29,6 +29,8 @@ mod sealed {
 pub trait ActionKind: sealed::Sealed + Copy + Send + Sync + 'static {
     /// `true` for [`Write`], `false` for [`Read`].
     const WRITES: bool;
+    #[doc(hidden)]
+    type Argument<'a, T: 'a>;
 }
 
 /// Type-level marker for mutating actions (`type Kind = Write;`).
@@ -41,6 +43,7 @@ impl sealed::Sealed for Write {
 }
 impl ActionKind for Write {
     const WRITES: bool = true;
+    type Argument<'a, T: 'a> = T;
 }
 
 /// Type-level marker for read-only actions (`type Kind = Read;`).
@@ -53,6 +56,7 @@ impl sealed::Sealed for Read {
 }
 impl ActionKind for Read {
     const WRITES: bool = false;
+    type Argument<'a, T: 'a> = &'a T;
 }
 
 /// Synchronous authorization verdict returned by [`Action::decide`] and [`TenantAction::decide`].
@@ -82,7 +86,7 @@ pub enum CredentialGrant<'a, G> {
 /// (read-only — uses `authorize_read` and cannot mint write `Proof`s or `cadre_data::sql`).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot authorize a borrowed record",
-    note = "use auth.write or auth.execute with a key for ByKey actions"
+    label = "for ByKey actions, use auth.write or auth.execute with a key"
 )]
 pub trait Action: Copy + Send + Sync + 'static {
     /// Backend whose identity and grants this rule evaluates.

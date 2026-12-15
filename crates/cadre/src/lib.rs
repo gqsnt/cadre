@@ -3,11 +3,11 @@
 pub mod app;
 mod authorized;
 pub use auth::rules::{
-    Action, AllowJobs, ByKey, Check, Global, MemberOf, Read, ScopedResource, Within, Write,
+    Action, AllowJobs, Check, Global, MemberOf, Read, ScopedResource, Within, Write,
 };
+pub use authorized::{ByKey, Load, Proof};
 #[doc(hidden)]
 pub use authorized::{CaseAt, CaseParts};
-pub use authorized::{Load, Proof};
 pub mod blueprint;
 mod composition;
 pub mod config;

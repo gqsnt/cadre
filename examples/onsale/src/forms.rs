@@ -513,19 +513,18 @@ impl ScopedResource for RefundTarget {
 struct RefundTicket;
 
 impl Action for RefundTicket {
-    type On = Write<ByKey<RefundTarget>>;
+    type On = Write<RefundTarget, ByKey<(i64, i64)>>;
     fn decide(self, cx: &Check<Self>) -> Decision {
         cx.check_tenant(Manage)
     }
 }
 
 impl Load<RefundTicket> for RefundTarget {
-    type Input = (i64, i64);
     async fn load(
         tx: &mut Tx<'_>,
         _: &User,
         _: RefundTicket,
-        (event_id, ticket_id): Self::Input,
+        (event_id, ticket_id): (i64, i64),
     ) -> Result<Self> {
         let ticket = lock_ticket(tx, ticket_id).await?;
         let event = event(tx, event_id).await?;

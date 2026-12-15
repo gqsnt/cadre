@@ -1,5 +1,5 @@
 //! Reads borrow the resource. Writes own their target and borrow the live transaction.
-use crate::auth::rules::{Action as Policy, Binding, Key, Supplied};
+use crate::auth::rules::{Action as Policy, Binding, Bound, Checked, Permission, Spec, Supplied};
 use crate::auth::unified::{Action, Target, TenantScope};
 use crate::{
     Auth, AuthBackend, AuthRecheck, Cx, Database, IdempotencyKey, PrimaryDb, Result, Tx,
@@ -34,43 +34,62 @@ where
     }
 }
 
+trait Direct: Action<Kind = Write> + Policy<On: Binding<Source = Supplied>> {}
+impl<A: Action<Kind = Write> + Policy<On: Binding<Source = Supplied>>> Direct for A {}
+
+/// Resolve a write target from a key in the command's transaction.
+/// Use `Write<Record, ByKey<Key>>` and implement [`Load`] on the record.
+/// A secondary database requires `ByKey<Key, D>` and a backend that can
+/// recheck authorization in a transaction on `D`.
+pub struct ByKey<K, D = PrimaryDb>(std::marker::PhantomData<(K, D)>);
+impl<T: Bound<Item: Resource>, K: Send, D: Database> Permission<T> for ByKey<K, D> {
+    type Source = Self;
+}
+impl<A: Policy, K: Send, D: Database> Spec<A> for ByKey<K, D> {
+    type Input = K;
+    type Tx<'db> = Tx<'db, D>;
+}
+type Src<A> = <<A as Policy>::On as Binding>::Source;
+type Actor<A> = <<<A as Policy>::On as Binding>::Backend as AuthBackend>::User;
+type Input<A> = <Src<A> as Spec<A>>::Input;
 #[doc(hidden)]
-pub trait Source {
-    type Strategy;
+pub trait Storage {
+    type Db: Database;
 }
-impl<A: Policy> Source for A {
-    type Strategy = <A::On as Binding>::Source;
+impl<K, D: Database> Storage for ByKey<K, D> {
+    type Db = D;
 }
-pub trait Direct: Action<Kind = Write> + Source<Strategy = Supplied> {}
-impl<R: Resource, A: Action<Kind = Write, Target = R> + Source<Strategy = Supplied>> Direct for A {}
-/// Each (action, resource, database) pair has at most one input.
-#[diagnostic::on_unimplemented(
-    message = "no loader for `{A}` on `{Self}` in `{D}`",
-    note = "implement Load<{A}, {D}> on the target of ByKey"
-)]
-pub trait Load<
-    A: Action<Kind = Write, Target = Self> + Source<Strategy = S>,
-    D: Database = PrimaryDb,
-    S = Key,
->: Resource + Sized
+impl Storage for Supplied {
+    type Db = PrimaryDb;
+}
+#[doc(hidden)]
+pub trait Keyed: Storage {}
+impl<K, D: Database> Keyed for ByKey<K, D> {}
+
+type DbFor<A> = <Src<A> as Storage>::Db;
+
+/// Look up and optionally lock the record before the live authorization check.
+/// The admitted actor may be stale. Leave mutations to the authorized command.
+/// The action selects the key type, database, actor and returned record.
+pub trait Load<A: Policy<On: Binding<Target = Self>>>: Resource + Sized
+where
+    Src<A>: Keyed,
 {
-    type Input: Send;
     fn load(
-        tx: &mut Tx<'_, D>,
-        actor: &<A::Backend as AuthBackend>::User,
+        tx: &mut Tx<'_, DbFor<A>>,
+        actor: &Actor<A>,
         action: A,
-        input: Self::Input,
+        input: Input<A>,
     ) -> impl Future<Output = Result<Self>> + Send;
 }
-impl<R: Resource, A: Direct<Target = R>, D: Database> Load<A, D, Supplied> for R {
-    type Input = R;
-    async fn load(
-        _: &mut Tx<'_, D>,
-        _: &<A::Backend as AuthBackend>::User,
-        _: A,
-        row: R,
-    ) -> Result<Self> {
-        Ok(row)
+#[diagnostic::do_not_recommend]
+impl<K: Send, D: Database, R: Resource, A: Policy<On: Binding<Source = Self, Target = R>>>
+    Checked<A, R> for ByKey<K, D>
+where
+    R: Load<A>,
+{
+    async fn resolve(tx: &mut Self::Tx<'_>, actor: &Actor<A>, action: A, key: K) -> Result<R> {
+        R::load(tx, actor, action, key).await
     }
 }
 type User<A> = <<A as Action>::Backend as AuthBackend>::User;
@@ -102,7 +121,7 @@ impl Mode for Write {
 /// Evidence for one action. Reads borrow admission state. Writes own the target
 /// and actor, borrowing the transaction exclusively until the command consumes it.
 /// The lifetimes describe the operation and the underlying database transaction.
-pub struct Proof<'a, 'b, A: Action, D: Database = PrimaryDb>
+pub struct Proof<'a, 'b, A: Action, D: Database = DbFor<A>>
 where
     A::Kind: Mode,
 {
@@ -124,7 +143,7 @@ where
         A::Kind::pair::<Value<A>, User<A>, &'a mut Tx<'b, D>>(&self.state).1
     }
 }
-impl<'a, A: Action<Kind = Read, Target = TenantScope>> Proof<'a, '_, A> {
+impl<'a, A: Action<Kind = Read, Target = TenantScope>> Proof<'a, '_, A, PrimaryDb> {
     pub fn tenant_id(&self) -> &'a <A::Backend as AuthBackend>::TenantId {
         self.state.0
     }
@@ -133,14 +152,14 @@ impl<'a, A: Action<Kind = Read, Target = TenantScope>> Proof<'a, '_, A> {
 pub struct Implied;
 pub struct Explicit;
 pub trait ReadInput<'a, A: Action<Kind = Read>, Form> {
-    fn check(self, auth: &Auth<A::Backend>, cx: &'a Cx) -> Result<Proof<'a, 'a, A>>;
+    fn check(self, auth: &Auth<A::Backend>, cx: &'a Cx) -> Result<Proof<'a, 'a, A, PrimaryDb>>;
 }
 impl<'a, A: Action<Kind = Read, Target = TenantScope>> ReadInput<'a, A, Explicit> for A
 where
     <A::Backend as AuthBackend>::Membership:
         crate::MemberOf<<A::Backend as AuthBackend>::User, <A::Backend as AuthBackend>::TenantId>,
 {
-    fn check(self, auth: &Auth<A::Backend>, cx: &'a Cx) -> Result<Proof<'a, 'a, A>> {
+    fn check(self, auth: &Auth<A::Backend>, cx: &'a Cx) -> Result<Proof<'a, 'a, A, PrimaryDb>> {
         let checked = auth.authorize_tenant_read(cx, self)?;
         Ok(Proof {
             state: (checked.tenant_id(), auth.user(cx)?),
@@ -156,7 +175,7 @@ impl<
     A: Action<Backend = B, Kind = Read, Target = R> + Policy<On: Binding<Source = Supplied>>,
 > ReadInput<'a, A, Explicit> for (A, &'a R)
 {
-    fn check(self, auth: &Auth<B>, cx: &'a Cx) -> Result<Proof<'a, 'a, A>> {
+    fn check(self, auth: &Auth<B>, cx: &'a Cx) -> Result<Proof<'a, 'a, A, PrimaryDb>> {
         let checked = auth.authorize_read(cx, self.0, self.1)?;
         Ok(Proof {
             state: (checked.resource(), auth.user(cx)?),
@@ -172,7 +191,7 @@ impl<
     A: Default + Action<Backend = B, Kind = Read, Target = R> + Policy<On: Binding<Source = Supplied>>,
 > ReadInput<'a, A, Implied> for &'a R
 {
-    fn check(self, auth: &Auth<B>, cx: &'a Cx) -> Result<Proof<'a, 'a, A>> {
+    fn check(self, auth: &Auth<B>, cx: &'a Cx) -> Result<Proof<'a, 'a, A, PrimaryDb>> {
         (A::default(), self).check(auth, cx)
     }
 }
@@ -182,7 +201,7 @@ impl<B: AuthBackend> Auth<B> {
         &self,
         cx: &'a Cx,
         input: impl ReadInput<'a, A, Form>,
-    ) -> Result<Proof<'a, 'a, A>> {
+    ) -> Result<Proof<'a, 'a, A, PrimaryDb>> {
         input.check(self, cx)
     }
 }
@@ -198,7 +217,7 @@ pub struct ByAction;
 #[diagnostic::on_unimplemented(
     message = "invalid write input `{Self}` for this action",
     label = "this action cannot take that input",
-    note = "pass the owned record for Write or the declared Load::Input key for ByKey"
+    note = "pass the owned record for Write or the declared key for ByKey"
 )]
 pub trait WriteInput<B: AuthBackend, A: Action<Backend = B, Kind = Write>, D: Database, Form>:
     Send + Sized
@@ -275,16 +294,17 @@ impl<
     where
         B: for<'db> AuthRecheck<Tx<'db, D>>,
     {
-        auth.prove_as(cx, tx, A::default(), self).await
+        auth.prove_as(cx, tx.authorization_context(cx)?, tx, A::default(), self)
+            .await
     }
 }
 #[diagnostic::do_not_recommend]
 impl<
     B: AuthBackend,
-    R: Resource<TenantId = B::TenantId> + Load<A, D, A::Strategy>,
-    A: Action<Kind = Write, Backend = B, Target = R> + Source,
+    R: Resource<TenantId = B::TenantId>,
+    A: Direct<Backend = B, Target = R>,
     D: Database,
-> WriteInput<B, A, D, ByAction> for (A, R::Input)
+> WriteInput<B, A, D, ByAction> for (A, R)
 {
     async fn check_write<'a, 'b>(
         self,
@@ -295,7 +315,31 @@ impl<
     where
         B: for<'db> AuthRecheck<Tx<'db, D>>,
     {
-        auth.prove_as(cx, tx, self.0, self.1).await
+        auth.prove_as(cx, tx.authorization_context(cx)?, tx, self.0, self.1)
+            .await
+    }
+}
+#[doc(hidden)]
+pub struct ById;
+#[diagnostic::do_not_recommend]
+impl<B: AuthBackend, R: Resource<TenantId = B::TenantId>, A, D: Database, K: Send>
+    WriteInput<B, A, D, ById> for (A, K)
+where
+    A: Action<Kind = Write, Backend = B, Target = R> + Policy<On: Binding<Backend = B, Target = R>>,
+    Src<A>: for<'db> Spec<A, Input = K, Tx<'db> = Tx<'db, D>>,
+{
+    async fn check_write<'a, 'b>(
+        self,
+        auth: &Auth<B>,
+        cx: &'a Cx,
+        tx: &'a mut Tx<'b, D>,
+    ) -> Result<Proof<'a, 'b, A, D>>
+    where
+        B: for<'db> AuthRecheck<Tx<'db, D>>,
+    {
+        let scoped = tx.authorization_context(cx)?;
+        let row = Src::<A>::resolve(tx, auth.user(cx)?, self.0, self.1).await?;
+        auth.prove_as(cx, scoped, tx, self.0, row).await
     }
 }
 impl<B: AuthBackend> Auth<B> {
@@ -313,27 +357,28 @@ impl<B: AuthBackend> Auth<B> {
     }
 
     /// Run a keyed command in its own transaction. Errors drop the uncommitted transaction.
-    pub async fn execute<A, D, T, R>(
+    pub async fn execute<A, T, R>(
         &self,
         cx: &Cx,
-        db: &mut crate::Db<D>,
-        key: <A::Target as Load<A, D>>::Input,
-        f: impl AsyncFnOnce(Proof<'_, '_, A, D>, T) -> Result<R>
-        + for<'op, 'db> Invoke<Proof<'op, 'db, A, D>, T, R>
+        db: &mut crate::Db<DbFor<A>>,
+        key: Input<A>,
+        f: impl AsyncFnOnce(Proof<'_, '_, A, DbFor<A>>, T) -> Result<R>
+        + for<'op, 'db> Invoke<Proof<'op, 'db, A, DbFor<A>>, T, R>
         + Send,
         input: T,
     ) -> Result<R>
     where
-        A::Target: Resource<TenantId = B::TenantId> + Target<B, Value = A::Target>,
-        A: Action<Backend = B, Kind = Write> + Default + Source<Strategy = Key>,
-        A::Target: Load<A, D>,
-        D: Database,
-        for<'db> B: AuthRecheck<Tx<'db, D>>,
+        A: Action<Backend = B, Kind = Write> + Default + Policy,
+        Src<A>: Storage,
+        (A, Input<A>): WriteInput<<A as Action>::Backend, A, DbFor<A>, ById>,
+        for<'db> B: AuthRecheck<Tx<'db, DbFor<A>>>,
         R: Send,
         T: Send,
     {
         let mut tx = db.begin().await?;
-        let proof = self.prove_as(cx, &mut tx, A::default(), key).await?;
+        let proof = self
+            .write::<A, _, ById>(cx, &mut tx, (A::default(), key))
+            .await?;
         let output = f.invoke(proof, input).await?;
         tx.commit().await?;
         Ok(output)
@@ -341,19 +386,17 @@ impl<B: AuthBackend> Auth<B> {
     async fn prove_as<'op, 'db, A, D>(
         &self,
         cx: &'op Cx,
+        scoped: Cx,
         tx: &'op mut Tx<'db, D>,
         action: A,
-        input: <A::Target as Load<A, D, A::Strategy>>::Input,
+        resource: A::Target,
     ) -> Result<Proof<'op, 'db, A, D>>
     where
         A::Target: Resource<TenantId = B::TenantId> + Target<B, Value = A::Target>,
-        A: Action<Kind = Write, Backend = B> + Source,
-        A::Target: Load<A, D, A::Strategy>,
+        A: Action<Kind = Write, Backend = B>,
         D: Database,
         B: AuthRecheck<Tx<'db, D>>,
     {
-        let scoped = tx.authorization_context(cx)?;
-        let resource = A::Target::load(tx, self.user(cx)?, action, input).await?;
         let proof = self
             .authorize_in_tx(&scoped, tx, ResolvedRecord(action), &resource)
             .await?;
