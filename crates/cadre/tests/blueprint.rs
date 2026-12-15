@@ -5,13 +5,12 @@ use std::sync::{
 
 use cadre::{
     Access, Action, ActorId, AppClock, AuthSpec, AuthUser, BindingFormatExt, BindingPolicyExt,
-    CancellationToken, Clock, Config, ConfigDocument, ConfigSection, CredentialGrant, Cx,
-    CxUntypedExt, Database, Db, Decision, DefaultQueue, DelegatedAction, Delivery, Error, Format,
-    Guard, Housekeeping, HttpExtension, HttpPolicies, IdentityLoader, JobCx, JobEnqueueOptions,
-    JobError, JobSchedules, ManagedAuth, MissedTickPolicy, Mountable, On, PrimaryDb, Profile,
-    PurgeExpiredFlash, PurgeExpiredIdempotency, Queue, QueueConfig, Read, ResolvedConfig, Resource,
-    Result, RouteTree, RouterBuilderExt, ScheduleExpr, Scope, Secret, Service, ServiceOverrides,
-    TestClock,
+    CancellationToken, Clock, Config, ConfigDocument, ConfigSection, Cx, CxUntypedExt, Database,
+    Db, Decision, DefaultQueue, Delivery, Error, Format, Guard, Housekeeping, HttpExtension,
+    HttpPolicies, IdentityLoader, JobCx, JobEnqueueOptions, JobError, JobSchedules, ManagedAuth,
+    MissedTickPolicy, Mountable, On, PrimaryDb, Profile, PurgeExpiredFlash,
+    PurgeExpiredIdempotency, Queue, QueueConfig, ResolvedConfig, Resource, Result, RouteTree,
+    RouterBuilderExt, ScheduleExpr, Scope, Secret, Service, ServiceOverrides, TestClock,
     advanced::UncheckedAppBuilder,
     app,
     auth::Auth as StaticAuth,
@@ -729,26 +728,11 @@ impl Resource for Record {
 struct Inspect;
 
 impl Action for Inspect {
-    type Backend = Backend;
-    type Resource = Record;
-    type Kind = Read;
-
-    fn decide(
-        self,
-        user: &User,
-        _: Option<&()>,
-        _: CredentialGrant<'_, ()>,
-        _: &Record,
-    ) -> Decision {
-        if user.id() == 7 {
-            Decision::Allow
-        } else {
-            Decision::Deny
-        }
+    type On = cadre::Write<cadre::Global<Backend, Record>, cadre::AllowJobs>;
+    fn decide(self, cx: &cadre::Check<Self>) -> Decision {
+        Decision::allow_if(cx.is_delegated_user() && cx.user.id() == 7)
     }
 }
-
-impl DelegatedAction for Inspect {}
 
 #[derive(Serialize, Deserialize)]
 struct Review;

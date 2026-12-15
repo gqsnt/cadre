@@ -280,10 +280,8 @@ pub async fn create(
     }
     let mut tx = db.begin().await?;
     lock(&mut tx, w).await?;
-    let proof = auth
-        .authorize_tenant_in_tx(cx, &mut tx, Change::Declare)
-        .await?;
-    let id = declare(&mut tx, proof, &d, &jobs, &reports).await?;
+    let proof = auth.write(cx, &mut tx, TenantScope).await?;
+    let id = declare(proof, &d, &jobs, &reports).await?;
     tx.commit().await?;
     Ok(r.detail.url((w, id))?.see_other())
 }
@@ -353,7 +351,7 @@ pub fn detail(cx: &Cx, (w, id): (i64, i64), r: Routes, (mut db, auth): Session) 
                                 else{<button name="event" value="monitor">"Monitor recovery"</button>}
                             </form>
                         }
-                        if auth.can(cx,Respond::Command,&i)?{
+                        if auth.can(cx,Internal::Severity,&i)?{
                             <form (url.form_attrs())>(fields(cx,token,i.revision))
                                 <label>"Severity"<select name="value">(severity_options(cx,i.severity))</select></label>
                                 <button name="event" value="severity">"Update severity"</button>
@@ -365,7 +363,7 @@ pub fn detail(cx: &Cx, (w, id): (i64, i64), r: Routes, (mut db, auth): Session) 
                     <h2>"Customer updates"</h2>
                     <p>"Destination · "<a href=(r.status.url(site.slug.clone())?)>(&site.name)" / "(&c.name)</a></p>
                     if i.resolved.is_none(){
-                        if auth.can(cx,Respond::Command,&i)?{
+                        if auth.can(cx,CustomerUpdate::Publish,&i)?{
                             if !preview.is_empty(){<blockquote><strong>"Preview · "(&i.phase)</strong><p>(preview)</p></blockquote>}
                             <form (url.form_attrs())>
                                 (fields(cx,token,i.revision))
@@ -391,21 +389,32 @@ pub async fn update(
     let mut tx = db.begin().await?;
     lock(&mut tx, w).await?;
     let i = incident(&mut tx, w, id).await?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, input.permission(), &i)
-        .await?;
+    let (event, fields) = input.into_inner().split();
     let target = r.detail.url((w, id))?;
-    if input.event == Event::Preview {
-        if i.revision != input.revision || i.resolved.is_some() {
-            return Err(Conflict("Reload this incident to preview the current phase.").into());
+    match event {
+        Event::Customer(op) => {
+            let proof = auth.write(cx, &mut tx, op.on(i)).await?;
+            communicate(proof, fields, &jobs, &reports).await?;
         }
-        tx.rollback().await?;
-        let mut flash =
-            FlashPayload::message("Preview only. Review the customer update before publishing.");
-        flash.old.insert("preview".into(), input.text.clone());
-        return Flash::put_redirect(cx, target, flash).await;
+        Event::Internal(op) => {
+            let proof = auth.write(cx, &mut tx, op.on(i)).await?;
+            if let Internal::Preview = proof.action() {
+                let i = proof.resource();
+                if i.revision != fields.revision || i.resolved.is_some() {
+                    return Err(
+                        Conflict("Reload this incident to preview the current phase.").into(),
+                    );
+                }
+                tx.rollback().await?;
+                let mut flash = FlashPayload::message(
+                    "Preview only. Review the customer update before publishing.",
+                );
+                flash.old.insert("preview".into(), fields.text);
+                return Flash::put_redirect(cx, target, flash).await;
+            }
+            respond(proof, fields, &reports).await?;
+        }
     }
-    respond(&mut tx, proof, &input, &jobs, &reports).await?;
     tx.commit().await?;
     Ok(target.see_other())
 }

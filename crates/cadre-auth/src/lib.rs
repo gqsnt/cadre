@@ -322,6 +322,9 @@ mod policy;
 mod signed;
 mod token;
 
+pub mod rules;
+#[doc(hidden)]
+pub mod unified;
 pub use action::{
     Action, ActionKind, CredentialGrant, Decision, Proof, Read, TenantAction, TenantProof, Write,
 };

@@ -646,11 +646,8 @@ pub async fn sweep(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckoutOutcome {
-    Collected {
-        loan: LoanId,
-        serial: String,
-        moved_from: Option<String>,
-    },
+    Collected { loan: LoanId, serial: String },
+    Reconfirm,
     AlreadyCollected,
     NotOpen(ReservationStatus),
     Expired,
@@ -659,17 +656,25 @@ pub enum CheckoutOutcome {
     Attention,
 }
 
-/// Hands the assigned unit to the member. The caller holds an `OperateDesk` proof.
+/// The assignment the desk actually displayed, before a fresh database read.
+pub struct Handover {
+    pub reservation: ReservationId,
+    pub version: i64,
+    pub unit: UnitId,
+    pub member_ref: String,
+}
+
 pub async fn checkout(
-    tx: &mut Tx<'_>,
+    proof: cadre::Proof<'_, '_, crate::auth::OperateDesk>,
     notice: &Job<SendNotice>,
-    location: &Location,
-    reservation_id: ReservationId,
-    member_ref: &str,
-    staff: UserId,
+    seen: Handover,
 ) -> Result<Option<CheckoutOutcome>> {
+    let (tx, location, actor) = proof.into_parts();
+    let staff = actor.id;
+    let reservation_id = seen.reservation;
+    let member_ref = seen.member_ref;
     let now = tx.now_utc();
-    let Some(mut reservation) = Reservation::filter(Reservation::fields().id().eq(reservation_id))
+    let Some(reservation) = Reservation::filter(Reservation::fields().id().eq(reservation_id))
         .filter(Reservation::fields().location_id().eq(location.id))
         .first()
         .exec(tx)
@@ -698,8 +703,10 @@ pub async fn checkout(
     if !member.member_ref.eq_ignore_ascii_case(member_ref.trim()) {
         return Ok(Some(CheckoutOutcome::WrongMember));
     }
-    // Never hand over a unit that is still out or no longer fits; move or flag first.
-    let mut moved_from = None;
+    if reservation.version != seen.version || reservation.unit_id != Some(seen.unit) {
+        return Ok(Some(CheckoutOutcome::Reconfirm));
+    }
+    // A replacement is a valid assignment, but needs a new handover.
     match reassign_or_flag(
         tx,
         notice,
@@ -710,17 +717,10 @@ pub async fn checkout(
     .await?
     {
         Reassignment::Unchanged => {}
-        Reassignment::Moved { from, .. } => moved_from = from,
+        Reassignment::Moved { .. } => return Ok(Some(CheckoutOutcome::Reconfirm)),
         Reassignment::Attention => return Ok(Some(CheckoutOutcome::Attention)),
     }
-    reservation = Reservation::filter(Reservation::fields().id().eq(reservation.id))
-        .first()
-        .exec(tx)
-        .await?
-        .ok_or_else(|| Error::msg("reservation vanished"))?;
-    let unit_id = reservation
-        .unit_id
-        .ok_or_else(|| Error::msg("booked reservation without a unit"))?;
+    let unit_id = seen.unit;
     let unit = Unit::filter(Unit::fields().id().eq(unit_id))
         .first()
         .exec(tx)
@@ -795,7 +795,6 @@ pub async fn checkout(
     Ok(Some(CheckoutOutcome::Collected {
         loan: loan.id,
         serial: unit.serial,
-        moved_from,
     }))
 }
 
@@ -944,14 +943,13 @@ pub async fn return_loan(
 
 /// Cancels an open reservation under a live `CancelReservation` proof.
 pub async fn cancel(
-    tx: &mut Tx<'_>,
+    hold: cadre::Proof<'_, '_, crate::auth::CancelReservation>,
     notice: &Job<SendNotice>,
-    proof: &cadre::Proof<'_, crate::auth::CancelReservation>,
 ) -> Result<bool> {
-    let reservation = proof.resource();
+    let (tx, reservation, member) = hold.into_parts();
     if !set_reservation(
         tx,
-        reservation,
+        &reservation,
         ReservationStatus::Cancelled,
         reservation.unit_id,
         "cancelled by member",
@@ -964,7 +962,7 @@ pub async fn cancel(
         tx,
         Some(notice),
         reservation.id,
-        Some(proof.user().id),
+        Some(member.id),
         "cancelled",
         "Cancelled by the member before pickup.".to_owned(),
     )

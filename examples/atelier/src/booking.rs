@@ -239,10 +239,10 @@ pub async fn promote_waiting(
 /// Closes an active booking (`Confirmed` -> `Cancelled`, `Waiting` -> `Left`) and
 /// promotes the queue. A repeated request finds nothing to close and changes nothing.
 pub async fn release(
-    tx: &mut Tx<'_>,
+    grant: cadre::Proof<'_, '_, crate::auth::ChangeOwnBooking>,
     notices: &Job<SendNotice>,
-    booking: &Booking,
 ) -> Result<BookingStatus> {
+    let (tx, booking, _) = grant.into_parts();
     let now = tx.now_utc();
     let session = load_session(tx, booking.session_id).await?;
     ensure_open(&session, now)?;

@@ -37,14 +37,22 @@ impl define::Job for Buy {
     const NAME: &'static str = "dispatch.buy";
     const MAX_AGE: Option<SignedDuration> = Some(SignedDuration::from_hours(12));
     async fn run(self, cx: &JobCx, delivery: Delivery, jobs: Self::Inputs) -> Result<()> {
-        submit(cx, delivery, self.tenant, self.key, "Label", None, jobs).await
+        submit(cx, delivery, self.tenant, self.key, Submission::Label, jobs).await
     }
 }
 impl define::Job for Payment {
     type Inputs = Followup;
     const NAME: &'static str = "dispatch.payment";
     async fn run(self, cx: &JobCx, delivery: Delivery, jobs: Self::Inputs) -> Result<()> {
-        submit(cx, delivery, self.tenant, self.key, "Payment", None, jobs).await
+        submit(
+            cx,
+            delivery,
+            self.tenant,
+            self.key,
+            Submission::Payment,
+            jobs,
+        )
+        .await
     }
 }
 impl define::Job for IssueRefund {
@@ -62,8 +70,7 @@ impl define::Job for IssueRefund {
             delivery,
             self.tenant,
             self.key,
-            "Refund",
-            Some(actor),
+            Submission::Refund(actor),
             (pay, report),
         )
         .await
@@ -88,29 +95,90 @@ pub async fn accepted(db: &mut dyn toasty::Executor, t: TenantId, key: &str) -> 
     )
 }
 
+enum Submission {
+    Label,
+    Payment,
+    Refund(Delegated<DispatchAuth>),
+}
+
+impl Submission {
+    fn accepts(&self, kind: &str) -> bool {
+        match self {
+            Self::Label => kind == "Label",
+            Self::Payment => matches!(kind, "Charge" | "Void credit"),
+            Self::Refund(_) => kind == "Refund",
+        }
+    }
+}
+
+// Only valid under the tenant lock in this local single-database simulator.
+pub async fn stop_if_unaccepted(tx: &mut Tx<'_>, inv: &Invoice) -> Result<()> {
+    let t = inv.tenant_id;
+    let Some(c) = Charge::filter(Charge::fields().tenant_id().eq(t))
+        .filter(Charge::fields().invoice_id().eq(inv.id))
+        .first()
+        .exec(tx)
+        .await?
+    else {
+        return Ok(());
+    };
+    let mut op = operation(tx, t, &c.operation).await?;
+    if op.state == OperationState::Pending && !accepted(tx, t, &c.operation).await? {
+        op.update()
+            .state(OperationState::Suppressed)
+            .exec(tx)
+            .await?;
+        audit(tx, t, format!("Stopped {} before acceptance", c.operation)).await?;
+    }
+    Ok(())
+}
+
 async fn submit(
     cx: &JobCx,
     delivery: Delivery,
     t: TenantId,
     key: String,
-    kind: &str,
-    actor: Option<Delegated<DispatchAuth>>,
+    submission: Submission,
     jobs: Followup,
 ) -> Result<()> {
     let mut db = cx.db();
     let mut tx = db.begin().await?;
     lock(&mut tx, t).await?;
     let op = operation(&mut tx, t, &key).await?;
-    if op.applied {
-        return Ok(());
+    match op.state {
+        OperationState::Applied | OperationState::Suppressed => return Ok(()),
+        OperationState::Pending => {}
     }
-    if op.kind != kind
-        && !(kind == "Payment" && matches!(op.kind.as_str(), "Void credit" | "Charge"))
-    {
+    if !submission.accepts(&op.kind) {
         return Err(JobError::dead_letter("wrong_provider").into());
     }
+    let carrier = matches!(&submission, Submission::Label);
     if !accepted(&mut tx, t, &key).await? {
-        if let Some(auth) = actor {
+        // Also cover outstanding jobs created before this change.
+        if op.kind == "Charge" {
+            let charge = Charge::filter(Charge::fields().tenant_id().eq(t))
+                .filter(Charge::fields().operation().eq(&key))
+                .first()
+                .exec(&mut tx)
+                .await?
+                .ok_or_else(not_found)?;
+            let inv = Invoice::in_tenant(t, charge.invoice_id)
+                .first()
+                .exec(&mut tx)
+                .await?
+                .ok_or_else(not_found)?;
+            let shipment = Shipment::in_tenant(t, inv.shipment_id)
+                .first()
+                .exec(&mut tx)
+                .await?
+                .ok_or_else(not_found)?;
+            if shipment.status == ShipmentStatus::Cancelled {
+                stop_if_unaccepted(&mut tx, &inv).await?;
+                tx.commit().await?;
+                return Ok(());
+            }
+        }
+        if let Submission::Refund(auth) = submission {
             let refund = refund_row(&mut tx, t, &key).await?;
             let invoice = Invoice::in_tenant(t, refund.invoice_id)
                 .first()
@@ -137,7 +205,7 @@ async fn submit(
     }
     let mut tx = db.begin().await?;
     let tenant = lock(&mut tx, t).await?;
-    confirm(&mut tx, &tenant, &key, kind == "Label", &jobs.0, &jobs.1).await?;
+    confirm(&mut tx, &tenant, &key, carrier, &jobs.0, &jobs.1).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -165,7 +233,7 @@ pub async fn confirm(
     if carrier != (op.kind == "Label") || !accepted(tx, t, key).await? {
         return Err(not_found().into());
     }
-    if op.applied {
+    if op.state == OperationState::Applied {
         return Ok(());
     }
     if carrier {
@@ -263,7 +331,7 @@ pub async fn confirm(
             void_credit(tx, tenant, &inv, pay).await?;
         }
     }
-    op.update().applied(true).exec(tx).await?;
+    op.update().state(OperationState::Applied).exec(tx).await?;
     audit(tx, t, format!("Confirmed {key}")).await
 }
 
@@ -341,10 +409,11 @@ impl define::Routine for Sweep {
     }
     async fn tick(&self, _: &RoutineCx, tick: &mut Tick<'_>) -> Result<()> {
         tick.atomic(async |tx| {
-            let pending = Operation::filter(Operation::fields().applied().eq(false))
-                .order_by(Operation::fields().tenant_id().asc())
-                .exec(tx)
-                .await?;
+            let pending =
+                Operation::filter(Operation::fields().state().eq(OperationState::Pending))
+                    .order_by(Operation::fields().tenant_id().asc())
+                    .exec(tx)
+                    .await?;
             for op in pending {
                 if accepted(tx, op.tenant_id, &op.operation).await? {
                     let tenant = lock(tx, op.tenant_id).await?;

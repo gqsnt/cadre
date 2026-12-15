@@ -561,7 +561,7 @@ async fn refund_order(
 
 async fn apply_refund(
     tx: &mut Tx<'_>,
-    proof: Proof<'_, RefundOrder>,
+    proof: cadre::auth::Proof<'_, RefundOrder>,
     notify: Job<NotifyRefund>,
     input: &ApiRefundInput,
 ) -> Result<RefundDto> {

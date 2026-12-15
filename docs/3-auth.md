@@ -2,7 +2,7 @@
 
 *Cadre design · chapter 3 · [index](../README.md) · prev: [2. The `router!` DSL](2-dsl.md) · next: [4. Forms, Data & Testing](4-forms-data.md)*
 
-This chapter covers how Cadre will resolve identity, apply typed RBAC across tenants, decide record-level actions, and mint the three proofs that reads, creates and mutations must consume. Everything here is **normative design**. The Cadre repository contains Markdown only, with no implementation or Cargo manifest. "Must", "will" and "is rejected" describe contracts that a future implementation has to pass at the release gates (M0–M2, [§6](6-contracts.md)). They do not describe behavior that has been observed.
+> This chapter preserves the original design. For the implemented API and migration guidance, see [Authorization proofs](dependency-checks.md#authorization-proofs).
 
 Target toolchain: stable Rust 1.99, Edition 2024, `topcoat = "=0.12.1"`, `toasty = "=0.11.0"`. In this chapter `Cx` is `topcoat::context::Cx`, `Result<T>` is `cadre::Result<T> = topcoat::Result<T>`, `Duration` is `std::time::Duration`, `jiff` is the `cadre::core::jiff` re-export (0.2 line), and `BoxFuture<'a, T>` is `Pin<Box<dyn Future<Output = T> + Send + 'a>>`.
 

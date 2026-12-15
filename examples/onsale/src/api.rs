@@ -15,7 +15,7 @@ pub async fn availability(
     (org, id): (OrgId, i64),
     (mut db, auth): (Db, Session),
 ) -> Result<Json<Value>> {
-    auth.authorize_tenant_read(cx, Inspect)?;
+    auth.read(cx, Inspect)?;
     let e = event(&mut db, id).await?;
     if e.org_id != org || e.state == "draft" {
         return Err(missing());
@@ -41,7 +41,9 @@ pub async fn allocate(
     if show.org_id != org {
         return Err(missing());
     }
-    let proof = auth.authorize_in_tx(cx, &mut tx, Manage, &show).await?;
+    let proof = auth
+        .authorize_in_tx(cx, &mut tx, ManageEvent, &show)
+        .await?;
     let client = caller(cx, &auth)?;
     let key = cx.idempotency_key()?;
     let h = reserve(
@@ -63,7 +65,7 @@ pub async fn status(
     (org, id): (OrgId, i64),
     (mut db, auth): (Db, Session),
 ) -> Result<Json<Value>> {
-    auth.authorize_tenant_read(cx, Inspect)?;
+    auth.read(cx, Inspect)?;
     let h = hold(&mut db, id).await?;
     let show = event(&mut db, h.event_id).await?;
     if h.caller != caller(cx, &auth)? || show.org_id != org {

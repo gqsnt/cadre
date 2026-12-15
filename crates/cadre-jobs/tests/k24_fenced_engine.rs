@@ -11,18 +11,17 @@ use std::{
 };
 
 use cadre_auth::{
-    Action, AuthBackend, BearerHash, BearerRecord, CredentialGrant, Decision, NewSession, Resource,
-    RotateOutcome, SessionRecord, Write,
+    AuthBackend, BearerHash, BearerRecord, Decision, NewSession, RotateOutcome, SessionRecord,
+    rules::{Action, AllowJobs, Check, MemberOf, ScopedResource, Write},
 };
 use cadre_core::{Clock, TestClock};
 use cadre_data::{
     DatabaseHandle, OutboxEntry, OutboxState, PrimaryDb, SharedClock, with_framework_models,
 };
 use cadre_jobs::{
-    ActorId, BackoffPolicy, ClaimOutcome, DefaultQueue, DelegatedAction, DelegatedAuthBackend,
-    DelegatedGrant, Delivery, FailOutcome, FencedOutcome, Job, JobAuthKind, JobCx,
-    JobEnqueueOptions, JobError, JobRegistry, OutboxEngine, ProcessOutcome, WorkerConfig,
-    WorkerPool,
+    ActorId, BackoffPolicy, ClaimOutcome, DefaultQueue, DelegatedAuthBackend, DelegatedGrant,
+    Delivery, FailOutcome, FencedOutcome, Job, JobAuthKind, JobCx, JobEnqueueOptions, JobError,
+    JobRegistry, OutboxEngine, ProcessOutcome, WorkerConfig, WorkerPool,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -1058,13 +1057,23 @@ struct TestRecord {
     tenant: u64,
 }
 
-impl Resource for TestRecord {
-    type TenantId = u64;
-    fn tenant_id(&self) -> Option<&u64> {
-        Some(&self.tenant)
+impl ScopedResource for TestRecord {
+    type Backend = MemAuthBackend;
+    fn tenant(&self) -> &u64 {
+        &self.tenant
     }
 }
-
+#[derive(Clone, Copy)]
+struct Seat {
+    tenant: u64,
+    user: u64,
+    role: TestRole,
+}
+impl MemberOf<TestUser, u64> for Seat {
+    fn tenant_for(&self, user: &TestUser) -> Option<&u64> {
+        (user.id == self.user).then_some(&self.tenant)
+    }
+}
 #[derive(Clone, Default)]
 struct MemAuthBackend {
     users: Arc<Mutex<HashMap<u64, TestUser>>>,
@@ -1074,7 +1083,7 @@ struct MemAuthBackend {
 impl AuthBackend for MemAuthBackend {
     type User = TestUser;
     type TenantId = u64;
-    type Membership = TestRole;
+    type Membership = Seat;
     type BearerGrant = ();
     type SessionMeta = ();
 
@@ -1084,8 +1093,17 @@ impl AuthBackend for MemAuthBackend {
     async fn load_bearer(&self, _: &BearerHash) -> Result<Option<BearerRecord<TestUser, (), u64>>> {
         Ok(None)
     }
-    async fn load_membership(&self, tid: &u64, user: &TestUser) -> Result<Option<TestRole>> {
-        Ok(self.roles.lock().unwrap().get(&(*tid, user.id)).copied())
+    async fn load_membership(&self, tid: &u64, user: &TestUser) -> Result<Option<Seat>> {
+        Ok(self
+            .roles
+            .lock()
+            .unwrap()
+            .get(&(*tid, user.id))
+            .map(|&role| Seat {
+                tenant: *tid,
+                user: user.id,
+                role,
+            }))
     }
     async fn create_session(&self, _: NewSession<'_, TestUser, ()>) -> Result<()> {
         Ok(())
@@ -1124,13 +1142,17 @@ impl DelegatedAuthBackend<MemAuthBackend> for MemAuthBackend {
         &self,
         tenant_id: &u64,
         user: &TestUser,
-    ) -> Result<Option<TestRole>> {
+    ) -> Result<Option<Seat>> {
         Ok(self
             .roles
             .lock()
             .unwrap()
             .get(&(*tenant_id, user.id))
-            .copied())
+            .map(|&role| Seat {
+                tenant: *tenant_id,
+                user: user.id,
+                role,
+            }))
     }
 }
 
@@ -1138,25 +1160,11 @@ impl DelegatedAuthBackend<MemAuthBackend> for MemAuthBackend {
 struct ArchiveRecord;
 
 impl Action for ArchiveRecord {
-    type Backend = MemAuthBackend;
-    type Resource = TestRecord;
-    type Kind = Write;
-    fn decide(
-        self,
-        _user: &TestUser,
-        membership: Option<&TestRole>,
-        _grant: CredentialGrant<'_, ()>,
-        _record: &TestRecord,
-    ) -> Decision {
-        match membership {
-            Some(TestRole::Admin) => Decision::Allow,
-            Some(TestRole::Staff) => Decision::Deny,
-            None => Decision::Hide,
-        }
+    type On = Write<TestRecord, AllowJobs>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.is_delegated_user() && cx.member.role == TestRole::Admin)
     }
 }
-
-impl DelegatedAction for ArchiveRecord {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DelegatedSqlJob;

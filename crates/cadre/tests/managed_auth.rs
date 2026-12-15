@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use cadre::{
-    Access, Action, ActorId, CancellationToken, CredentialGrant, Decision, DefaultQueue,
-    DelegatedAction, FromCx, Guard, GuestCsrfExt, IdentityRecentAuth, JobEnqueueOptions, Profile,
-    PublicOrigin, Read, ResolvedConfig, Resource, Runtime, RuntimeBuilder, TestClock,
+    Access, Action, ActorId, CancellationToken, CredentialGrant, Decision, DefaultQueue, FromCx,
+    Guard, GuestCsrfExt, IdentityRecentAuth, JobEnqueueOptions, Profile, PublicOrigin,
+    ResolvedConfig, Runtime, RuntimeBuilder, TestClock,
     auth::{PasswordHasher, PasswordHasherConfig, VerifyOutcome, generate_token},
     db, enqueue_in, guest_csrf_token,
     jiff::SignedDuration,
@@ -81,11 +81,10 @@ const PRIMARY_SCHEMA: cadre::Schema =
 
 struct Record(u64);
 
-impl Resource for Record {
-    type TenantId = u64;
-
-    fn tenant_id(&self) -> Option<&u64> {
-        Some(&self.0)
+impl cadre::ScopedResource for Record {
+    type Backend = TestBackend;
+    fn tenant(&self) -> &u64 {
+        &self.0
     }
 }
 
@@ -93,26 +92,13 @@ impl Resource for Record {
 struct Inspect;
 
 impl Action for Inspect {
-    type Backend = TestBackend;
-    type Resource = Record;
-    type Kind = Read;
-
-    fn decide(
-        self,
-        user: &Account,
-        membership: Option<&u64>,
-        _: CredentialGrant<'_, ()>,
-        record: &Record,
-    ) -> Decision {
-        if user.id == record.0 && membership == Some(&record.0) {
-            Decision::Allow
-        } else {
-            Decision::Deny
-        }
+    type On = cadre::Write<Record, cadre::AllowJobs>;
+    fn decide(self, cx: &cadre::Check<Self>) -> Decision {
+        Decision::allow_if(
+            cx.is_delegated_user() && cx.user.id == cx.target.0 && *cx.member == cx.target.0,
+        )
     }
 }
-
-impl DelegatedAction for Inspect {}
 
 #[derive(Serialize, Deserialize)]
 struct RecordJob(u64);
@@ -170,10 +156,10 @@ async fn account(cx: &Cx, auth: Auth<TestBackend>) -> Result<String> {
 #[derive(Clone, Copy)]
 struct Edit;
 
-impl Action for Edit {
+impl cadre::auth::Action for Edit {
     type Backend = TestBackend;
     type Resource = Record;
-    type Kind = cadre::Write;
+    type Kind = cadre::auth::Write;
 
     fn decide(
         self,
@@ -673,4 +659,10 @@ async fn auth_accepts_guests_and_authenticated_requests_but_requires_the_layer()
         .build();
     let response = router.handle(Request::new(Body::empty())).await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+impl cadre::MemberOf<Account, u64> for u64 {
+    fn tenant_for(&self, user: &Account) -> Option<&u64> {
+        (*self == user.id).then_some(self)
+    }
 }

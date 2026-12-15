@@ -229,6 +229,13 @@ pub struct Refund {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Embed)]
+pub enum OperationState {
+    Pending,
+    Applied,
+    Suppressed,
+}
+
 #[derive(Debug, Clone, Model)]
 #[table = "operations"]
 pub struct Operation {
@@ -240,7 +247,7 @@ pub struct Operation {
     pub operation: String,
     pub kind: String,
     pub job_id: i64,
-    pub applied: bool,
+    pub state: OperationState,
     pub timeout: bool,
     pub created_at: Timestamp,
 }
@@ -328,11 +335,18 @@ impl define::Database for AnalyticsDb {
     const NAME: &'static str = "analytics";
 }
 
-const MAIN: MigrationSet = MigrationSet::new(&[MigrationFile::new(
-    1,
-    "initial",
-    include_str!("../migrations/main/0001_initial.sql"),
-)]);
+const MAIN: MigrationSet = MigrationSet::new(&[
+    MigrationFile::new(
+        1,
+        "initial",
+        include_str!("../migrations/main/0001_initial.sql"),
+    ),
+    MigrationFile::new(
+        2,
+        "operation_state",
+        include_str!("../migrations/main/0002_operation_state.sql"),
+    ),
+]);
 
 const ANALYTICS: MigrationSet = MigrationSet::new(&[MigrationFile::new(
     1,

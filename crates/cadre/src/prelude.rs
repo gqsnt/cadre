@@ -100,7 +100,12 @@ pub use crate::{
     PrimaryDb, Priority, Problem, Proof, ReadTx, Result, RouteBodyLimitExt, RouteCorsExt,
     RouteLimitExt, RouteNeeds, RouteSet, RouteTree, RouteUrl, RouteWebhookExt, RouterBuilderExt,
     Routine, RoutineCx, RoutineInputs, SafeRedirect, Schema, Scope, Service, SpawnRejected,
-    TenantOwned, TenantProof, Tick, Tx, TypedMountable, TypedRouteTree, Validated, ValidatedForm,
-    ValidatedJson, ValidatedQuery, define, flash_fields, id_types, load_in_tenant, now_utc,
-    request_id,
+    TenantOwned, Tick, Tx, TypedMountable, TypedRouteTree, Validated, ValidatedForm, ValidatedJson,
+    ValidatedQuery, define, flash_fields, id_types, load_in_tenant, now_utc, request_id,
+};
+
+pub use crate::auth::unified::TenantScope;
+pub use crate::{
+    Action, AllowJobs, ByKey, Check, Decision, Global, Load, MemberOf, Read, ScopedResource,
+    Within, Write,
 };

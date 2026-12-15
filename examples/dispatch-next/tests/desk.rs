@@ -380,7 +380,7 @@ async fn desk_journey_timeout_tracking_and_settlement() -> Result<()> {
     assert_eq!(codes, [303, 409]);
     drain(&app).await?;
     let mut db = app.db();
-    let pending = Operation::filter(Operation::fields().applied().eq(false))
+    let pending = Operation::filter(Operation::fields().state().eq(OperationState::Pending))
         .first()
         .exec(&mut db)
         .await?
@@ -574,9 +574,12 @@ async fn api_permissions_idempotency_and_refund_cap() -> Result<()> {
         api(&key, "1/invoices/6/refunds", "r", data).await.status(),
         404
     );
-    let res = api(&key, path, "r", data).await;
+    let (res, repeat) = tokio::join!(api(&key, path, "r", data), api(&key, path, "r", data));
     assert_eq!(res.status(), 202, "{}", body(res).await);
     let first = body(res).await;
+    assert_eq!(repeat.status(), 202);
+    assert_eq!(body(repeat).await, first);
+    assert_eq!(Refund::all().count().exec(&mut db).await?, 1);
     assert_eq!(api(&key, path, "r2", data).await.status(), 409);
     assert_eq!(
         api(&key, path, "r", &data.replace("400", "100"))
@@ -714,5 +717,268 @@ async fn cancellation_race_void_credit_and_reconciliation_sweep() -> Result<()> 
     assert_eq!(amounts.len(), 2);
     assert_eq!(amounts.into_iter().sum::<i64>(), 0);
     assert!(b.get("/invoices").await?.contains("Carrier void"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn void_before_delivery_suppresses_charge() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (app, _, _) = fixture(&pg.url, TestClock::new(now())).await?;
+    seed(&app).await?;
+    let b = Browser::login(&app, "admin").await?;
+    b.submit("/admin/settings", "carrier=false&payments=true")
+        .await?;
+    b.submit("/invoices/5/charge", "").await?;
+    b.submit("/shipments/5/cancel", "").await?;
+    let mut db = app.db();
+    let shipment = Shipment::filter(Shipment::fields().id().eq(ShipmentId::try_from(5)?))
+        .first()
+        .exec(&mut db)
+        .await?
+        .unwrap();
+    assert_eq!(shipment.status, ShipmentStatus::Cancelled);
+    let count =
+        || ProviderReceipt::filter(ProviderReceipt::fields().operation().eq("charge-1-5")).count();
+    assert_eq!(count().exec(&mut db).await?, 0);
+    drain(&app).await?;
+    let after = count().exec(&mut db).await?;
+    assert_eq!(after, 0);
+    let operation = Operation::filter(Operation::fields().operation().eq("charge-1-5"))
+        .first()
+        .exec(&mut db)
+        .await?
+        .unwrap();
+    assert_eq!(operation.state, OperationState::Suppressed);
+    assert_eq!(
+        b.post("/ops/replay", "operation=charge-1-5")
+            .await?
+            .status(),
+        409
+    );
+    assert!(
+        b.get("/invoices")
+            .await?
+            .contains("Charge stopped before acceptance")
+    );
+    assert_eq!(
+        Ledger::filter(Ledger::fields().invoice_id().eq(InvoiceId::try_from(5)?))
+            .count()
+            .exec(&mut db)
+            .await?,
+        0
+    );
+    assert_eq!(
+        Refund::filter(Refund::fields().invoice_id().eq(InvoiceId::try_from(5)?))
+            .count()
+            .exec(&mut db)
+            .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_charge_then_void_before_confirmation() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (app, _, _) = fixture(&pg.url, TestClock::new(now())).await?;
+    seed(&app).await?;
+    let b = Browser::login(&app, "admin").await?;
+    b.submit("/admin/settings", "carrier=false&payments=true")
+        .await?;
+    b.submit("/invoices/5/charge", "").await?;
+    drain(&app).await?;
+    let mut db = app.db();
+    let id = InvoiceId::try_from(5)?;
+    let amounts =
+        || Ledger::filter(Ledger::fields().invoice_id().eq(id)).select(Ledger::fields().cents());
+    assert!(amounts().exec(&mut db).await?.is_empty());
+    assert_eq!(
+        ProviderReceipt::filter(ProviderReceipt::fields().operation().eq("charge-1-5"))
+            .count()
+            .exec(&mut db)
+            .await?,
+        1
+    );
+    b.submit("/shipments/5/cancel", "").await?;
+    for op in ["charge-1-5", "charge-1-5", "credit-1-5", "credit-1-5"] {
+        b.submit("/ops/replay", &format!("operation={op}")).await?;
+        drain(&app).await?;
+    }
+    let mut legs = amounts().exec(&mut db).await?;
+    legs.sort();
+    assert_eq!(legs.len(), 2);
+    assert!(legs[0] < 0 && legs[0] == -legs[1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_preserves_pending_and_applied_operations() -> Result<()> {
+    use toasty::{sql, stmt::Value};
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let config = cadre::DatabaseConfig {
+        url: Some(pg.url.clone().into()),
+        ..Default::default()
+    };
+    let mut db =
+        cadre::connect_database(cadre::Driver::Postgres, &config, toasty::ModelSet::new()).await?;
+    let mut tx = db.transaction().await?;
+    sql::statement("CREATE SCHEMA dispatch_upgrade")
+        .exec(&mut tx)
+        .await?;
+    sql::statement("SET LOCAL search_path TO dispatch_upgrade")
+        .exec(&mut tx)
+        .await?;
+    let files = PRIMARY_SCHEMA.migrations();
+    for (index, migration) in files.migrations()[..2].iter().enumerate() {
+        for statement in migration
+            .sql()
+            .split("-- #[toasty::breakpoint]")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sql::statement(statement).exec(&mut tx).await?;
+        }
+        if index == 0 {
+            sql::statement("INSERT INTO tenants VALUES (1, 'merchant', false, false)")
+                .exec(&mut tx)
+                .await?;
+            sql::statement("INSERT INTO operations (tenant_id, operation, kind, job_id, applied, timeout, created_at) VALUES
+            (1, 'one', 'Charge', 1, false, false, '2026-03-05T12:00:00Z'),
+            (1, 'two', 'Refund', 2, true, true, '2026-03-05T12:00:00Z')").exec(&mut tx).await?;
+        }
+    }
+    let rows = sql::query("SELECT operation, state::text FROM operations ORDER BY job_id")
+        .exec(&mut tx)
+        .await?;
+    assert!(
+        matches!(&rows[..],[Value::Record(a),Value::Record(b)] if a[..]==[Value::from("one"),Value::from("pending")] && b[..]==[Value::from("two"),Value::from("applied")])
+    );
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delegation_follows_the_live_actor_after_key_revocation() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (app, _, _) = fixture(&pg.url, TestClock::new(now())).await?;
+    seed(&app).await?;
+    let admin = Browser::login(&app, "admin").await?;
+    admin
+        .submit("/admin/settings", "carrier=false&payments=true")
+        .await?;
+    let mut db = app.db();
+    let user = Account::filter(Account::fields().email().eq("finance@aster.example"))
+        .first()
+        .exec(&mut db)
+        .await?
+        .unwrap();
+    let auth = DispatchAuth::new(db.raw().unwrap(), DispatchIdentity);
+    let key = auth
+        .issue_api_key(
+            &user,
+            &DispatchScopes {
+                billing_refund: true,
+                ..Default::default()
+            },
+            BearerLabel::new("refund")?,
+            Some(TenantId::try_from(1)?),
+            None,
+            now(),
+        )
+        .await?
+        .token;
+    let router = app.router();
+    let reserve = |token: &str, id| {
+        router.handle(
+            request("POST", &format!("/api/v1/orgs/1/invoices/{id}/refunds"))
+                .header(header::ORIGIN, PORTAL)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("idempotency-key", format!("refund-{id}"))
+                .body(Body::from(
+                    r#"{"amount_cents":100,"reason":"Service adjustment"}"#,
+                ))
+                .unwrap(),
+        )
+    };
+    let first = reserve(&key, 1).await;
+    assert_eq!(first.status(), 202);
+    let response: Value = serde_json::from_str(&body(first).await)?;
+    let op = response["operation"].as_str().unwrap();
+    assert_eq!(reserve(&key, 2).await.status(), 202);
+    assert!(
+        auth.revoke_bearer(&mut db, &cadre::auth::BearerHash::from_raw(&key), now())
+            .await?
+    );
+    assert_eq!(reserve(&key, 1).await.status(), 401);
+    let receipts = || ProviderReceipt::all().count();
+    let before = receipts().exec(&mut db).await?;
+    app.admission()
+        .unwrap()
+        .process_one(CancellationToken::new())
+        .await?;
+    assert_eq!(receipts().exec(&mut db).await?, before + 1);
+    Account::filter(Account::fields().id().eq(user.id))
+        .update()
+        .disabled_at(now())
+        .exec(&mut db)
+        .await?;
+    let outcome = app
+        .admission()
+        .unwrap()
+        .process_one(CancellationToken::new())
+        .await?;
+    assert!(
+        matches!(outcome, ProcessOutcome::DeadLettered { .. }),
+        "{outcome:?}"
+    );
+    drain(&app).await?;
+    assert_eq!(receipts().exec(&mut db).await?, before + 1);
+
+    // Reconcile an accepted refund even though the original actor is now disabled.
+    let entries = || Ledger::filter(Ledger::fields().operation().eq(op)).count();
+    assert_eq!(entries().exec(&mut db).await?, 0);
+    for _ in 0..2 {
+        admin
+            .submit("/ops/replay", &format!("operation={op}"))
+            .await?;
+        drain(&app).await?;
+    }
+    assert_eq!(entries().exec(&mut db).await?, 1);
+    assert_eq!(receipts().exec(&mut db).await?, before + 1);
+
+    // Independent credentials must not retrieve another actor's receipt.
+    let owner = Account::filter(Account::fields().email().eq("admin@aster.example"))
+        .first()
+        .exec(&mut db)
+        .await?
+        .unwrap();
+    let other = auth
+        .issue_api_key(
+            &owner,
+            &DispatchScopes {
+                billing_refund: true,
+                ..Default::default()
+            },
+            BearerLabel::new("other")?,
+            Some(TenantId::try_from(1)?),
+            None,
+            now(),
+        )
+        .await?
+        .token;
+    let second = reserve(&other, 1).await;
+    assert_eq!(second.status(), 202);
+    let other_response: Value = serde_json::from_str(&body(second).await)?;
+    assert_ne!(other_response["operation"].as_str().unwrap(), op);
+    assert_eq!(Refund::all().count().exec(&mut db).await?, 3);
     Ok(())
 }

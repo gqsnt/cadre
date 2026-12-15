@@ -6,13 +6,12 @@
 //! Roles live on the account and are re-read inside every write transaction
 //! by `authorize_in`.
 
-use cadre::{Action, CredentialGrant, Decision, IdentityLoader, Read, Resource, Result, Write};
+use cadre::{Action, Check, Decision, Global, IdentityLoader, Read, Resource, Result, Write};
 use toasty::Executor;
 
 use crate::models::{Booking, ClassSession, Role, StudioId, User, UserId};
 
 pub type AtelierAuth = cadre::ManagedAuth<AtelierIdentity>;
-type Grant<'a> = CredentialGrant<'a, ()>;
 
 #[derive(Clone, Default)]
 pub struct AtelierIdentity;
@@ -99,12 +98,9 @@ fn roster_rule(user: &User, session: &TaughtSession) -> Decision {
 pub struct ViewRoster;
 
 impl Action for ViewRoster {
-    type Backend = AtelierAuth;
-    type Resource = TaughtSession;
-    type Kind = Read;
-
-    fn decide(self, user: &User, _: Option<&()>, _: Grant<'_>, s: &TaughtSession) -> Decision {
-        roster_rule(user, s)
+    type On = Read<Global<AtelierAuth, TaughtSession>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        roster_rule(cx.user, cx.target)
     }
 }
 
@@ -113,12 +109,9 @@ impl Action for ViewRoster {
 pub struct RecordAttendance;
 
 impl Action for RecordAttendance {
-    type Backend = AtelierAuth;
-    type Resource = TaughtSession;
-    type Kind = Write;
-
-    fn decide(self, user: &User, _: Option<&()>, _: Grant<'_>, s: &TaughtSession) -> Decision {
-        roster_rule(user, s)
+    type On = Write<Global<AtelierAuth, TaughtSession>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        roster_rule(cx.user, cx.target)
     }
 }
 
@@ -127,14 +120,11 @@ impl Action for RecordAttendance {
 pub struct CancelClass;
 
 impl Action for CancelClass {
-    type Backend = AtelierAuth;
-    type Resource = TaughtSession;
-    type Kind = Write;
-
-    fn decide(self, user: &User, _: Option<&()>, _: Grant<'_>, s: &TaughtSession) -> Decision {
+    type On = Write<Global<AtelierAuth, TaughtSession>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
         // Whether the class can still be cancelled is state, checked in the write
         // transaction so a repeated request gets an explanation rather than a 403.
-        roster_rule(user, s)
+        roster_rule(cx.user, cx.target)
     }
 }
 
@@ -143,12 +133,9 @@ impl Action for CancelClass {
 pub struct BookSeat;
 
 impl Action for BookSeat {
-    type Backend = AtelierAuth;
-    type Resource = TaughtSession;
-    type Kind = Write;
-
-    fn decide(self, user: &User, _: Option<&()>, _: Grant<'_>, s: &TaughtSession) -> Decision {
-        if s.teacher == Some(user.id) {
+    type On = Write<Global<AtelierAuth, TaughtSession>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.target.teacher == Some(cx.user.id) {
             Decision::Deny
         } else {
             Decision::Allow
@@ -162,12 +149,9 @@ impl Action for BookSeat {
 pub struct ChangeOwnBooking;
 
 impl Action for ChangeOwnBooking {
-    type Backend = AtelierAuth;
-    type Resource = Booking;
-    type Kind = Write;
-
-    fn decide(self, user: &User, _: Option<&()>, _: Grant<'_>, booking: &Booking) -> Decision {
-        if booking.user_id == user.id {
+    type On = Write<Global<AtelierAuth, Booking>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.target.user_id == cx.user.id {
             Decision::Allow
         } else {
             Decision::Hide
@@ -188,12 +172,9 @@ fn manager_rule(user: &User) -> Decision {
 pub struct ViewStudio;
 
 impl Action for ViewStudio {
-    type Backend = AtelierAuth;
-    type Resource = Studio;
-    type Kind = Read;
-
-    fn decide(self, user: &User, _: Option<&()>, _: Grant<'_>, _: &Studio) -> Decision {
-        manager_rule(user)
+    type On = Read<Global<AtelierAuth, Studio>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        manager_rule(cx.user)
     }
 }
 
@@ -202,12 +183,9 @@ impl Action for ViewStudio {
 pub struct ManageStudio;
 
 impl Action for ManageStudio {
-    type Backend = AtelierAuth;
-    type Resource = Studio;
-    type Kind = Write;
-
-    fn decide(self, user: &User, _: Option<&()>, _: Grant<'_>, _: &Studio) -> Decision {
-        manager_rule(user)
+    type On = Write<Global<AtelierAuth, Studio>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        manager_rule(cx.user)
     }
 }
 
@@ -216,12 +194,9 @@ impl Action for ManageStudio {
 pub struct ViewTeaching;
 
 impl Action for ViewTeaching {
-    type Backend = AtelierAuth;
-    type Resource = Studio;
-    type Kind = Read;
-
-    fn decide(self, user: &User, _: Option<&()>, _: Grant<'_>, _: &Studio) -> Decision {
-        match user.role {
+    type On = Read<Global<AtelierAuth, Studio>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        match cx.user.role {
             Role::Instructor | Role::Manager => Decision::Allow,
             Role::Member => Decision::Deny,
         }

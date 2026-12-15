@@ -1,6 +1,13 @@
 //! Cadre's application runtime and public framework surface.
 
 pub mod app;
+mod authorized;
+pub use auth::rules::{
+    Action, AllowJobs, ByKey, Check, Global, MemberOf, Read, ScopedResource, Within, Write,
+};
+#[doc(hidden)]
+pub use authorized::{CaseAt, CaseParts};
+pub use authorized::{Load, Proof};
 pub mod blueprint;
 mod composition;
 pub mod config;
@@ -58,11 +65,10 @@ pub use toasty::codegen_support::core as toasty_core;
 pub use topcoat;
 
 pub use auth::{
-    Access, Action, AuthBackend, AuthRecheck, AuthSessionTx, BearerBinding, BearerLabel,
-    BindingPolicyExt, CredentialGrant, Decision, Guard, GuestCsrf, GuestCsrfExt, Identity,
-    PasswordHasher, PolicyGroup, Proof, Read, Resource, SessionCookie, SignedHref, SignedUrlConfig,
-    TenantAction, TenantProof, Write, guest_csrf_token, verify_guest_csrf,
-    verify_guest_csrf_routes,
+    Access, AuthBackend, AuthRecheck, AuthSessionTx, BearerBinding, BearerLabel, BindingPolicyExt,
+    CredentialGrant, Decision, Guard, GuestCsrf, GuestCsrfExt, Identity, PasswordHasher,
+    PolicyGroup, Resource, SessionCookie, SignedHref, SignedUrlConfig, guest_csrf_token,
+    verify_guest_csrf, verify_guest_csrf_routes,
 };
 pub use config::{
     AppConfig, AuthConfig, ConfigDocument, ConfigError, ConfigErrorKind, ConfigLocation,

@@ -168,7 +168,7 @@ pub async fn seed_demo(runtime: &RuntimeScope) -> Result<()> {
                     .operation(&key)
                     .kind(kind)
                     .job_id(0)
-                    .applied(true)
+                    .state(OperationState::Applied)
                     .timeout(false)
                     .created_at(now)
                     .exec(&mut tx)

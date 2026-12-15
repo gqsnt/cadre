@@ -138,7 +138,7 @@ pub struct ShipmentReceipt {
 async fn insert_shipment(
     auth: Auth<DispatchAuth>,
     tx: &mut Tx<'_>,
-    proof: TenantProof<'_, CreateShipmentAction>,
+    proof: cadre::auth::TenantProof<'_, CreateShipmentAction>,
     input: &ShipmentInput,
     labels: Job<CreateShippingLabel>,
 ) -> Result<ShipmentReceipt> {
@@ -166,7 +166,7 @@ async fn insert_shipment(
 
 async fn enqueue_label(
     tx: &mut Tx<'_>,
-    proof: Proof<'_, CreateShipmentAction>,
+    proof: cadre::auth::Proof<'_, CreateShipmentAction>,
     labels: Job<CreateShippingLabel>,
 ) -> Result<ShipmentReceipt> {
     let shipment = proof.resource();

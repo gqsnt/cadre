@@ -797,6 +797,9 @@ impl<B: AuthBackend> Auth<B> {
             LiveGrant::Session => CredentialGrant::Session,
             LiveGrant::Bearer(g) => CredentialGrant::Bearer(g),
         };
+        if !A::matches_tenant(&live_user, &live_membership, tenant_id) {
+            return Err(not_found().into());
+        }
         decision_to_result(action.decide(&live_user, &live_membership, grant_ref))?;
 
         Ok(TenantProof::write(
@@ -855,6 +858,9 @@ impl<B: AuthBackend> Auth<B> {
             Error::msg("authorize_tenant_read called on a route that is not tenant-bound")
         })?;
         let membership = frame.current_membership().ok_or_else(not_found)?;
+        if !A::matches_tenant(resolved.user(), membership, tenant_id) {
+            return Err(not_found().into());
+        }
         decision_to_result(action.decide(resolved.user(), membership, resolved.grant()))?;
         Ok(TenantProof::read(
             cx,
@@ -915,6 +921,13 @@ impl<B: AuthBackend> Auth<B> {
         let Some(membership) = frame.current_membership() else {
             return Ok(false);
         };
+        if !frame
+            .tenant_id
+            .as_ref()
+            .is_some_and(|t| A::matches_tenant(resolved.user(), membership, t))
+        {
+            return Ok(false);
+        }
         Ok(matches!(
             action.decide(resolved.user(), membership, resolved.grant()),
             Decision::Allow

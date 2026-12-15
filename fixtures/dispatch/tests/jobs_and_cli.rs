@@ -291,7 +291,7 @@ async fn tenant_bound_bearer_only_authorizes_its_own_tenant() -> Result<()> {
     let Some(pg) = support::Postgres::start()? else {
         return Ok(());
     };
-    use cadre::{Action, AuthBackend, CredentialGrant, Decision, auth::TenantAction};
+    use cadre::{AuthBackend, CredentialGrant, Decision, auth::Action, auth::TenantAction};
     use dispatch::{
         ApproveRefund, CancelShipmentAction, CreateShipmentAction, DailyMetricId, DispatchAuth,
         DispatchIdentity, DispatchScopes, ReadAnalyticsAction,

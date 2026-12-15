@@ -201,7 +201,7 @@ pub async fn api_refund_invoice(
 
 async fn queue_refund(
     tx: &mut Tx<'_>,
-    proof: Proof<'_, ApproveRefund>,
+    proof: cadre::auth::Proof<'_, ApproveRefund>,
     refunds: Job<IssueRefund>,
 ) -> Result<RefundReceipt> {
     let invoice = proof.resource();
@@ -239,7 +239,7 @@ pub async fn api_tenant_analytics(
 
 async fn list_analytics(
     mut db: Db<AnalyticsDb>,
-    proof: TenantProof<'_, ReadAnalyticsAction>,
+    proof: cadre::auth::TenantProof<'_, ReadAnalyticsAction>,
 ) -> Result<Json<Vec<AnalyticsMetric>>> {
     let tenant_id = *proof.tenant_id();
     let metrics = DailyMetric::filter(DailyMetric::fields().tenant_id().eq(tenant_id))

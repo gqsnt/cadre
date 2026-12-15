@@ -430,3 +430,97 @@ async fn managed_auth_postgresql() {
     check_rotation(db.clone()).await;
     check_bearer(db).await;
 }
+
+impl cadre_auth::rules::MemberOf<Account, u64> for u64 {
+    fn tenant_for(&self, user: &Account) -> Option<&u64> {
+        (*self == user.id).then_some(self)
+    }
+}
+
+#[derive(Default)]
+struct FixedRow(u64, u64);
+struct Row {
+    user: u64,
+    tenant: u64,
+}
+impl cadre_auth::rules::MemberOf<Account, u64> for Row {
+    fn tenant_for(&self, user: &Account) -> Option<&u64> {
+        (user.id == self.user).then_some(&self.tenant)
+    }
+}
+impl IdentityLoader for FixedRow {
+    type User = Account;
+    type Membership = Row;
+    type TenantId = u64;
+    type BearerGrant = Grant;
+    type SessionMeta = ();
+    async fn load_user(&self, exec: &mut dyn Executor, id: u64) -> Result<Option<Account>> {
+        Loader.load_user(exec, id).await
+    }
+    async fn load_membership(
+        &self,
+        _: &mut dyn Executor,
+        _: &u64,
+        _: &Account,
+    ) -> Result<Option<Row>> {
+        Ok(Some(Row {
+            user: self.0,
+            tenant: self.1,
+        }))
+    }
+}
+#[tokio::test]
+async fn managed_membership_checks_rows_at_every_entry_point() {
+    use cadre_auth::DelegatedAuthBackend;
+    let (a, user, now, expires) = fixture(connect("sqlite::memory:").await).await;
+    let tenant = 9;
+    for (account, org, ok) in [
+        (user.id + 1, tenant, false),
+        (user.id, tenant + 1, false),
+        (user.id, tenant, true),
+    ] {
+        let auth = ManagedAuth::new(a.db(), FixedRow(account, org));
+        assert_eq!(
+            auth.load_membership(&tenant, &user)
+                .await
+                .unwrap()
+                .is_some(),
+            ok
+        );
+        assert_eq!(
+            auth.load_delegated_membership(&tenant, &user)
+                .await
+                .unwrap()
+                .is_some(),
+            ok
+        );
+        let mut handle = DatabaseHandle::<PrimaryDb>::new(
+            a.db(),
+            SharedClock(std::sync::Arc::new(TestClock::new(now))),
+        );
+        let mut tx = handle.begin().await.unwrap();
+        assert_eq!(
+            auth.load_membership_in_tx(&mut tx, &tenant, &user)
+                .await
+                .unwrap()
+                .is_some(),
+            ok
+        );
+        let key = auth
+            .issue_api_key_in_tx(
+                &mut tx,
+                &user,
+                &Grant { can_refund: true },
+                "test".parse().unwrap(),
+                Some(tenant),
+                Some(expires),
+            )
+            .await;
+        assert_eq!(key.is_ok(), ok);
+        assert_eq!(
+            CadreBearerToken::all().exec(&mut tx).await.unwrap().len(),
+            usize::from(ok)
+        );
+        tx.commit().await.unwrap();
+    }
+}

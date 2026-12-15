@@ -132,9 +132,7 @@ async fn save_form(
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     lock(&mut tx, t).await?;
-    let proof = auth
-        .authorize_tenant_in_tx(cx, &mut tx, CreateShipmentAction)
-        .await?;
+    let proof = auth.write(cx, &mut tx, TenantScope).await?;
     let target = match edit {
         Some((id, _)) => r.detail.url((t, id))?,
         None => r.orders.url(t)?,
@@ -146,7 +144,7 @@ async fn save_form(
             return Flash::redirect_invalid(cx, target, invalid).await;
         }
     };
-    let result = save(&mut tx, proof, &fraud, &input, edit).await;
+    let result = save(proof, &fraud, &input, edit).await;
     match result {
         Ok(offer) => {
             tx.commit().await?;
@@ -181,18 +179,8 @@ pub async fn buy(
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     let tenant = lock(&mut tx, t).await?;
-    let proof = auth
-        .authorize_tenant_in_tx(cx, &mut tx, CreateShipmentAction)
-        .await?;
-    purchase(
-        &mut tx,
-        proof,
-        &tenant,
-        id,
-        choice.into_inner().quote_id,
-        jobs,
-    )
-    .await?;
+    let proof = auth.write(cx, &mut tx, TenantScope).await?;
+    purchase(proof, &tenant, id, choice.into_inner().quote_id, jobs).await?;
     tx.commit().await?;
     saved(
         cx,
@@ -215,13 +203,23 @@ pub async fn pickup(
         .exec(&mut tx)
         .await?
         .ok_or_else(not_found)?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, CreateShipmentAction, &s)
-        .await?;
+    let shipment = auth.write(cx, &mut tx, s).await?;
+    book_pickup(shipment).await?;
+    tx.commit().await?;
+    saved(
+        cx,
+        r.label.url((t, id))?,
+        "Pickup booked with local carrier.",
+    )
+    .await
+}
+async fn book_pickup(grant: Proof<'_, '_, OperateShipment>) -> Result<()> {
+    let (tx, s, actor) = grant.into_parts();
+    let (t, id) = (s.tenant_id, s.id);
     if s.status != ShipmentStatus::Labeled
         || Pickup::filter(Pickup::fields().shipment_id().eq(id))
             .first()
-            .exec(&mut tx)
+            .exec(&mut *tx)
             .await?
             .is_some()
     {
@@ -231,19 +229,12 @@ pub async fn pickup(
         .tenant_id(t)
         .shipment_id(id)
         .booked_at(tx.now_utc())
-        .exec(&mut tx)
+        .exec(&mut *tx)
         .await?;
     audit(
-        &mut tx,
+        &mut *tx,
         t,
-        format!("Account {} booked collection for {id}", proof.user().id),
-    )
-    .await?;
-    tx.commit().await?;
-    saved(
-        cx,
-        r.label.url((t, id))?,
-        "Pickup booked with local carrier.",
+        format!("Account {} booked collection for {id}", actor.id),
     )
     .await
 }
@@ -266,7 +257,7 @@ pub async fn advance(
         .exec(&mut tx)
         .await?
         .ok_or_else(not_found)?;
-    auth.authorize_in_tx(cx, &mut tx, CreateShipmentAction, &s)
+    auth.authorize_in_tx(cx, &mut tx, OperateShipment, &s)
         .await?;
     let stage = input.into_inner().stage;
     if Pickup::filter(Pickup::fields().shipment_id().eq(id))
@@ -292,33 +283,18 @@ pub async fn cancel(
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     let tenant = lock(&mut tx, t).await?;
-    let mut s = Shipment::in_tenant(t, id)
+    let s = Shipment::in_tenant(t, id)
         .first()
         .exec(&mut tx)
         .await?
         .ok_or_else(not_found)?;
-    auth.authorize_in_tx(cx, &mut tx, CreateShipmentAction, &s)
+    auth.authorize_in_tx(cx, &mut tx, OperateShipment, &s)
         .await?;
     if s.status != ShipmentStatus::Labeled {
         return Err(Conflict("Only an uncollected label can be voided.").into());
     }
-    auth.authorize_in_tx(cx, &mut tx, CancelShipmentAction, &s)
-        .await?;
-    let key = format!("void-{t}-{id}");
-    ProviderReceipt::create()
-        .tenant_id(t)
-        .operation(&key)
-        .accepted_at(tx.now_utc())
-        .exec(&mut tx)
-        .await?;
-    observe(&mut tx, &mut s, &key, ShipmentStatus::Cancelled).await?;
-    let inv = Invoice::filter(Invoice::fields().tenant_id().eq(t))
-        .filter(Invoice::fields().shipment_id().eq(id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    void_credit(&mut tx, &tenant, &inv, &pay).await?;
+    let approval = auth.write(cx, &mut tx, CancelShipmentAction.on(s)).await?;
+    cancel_label(approval, &tenant, &pay).await?;
     tx.commit().await?;
     saved(
         cx,
@@ -326,6 +302,33 @@ pub async fn cancel(
         "Carrier confirmed void. Captured funds will be returned.",
     )
     .await
+}
+async fn cancel_label(
+    approval: Proof<'_, '_, CancelShipmentAction>,
+    tenant: &Tenant,
+    pay: &Job<Payment>,
+) -> Result<()> {
+    let (tx, mut s, _) = approval.into_parts();
+    if s.tenant_id != tenant.id {
+        return Err(not_found().into());
+    }
+    let (t, id) = (s.tenant_id, s.id);
+    let key = format!("void-{t}-{id}");
+    ProviderReceipt::create()
+        .tenant_id(t)
+        .operation(&key)
+        .accepted_at(tx.now_utc())
+        .exec(&mut *tx)
+        .await?;
+    observe(tx, &mut s, &key, ShipmentStatus::Cancelled).await?;
+    let inv = Invoice::filter(Invoice::fields().tenant_id().eq(t))
+        .filter(Invoice::fields().shipment_id().eq(id))
+        .first()
+        .exec(&mut *tx)
+        .await?
+        .ok_or_else(not_found)?;
+    stop_if_unaccepted(tx, &inv).await?;
+    void_credit(tx, tenant, &inv, pay).await
 }
 pub async fn capture(
     cx: &Cx,
@@ -424,10 +427,9 @@ async fn request_credit(
             if inv.status != InvoiceStatus::Paid {
                 return Err(DispatchError::InvoiceNotRefundable.into());
             }
-            let proof = auth.authorize_in_tx(cx, tx, ApproveRefund, &inv).await?;
+            let approved = auth.write(cx, tx, inv).await?;
             domain::refund(
-                tx,
-                proof,
+                approved,
                 &tenant,
                 request.amount_cents,
                 &request.reason,
@@ -463,17 +465,13 @@ pub async fn api_import(
     let input = input.into_inner();
     let mut tx = db.begin().await?;
     lock(&mut tx, t).await?;
-    let proof = auth
-        .authorize_tenant_in_tx(cx, &mut tx, CreateShipmentAction)
-        .await?;
+    let proof = auth.write(cx, &mut tx, CreateShipment).await?;
     let request = &input;
-    let offer = tx
-        .idempotent(
-            cx,
-            api_key(cx, t)?,
-            &(t, proof.user().id, &input),
-            async move |tx| save(tx, proof, &fraud, request, None).await,
-        )
+    let actor = proof.user().id;
+    let offer = proof
+        .idempotent(api_key(cx, t)?, &(t, actor, &input), async move |grant| {
+            save(grant, &fraud, request, None).await
+        })
         .await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(offer)))
@@ -487,16 +485,12 @@ pub async fn api_buy(
     let q = input.into_inner().quote_id;
     let mut tx = db.begin().await?;
     let tenant = lock(&mut tx, t).await?;
-    let proof = auth
-        .authorize_tenant_in_tx(cx, &mut tx, CreateShipmentAction)
-        .await?;
-    let op = tx
-        .idempotent(
-            cx,
-            api_key(cx, t)?,
-            &(t, proof.user().id, id, q),
-            async move |tx| purchase(tx, proof, &tenant, id, q, jobs).await,
-        )
+    let proof = auth.write(cx, &mut tx, CreateShipment).await?;
+    let actor = proof.user().id;
+    let op = proof
+        .idempotent(api_key(cx, t)?, &(t, actor, id, q), async move |grant| {
+            purchase(grant, &tenant, id, q, jobs).await
+        })
         .await?;
     tx.commit().await?;
     Ok((StatusCode::ACCEPTED, Json(json!({"operation":op}))))
@@ -512,10 +506,11 @@ pub async fn api_refund(
 }
 pub async fn api_status(
     cx: &Cx,
-    (t, id): (TenantId, OrderId),
+    (_, id): (TenantId, OrderId),
     (mut db, auth): SessionInputs,
 ) -> Result<Json<Value>> {
-    auth.authorize_tenant_read(cx, ReadOrders)?;
+    let grant = auth.read(cx, ReadOrders)?;
+    let t = *grant.tenant_id();
     let o = order(&mut db, t, id).await?;
     let s = Shipment::filter(Shipment::fields().tenant_id().eq(t))
         .filter(Shipment::fields().order_id().eq(id))
@@ -533,10 +528,11 @@ pub async fn api_status(
 }
 pub async fn api_analytics(
     cx: &Cx,
-    t: TenantId,
+    _t: TenantId,
     (mut db, auth): (Db<AnalyticsDb>, Auth<DispatchAuth>),
 ) -> Result<Json<Value>> {
-    auth.authorize_tenant_read(cx, ReadAnalyticsAction)?;
+    let grant = auth.read(cx, ReadAnalyticsAction)?;
+    let t = *grant.tenant_id();
     let rows = Settlement::filter(Settlement::fields().tenant_id().eq(t))
         .exec(&mut db)
         .await?;
@@ -630,11 +626,14 @@ pub async fn replay(
     let mut op = operation(&mut tx, t, &key).await?;
     let carrier = op.kind == "Label";
     let proof = auth.authorize_tenant_in_tx(cx, &mut tx, Reconcile).await?;
+    if op.state == OperationState::Suppressed {
+        return Err(Conflict("Charge stopped before acceptance. Nothing to replay.").into());
+    }
     if accepted(&mut tx, t, &key).await? {
         confirm(&mut tx, &tenant, &key, carrier, &pay, &report).await?;
     } else {
         let id = if carrier {
-            auth.authorize_tenant_in_tx(cx, &mut tx, CreateShipmentAction)
+            auth.authorize_tenant_in_tx(cx, &mut tx, CreateShipment)
                 .await?;
             buy.enqueue(
                 &mut tx,

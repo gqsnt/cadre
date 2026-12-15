@@ -1,8 +1,9 @@
 use crate::models::*;
 use cadre::{
-    Action, AuthUser, CredentialGrant, Decision, IdentityLoader, ManagedAuth, Read, Resource,
-    Result, Write, auth::TenantAction,
+    AuthUser, Decision, IdentityLoader, ManagedAuth, Result,
+    {Action, Check, Read, ScopedResource, Within, Write},
 };
+type WorkspaceScope = Within<Backend>;
 use serde::{Deserialize, Serialize};
 use toasty::Executor;
 use topcoat::router::error::not_found;
@@ -26,6 +27,11 @@ impl AuthUser for Account {
     }
     fn session_auth_hash(&self) -> &[u8] {
         self.password_hash.as_bytes()
+    }
+}
+impl cadre::MemberOf<Account, i64> for Member {
+    fn tenant_for(&self, user: &Account) -> Option<&i64> {
+        (self.account == user.id).then_some(&self.workspace)
     }
 }
 impl IdentityLoader for Directory {
@@ -76,70 +82,64 @@ pub async fn lock(tx: &mut cadre::Tx<'_>, w: i64) -> Result<()> {
 
 #[derive(Clone, Copy)]
 pub struct Browse;
-impl TenantAction for Browse {
-    type Backend = Backend;
-    type Kind = Read;
-    fn decide(self, u: &Account, m: &Member, g: CredentialGrant<'_, Scopes>) -> Decision {
-        if u.id == m.account && !matches!(g,CredentialGrant::Bearer(s) if !s.list) {
-            Decision::Allow
-        } else {
-            Decision::Deny
-        }
+impl Action for Browse {
+    type On = Read<WorkspaceScope>;
+
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.allows(|s| s.list))
     }
 }
-#[derive(Clone, Copy)]
-pub enum Change {
-    Declare,
-    Manage,
-}
-impl TenantAction for Change {
-    type Backend = Backend;
-    type Kind = Write;
-    fn decide(self, u: &Account, m: &Member, g: CredentialGrant<'_, Scopes>) -> Decision {
-        let ok = match self {
-            Self::Manage => m.manager && matches!(g, CredentialGrant::Session),
-            Self::Declare => !matches!(g,CredentialGrant::Bearer(s) if !s.declare),
-        };
-        if ok && m.account == u.id {
-            Decision::Allow
-        } else {
-            Decision::Deny
-        }
+#[derive(Clone, Copy, Default)]
+pub struct DeclareIncident;
+impl Action for DeclareIncident {
+    type On = Write<WorkspaceScope>;
+
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.allows(|s| s.declare))
     }
 }
-impl Resource for Incident {
-    type TenantId = i64;
-    fn tenant_id(&self) -> Option<&i64> {
-        Some(&self.workspace)
+#[derive(Clone, Copy, Default)]
+pub struct ManageSettings;
+impl Action for ManageSettings {
+    type On = Write<WorkspaceScope>;
+
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.is_session() && cx.member.manager)
     }
 }
-#[derive(Clone, Copy)]
-pub enum Respond {
-    Acknowledge,
-    Coordinate,
-    Command,
-}
-impl Action for Respond {
+impl ScopedResource for Incident {
     type Backend = Backend;
-    type Resource = Incident;
-    type Kind = Write;
-    fn decide(
-        self,
-        u: &Account,
-        m: Option<&Member>,
-        g: CredentialGrant<'_, Scopes>,
-        i: &Incident,
-    ) -> Decision {
-        let Some(m) = m.filter(|m| m.workspace == i.workspace && m.account == u.id) else {
-            return Decision::Hide;
-        };
-        let ok = match self {
-            Self::Acknowledge => !matches!(g,CredentialGrant::Bearer(s) if !s.acknowledge),
-            Self::Coordinate => matches!(g, CredentialGrant::Session),
-            Self::Command => {
-                matches!(g, CredentialGrant::Session) && (m.manager || i.commander == Some(u.id))
+    fn tenant(&self) -> &i64 {
+        &self.workspace
+    }
+}
+use crate::incidents::{CustomerUpdate, Internal};
+fn commands(user: &Account, member: &Member, i: &Incident) -> bool {
+    member.manager || i.commander == Some(user.id)
+}
+impl Action for Internal {
+    type On = Write<Incident>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        use Internal::*;
+        Decision::allow_if(match self {
+            Acknowledge => cx.allows(|s| s.acknowledge),
+            Assign | Identify | Monitor | Note => cx.is_session(),
+            Preview | Severity => cx.is_session() && commands(cx.user, cx.member, cx.target),
+        })
+    }
+}
+
+impl Action for CustomerUpdate {
+    type On = Write<Incident>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        match self {
+            CustomerUpdate::Publish | CustomerUpdate::Resolve => {
+                Decision::allow_if(cx.is_session() && commands(cx.user, cx.member, cx.target))
             }
-        };
-        if ok { Decision::Allow } else { Decision::Deny }
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "decision_cases.rs"]
+mod decision_cases;

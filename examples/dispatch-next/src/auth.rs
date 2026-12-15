@@ -5,9 +5,10 @@ use crate::models::{
     ShipmentStatus, TenantId,
 };
 use cadre::{
-    Action, AuthUser, CredentialGrant, Decision, DelegatedAction, IdentityLoader, ManagedAuth,
-    Read, Resource, Result, Write, auth::TenantAction,
+    AuthUser, Decision, IdentityLoader, ManagedAuth, Result,
+    {Action, AllowJobs, Check, Read, ScopedResource, Within, Write},
 };
+type MerchantScope = Within<DispatchAuth>;
 use serde::{Deserialize, Serialize};
 use toasty::Executor;
 
@@ -43,6 +44,11 @@ impl AuthUser for Account {
     }
 }
 
+impl cadre::MemberOf<Account, TenantId> for Membership {
+    fn tenant_for(&self, user: &Account) -> Option<&TenantId> {
+        (self.account_id == user.id).then_some(&self.tenant_id)
+    }
+}
 impl IdentityLoader for DispatchIdentity {
     type User = Account;
     type TenantId = TenantId;
@@ -77,93 +83,45 @@ impl IdentityLoader for DispatchIdentity {
     }
 }
 
-impl Resource for Shipment {
-    type TenantId = TenantId;
-
-    fn tenant_id(&self) -> Option<&TenantId> {
-        Some(&self.tenant_id)
-    }
-}
-
-impl Resource for Invoice {
-    type TenantId = TenantId;
-
-    fn tenant_id(&self) -> Option<&TenantId> {
-        Some(&self.tenant_id)
-    }
-}
-
-impl Resource for Settlement {
-    type TenantId = TenantId;
-
-    fn tenant_id(&self) -> Option<&TenantId> {
-        Some(&self.tenant_id)
-    }
-}
-
-fn membership_for<'a>(
-    user: &Account,
-    membership: Option<&'a Membership>,
-    tenant_id: TenantId,
-) -> Option<&'a Membership> {
-    membership.filter(|member| member.account_id == user.id && member.tenant_id == tenant_id)
-}
-
-fn allowed_if(condition: bool) -> Decision {
-    if condition {
-        Decision::Allow
-    } else {
-        Decision::Deny
-    }
-}
-
-fn scope_allows(
-    grant: CredentialGrant<'_, DispatchScopes>,
-    scope: impl FnOnce(&DispatchScopes) -> bool,
-) -> bool {
-    match grant {
-        CredentialGrant::Session => true,
-        CredentialGrant::Bearer(grant) => scope(grant),
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct CreateShipmentAction;
-
-impl TenantAction for CreateShipmentAction {
+impl ScopedResource for Shipment {
     type Backend = DispatchAuth;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &Account,
-        membership: &Membership,
-        grant: CredentialGrant<'_, DispatchScopes>,
-    ) -> Decision {
-        allowed_if(
-            membership.account_id == user.id
-                && matches!(membership.role, Role::Owner | Role::Ops)
-                && scope_allows(grant, |scopes| scopes.shipments_write),
-        )
+    fn tenant(&self) -> &TenantId {
+        &self.tenant_id
     }
 }
 
-impl Action for CreateShipmentAction {
+impl ScopedResource for Invoice {
     type Backend = DispatchAuth;
-    type Resource = Shipment;
-    type Kind = Write;
+    fn tenant(&self) -> &TenantId {
+        &self.tenant_id
+    }
+}
 
-    fn decide(
-        self,
-        user: &Account,
-        membership: Option<&Membership>,
-        grant: CredentialGrant<'_, DispatchScopes>,
-        shipment: &Shipment,
-    ) -> Decision {
-        match membership_for(user, membership, shipment.tenant_id) {
-            Some(membership) => TenantAction::decide(self, user, membership, grant),
-            None => Decision::Hide,
-        }
+impl ScopedResource for Settlement {
+    type Backend = DispatchAuth;
+    fn tenant(&self) -> &TenantId {
+        &self.tenant_id
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CreateShipment;
+
+impl Action for CreateShipment {
+    type On = Write<MerchantScope>;
+
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.member.role.fulfill() && cx.allows(|s| s.shipments_write))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OperateShipment;
+impl Action for OperateShipment {
+    type On = Write<Shipment>;
+
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        cx.check_tenant(CreateShipment)
     }
 }
 
@@ -171,45 +129,25 @@ impl Action for CreateShipmentAction {
 pub struct CancelShipmentAction;
 
 impl Action for CancelShipmentAction {
-    type Backend = DispatchAuth;
-    type Resource = Shipment;
-    type Kind = Write;
+    type On = Write<Shipment>;
 
-    fn decide(
-        self,
-        user: &Account,
-        membership: Option<&Membership>,
-        grant: CredentialGrant<'_, DispatchScopes>,
-        shipment: &Shipment,
-    ) -> Decision {
-        match Action::decide(CreateShipmentAction, user, membership, grant, shipment) {
-            Decision::Allow => allowed_if(shipment.status == ShipmentStatus::Labeled),
-            decision => decision,
-        }
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        OperateShipment
+            .decide(cx)
+            .require(cx.target.status == ShipmentStatus::Labeled)
     }
 }
 
-impl DelegatedAction for CancelShipmentAction {}
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ApproveRefund;
 
 impl Action for ApproveRefund {
-    type Backend = DispatchAuth;
-    type Resource = Invoice;
-    type Kind = Write;
+    type On = Write<Invoice, AllowJobs>;
 
-    fn decide(
-        self,
-        user: &Account,
-        membership: Option<&Membership>,
-        grant: CredentialGrant<'_, DispatchScopes>,
-        invoice: &Invoice,
-    ) -> Decision {
-        match RefundAccess.decide(user, membership, grant, invoice) {
-            Decision::Allow => allowed_if(invoice.status == InvoiceStatus::Paid),
-            decision => decision,
-        }
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        RefundAccess
+            .decide(cx)
+            .require(cx.target.status == InvoiceStatus::Paid)
     }
 }
 
@@ -218,68 +156,31 @@ impl Action for ApproveRefund {
 pub(crate) struct RefundAccess;
 
 impl Action for RefundAccess {
-    type Backend = DispatchAuth;
-    type Resource = Invoice;
-    type Kind = Write;
+    type On = Write<Invoice>;
 
-    fn decide(
-        self,
-        user: &Account,
-        membership: Option<&Membership>,
-        grant: CredentialGrant<'_, DispatchScopes>,
-        invoice: &Invoice,
-    ) -> Decision {
-        let Some(membership) = membership_for(user, membership, invoice.tenant_id) else {
-            return Decision::Hide;
-        };
-        allowed_if(
-            matches!(membership.role, Role::Owner | Role::Finance)
-                && scope_allows(grant, |scopes| scopes.billing_refund),
-        )
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.member.role.finance() && cx.allows(|s| s.billing_refund))
     }
 }
-
-impl DelegatedAction for RefundAccess {}
-
-impl DelegatedAction for ApproveRefund {}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ReadAnalyticsAction;
 
-impl TenantAction for ReadAnalyticsAction {
-    type Backend = DispatchAuth;
-    type Kind = Read;
+impl Action for ReadAnalyticsAction {
+    type On = Read<MerchantScope>;
 
-    fn decide(
-        self,
-        user: &Account,
-        membership: &Membership,
-        grant: CredentialGrant<'_, DispatchScopes>,
-    ) -> Decision {
-        allowed_if(
-            membership.account_id == user.id
-                && membership.role.finance()
-                && scope_allows(grant, |scopes| scopes.analytics_read),
-        )
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.member.role.finance() && cx.allows(|s| s.analytics_read))
     }
 }
 
-impl Action for ReadAnalyticsAction {
-    type Backend = DispatchAuth;
-    type Resource = Settlement;
-    type Kind = Read;
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadSettlement;
+impl Action for ReadSettlement {
+    type On = Read<Settlement>;
 
-    fn decide(
-        self,
-        user: &Account,
-        membership: Option<&Membership>,
-        grant: CredentialGrant<'_, DispatchScopes>,
-        metric: &Settlement,
-    ) -> Decision {
-        match membership_for(user, membership, metric.tenant_id) {
-            Some(membership) => TenantAction::decide(self, user, membership, grant),
-            None => Decision::Hide,
-        }
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        cx.check_tenant(ReadAnalyticsAction)
     }
 }
 
@@ -293,51 +194,32 @@ impl Role {
 }
 #[derive(Clone, Copy)]
 pub struct Manage;
-impl TenantAction for Manage {
-    type Backend = DispatchAuth;
-    type Kind = Write;
-    fn decide(
-        self,
-        user: &Account,
-        member: &Membership,
-        grant: CredentialGrant<'_, DispatchScopes>,
-    ) -> Decision {
-        allowed_if(
-            user.id == member.account_id
-                && member.role == Role::Owner
-                && matches!(grant, CredentialGrant::Session),
-        )
+impl Action for Manage {
+    type On = Write<MerchantScope>;
+
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.member.role == Role::Owner && cx.is_session())
     }
 }
 #[derive(Clone, Copy)]
 pub struct Reconcile;
-impl TenantAction for Reconcile {
-    type Backend = DispatchAuth;
-    type Kind = Write;
-    fn decide(
-        self,
-        user: &Account,
-        member: &Membership,
-        grant: CredentialGrant<'_, DispatchScopes>,
-    ) -> Decision {
-        allowed_if(
-            user.id == member.account_id
-                && member.role.finance()
-                && matches!(grant, CredentialGrant::Session),
-        )
+impl Action for Reconcile {
+    type On = Write<MerchantScope>;
+
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.member.role.finance() && cx.is_session())
     }
 }
 #[derive(Clone, Copy)]
 pub struct ReadOrders;
-impl TenantAction for ReadOrders {
-    type Backend = DispatchAuth;
-    type Kind = Read;
-    fn decide(
-        self,
-        user: &Account,
-        member: &Membership,
-        grant: CredentialGrant<'_, DispatchScopes>,
-    ) -> Decision {
-        allowed_if(member.account_id == user.id && scope_allows(grant, |s| s.orders_read))
+impl Action for ReadOrders {
+    type On = Read<MerchantScope>;
+
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.allows(|s| s.orders_read))
     }
 }
+
+#[cfg(test)]
+#[path = "decision_cases.rs"]
+mod decision_cases;

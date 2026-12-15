@@ -1,8 +1,5 @@
 use crate::models::*;
-use cadre::{
-    Action, AuthUser, CredentialGrant, Decision, DelegatedAction, Read, Resource, Write,
-    auth::TenantAction, prelude::*,
-};
+use cadre::{AuthUser, Resource, prelude::*};
 use serde::{Deserialize, Serialize};
 use toasty::Executor;
 
@@ -25,6 +22,11 @@ impl AuthUser for User {
     }
     fn session_auth_hash(&self) -> &[u8] {
         self.password_hash.as_bytes()
+    }
+}
+impl cadre::MemberOf<User, OrgId> for Membership {
+    fn tenant_for(&self, user: &User) -> Option<&OrgId> {
+        (self.user_id == user.id).then_some(&self.org_id)
     }
 }
 impl IdentityLoader for Directory {
@@ -52,59 +54,38 @@ impl IdentityLoader for Directory {
             .await?)
     }
 }
-fn allow(ok: bool) -> Decision {
-    if ok { Decision::Allow } else { Decision::Deny }
-}
+type Organization = Within<Backend>;
+
 #[derive(Clone, Copy)]
 pub struct Inspect;
-impl TenantAction for Inspect {
-    type Backend = Backend;
-    type Kind = Read;
-    fn decide(self, u: &User, m: &Membership, g: CredentialGrant<'_, Partner>) -> Decision {
-        allow(
-            u.id == m.user_id
-                && m.role == "manager"
-                && !matches!(g,CredentialGrant::Bearer(p) if !p.read),
-        )
+impl Action for Inspect {
+    type On = Read<Organization>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.member.role == "manager" && cx.allows(|p| p.read))
     }
 }
 #[derive(Clone, Copy)]
 pub struct Manage;
-impl TenantAction for Manage {
-    type Backend = Backend;
-    type Kind = Write;
-    fn decide(self, u: &User, m: &Membership, g: CredentialGrant<'_, Partner>) -> Decision {
-        allow(
-            u.id == m.user_id
-                && m.role == "manager"
-                && !matches!(g,CredentialGrant::Bearer(p) if !p.reserve),
-        )
-    }
-}
-impl Resource for Event {
-    type TenantId = OrgId;
-    fn tenant_id(&self) -> Option<&OrgId> {
-        Some(&self.org_id)
-    }
-}
 impl Action for Manage {
-    type Backend = Backend;
-    type Resource = Event;
-    type Kind = Write;
-    fn decide(
-        self,
-        u: &User,
-        m: Option<&Membership>,
-        g: CredentialGrant<'_, Partner>,
-        event: &Event,
-    ) -> Decision {
-        match m {
-            Some(m) if m.org_id == event.org_id => TenantAction::decide(self, u, m, g),
-            _ => Decision::Hide,
-        }
+    type On = Write<Organization>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.member.role == "manager" && cx.allows(|p| p.reserve))
     }
 }
-impl DelegatedAction for Manage {}
+impl ScopedResource for Event {
+    type Backend = Backend;
+    fn tenant(&self) -> &OrgId {
+        &self.org_id
+    }
+}
+#[derive(Clone, Copy)]
+pub struct ManageEvent;
+impl Action for ManageEvent {
+    type On = Write<Event, AllowJobs>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        cx.check_tenant(Manage)
+    }
+}
 
 pub enum AccessTo {
     Account(UserId),
@@ -120,19 +101,12 @@ impl Resource for AccessTo {
 #[derive(Clone, Copy)]
 pub struct Personal;
 impl Action for Personal {
-    type Backend = Backend;
-    type Resource = AccessTo;
-    type Kind = Write;
-    fn decide(
-        self,
-        u: &User,
-        _: Option<&Membership>,
-        g: CredentialGrant<'_, Partner>,
-        target: &Self::Resource,
-    ) -> Decision {
-        allow(
-            matches!(g, CredentialGrant::Session)
-                && match target {
+    type On = Write<Global<Backend, AccessTo>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        let u = cx.user;
+        Decision::allow_if(
+            cx.is_session()
+                && match cx.target {
                     AccessTo::Account(id) => u.id == *id,
                     AccessTo::Email(email) => u.email == *email,
                     AccessTo::Operator => u.operator,

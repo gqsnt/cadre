@@ -141,37 +141,27 @@ By default, the hourly flash and idempotency purges use exclusive leases and in-
 
 ### Authorizing an operation
 
-The [action](fixtures/backroom/src/auth.rs) names its backend, resource and kind. Handlers import `Proof` and `TenantProof` from `cadre::prelude::*`. An operation takes the permission it requires.
+An `Action` names the operation. A command takes a `Proof` of that action. In [Forge](examples/forge/src/handlers.rs), the command signature tells Cadre which policy to check and which release to load.
 
 ```rust
-async fn apply_refund(
-    tx: &mut Tx<'_>,
-    proof: Proof<'_, RefundOrder>,
-    notify: Job<NotifyRefund>,
-    input: &ApiRefundInput,
-) -> Result<RefundDto> {
-    let order = proof.resource();
-    // Check the remaining balance and version, record the refund and notify.
+auth.execute(cx, &mut db, path, revise, edit).await?;
+```
+
+The [command](examples/forge/src/domain.rs) gets the transaction, checked release and live actor together.
+
+```rust
+pub async fn revise(draft: Proof<'_, '_, EditDraft>, edit: Validated<Edit>) -> Result<()> {
+    let (tx, target, author) = draft.into_parts();
+    let release = target.release();
+    current(release, edit.revision)?;
+    // Advance the head, save a revision and record the author in the audit log.
     // ...
 }
 ```
 
-[Backroom](fixtures/backroom/src/handlers.rs) shares this operation between the form and API. Retrieving an existing API receipt requires live `RefundAccess`. Only a new refund needs `RefundOrder` and runs the operation. [Dispatch shipping](fixtures/dispatch/src/shipping/handlers.rs) takes `TenantProof<'_, CreateShipmentAction>` before inserting a shipment. It checks the resulting record and passes `Proof<'_, CreateShipmentAction>` to the label producer.
+Use `auth.read` for a query and `auth.write` to lend an existing transaction to a command. [Beacon](examples/beacon/src/incidents.rs) narrows a customer update to Publish or Resolve. [Dispatch](examples/dispatch-next/src/handlers.rs) checks access on every refund attempt and approval only on a new reservation.
 
-### Migrating actions and example services
-
-This is a breaking API change. Move the parameters of `impl Action<B, R>` into `type Backend = B;` and `type Resource = R;` inside `impl Action`. For `TenantAction`, move only the backend. Keep `type Kind = Read;` or `type Kind = Write;`. Give distinct backend or record policies separate action types. An action can implement both traits, as [Dispatch](fixtures/dispatch/src/auth.rs) does.
-
-| Previous signature | Current signature |
-| --- | --- |
-| `Proof<'_, B, R, A>` or `ReadProof<'_, B, R, A>` | `Proof<'_, A>` |
-| `TenantProof<'_, B, A>` or `TenantReadProof<'_, B, A>` | `TenantProof<'_, A>` |
-| `DelegatedProof<'_, B, R, A>` | `DelegatedProof<'_, A>` |
-| `impl DelegatedAction<BackroomAuth, Order> for ArchiveOrderAction {}` | `impl DelegatedAction for ArchiveOrderAction {}` |
-
-Let Rust infer the resource in authorization calls. Keep the proof in scope while borrowing `user()` or `membership()`. Generic helpers that require writes must constrain `A: Action<Kind = Write>` or `A: TenantAction<Kind = Write>`. See the [proof contracts](docs/dependency-checks.md#authorization-proofs) and the [proposed route grammar](docs/route-grammar.md).
-
-In Dispatch tests, import `cadre::define::Service as _` for `MailerService::boot(Config(config.require()?))?`. Use `mailer.sender()` for the sender and `config.require::<MailerConfig>()?` to test settings. Backroom uses `MailProvider::boot` for configured mail, `MailProvider::default()` for the fake and `BrandService::boot(None)?` for default branding.
+See [authorization proofs and migration](docs/dependency-checks.md#authorization-proofs) for the guarantees, database requirements and lower-level checks.
 
 ### Job concurrency
 

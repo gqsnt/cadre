@@ -73,120 +73,61 @@ pub async fn logout(cx: &Cx, r: Routes, (mut db, auth): Session) -> Result<SeeOt
     Ok(r.home.url_static().see_other())
 }
 
-#[derive(Deserialize, Validate)]
-pub struct Notes {
-    #[garde(length(min = 1, max = 40))]
-    version: String,
-    #[garde(length(min = 1, max = 4000))]
-    notes: String,
-    #[garde(length(min = 7, max = 64))]
-    commit: String,
-    #[garde(length(min = 1, max = 20))]
-    target: String,
-    #[garde(range(min = 1))]
-    revision: Option<i64>,
-}
-flash_fields!(Notes{version=>VERSION,notes=>NOTES,commit=>COMMIT,target=>TARGET}skip{revision});
-impl Notes {
-    fn draft(self) -> Draft {
-        Draft {
-            version: self.version,
-            notes: self.notes,
-            commit: self.commit,
-            target: self.target,
-        }
-    }
-}
-async fn parse(
-    form: FlashForm<Notes>,
-    cx: &Cx,
-    back: RouteUrl<Get>,
-) -> Result<std::result::Result<(Draft, Option<i64>), SeeOther>> {
-    let f = match form.validate() {
-        Ok(f) => f.into_inner(),
-        Err(e) => return Ok(Err(Flash::put_redirect(cx, back, e.into_payload()).await?)),
-    };
-    let revision = f.revision;
-    let draft = f.draft();
-    if let Some(error) = draft.invalid() {
-        return Ok(Err(Flash::put_redirect(
-            cx,
-            back,
-            FlashPayload::message(error).with_old(&draft),
-        )
-        .await?));
-    }
-    Ok(Ok((draft, revision)))
-}
 pub async fn new(
     cx: &Cx,
     (org, id): (i64, i64),
     routes: Routes,
     (mut db, auth): Session,
-    form: FlashForm<Notes>,
+    form: FlashForm<Draft>,
 ) -> Result<SeeOther> {
-    let (draft, _) = match parse(form, cx, routes.projects.url(org)?).await? {
-        Ok(v) => v,
-        Err(redirect) => return Ok(redirect),
+    let back = routes.projects.url(org)?;
+    let draft = match form.validate() {
+        Ok(v) => v.into_inner(),
+        Err(e) => return Flash::redirect_invalid(cx, back, e).await,
     };
+    if let Some(error) = draft.invalid() {
+        return Flash::put_redirect(cx, back, FlashPayload::message(error).with_old(&draft)).await;
+    }
     let mut tx = db.begin().await?;
     let record = writer(&mut tx, org, id, auth.user(cx)?.id).await?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, CreateDraft, &record)
-        .await?;
-    let release = create(&mut tx, proof, &draft).await?;
+    let proof = auth.write(cx, &mut tx, record).await?;
+    let release = create(proof, &draft).await?;
     tx.commit().await?;
     Ok(routes.release.url(release)?.see_other())
 }
 
 pub type Path = (i64, i64, i64);
-async fn load(tx: &mut Tx<'_>, user: i64, (org, p, id): Path) -> Result<(AccessRecord, Release)> {
-    let record = writer(tx, org, p, user).await?;
-    let r = Release::filter_by_id(id)
-        .first()
-        .exec(tx)
-        .await?
-        .filter(|r| r.project == p)
-        .ok_or_else(not_found)?;
-    Ok((record, r))
-}
-fn current(r: &Release, revision: i64) -> Result<()> {
-    if r.revision != revision {
-        return Err(Conflict("Stale revision. Reload and compare your changes.").into());
-    }
-    if matches!(r.status.as_str(), "cancelled" | "published") {
-        return Err(Conflict("Release closed. Create a new draft.").into());
-    }
-    Ok(())
-}
 pub async fn edit(
     cx: &Cx,
     path: Path,
     routes: Routes,
     (mut db, auth): Session,
-    form: FlashForm<Notes>,
+    form: FlashForm<Edit>,
 ) -> Result<SeeOther> {
     let back = routes.release.url(path.2)?;
-    let (draft, revision) = match parse(form, cx, back.clone()).await? {
+    let edit = match form.validate() {
         Ok(v) => v,
-        Err(redirect) => return Ok(redirect),
+        Err(e) => {
+            if e.old()
+                .get(Edit::REVISION)
+                .and_then(|v| v.parse::<i64>().ok())
+                .is_none_or(|v| v < 1)
+            {
+                return Err(bad_request("Missing or invalid base revision").into());
+            }
+            return Flash::redirect_invalid(cx, back, e).await;
+        }
     };
-    let mut tx = db.begin().await?;
-    let (record, mut r) = load(&mut tx, auth.user(cx)?.id, path).await?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, EditDraft(r.author), &record)
-        .await?;
-    current(&r, revision.ok_or_else(|| bad_request("Missing revision"))?)?;
-    let v = head(&mut tx, &r).await?;
-    if v.notes == draft.notes
-        && v.digest == draft.commit
-        && v.version == draft.version
-        && v.target == draft.target
-    {
-        return Err(Conflict("Change the release details before saving a revision.").into());
+
+    if let Some(error) = edit.draft.invalid() {
+        return Flash::put_redirect(
+            cx,
+            back,
+            FlashPayload::message(error).with_old(edit.as_ref()),
+        )
+        .await;
     }
-    revise(&mut tx, proof, &mut r, &draft).await?;
-    tx.commit().await?;
+    auth.execute(cx, &mut db, path, revise, edit).await?;
     Ok(back.see_other())
 }
 #[derive(Validate, Deserialize)]
@@ -201,25 +142,10 @@ pub async fn request(
     (mut db, auth): Session,
     ValidatedForm(input): ValidatedForm<Pin>,
 ) -> Result<SeeOther> {
-    let mut tx = db.begin().await?;
-    let (record, mut r) = load(&mut tx, auth.user(cx)?.id, path).await?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, EditDraft(r.author), &record)
+    let id = auth
+        .execute(cx, &mut db, path, request_review, input.revision)
         .await?;
-    current(&r, input.revision)?;
-    if r.status != "draft" {
-        return Err(Conflict("This revision has already been submitted for review.").into());
-    }
-    r.update().status("review").exec(&mut tx).await?;
-    audit(
-        &mut tx,
-        r.id,
-        proof.user().id,
-        format!("Requested review of r{}", r.revision),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(routes.release.url(r.id)?.see_other())
+    Ok(routes.release.url(id)?.see_other())
 }
 
 #[derive(Validate, Deserialize)]
@@ -245,11 +171,9 @@ pub async fn review(
         Err(e) => return Flash::put_redirect(cx, back, e.into_payload()).await,
     };
     let mut tx = db.begin().await?;
-    let (record, r) = load(&mut tx, auth.user(cx)?.id, path).await?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, CastReview(r.author), &record)
-        .await?;
-    current(&r, f.revision)?;
+    let proof = auth.write(cx, &mut tx, CastReview.on(path)).await?;
+    let r = proof.resource().release();
+    current(r, f.revision)?;
     if r.status == "draft" {
         return Err(Conflict("Wait for the author to request review.").into());
     }
@@ -265,12 +189,19 @@ pub async fn review(
         )
         .await;
     }
-    let v = head(&mut tx, &r).await?;
-    let reviewer = proof.user().id;
-    let generation = record.seat.generation;
+    record_review(proof, &f).await?;
+    tx.commit().await?;
+    Ok(back.see_other())
+}
+async fn record_review(proof: Proof<'_, '_, CastReview>, f: &Vote) -> Result<()> {
+    let (review_tx, target, reviewer) = proof.into_parts();
+    let r = target.release();
+    let v = head(review_tx, r).await?;
+    let reviewer = reviewer.id;
+    let generation = target.generation();
     if Review::filter_by_revision_and_reviewer_and_generation(v.id, reviewer, generation)
         .first()
-        .exec(&mut tx)
+        .exec(&mut *review_tx)
         .await?
         .is_some()
     {
@@ -282,7 +213,7 @@ pub async fn review(
         .generation(generation)
         .verdict(&f.verdict)
         .reason(&f.reason)
-        .exec(&mut tx)
+        .exec(&mut *review_tx)
         .await?;
     let action = if f.verdict == "approve" {
         "Approved"
@@ -290,14 +221,12 @@ pub async fn review(
         "Requested changes on"
     };
     audit(
-        &mut tx,
+        review_tx,
         r.id,
         reviewer,
         format!("{action} r{} {}", r.revision, f.reason),
     )
-    .await?;
-    tx.commit().await?;
-    Ok(back.see_other())
+    .await
 }
 
 #[derive(Deserialize, Validate)]
@@ -324,55 +253,33 @@ pub async fn manage(
         Err(e) => return Flash::put_redirect(cx, back, e.into_payload()).await,
     };
     let mut tx = db.begin().await?;
-    let (record, mut r) = load(&mut tx, auth.user(cx)?.id, path).await?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, ManageRelease, &record)
-        .await?;
-    current(&r, f.revision)?;
-    match f.action.as_str() {
-        "cancel" => {
-            supersede(&mut tx, r.id).await?;
-            r.update().status("cancelled").exec(&mut tx).await?;
-            audit(&mut tx, r.id, proof.user().id, "Cancelled release").await?;
-        }
-        "schedule" | "publish" => {
-            if r.status == "draft" {
-                return Err(Conflict("The author must request review first.").into());
-            }
-            let v = head(&mut tx, &r).await?;
-            let now = tx.now_utc();
-            if f.action == "publish" {
-                let mut i = plan(&mut tx, proof, &mut r, &v, now).await?;
-                publish(&mut tx, &record.project, &mut r, &mut i, notify).await?;
-            } else {
-                let Some(due) = format!("{}Z", f.due)
-                    .parse::<jiff::Timestamp>()
-                    .ok()
-                    .filter(|t| *t > now)
-                else {
-                    tx.rollback().await?;
-                    return Flash::put_redirect(
-                        cx,
-                        back,
-                        FlashPayload::message("Choose a future date and time in UTC.").with_old(&f),
-                    )
-                    .await;
-                };
-                let checks = gates(&mut tx, &record.project, &r, &v).await?;
-                if !checks.blockers.is_empty() {
-                    tx.rollback().await?;
-                    return Flash::put_redirect(
-                        cx,
-                        back,
-                        FlashPayload::message(checks.blockers.join(" ")).with_old(&f),
-                    )
-                    .await;
-                }
-                plan(&mut tx, proof, &mut r, &v, due).await?;
-                r.update().status("scheduled").exec(&mut tx).await?;
-            }
+    let grant = auth.write(cx, &mut tx, PlanRelease.on(path)).await?;
+    current(grant.resource().release(), f.revision)?;
+    let when = match f.action.as_str() {
+        "cancel" => PublicationPlan::Cancel,
+        "publish" => PublicationPlan::Now,
+        "schedule" => {
+            let now = now_utc(cx)?;
+            let Some(due) = format!("{}Z", f.due)
+                .parse::<jiff::Timestamp>()
+                .ok()
+                .filter(|t| *t > now)
+            else {
+                tx.rollback().await?;
+                return Flash::put_redirect(
+                    cx,
+                    back,
+                    FlashPayload::message("Choose a future date and time in UTC.").with_old(&f),
+                )
+                .await;
+            };
+            PublicationPlan::At(due)
         }
         _ => return Err(bad_request("Unknown publication command").into()),
+    };
+    if let Some(blockers) = plan(grant, when, notify).await? {
+        tx.rollback().await?;
+        return Flash::put_redirect(cx, back, FlashPayload::message(blockers).with_old(&f)).await;
     }
     tx.commit().await?;
     Ok(back.see_other())

@@ -10,8 +10,7 @@
 use std::fmt;
 
 use cadre::{
-    Action, CredentialGrant, Decision, IdentityLoader, IntoProblem, Problem, Resource, Result,
-    Write,
+    Action, Check, Decision, Global, IdentityLoader, IntoProblem, Problem, Resource, Result, Write,
 };
 use jiff::Timestamp;
 use toasty::Executor;
@@ -302,18 +301,9 @@ macro_rules! write_actions {
         }
 
         impl Action for $action {
-            type Backend = CommonsAuth;
-            type Resource = $ctx;
-            type Kind = Write;
-
-            fn decide(
-                self,
-                user: &User,
-                _membership: Option<&()>,
-                _grant: CredentialGrant<'_, ()>,
-                ctx: &$ctx,
-            ) -> Decision {
-                match self.check(user, ctx) {
+            type On=Write<Global<CommonsAuth,$ctx>>;
+            fn decide(self, cx:&Check<Self>) -> Decision {
+                match self.check(cx.user,cx.target) {
                     Ok(()) => Decision::Allow,
                     Err(CommonsError::NotFound) => Decision::Hide,
                     Err(_) => Decision::Deny,
@@ -395,9 +385,10 @@ pub async fn authorize<'r, A>(
     tx: &mut cadre::Tx<'_>,
     action: A,
     ctx: &'r A::Resource,
-) -> Result<cadre::Proof<'r, A>>
+) -> Result<cadre::auth::Proof<'r, A>>
 where
-    A: Action<Backend = CommonsAuth, Kind = Write> + Rule<Ctx = A::Resource>,
+    A: cadre::auth::Action<Backend = CommonsAuth, Kind = cadre::auth::Write>
+        + Rule<Ctx = A::Resource>,
 {
     let user = auth.identity(cx)?.user().clone();
     action.check(&user, ctx)?;

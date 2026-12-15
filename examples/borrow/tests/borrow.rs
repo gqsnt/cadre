@@ -497,7 +497,12 @@ async fn camera_weekend_walkthrough_with_damage_replacement_repair_and_expiry() 
         .submit(
             &lookup,
             &checkout,
-            &[("member_ref", "M-999999"), ("confirm", "yes")],
+            &[
+                ("unit", &alice_booking.unit_id.unwrap().to_string()),
+                ("version", &alice_booking.version.to_string()),
+                ("member_ref", "M-999999"),
+                ("confirm", "yes"),
+            ],
         )
         .await;
     assert!(html.contains("does not match the borrower"));
@@ -509,7 +514,12 @@ async fn camera_weekend_walkthrough_with_damage_replacement_repair_and_expiry() 
         .submit(
             &lookup,
             &checkout,
-            &[("member_ref", "m-100001"), ("confirm", "yes")],
+            &[
+                ("unit", &alice_booking.unit_id.unwrap().to_string()),
+                ("version", &alice_booking.version.to_string()),
+                ("member_ref", "m-100001"),
+                ("confirm", "yes"),
+            ],
         )
         .await;
     assert!(html.contains("Checked out serial CAM-E-01"), "{html}");
@@ -644,7 +654,12 @@ async fn camera_weekend_walkthrough_with_damage_replacement_repair_and_expiry() 
         .submit(
             "/desk",
             &format!("/desk/{}/reservations/{}/checkout", east.id, hold.id),
-            &[("member_ref", "M-100001"), ("confirm", "yes")],
+            &[
+                ("unit", &hold.unit_id.unwrap().to_string()),
+                ("version", &hold.version.to_string()),
+                ("member_ref", "M-100001"),
+                ("confirm", "yes"),
+            ],
         )
         .await;
     assert!(html.contains("has expired"));
@@ -1208,4 +1223,193 @@ async fn maintenance_windows_move_flag_and_refuse_conflicts() {
         )
         .await;
     assert!(html.contains("serial CAM-E-03"));
+}
+
+#[tokio::test]
+async fn expired_booking_skips_notice() {
+    let clock = TestClock::new(paris("2026-12-18T12:00"));
+    let app = open(&clock).await;
+    let mut alice = Browser::new(app.router(), 41001);
+    alice.login(ALICE).await;
+    let east = desk(&app, "east-desk").await;
+    let html = alice
+        .submit(
+            "/items/fieldcam-x100",
+            "/items/fieldcam-x100/reserve",
+            &[
+                ("location", &east.id.to_string()),
+                ("start", "2026-12-19"),
+                ("end", "2026-12-21"),
+            ],
+        )
+        .await;
+    assert!(html.contains("Reserved Fieldcam X100"));
+    clock.set(paris("2026-12-19T18:01"));
+    drain(&app).await;
+    let count = mailbox(&app, ALICE)
+        .await
+        .iter()
+        .filter(|n| n.subject.starts_with("Reserved: Fieldcam"))
+        .count();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn handover_rejects_replaced_unit() {
+    let clock = TestClock::new(t0());
+    let app = open(&clock).await;
+    let mut alice = Browser::new(app.router(), 41001);
+    alice.login(ALICE).await;
+    let east = desk(&app, "east-desk").await;
+    let html = alice
+        .submit(
+            "/items/fieldcam-x100",
+            "/items/fieldcam-x100/reserve",
+            &[
+                ("location", &east.id.to_string()),
+                ("start", "2026-12-19"),
+                ("end", "2026-12-21"),
+            ],
+        )
+        .await;
+    assert!(html.contains("Reserved Fieldcam X100"));
+    clock.set(paris("2026-12-19T11:00"));
+    let booking = latest_for(&app, ALICE).await;
+    let mut staff = Browser::new(app.router(), 41002);
+    staff.login(EAST_STAFF).await;
+    let lookup = format!("/desk?ref={}", booking.pickup_ref);
+    let (_, html) = staff.get(&lookup).await;
+    assert!(html.contains("verified serial CAM-E-01"));
+    let token = csrf(&html);
+    let cam1 = unit(&app, "CAM-E-01").await;
+    let page = format!("/inventory/{}/units/{}", east.id, cam1.id);
+    staff
+        .submit(
+            &page,
+            &format!("{page}/maintenance"),
+            &[
+                ("start", "2026-12-20"),
+                ("end", "2026-12-22"),
+                ("reason", "Sensor clean"),
+                ("confirm", "yes"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        reservation(&app, &booking.pickup_ref).await.unit_id,
+        Some(unit(&app, "CAM-E-02").await.id)
+    );
+    let checkout = format!("/desk/{}/reservations/{}/checkout", east.id, booking.id);
+    let (status, where_to) = staff
+        .post(
+            &checkout,
+            &[
+                ("_csrf", &token),
+                ("unit", &cam1.id.to_string()),
+                ("version", &booking.version.to_string()),
+                ("member_ref", "M-100001"),
+                ("confirm", "yes"),
+            ],
+        )
+        .await;
+    let loans = Loan::filter(Loan::fields().reservation_id().eq(booking.id))
+        .exec(&mut app.db())
+        .await
+        .unwrap();
+    assert!(loans.is_empty());
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (_, fresh) = staff.get(&where_to).await;
+    assert!(fresh.contains("Assignment changed") && fresh.contains("verified serial CAM-E-02"));
+    let live = reservation(&app, &booking.pickup_ref).await;
+    let fields = [
+        ("unit", live.unit_id.unwrap().to_string()),
+        ("version", live.version.to_string()),
+    ];
+    for (field, val) in &fields {
+        assert!(fresh.contains(&format!("name=\"{field}\" value=\"{val}\"")));
+    }
+    let result = staff
+        .submit(
+            &lookup,
+            &checkout,
+            &[
+                ("unit", &fields[0].1),
+                ("version", &fields[1].1),
+                ("member_ref", "M-100001"),
+                ("confirm", "yes"),
+            ],
+        )
+        .await;
+    assert!(result.contains("Checked out serial CAM-E-02"), "{result}");
+}
+
+#[tokio::test]
+async fn move_during_checkout_rejects_stale_version() {
+    let clock = TestClock::new(t0());
+    let app = open(&clock).await;
+    let mut alice = Browser::new(app.router(), 41001);
+    alice.login(ALICE).await;
+    let east = desk(&app, "east-desk").await;
+    let html = alice
+        .submit(
+            "/items/fieldcam-x100",
+            "/items/fieldcam-x100/reserve",
+            &[
+                ("location", &east.id.to_string()),
+                ("start", "2026-12-19"),
+                ("end", "2026-12-21"),
+            ],
+        )
+        .await;
+    assert!(html.contains("Reserved Fieldcam X100"));
+    clock.set(paris("2026-12-19T11:00"));
+    let booking = latest_for(&app, ALICE).await;
+    let mut staff = Browser::new(app.router(), 41002);
+    staff.login(EAST_STAFF).await;
+    let lookup = format!("/desk?ref={}", booking.pickup_ref);
+    let (_, html) = staff.get(&lookup).await;
+    assert!(html.contains("verified serial CAM-E-01"));
+    let token = csrf(&html);
+    let cam1 = unit(&app, "CAM-E-01").await;
+
+    // Simulate the unit becoming unfit without an assignment sweep.
+    Unit::filter(Unit::fields().id().eq(cam1.id))
+        .update()
+        .condition(Condition::Damaged)
+        .exec(&mut app.db())
+        .await
+        .unwrap();
+    let checkout = format!("/desk/{}/reservations/{}/checkout", east.id, booking.id);
+    let version = booking.version.to_string();
+    let original = cam1.id.to_string();
+    let submit = [
+        ("_csrf", token.as_str()),
+        ("member_ref", "M-100001"),
+        ("unit", &original),
+        ("version", &version),
+        ("confirm", "yes"),
+    ];
+    let (status, to) = staff.post(&checkout, &submit).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (_, fresh) = staff.get(&to).await;
+    assert!(fresh.contains("Assignment changed") && fresh.contains("verified serial CAM-E-02"));
+    let current = reservation(&app, &booking.pickup_ref).await;
+    assert!(current.version > booking.version);
+    assert_eq!(current.status, ReservationStatus::Booked);
+    let replacement = unit(&app, "CAM-E-02").await.id;
+    assert_eq!(current.unit_id, Some(replacement));
+    // The displayed unit matches, but the submitted assignment version is old.
+    let mut stale = submit;
+    let replacement_id = replacement.to_string();
+    stale[2] = ("unit", &replacement_id);
+    let (_, to) = staff.post(&checkout, &stale).await;
+    assert!(staff.get(&to).await.1.contains("Assignment changed"));
+    assert_eq!(
+        Loan::filter(Loan::fields().reservation_id().eq(booking.id))
+            .count()
+            .exec(&mut app.db())
+            .await
+            .unwrap(),
+        0
+    );
 }

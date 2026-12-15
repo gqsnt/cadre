@@ -447,7 +447,8 @@ async fn change(
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     let show = lock_event(&mut tx, id).await?;
-    auth.authorize_in_tx(cx, &mut tx, Manage, &show).await?;
+    auth.authorize_in_tx(cx, &mut tx, ManageEvent, &show)
+        .await?;
     if show.state != from {
         return Err(conflict("Show changed. Reload the organizer page."));
     }
@@ -481,7 +482,7 @@ pub async fn notify(
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     let e = event(&mut tx, id).await?;
-    let proof = auth.authorize_in_tx(cx, &mut tx, Manage, &e).await?;
+    let proof = auth.authorize_in_tx(cx, &mut tx, ManageEvent, &e).await?;
     jobs.delegated(ActorId::from_display(proof.user().id))
         .enqueue(
             &mut tx,
@@ -503,7 +504,7 @@ pub async fn refund(
     let mut tx = db.begin().await?;
     let t = lock_ticket(&mut tx, tid).await?;
     let e = event(&mut tx, id).await?;
-    auth.authorize_in_tx(cx, &mut tx, Manage, &e).await?;
+    auth.authorize_in_tx(cx, &mut tx, ManageEvent, &e).await?;
     if t.event_id != id {
         return Err(missing());
     }

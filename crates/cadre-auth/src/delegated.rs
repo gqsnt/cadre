@@ -3,7 +3,7 @@ use std::{fmt, future::Future};
 use serde::{Deserialize, Serialize};
 use topcoat::{Error, Result};
 
-use crate::{Action, AuthBackend, CredentialGrant, Decision, Resource};
+use crate::{Action, AuthBackend, Decision, Resource};
 
 /// Canonical identifier used to reload an actor for delegated authorization.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -45,8 +45,8 @@ impl fmt::Display for ActorId {
 #[derive(Debug, Clone)]
 pub struct DelegatedGrant<B: AuthBackend> {
     pub user: B::User,
-    /// `None` evaluates with `CredentialGrant::Session` (user-level authority);
-    /// `Some(g)` evaluates with `CredentialGrant::Bearer(&g)`.
+    /// `None` represents delegated user authority, never a browser session.
+    /// `Some(g)` further restricts the delegated authority to this grant.
     pub grant: Option<B::BearerGrant>,
 }
 
@@ -66,9 +66,21 @@ pub trait DelegatedAuthBackend<B: AuthBackend>: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<B::Membership>>> + Send;
 }
 
-/// Opts an action into delegated execution for this specific backend and resource.
-/// Each policy that workers may invoke needs its own explicit implementation.
-pub trait DelegatedAction: Action {}
+/// A record write explicitly declared with [`crate::rules::AllowJobs`].
+/// The worker always rechecks this rule with the current delegated authority.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not enabled for delegated jobs",
+    note = "use Write<Record, AllowJobs> only when workers may recheck this policy"
+)]
+pub trait DelegatedAction: Action + crate::rules::eligible::Sealed {
+    fn decide_delegated(
+        self,
+        user: &<Self::Backend as AuthBackend>::User,
+        member: Option<&<Self::Backend as AuthBackend>::Membership>,
+        scope: Option<&<Self::Backend as AuthBackend>::BearerGrant>,
+        target: &Self::Resource,
+    ) -> Decision;
+}
 
 /// Proof that delegated authorization reloaded the actor and any tenant membership, and
 /// that the action allowed access to the resource.
@@ -185,12 +197,12 @@ where
             .map_err(DelegatedAuthError::Backend)?,
         None => None,
     };
-    let grant = match loaded.grant.as_ref() {
-        Some(grant) => CredentialGrant::Bearer(grant),
-        None => CredentialGrant::Session,
-    };
-
-    match action.decide(&loaded.user, membership.as_ref(), grant, resource) {
+    match action.decide_delegated(
+        &loaded.user,
+        membership.as_ref(),
+        loaded.grant.as_ref(),
+        resource,
+    ) {
         Decision::Allow => Ok(DelegatedProof {
             actor_id: actor_id.clone(),
             user: loaded.user,

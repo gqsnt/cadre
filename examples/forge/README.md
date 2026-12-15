@@ -76,6 +76,8 @@ GET returns at most 50 releases by descending ID. Pass `?before=ID` to continue.
 
 ## Routes and authorization
 
+[Edit, review and scheduling](src/handlers.rs) use a shared [transactional lookup](src/auth.rs) for the project and release. A command receives the checked aggregate through `Proof`. The client supplies a revision separately. An outdated edit or a concurrent insert at that revision returns 409. A failed insert rolls back the release head and audit changes. Publication workers still verify the manager assignment generation and release state.
+
 `P` stands for `/orgs/{org}/projects/{project}`. All session mutations require session CSRF. Login uses guest CSRF. The public and session pages use Topcoat HTML. Browser forms post URL-encoded fields and redirect after success.
 
 | Method and path | Caller and permission | Format |

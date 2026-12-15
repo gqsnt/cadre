@@ -152,16 +152,49 @@ An `unassigned` advisory means a candidate has no declared owner. A `multiple_ow
 
 ### Authorization proofs
 
-An [action](../crates/cadre-auth/src/action.rs) fixes its backend and kind. Record actions also fix the resource. The backend and resource must agree on the tenant ID type. The HTTP adapter extracts `Auth<B>` and asks it for the permission needed by the operation.
+Import `cadre::prelude::*`. Implement [Action](../crates/cadre-auth/src/rules.rs) with `type On` and `fn decide(self, cx: &Check<Self>) -> Decision`. The target selects the backend. The check exposes the live user on writes and the admitted user on reads.
 
-| Target | Admission state, `Kind = Read` | Live check, `Kind = Write` | Operation receives |
-| --- | --- | --- | --- |
-| One record | `auth.authorize_read(cx, action, &record)?` | `auth.authorize_in_tx(cx, tx, action, &record).await?` | `Proof<'_, A>` |
-| Tenant | `auth.authorize_tenant_read(cx, action)?` | `auth.authorize_tenant_in_tx(cx, tx, action).await?` | `TenantProof<'_, A>` |
+| Intent | Declaration | Example |
+| --- | --- | --- |
+| Read a tenant collection | `Read<Within<B>>` | `auth.read(cx, Browse)?.tenant_id()` |
+| Create before a record exists | `Write<Within<B>>` | `auth.write(cx, &mut tx, CreateShipment).await?` |
+| Check a supplied record | `Write<Incident>` | `auth.write(cx, &mut tx, action.on(incident)).await?` |
+| Require transactional lookup | `Write<ByKey<DraftTarget>>` | `auth.execute(cx, &mut db, path, revise, edit).await?` |
+| Recheck in a worker | `Write<Invoice, AllowJobs>` | `auth.authorize_action_in(&mut tx, ApproveRefund, &invoice).await?` |
+| Check an owner without a tenant | `Write<Global<StarterAuth, Account>>` | [Starter Kit](../examples/starter-kit/src/auth.rs) |
 
-The [analytics query](../fixtures/dispatch/src/handlers.rs) uses the tenant ID from the proof. A tenant proof always carries membership. A record proof can represent a global resource, so its route tenant and membership are optional. Both kinds of read proof borrow admission state. Write proofs own the reloaded user and membership. Only write proofs expose `tx_id()` and implement `WriteAuthority` for supported tenant keys.
+Implement `ScopedResource` once for a tenant record. Its backend and tenant must agree with the route. Implement `MemberOf` on the membership row so `tenant_for(user)` returns a tenant only for the matching user. Managed auth validates this relationship on lookup, recheck and key issuance. A scoped policy receives a checked member. A missing or mismatched membership cannot satisfy the policy. Global records implement `Resource` and return `None` from `tenant_id`. Global checks reject scoped rows and have no member. [Onsale](../examples/onsale/src/auth.rs) shares a tenant rule with its event rule through `cx.check_tenant(Manage)`.
 
-The caller supplies the record. The type checker verifies the target type and permission. It cannot establish when the caller loaded the record, which rows a general query touches or whether another transaction changed them. Load writes inside the transaction and keep concurrency checks in domain code. [Backroom](../fixtures/backroom/src/handlers.rs) checks the order version and status in the update. [Proof-bound SQL](../crates/cadre-data/src/sql.rs) checks the transaction identity at execution.
+#### Passing authority to a command
+
+[Forge](../examples/forge/src/auth.rs) uses one `Load<A>` implementation for commands on the same release aggregate. Its loader locks the project and finds the requested release. The command accepts `Proof<'_, '_, EditDraft>`. With `auth.execute`, Rust infers the default action from the command. Cadre starts the transaction and commits only on success. Use `auth.write(cx, &mut tx, CastReview.on(path)).await?` for an explicit action inside a larger transaction. The caller owns commit and rollback there.
+
+A write proof owns the checked target and actor. Calling `into_parts()` consumes it and returns the exclusive transaction borrow, the target (or tenant ID) and the actor. A read proof borrows its inputs and cannot yield a writer. The database defaults to `PrimaryDb`. A secondary command needs `Proof<'_, '_, A, D>`, a matching `AuthRecheck<Tx<'_, D>>` and, for keyed writes, `Load<A, D>`. Cadre checks that the transaction belongs to this request and database. Each database commits independently.
+
+Rust checks action, database, target type, lifetime and single consumption. A supplied row may be stale. The application still owns lookup correctness, resource privacy, conditional updates, transaction isolation and which SQL runs after unpacking a proof. Forge keeps its revision comparison and uniqueness constraint. A proof cannot validate a message body or make an external service transactionally atomic.
+
+#### Selecting one operation
+
+[Beacon](../examples/beacon/src/incidents.rs) leaves seven internal events in an ordinary enum. For fieldless write variants that lead to distinct side effects, declare the enum with `cadre::action_cases!` and import `cadre::{case, match_case}`.
+
+```rust
+match_case! { grant as checked;
+    CustomerUpdate::Publish => publish_update(checked, u, jobs).await,
+    CustomerUpdate::Resolve => resolve(checked, u, jobs, reports).await,
+}
+```
+
+A command accepting `case!(CustomerUpdate::Publish)` cannot take a Resolve proof or the unsplit grant. The match checks the operation on the grant. Adding a variant requires an arm. Use `case!(CustomerUpdate::Publish, D)` for a named database. The macro supports up to 256 fieldless variants and leaves the policy and payload in ordinary Rust.
+
+#### Replay and workers
+
+Use `proof.idempotent(key, &binding, async move |grant| { ... })` when retries require the same policy. Cadre scopes the key by method and route and lends the proof to the savepoint callback on a miss. Bind the relevant actor, tenant, target and payload explicitly. An error rolls back the callback and its receipt. [Dispatch](../examples/dispatch-next/src/handlers.rs) needs two policies. A borrowed `RefundAccess` check gates every attempt. Only a miss in `idempotent_scoped` requires a paid invoice and consumes an `ApproveRefund` proof. The command checks the remaining balance and enqueues once.
+
+`AllowJobs` makes a record write eligible for delegated rechecks. `cx.is_session()` identifies a browser session. `cx.is_bearer()` identifies an incoming bearer, even when a delegated grant has identical scopes. `cx.is_delegated_user()` identifies delegation without a scope restriction. `cx.allows(predicate)` applies the predicate to a bearer or restricted delegation. Check role or ownership separately. Managed jobs follow the actor ID. They reload active user and membership independently of the original bearer. If revoking a key must cancel pending work, the application needs to persist and recheck that relationship.
+
+#### Migrating older code
+
+Replace the old associated backend, resource and kind on application actions with `type On`. Replace a separate `impl DelegatedAction` with `AllowJobs` only for writes workers actually need. Use `auth.read` for queries and `auth.write` for commands. Keep `authorize_in_tx` and `authorize_tenant_in_tx` for local checks that release the transaction immediately, including multi-step handlers and [proof-bound SQL](../crates/cadre-data/src/sql.rs). These borrowed checks cannot satisfy a consuming command. The low-level contracts live under `cadre::auth::{Action, TenantAction, Proof, TenantProof}`. The [Commons helper](../examples/commons/src/auth.rs) uses a borrowed decision to report a domain refusal and then recheck the same context in place. [Borrow](../examples/borrow/src/domain.rs) passes a desk proof to checkout. The permission covers the desk, so checkout still scopes the reservation query to that desk and compares the serial assignment and version displayed to staff. The [Dispatch fixture](../fixtures/dispatch/src/auth.rs) deliberately exercises a dual-target adapter. Application examples use the public policy vocabulary.
 
 ### Background work
 
@@ -177,7 +210,7 @@ This check proves that the typed caller supplied an actor ID when the input tree
 
 The four `JobSchedules` factories and `CronSchedule::new` require `PlainJob`. For scheduled work with even a nested `Delegated<B>`, use `CronSchedule::new_with_options` and return `(job, JobEnqueueOptions::default().delegated(actor))` on each tick. Dynamic schedules and raw enqueue calls reject service authority before inserting an outbox row. Workers dead-letter legacy service rows for these jobs before calling `run`.
 
-Both `authorize_action` and `authorize_action_in` require `DelegatedAction<Backend = B>`, as does [the direct helper](../crates/cadre-auth/src/delegated.rs). The marker inherits the action's exact backend and resource. It permits a runtime check. Only an allow decision after reloading the actor and any tenant membership grants access.
+Both `authorize_action` and `authorize_action_in` require `DelegatedAction<Backend = B>`, as does [the direct helper](../crates/cadre-auth/src/delegated.rs). Cadre derives this sealed bound from the action's record write and explicit `AllowJobs` flag. It permits a runtime check. Only an allow decision after reloading the actor and any tenant membership grants access.
 
 [App::background](../crates/cadre/src/blueprint.rs) plans selected work at startup. A narrow worker (`--only`) still comes from the fully checked builder. It checks selectors and work settings, collects selected job and routine needs, checks delegated backend compatibility and follows transitive service dependencies. It opens primary plus needed databases and resolves requested services without booting the HTTP tree. Success here does not validate unrelated service configuration.
 

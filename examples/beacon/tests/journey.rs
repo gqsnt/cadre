@@ -416,9 +416,16 @@ async fn api_replay_early_ack_and_removed_member() -> Result<()> {
     let id = created["incident"].as_i64().unwrap();
     let path = format!("{API}/{id}/acknowledge");
     let ack = json!({"revision":1});
-    api(&rt, &path, &token, "ack", Some(ack.clone()), 200).await?;
-    api(&rt, &path, &token, "ack", Some(ack), 200).await?;
+    let first = api(&rt, &path, &token, "ack", Some(ack.clone()), 200).await?;
+    let replay = api(&rt, &path, &token, "ack", Some(ack.clone()), 200).await?;
+    assert_eq!(first, replay);
+    assert_eq!(first["revision"], 2);
+    api(&rt, &path, &token, "ack", Some(json!({"revision":2})), 409).await?;
     let mut db = rt.db();
+    let rows = Acknowledgement::filter(Acknowledgement::fields().incident().eq(id))
+        .exec(&mut db)
+        .await?;
+    assert_eq!(rows.len(), 1);
     let mut manager = Browser::new(&rt);
     manager.login("ada").await;
     manager
@@ -443,6 +450,17 @@ async fn api_replay_early_ack_and_removed_member() -> Result<()> {
         .delete()
         .exec(&mut db)
         .await?;
+    let ack_denial = rt
+        .router()
+        .handle(
+            Request::post(format!("{ORIGIN}{path}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("idempotency-key", "ack")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&ack)?))?,
+        )
+        .await;
+    assert!(matches!(ack_denial.status().as_u16(), 401 | 403 | 404));
     let denial = rt
         .router()
         .handle(
@@ -798,4 +816,74 @@ fn interval_union_excludes_outside_period_and_overlaps() {
         beacon::work::union_minutes(intervals, t, t + D::from_mins(15)),
         12
     );
+}
+
+#[tokio::test]
+async fn distinguish_private_close_from_public_resolution() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (rt, _) = fixture(&pg.url, TestClock::new(start())).await?;
+    let mut admin = Browser::new(&rt);
+    admin.login("ada").await;
+    let mut db = rt.db();
+    for public in [false, true] {
+        admin
+            .post(
+                "/workspaces/1/incidents",
+                &format!("title=Case&fingerprint=probe{public}&service=1&severity=2"),
+            )
+            .await;
+        let id = Incident::all()
+            .order_by(Incident::fields().id().desc())
+            .first()
+            .exec(&mut db)
+            .await?
+            .unwrap()
+            .id;
+        let path = format!("/workspaces/1/incidents/{id}");
+        admin
+            .request(
+                &path,
+                Some("event=publish&revision=1&text=+++"),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        if public {
+            admin
+                .post(&path, "event=publish&revision=1&text=Tracking")
+                .await;
+            admin
+                .request(
+                    &path,
+                    Some("event=resolve&revision=2"),
+                    StatusCode::CONFLICT,
+                )
+                .await;
+            let i = Incident::filter(Incident::fields().id().eq(id))
+                .first()
+                .exec(&mut db)
+                .await?
+                .unwrap();
+            assert!(i.resolved.is_none());
+            assert_eq!(i.revision, 2);
+            admin
+                .post(&path, "event=resolve&revision=2&text=Recovered")
+                .await;
+        } else {
+            admin.post(&path, "event=resolve&revision=1").await;
+        }
+        let i = Incident::filter(Incident::fields().id().eq(id))
+            .first()
+            .exec(&mut db)
+            .await?
+            .unwrap();
+        let publications = Publication::filter(Publication::fields().incident().eq(id))
+            .exec(&mut db)
+            .await?;
+        assert!(i.resolved.is_some());
+        assert_eq!(i.revision, if public { 3 } else { 2 });
+        assert_eq!(publications.len(), if public { 2 } else { 0 });
+    }
+    Ok(())
 }

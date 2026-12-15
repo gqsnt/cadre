@@ -1,5 +1,5 @@
 use crate::{auth::*, models::*, work::*};
-use cadre::{IdempotencyKey, prelude::*, verify_webhook_body};
+use cadre::{IdempotencyKey, case, match_case, prelude::*, verify_webhook_body};
 use garde::Validate;
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
@@ -88,19 +88,19 @@ async fn report(tx: &mut Tx<'_>, jobs: &Job<Project>, i: &Incident, closing: boo
 }
 
 pub async fn declare(
-    tx: &mut Tx<'_>,
-    proof: TenantProof<'_, Change>,
+    proof: Proof<'_, '_, DeclareIncident>,
     d: &Declaration,
     jobs: &Job<SendMessage>,
     reports: &Job<Project>,
 ) -> Result<i64> {
-    let s = ServiceMap::filter(ServiceMap::fields().workspace().eq(*proof.tenant_id()))
+    let (tx, w, user) = proof.into_parts();
+    let s = ServiceMap::filter(ServiceMap::fields().workspace().eq(w))
         .filter(ServiceMap::fields().id().eq(d.service))
         .first()
         .exec(tx)
         .await?
         .ok_or_else(not_found)?;
-    open(tx, &s, d, &proof.user().name, jobs, reports).await
+    open(tx, &s, d, &user.name, jobs, reports).await
 }
 async fn open(
     tx: &mut Tx<'_>,
@@ -177,18 +177,34 @@ async fn open(
     Ok(i.id)
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(untagged)]
 pub enum Event {
+    Internal(Internal),
+    Customer(CustomerUpdate),
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Internal {
     Acknowledge,
     Assign,
     Identify,
     Monitor,
     Note,
     Preview,
-    Publish,
     Severity,
-    Resolve,
+}
+
+cadre::action_cases! {
+    #[derive(Clone, Copy, Deserialize)]
+    pub enum CustomerUpdate {
+        /// Publish an update and keep the incident open.
+        #[serde(rename = "publish")]
+        Publish,
+        /// Close the incident, publishing a final message when required.
+        #[serde(rename = "resolve")]
+        Resolve,
+    }
 }
 
 #[derive(Deserialize, Validate)]
@@ -203,14 +219,30 @@ pub struct Update {
     #[garde(range(min = 1))]
     pub value: Option<i64>,
 }
+pub struct Details {
+    pub revision: i64,
+    pub text: String,
+    value: Option<i64>,
+}
 impl Update {
-    pub fn permission(&self) -> Respond {
-        match self.event {
-            Event::Publish | Event::Resolve | Event::Severity | Event::Preview => Respond::Command,
-            Event::Acknowledge => Respond::Acknowledge,
-            _ => Respond::Coordinate,
-        }
+    pub fn split(self) -> (Event, Details) {
+        let Self {
+            event,
+            revision,
+            text,
+            value,
+        } = self;
+        (
+            event,
+            Details {
+                revision,
+                text,
+                value,
+            },
+        )
     }
+}
+impl Details {
     fn value(&self) -> Result<i64> {
         self.value
             .ok_or_else(|| bad_request("Select a value").into())
@@ -279,27 +311,32 @@ async fn publish(
     Ok(())
 }
 
-pub async fn respond(
-    tx: &mut Tx<'_>,
-    proof: Proof<'_, Respond>,
-    u: &Update,
-    jobs: &Job<SendMessage>,
-    reports: &Job<Project>,
-) -> Result<i64> {
-    let mut i = proof.resource().clone();
-    let actor = &proof.user().name;
+fn advance(i: &mut Incident, u: &Details) -> Result<String> {
     if i.resolved.is_some() || i.revision != u.revision {
         return Err(Conflict(
             "This incident changed or closed. Reload its timeline before trying again.",
         )
         .into());
     }
-    let now = tx.now_utc();
     let old_phase = i.phase.clone();
     i.revision += 1;
+    Ok(old_phase)
+}
+
+pub(crate) async fn respond(
+    grant: Proof<'_, '_, Internal>,
+    u: Details,
+    reports: &Job<Project>,
+) -> Result<i64> {
+    let event = grant.action();
+    let (tx, mut i, user) = grant.into_parts();
+    let user_id = user.id;
+    let actor = &user.name;
+    let now = tx.now_utc();
+    let old_phase = advance(&mut i, &u)?;
     let text = u.text.trim();
-    let detail = match u.event {
-        Event::Acknowledge => {
+    let detail = match event {
+        Internal::Acknowledge => {
             if Acknowledgement::filter(Acknowledgement::fields().incident().eq(i.id))
                 .first()
                 .exec(tx)
@@ -311,13 +348,13 @@ pub async fn respond(
             Acknowledgement::create()
                 .workspace(i.workspace)
                 .incident(i.id)
-                .account(proof.user().id)
+                .account(user_id)
                 .at(now)
                 .exec(tx)
                 .await?;
             "Acknowledged · future pages stopped".to_string()
         }
-        Event::Assign => {
+        Internal::Assign => {
             let account = u.value()?;
             member(tx, i.workspace, account)
                 .await?
@@ -330,10 +367,10 @@ pub async fn respond(
             i.commander = Some(target.id);
             format!("Commander assigned · {}", target.name)
         }
-        Event::Identify | Event::Monitor => {
-            i.phase = match (u.event, i.phase.as_str()) {
-                (Event::Identify, "Investigating") => "Identified",
-                (Event::Monitor, "Identified") => "Monitoring",
+        Internal::Identify | Internal::Monitor => {
+            i.phase = match (event, i.phase.as_str()) {
+                (Internal::Identify, "Investigating") => "Identified",
+                (Internal::Monitor, "Identified") => "Monitoring",
                 _ => {
                     return Err(
                         Conflict("Identify the cause first, then move to monitoring.").into(),
@@ -343,8 +380,16 @@ pub async fn respond(
             .to_owned();
             format!("Phase changed · {text}")
         }
-        Event::Note if !text.is_empty() => text.to_string(),
-        Event::Severity if u.value()? <= 3 => {
+        Internal::Note => {
+            if text.is_empty() {
+                return Err(bad_request("Enter a message or choose severity 1, 2 or 3.").into());
+            }
+            text.to_string()
+        }
+        Internal::Severity => {
+            if u.value()? > 3 {
+                return Err(bad_request("Enter a message or choose severity 1, 2 or 3.").into());
+            }
             let severity = u.value()?;
             if (i.severity == 1) != (severity == 1) {
                 report(tx, reports, &i, i.severity == 1).await?;
@@ -352,33 +397,100 @@ pub async fn respond(
             i.severity = severity;
             format!("Severity changed · SEV {}", i.severity)
         }
-        Event::Publish if !text.is_empty() => {
-            publish(tx, jobs, &i, actor, text).await?;
-            "Customer update published".to_string()
-        }
-        Event::Resolve => {
-            i.phase = "Resolved".into();
-            i.resolved = Some(now);
-            if !text.is_empty() {
-                publish(tx, jobs, &i, actor, text).await?
-            } else if Publication::filter(Publication::fields().incident().eq(i.id))
-                .first()
-                .exec(tx)
-                .await?
-                .is_some()
-            {
-                return Err(Conflict(
-                    "Add a customer resolution message to close this published incident.",
-                )
-                .into());
-            }
-            if i.severity == 1 {
-                report(tx, reports, &i, true).await?;
-            }
-            "Incident resolved".to_string()
-        }
-        _ => return Err(bad_request("Enter a message or choose severity 1, 2 or 3.").into()),
+        Internal::Preview => return Err(bad_request("Preview cannot be persisted.").into()),
     };
+    save(tx, i, actor, old_phase, detail, now).await
+}
+
+pub(crate) async fn communicate(
+    grant: Proof<'_, '_, CustomerUpdate>,
+    u: Details,
+    jobs: &Job<SendMessage>,
+    reports: &Job<Project>,
+) -> Result<i64> {
+    match_case! { grant as checked;
+        CustomerUpdate::Publish => publish_update(checked, u, jobs).await,
+        CustomerUpdate::Resolve => resolve(checked, u, jobs, reports).await,
+    }
+}
+
+/// Publish a message and leave the incident open.
+async fn publish_update(
+    grant: case!(CustomerUpdate::Publish),
+    u: Details,
+    jobs: &Job<SendMessage>,
+) -> Result<i64> {
+    let (tx, mut i, user) = grant.into_parts();
+    let actor = &user.name;
+    let now = tx.now_utc();
+    let old_phase = advance(&mut i, &u)?;
+    let text = u.text.trim();
+    if text.is_empty() {
+        return Err(bad_request("Enter a message or choose severity 1, 2 or 3.").into());
+    }
+    publish(tx, jobs, &i, actor, text).await?;
+
+    save(
+        tx,
+        i,
+        actor,
+        old_phase,
+        "Customer update published".to_string(),
+        now,
+    )
+    .await
+}
+
+/// Close the incident and send a final message when required.
+async fn resolve(
+    grant: case!(CustomerUpdate::Resolve),
+    u: Details,
+    jobs: &Job<SendMessage>,
+    reports: &Job<Project>,
+) -> Result<i64> {
+    let (tx, mut i, user) = grant.into_parts();
+    let actor = &user.name;
+    let now = tx.now_utc();
+    let old_phase = advance(&mut i, &u)?;
+    let text = u.text.trim();
+    i.phase = "Resolved".into();
+    i.resolved = Some(now);
+    if !text.is_empty() {
+        publish(tx, jobs, &i, actor, text).await?
+    } else if Publication::filter(Publication::fields().incident().eq(i.id))
+        .first()
+        .exec(tx)
+        .await?
+        .is_some()
+    {
+        return Err(Conflict(
+            "Add a customer resolution message to close this published incident.",
+        )
+        .into());
+    }
+    if i.severity == 1 {
+        report(tx, reports, &i, true).await?;
+    }
+
+    save(
+        tx,
+        i,
+        actor,
+        old_phase,
+        "Incident resolved".to_string(),
+        now,
+    )
+    .await
+}
+
+async fn save(
+    tx: &mut Tx<'_>,
+    i: Incident,
+    actor: &str,
+    old_phase: String,
+    detail: String,
+    now: jiff::Timestamp,
+) -> Result<i64> {
     Incident::filter(Incident::fields().id().eq(i.id))
         .filter(Incident::fields().workspace().eq(i.workspace))
         .update()
@@ -490,8 +602,9 @@ fn key(cx: &Cx, w: i64, user: i64) -> Result<IdempotencyKey> {
         raw.as_str()
     ))))
 }
-pub async fn list(cx: &Cx, w: i64, (mut db, auth): (Db, Auth<Backend>)) -> Result<Json<Value>> {
-    auth.authorize_tenant_read(cx, Browse)?;
+pub async fn list(cx: &Cx, _w: i64, (mut db, auth): (Db, Auth<Backend>)) -> Result<Json<Value>> {
+    let workspace = auth.read(cx, Browse)?;
+    let w = *workspace.tenant_id();
     let rows = Incident::filter(Incident::fields().workspace().eq(w))
         .order_by(Incident::fields().id().desc())
         .limit(100)
@@ -510,15 +623,13 @@ pub async fn api_declare(
     let input = input.into_inner();
     let mut tx = db.begin().await?;
     lock(&mut tx, w).await?;
-    let proof = auth
-        .authorize_tenant_in_tx(cx, &mut tx, Change::Declare)
-        .await?;
+    let proof = auth.write(cx, &mut tx, DeclareIncident).await?;
     let user = proof.user().id;
     let binding = (w, user, &input);
     let request = &input;
-    let id = tx
-        .idempotent(cx, key(cx, w, user)?, &binding, async move |tx| {
-            declare(tx, proof, request, &jobs, &reports).await
+    let id = proof
+        .idempotent(key(cx, w, user)?, &binding, async move |grant| {
+            declare(grant, request, &jobs, &reports).await
         })
         .await?;
     tx.commit().await?;
@@ -534,28 +645,24 @@ pub struct Ack {
 pub async fn api_ack(
     cx: &Cx,
     (w, id): (i64, i64),
-    (mut db, auth, jobs, reports): CommandInputs,
+    (mut db, auth, _jobs, reports): CommandInputs,
     ValidatedJson(input): ValidatedJson<Ack>,
 ) -> Result<Json<Value>> {
     let mut tx = db.begin().await?;
     lock(&mut tx, w).await?;
     let i = incident(&mut tx, w, id).await?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, Respond::Acknowledge, &i)
-        .await?;
+    let proof = auth.write(cx, &mut tx, Internal::Acknowledge.on(i)).await?;
     let user = proof.user().id;
-    let u = Update {
+    let u = Details {
         revision: input.revision,
-        event: Event::Acknowledge,
         text: String::new(),
         value: None,
     };
-    let revision = tx
+    let revision = proof
         .idempotent(
-            cx,
             key(cx, w, user)?,
             &(w, user, id, u.revision),
-            async move |tx| respond(tx, proof, &u, &jobs, &reports).await,
+            async move |grant| respond(grant, u, &reports).await,
         )
         .await?;
     tx.commit().await?;

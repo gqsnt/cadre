@@ -153,17 +153,14 @@ async fn release(
     routes: &AppRoutes,
     (mut db, auth, notices): MemberDeps,
 ) -> Result<SeeOther> {
-    let identity = auth.identity(cx)?;
     let mut tx = db.begin().await?;
     let row = Booking::filter(Booking::fields().id().eq(booking_id))
         .first()
         .exec(&mut tx)
         .await?
         .ok_or_else(not_found)?;
-    let proof = identity
-        .authorize_in(&mut tx, ChangeOwnBooking, &row)
-        .await?;
-    let message = match booking::release(&mut tx, &notices, proof.resource()).await {
+    let booking = auth.write(cx, &mut tx, ChangeOwnBooking.on(row)).await?;
+    let message = match booking::release(booking, &notices).await {
         Ok(BookingStatus::Left) => {
             tx.commit().await?;
             "You left the waiting list.".to_owned()

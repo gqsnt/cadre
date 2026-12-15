@@ -115,6 +115,13 @@ impl TxTracker {
         Self::default()
     }
 
+    /// True only for handles to the same database slot in the same request.
+    /// Two requests can independently allocate the same numeric transaction ID.
+    #[must_use]
+    pub fn same_slot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
     /// Creates an independent database slot sharing this scope's commit ID sequence.
     #[must_use]
     pub fn sibling(&self) -> Self {
@@ -314,4 +321,16 @@ impl<A: AfterCommit, B: AfterCommit, C: AfterCommit> AfterCommit for (A, B, C) {
         self.2.run_after_commit(witness)?;
         Ok(())
     }
+}
+
+#[test]
+fn matching_transaction_numbers_do_not_identify_a_request_or_database() {
+    let a = TxTracker::new();
+    let b = TxTracker::new();
+    let first = a.enter(Location::caller()).unwrap();
+    let second = b.enter(Location::caller()).unwrap();
+    assert_eq!(first.tx_id(), second.tx_id());
+    assert!(a.same_slot(&a.clone()));
+    assert!(!a.same_slot(&b));
+    assert!(!a.same_slot(&a.sibling()));
 }

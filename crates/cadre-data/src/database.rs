@@ -206,6 +206,10 @@ impl DatabaseScope {
         }
     }
 
+    pub(crate) fn tracker<D: Database>(&self) -> Option<&TxTracker> {
+        self.trackers.get(&TypeId::of::<D>())
+    }
+
     pub fn handle<D: Database>(&self) -> Option<Db<D>> {
         let mut db = self.databases.handle::<D>(self.clock.clone())?;
         db.tracker = Some(self.trackers[&TypeId::of::<D>()].clone());

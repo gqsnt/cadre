@@ -105,23 +105,35 @@ impl Draft {
         None
     }
     async fn save(&self, tx: &mut Tx<'_>, release: i64, number: i64) -> Result<()> {
-        Revision::create()
-            .release(release)
-            .number(number)
-            .version(&self.version)
-            .notes(&self.notes)
-            .target(&self.target)
-            .digest(&self.commit)
-            .created_at(tx.now_utc())
-            .exec(tx)
-            .await?;
+        // A conflict on this specific key means another revision occupies the slot.
+        // Leave every other database error intact.
+        let now = tx.now_utc();
+        let timestamp = cadre::data::timestamp_bind_value(tx.capability().native_timestamp, now);
+        let inserted = toasty::sql::statement(
+            "INSERT INTO revisions (release, number, version, notes, target, digest, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (release, number) DO NOTHING",
+        )
+        .bind(release)
+        .bind(number)
+        .bind(self.version.as_str())
+        .bind(self.notes.as_str())
+        .bind(self.target.as_str())
+        .bind(self.commit.as_str())
+        .bind(timestamp)
+        .exec(tx)
+        .await?;
+        if inserted == 0 {
+            return Err(Conflict("This revision already exists. Reload the draft.").into());
+        }
         Ok(())
     }
 }
-pub async fn create(tx: &mut Tx<'_>, proof: Proof<'_, CreateDraft>, draft: &Draft) -> Result<i64> {
-    let author = proof.user().id;
+pub async fn create(proof: Proof<'_, '_, CreateDraft>, draft: &Draft) -> Result<i64> {
+    let (tx, record, actor) = proof.into_parts();
+    let author = actor.id;
     let r = Release::create()
-        .project(proof.resource().project.id)
+        .project(record.project.id)
         .author(author)
         .revision(1)
         .status("draft")
@@ -131,23 +143,90 @@ pub async fn create(tx: &mut Tx<'_>, proof: Proof<'_, CreateDraft>, draft: &Draf
     audit(tx, r.id, author, "Created draft · r1").await?;
     Ok(r.id)
 }
-pub async fn revise(
-    tx: &mut Tx<'_>,
-    proof: Proof<'_, EditDraft>,
-    r: &mut Release,
-    draft: &Draft,
-) -> Result<()> {
+#[derive(Deserialize, Validate)]
+pub struct Edit {
+    #[garde(range(min = 1))]
+    revision: i64,
+    #[serde(flatten)]
+    #[garde(dive)]
+    pub draft: Draft,
+}
+impl Edit {
+    pub const REVISION: &'static str = "revision";
+}
+impl cadre::forms::Flashable for Edit {
+    // Decode failures are never automatically attached to a newer revision.
+    fn write_flash_old_input(&self, out: &mut cadre::forms::FlashOldInput) {
+        self.draft.write_flash_old_input(out);
+        out.insert(Edit::REVISION, self.revision.to_string());
+    }
+}
+pub fn current(r: &Release, revision: i64) -> Result<()> {
+    if r.revision != revision {
+        return Err(Conflict("Stale revision. Reload and compare your changes.").into());
+    }
+    if matches!(r.status.as_str(), "cancelled" | "published") {
+        return Err(Conflict("Release closed. Create a new draft.").into());
+    }
+    Ok(())
+}
+pub async fn revise(draft: Proof<'_, '_, EditDraft>, edit: cadre::Validated<Edit>) -> Result<()> {
+    let (tx, target, author) = draft.into_parts();
+    let r = target.release();
+    current(r, edit.revision)?;
+    let draft = edit.into_inner().draft;
+    let v = head(tx, r).await?;
+    if v.notes == draft.notes
+        && v.digest == draft.commit
+        && v.version == draft.version
+        && v.target == draft.target
+    {
+        return Err(Conflict("Change the release details before saving a revision.").into());
+    }
     let next = r.revision + 1;
+    advance(tx, r, next, "draft").await?;
     supersede(tx, r.id).await?;
-    r.update().revision(next).status("draft").exec(tx).await?;
     draft.save(tx, r.id, next).await?;
     audit(
         tx,
         r.id,
-        proof.user().id,
+        author.id,
         format!("Saved r{next} · prior reviews and schedules cleared"),
     )
     .await
+}
+
+async fn advance(tx: &mut Tx<'_>, r: &Release, number: i64, status: &str) -> Result<()> {
+    let f = Release::fields();
+    let write = Release::filter_by_id(r.id)
+        .filter(f.project().eq(r.project))
+        .filter(f.author().eq(r.author))
+        .filter(f.revision().eq(r.revision))
+        .filter(f.status().eq(&r.status))
+        .update()
+        .revision(number)
+        .status(status);
+    if !cadre::update_one(tx, write).await? {
+        return Err(Conflict("Draft changed during the operation.").into());
+    }
+    Ok(())
+}
+pub async fn request_review(draft: Proof<'_, '_, EditDraft>, base: i64) -> Result<i64> {
+    let (tx, target, author) = draft.into_parts();
+    let r = target.release();
+    current(r, base)?;
+    if r.status != "draft" {
+        return Err(Conflict("This revision has already been submitted for review.").into());
+    }
+    advance(tx, r, r.revision, "review").await?;
+    audit(
+        tx,
+        r.id,
+        author.id,
+        format!("Requested review of r{}", r.revision),
+    )
+    .await?;
+    Ok(r.id)
 }
 pub async fn supersede(tx: &mut Tx<'_>, release: i64) -> Result<()> {
     Intent::filter(Intent::fields().release().eq(release))
@@ -255,21 +334,47 @@ pub async fn gates(db: &mut dyn Executor, p: &Project, r: &Release, v: &Revision
     })
 }
 
+pub enum PublicationPlan {
+    Cancel,
+    Now,
+    At(Timestamp),
+}
+
+/// Returns blockers for a schedule that needs operator attention.
 pub async fn plan(
-    tx: &mut Tx<'_>,
-    proof: Proof<'_, ManageRelease>,
-    r: &mut Release,
-    v: &Revision,
-    due: Timestamp,
-) -> Result<Intent> {
-    let manager = proof.user().id;
+    proof: Proof<'_, '_, PlanRelease>,
+    when: PublicationPlan,
+    notify: Job<Notify>,
+) -> Result<Option<String>> {
+    let (tx, target, user) = proof.into_parts();
+    let (record, mut r) = target.into_release();
+    let manager = user.id;
+    if matches!(when, PublicationPlan::Cancel) {
+        supersede(tx, r.id).await?;
+        r.update().status("cancelled").exec(tx).await?;
+        audit(tx, r.id, manager, "Cancelled release").await?;
+        return Ok(None);
+    }
+    if r.status == "draft" {
+        return Err(Conflict("The author must request review first.").into());
+    }
+    let v = head(tx, &r).await?;
+    let due = if let PublicationPlan::At(due) = when {
+        let checks = gates(tx, &record.project, &r, &v).await?;
+        if !checks.blockers.is_empty() {
+            return Ok(Some(checks.blockers.join(" ")));
+        }
+        due
+    } else {
+        tx.now_utc()
+    };
     supersede(tx, r.id).await?;
-    let intent = Intent::create()
+    let mut intent = Intent::create()
         .project(r.project)
         .release(r.id)
         .revision(v.id)
         .manager(manager)
-        .generation(proof.resource().seat.generation)
+        .generation(record.seat.generation)
         .due(due)
         .wake(due)
         .state("pending")
@@ -283,7 +388,12 @@ pub async fn plan(
         format!("Scheduled r{} for {due}", r.revision),
     )
     .await?;
-    Ok(intent)
+    if matches!(when, PublicationPlan::Now) {
+        publish(tx, &record.project, &mut r, &mut intent, notify).await?;
+    } else {
+        r.update().status("scheduled").exec(tx).await?;
+    }
+    Ok(None)
 }
 
 pub async fn block(tx: &mut Tx<'_>, r: &mut Release, i: &mut Intent, reason: &str) -> Result<()> {

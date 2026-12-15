@@ -119,13 +119,12 @@ pub async fn quote(tx: &mut Tx<'_>, o: &MerchantOrder) -> Result<Offer> {
 }
 
 pub async fn save(
-    tx: &mut Tx<'_>,
-    proof: TenantProof<'_, CreateShipmentAction>,
+    proof: Proof<'_, '_, CreateShipment>,
     fraud: &FraudScorer,
     input: &Parcel,
     edit: Option<(OrderId, i64)>,
 ) -> Result<Offer> {
-    let t = *proof.tenant_id();
+    let (tx, t, actor) = proof.into_parts();
     let risk = if input.length_cm + input.width_cm + input.height_cm > 280 {
         90
     } else {
@@ -183,9 +182,7 @@ pub async fn save(
         t,
         format!(
             "Account {} quoted order {} · revision {}",
-            proof.user().id,
-            o.id,
-            o.revision
+            actor.id, o.id, o.revision
         ),
     )
     .await?;
@@ -193,14 +190,13 @@ pub async fn save(
 }
 
 pub async fn purchase(
-    tx: &mut Tx<'_>,
-    proof: TenantProof<'_, CreateShipmentAction>,
+    proof: Proof<'_, '_, CreateShipment>,
     tenant: &Tenant,
     id: OrderId,
     quote_id: QuoteId,
     jobs: Job<Buy>,
 ) -> Result<String> {
-    let t = *proof.tenant_id();
+    let (tx, t, actor) = proof.into_parts();
     let mut o = order(tx, t, id).await?;
     let q = Quote::filter(Quote::fields().tenant_id().eq(t))
         .filter(Quote::fields().order_id().eq(id))
@@ -240,12 +236,7 @@ pub async fn purchase(
         )
         .await?;
     pending(tx, tenant, &key, "Label", job.get()).await?;
-    audit(
-        tx,
-        t,
-        format!("Account {} requested {key}", proof.user().id),
-    )
-    .await?;
+    audit(tx, t, format!("Account {} requested {key}", actor.id)).await?;
     Ok(key)
 }
 
@@ -261,7 +252,7 @@ pub async fn pending(
         .operation(key)
         .kind(kind)
         .job_id(job_id)
-        .applied(false)
+        .state(OperationState::Pending)
         .timeout(if kind == "Label" {
             tenant.carrier_timeout
         } else {
@@ -350,15 +341,17 @@ pub async fn balance(db: &mut dyn Executor, inv: &Invoice) -> Result<i64> {
     })
 }
 pub async fn refund(
-    tx: &mut Tx<'_>,
-    proof: Proof<'_, ApproveRefund>,
+    approved: Proof<'_, '_, ApproveRefund>,
     tenant: &Tenant,
     cents: i64,
     reason: &str,
     jobs: Job<IssueRefund>,
 ) -> Result<String> {
-    let inv = proof.resource();
-    if cents <= 0 || cents > balance(tx, inv).await? {
+    let (tx, inv, actor) = approved.into_parts();
+    if inv.tenant_id != tenant.id {
+        return Err(not_found().into());
+    }
+    if cents <= 0 || cents > balance(tx, &inv).await? {
         return Err(Conflict(
             "Amount exceeds captured funds after reserved refunds. Check the available balance.",
         )
@@ -374,7 +367,7 @@ pub async fn refund(
         .exec(tx)
         .await?;
     let job = jobs
-        .delegated(ActorId::from_display(proof.user().id))
+        .delegated(ActorId::from_display(actor.id))
         .enqueue(
             tx,
             IssueRefund {
@@ -389,8 +382,7 @@ pub async fn refund(
         tenant.id,
         format!(
             "Account {} reserved {cents} cents on invoice {}",
-            proof.user().id,
-            inv.id
+            actor.id, inv.id
         ),
     )
     .await?;

@@ -1794,3 +1794,197 @@ fn build<R: TypedRouteTree<Needs = cadre::Nil> + Default + 'static>(schema: Sche
         );
     }
 }
+
+// These fixtures compile as a downstream crate. Each negative probe changes
+// one part of a working command so a missing import cannot pass as a test.
+const AUTH_COMMANDS: &str = r#"
+use cadre::{AuthUser, IdentityLoader, toasty::Executor, action_cases, case, match_case};
+#[derive(Clone)]
+struct User;
+impl AuthUser for User { type Id=u64; fn id(&self)->u64{1} }
+#[derive(Default)]
+struct Loader<const N: usize=0>;
+impl<const N:usize> IdentityLoader for Loader<N>{
+    type User=User;
+    type Membership=Seat;
+    type TenantId=u64;
+    type BearerGrant=();
+    type SessionMeta=();
+    async fn load_user(&self,_:&mut dyn Executor,_:u64)->Result<Option<User>>{unreachable!()}
+    async fn load_membership(&self,_:&mut dyn Executor,_:&u64,_:&User)->Result<Option<Seat>>{unreachable!()}
+}
+struct Seat;
+impl MemberOf<User,u64> for Seat {fn tenant_for(&self,_:&User)->Option<&u64>{Some(&7)}}
+type Backend=ManagedAuth<Loader>;
+struct OtherDb;
+impl cadre::define::Database for OtherDb {const NAME:&'static str="other";}
+struct Incident;
+impl ScopedResource for Incident {
+    type Backend=Backend;
+    fn tenant(&self)->&u64{&7}
+}
+macro_rules! policy {
+    ($name:ident,$on:ty)=>{
+        #[derive(Clone, Copy, Default)] struct $name;
+        impl Action for $name {
+            type On=$on;
+            fn decide(self,_:&Check<Self>)->Decision{Decision::Allow}
+        }
+    }
+}
+policy!(Browse,Read<Incident>);
+policy!(Edit,Write<ByKey<Incident>>);
+policy!(Create,Write<Within<Backend>>);
+policy!(Access,Write<Incident>);
+policy!(Approve,Write<Incident, AllowJobs>);
+impl Load<Edit> for Incident {
+    type Input=u64;
+    async fn load(_:&mut Tx<'_>,_:&User,_:Edit,_:u64)->Result<Self>{Ok(Incident)}
+}
+action_cases! {
+    #[derive(Clone,Copy)]
+    enum Update { Publish, Resolve }
+}
+impl Action for Update {
+    type On=Write<Incident>;
+    fn decide(self,_:&Check<Self>)->Decision{
+        match self { Update::Publish | Update::Resolve=>Decision::Allow }
+    }
+}
+fn publish(g:case!(Update::Publish)){let _=g.into_parts();}
+fn resolve(g:case!(Update::Resolve)){let _=g.into_parts();}
+fn send(grant:Proof<'_,'_,Update>)->Result<()> {
+    match_case! { grant as checked;
+        Update::Publish => publish(checked),
+        Update::Resolve => resolve(checked),
+    }
+    Ok(())
+}
+fn worker<A:cadre::DelegatedAction>(){}
+fn approve(g:Proof<'_,'_,Approve>) { let _=g.into_parts(); }
+async fn revise(g:Proof<'_,'_,Edit>,_:())->Result<()> {let _=g.into_parts();Ok(())}
+async fn command(cx:&Cx,auth:&Auth<Backend>,db:&mut Db)->Result<()> {
+    worker::<Approve>();
+    auth.execute(cx,db,7,revise,()).await
+}
+async fn in_tx(cx:&Cx,auth:&Auth<Backend>,db:&mut Db)->Result<()> {
+    let mut tx=db.begin().await?;
+    let grant=auth.write(cx,&mut tx,Edit.on(7)).await?;
+    revise(grant,()).await?;
+    tx.commit().await?;
+    Ok(())
+}
+"#;
+
+#[test]
+fn command_proof_contracts() {
+    let (ok, errors) = compile(AUTH_COMMANDS);
+    assert!(ok, "{errors}");
+    for (name, old, new, expected) in [
+        (
+            "publish cannot close",
+            "publish(checked)",
+            "resolve(checked)",
+            "expected `Resolve",
+        ),
+        (
+            "resolve cannot publish",
+            "resolve(checked)",
+            "publish(checked)",
+            "expected `Publish",
+        ),
+        (
+            "unnarrowed update",
+            "publish(checked)",
+            "publish(grant)",
+            "expected `Publish",
+        ),
+        (
+            "consumed grant",
+            "revise(grant,()).await?;",
+            "revise(grant,()).await?; revise(grant,()).await?;",
+            "E0382",
+        ),
+        (
+            "commit before use",
+            "revise(grant,()).await?;\n    tx.commit().await?;",
+            "tx.commit().await?; revise(grant,()).await?;",
+            "E0505",
+        ),
+        (
+            "exclusive borrow",
+            "revise(grant,()).await?;",
+            "let _other = &mut tx; revise(grant,()).await?;",
+            "E0499",
+        ),
+        (
+            "ordinary worker",
+            "worker::<Approve>();",
+            "worker::<Access>();",
+            "not enabled for delegated jobs",
+        ),
+        ("wrong key", "Edit.on(7)", "Edit.on(Incident)", "ByKey"),
+        (
+            "wrong backend",
+            "auth:&Auth<Backend>",
+            "auth:&Auth<ManagedAuth<Loader<1>>>",
+            "Backend",
+        ),
+        (
+            "missing lookup",
+            "impl Load<Edit> for Incident",
+            "#[cfg(any())] impl Load<Edit> for Incident",
+            "no loader for `Edit`",
+        ),
+        (
+            "wildcard",
+            "Update::Resolve => resolve(checked)",
+            "_ => ()",
+            "expected Action::Variant",
+        ),
+        (
+            "new operation",
+            "Publish, Resolve",
+            "Publish, Resolve, Retract",
+            "Retract",
+        ),
+    ] {
+        assert!(AUTH_COMMANDS.contains(old));
+        let source = AUTH_COMMANDS.replacen(old, new, 1);
+        // Only exercise the execute call when there is no loader at all.
+        let source = if name == "missing lookup" {
+            source.split_once("async fn in_tx").unwrap().0
+        } else {
+            &source
+        };
+        let (ok, errors) = compile(source);
+        assert!(!ok && errors.contains(expected), "{name}: {errors}");
+        if name == "new operation" {
+            assert_eq!(errors.matches("error[E0004]").count(), 2, "{errors}");
+        }
+    }
+    for (source, expected) in [
+        ("fn read(g:Proof<Browse>){let _=g.into_parts();}", "E0599"),
+        ("fn receipt(g:Proof<Access>){approve(g);}", "E0308"),
+        ("fn tenant(g:Proof<Create>){approve(g);}", "E0308"),
+        (
+            "fn wrong_db(g:Proof<'_,'_,Approve,OtherDb>){approve(g);}",
+            "E0308",
+        ),
+        (
+            "fn borrowed(g:cadre::auth::Proof<Approve>){approve(g);}",
+            "E0308",
+        ),
+        (
+            "impl cadre::DelegatedAction for Access {fn decide_delegated(self,_:&User,_:Option<&Seat>,_:Option<&()>,_:&Incident)->Decision{Decision::Allow}}",
+            "Sealed",
+        ),
+        (
+            "fn forge(g:case!(Update::Publish)){let _=g.proof;}",
+            "E0616",
+        ),
+    ] {
+        let (ok, errors) = compile(&format!("{AUTH_COMMANDS}\n{source}"));
+        assert!(!ok && errors.contains(expected), "{source}: {errors}");
+    }
+}

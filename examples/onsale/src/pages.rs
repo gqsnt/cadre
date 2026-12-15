@@ -398,7 +398,7 @@ pub fn office(
     (mut db, auth, mut reports): (Db, Session, Db<Reports>),
 ) -> BoxView<'_> {
     shell(cx, r.clone(), Some(auth), "Box office", view! {
-        let proof = auth.authorize_tenant_read(cx,Inspect)?;
+        let proof = auth.read(cx, Inspect)?;
         let now = now_utc(cx)?;
         let data = statements(&mut db,*proof.tenant_id(),now).await?;
         let projections = Entry::filter(Entry::fields().org_id().eq(org)).exec(&mut reports).await.ok();

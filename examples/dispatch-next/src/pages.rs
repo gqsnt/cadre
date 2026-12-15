@@ -749,6 +749,9 @@ pub fn invoices(cx: &Cx, t: TenantId, r: AppRoutes, (mut db, auth): SessionInput
         let shipments = Shipment::filter(Shipment::fields().tenant_id().eq(t)).exec(
             &mut db,
         ).await?;
+        let stopped = Operation::filter(Operation::fields().tenant_id().eq(t))
+            .filter(Operation::fields().state().eq(OperationState::Suppressed))
+            .select(Operation::fields().operation()).exec(&mut db).await?;
         let charges = Charge::filter(Charge::fields().tenant_id().eq(t)).exec(&mut db).await?;
         let credits = Refund::filter(Refund::fields().tenant_id().eq(t)).exec(&mut db).await?;
         let paid = Ledger::filter(Ledger::fields().tenant_id().eq(t))
@@ -777,6 +780,7 @@ pub fn invoices(cx: &Cx, t: TenantId, r: AppRoutes, (mut db, auth): SessionInput
                             .find(|s| s.id == inv.shipment_id)
                             .ok_or_else(not_found)?;
                         let charge = charges.iter().find(|c| c.invoice_id == inv.id);
+                        let voided = shipment.status == ShipmentStatus::Cancelled && charge.is_none_or(|c|stopped.contains(&c.operation));
                         let refunds = credits
                             .iter()
                             .filter(|c| c.invoice_id == inv.id)
@@ -801,7 +805,7 @@ pub fn invoices(cx: &Cx, t: TenantId, r: AppRoutes, (mut db, auth): SessionInput
                                     </p>
                                 </div>
                                 <b>(money(inv.total_cents))</b>
-                                <span class="tag">(format!("{:?}", inv.status))</span>
+                                <span class="tag">(if voided { "Voided".to_owned() } else { format!("{:?}", inv.status) })</span>
                             </div>
                             if charge.is_none() {
                                 if shipment.status == ShipmentStatus::Cancelled {
@@ -815,6 +819,8 @@ pub fn invoices(cx: &Cx, t: TenantId, r: AppRoutes, (mut db, auth): SessionInput
                                         </button>
                                     </form>
                                 }
+                            } else if voided {
+                                <p>"Charge stopped before acceptance · nothing due"</p>
                             } else if inv.status == InvoiceStatus::Open {
                                 <a href=(r.ops.url(t)?)>
                                     "Charge pending · inspect outcome"
@@ -886,7 +892,7 @@ pub fn ops(
         let () = finance(cx, auth)?;
         let tenant = merchant(&mut db, t).await?;
         let pending = Operation::filter(Operation::fields().tenant_id().eq(t))
-            .filter(Operation::fields().applied().eq(false))
+            .filter(Operation::fields().state().eq(OperationState::Pending))
             .order_by(Operation::fields().id().desc())
             .exec(&mut db)
             .await?;
@@ -926,7 +932,7 @@ pub fn ops(
                             <section>
                                 <h2>"Pending outcomes & dead work"</h2>
                                 if pending.is_empty() {
-                                    <p>"All provider requests are confirmed."</p>
+                                    <p>"No pending provider requests."</p>
                                 }
                                 for op in pending {
                                     let accepted = receipts.contains(&op.operation);

@@ -26,17 +26,25 @@ pub async fn list(cx: &Cx, (org, id): (i64, i64), (mut db, auth): Session) -> Re
         .filter(|p| p.org == org)
         .ok_or_else(not_found)?;
     let record = AccessRecord::load(&mut db, p, auth.user(cx)?.id).await?;
-    auth.authorize_read(cx, Browse, &record)?;
+    let proof = auth.read(cx, &record)?;
+    releases(proof, &mut db, query).await
+}
+async fn releases(
+    project: Proof<'_, '_, Browse>,
+    db: &mut Db,
+    query: Validated<Page>,
+) -> Result<Json<Value>> {
+    let id = project.resource().project.id;
     let f = Release::fields();
     let mut releases = vec![];
     for r in Release::filter(f.project().eq(id))
         .filter(f.id().lt(query.before.unwrap_or(i64::MAX)))
         .order_by(f.id().desc())
         .limit(50)
-        .exec(&mut db)
+        .exec(&mut *db)
         .await?
     {
-        let v = head(&mut db, &r).await?;
+        let v = head(&mut *db, &r).await?;
         releases.push(json!({"id":r.id,"status":r.status,"revision":r.revision,"version":v.version,"commit":v.digest,"target":v.target,"notes":v.notes}));
     }
     Ok(Json(json!({"releases":releases})))
@@ -55,18 +63,16 @@ pub async fn draft(
     let raw = cx.idempotency_key()?;
     let mut tx = db.begin().await?;
     let record = writer(&mut tx, org, id, auth.user(cx)?.id).await?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, CreateDraft, &record)
-        .await?;
+    let proof = auth.write(cx, &mut tx, CreateDraft.on(record)).await?;
     let binding = (org, id, proof.user().id);
     let key = IdempotencyKey::new(hex::encode(Sha256::digest(serde_json::to_vec(&(
         binding,
         raw.as_str(),
     ))?)))?;
     let payload = &input;
-    let release = tx
-        .idempotent(cx, key, &(binding, payload), async move |tx| {
-            create(tx, proof, payload).await
+    let release = proof
+        .idempotent(key, &(binding, payload), async move |grant| {
+            create(grant, payload).await
         })
         .await?;
     tx.commit().await?;

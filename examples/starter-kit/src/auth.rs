@@ -1,6 +1,6 @@
 //! Managed authentication loader, session metadata, and account authorization actions.
 
-use cadre::{Action, CredentialGrant, Decision, IdentityLoader, Read, Resource, Result, Write};
+use cadre::{Action, Check, Decision, Global, IdentityLoader, Read, Resource, Result, Write};
 use serde::{Deserialize, Serialize};
 use toasty::Executor;
 
@@ -135,18 +135,9 @@ impl Resource for OwnedSession {
 pub struct ManageOwnAccount;
 
 impl Action for ManageOwnAccount {
-    type Backend = StarterAuth;
-    type Resource = Account;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &Account,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        target: &Account,
-    ) -> Decision {
-        if user.is_active() && target.is_active() && user.id == target.id {
+    type On = Write<Global<StarterAuth, Account>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.user.is_active() && cx.target.is_active() && cx.user.id == cx.target.id {
             Decision::Allow
         } else {
             Decision::Deny
@@ -159,18 +150,13 @@ impl Action for ManageOwnAccount {
 pub struct AccessVerifiedDashboard;
 
 impl Action for AccessVerifiedDashboard {
-    type Backend = StarterAuth;
-    type Resource = Account;
-    type Kind = Read;
-
-    fn decide(
-        self,
-        user: &Account,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        target: &Account,
-    ) -> Decision {
-        if user.is_active() && target.is_active() && user.id == target.id && target.is_verified() {
+    type On = Read<Global<StarterAuth, Account>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.user.is_active()
+            && cx.target.is_active()
+            && cx.user.id == cx.target.id
+            && cx.target.is_verified()
+        {
             Decision::Allow
         } else {
             Decision::Deny
@@ -186,21 +172,12 @@ impl Action for AccessVerifiedDashboard {
 pub struct RevokeSessionAction;
 
 impl Action for RevokeSessionAction {
-    type Backend = StarterAuth;
-    type Resource = OwnedSession;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &Account,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        target: &OwnedSession,
-    ) -> Decision {
-        if !user.is_active() {
+    type On = Write<Global<StarterAuth, OwnedSession>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if !cx.user.is_active() {
             return Decision::Deny;
         }
-        if target.session.user_id == user.id.to_string() {
+        if cx.target.session.user_id == cx.user.id.to_string() {
             Decision::Allow
         } else {
             Decision::Hide

@@ -5,8 +5,10 @@ use crate::models::{
     ShipmentStatus, TenantId,
 };
 use cadre::{
-    Action, AuthUser, CredentialGrant, Decision, DelegatedAction, IdentityLoader, ManagedAuth,
-    Read, Resource, Result, Write, auth::TenantAction,
+    AllowJobs, AuthUser, Check, CredentialGrant, Decision, IdentityLoader, ManagedAuth, Resource,
+    Result, ScopedResource,
+    auth::TenantAction,
+    auth::{Action, Read, Write},
 };
 use serde::{Deserialize, Serialize};
 use toasty::Executor;
@@ -42,6 +44,11 @@ impl AuthUser for Account {
     }
 }
 
+impl cadre::MemberOf<Account, TenantId> for Membership {
+    fn tenant_for(&self, user: &Account) -> Option<&TenantId> {
+        (self.account_id == user.id).then_some(&self.tenant_id)
+    }
+}
 impl IdentityLoader for DispatchIdentity {
     type User = Account;
     type TenantId = TenantId;
@@ -76,19 +83,17 @@ impl IdentityLoader for DispatchIdentity {
     }
 }
 
-impl Resource for Shipment {
-    type TenantId = TenantId;
-
-    fn tenant_id(&self) -> Option<&TenantId> {
-        Some(&self.tenant_id)
+impl ScopedResource for Shipment {
+    type Backend = DispatchAuth;
+    fn tenant(&self) -> &TenantId {
+        &self.tenant_id
     }
 }
 
-impl Resource for Invoice {
-    type TenantId = TenantId;
-
-    fn tenant_id(&self) -> Option<&TenantId> {
-        Some(&self.tenant_id)
+impl ScopedResource for Invoice {
+    type Backend = DispatchAuth;
+    fn tenant(&self) -> &TenantId {
+        &self.tenant_id
     }
 }
 
@@ -169,77 +174,34 @@ impl Action for CreateShipmentAction {
 #[derive(Debug, Clone, Copy)]
 pub struct CancelShipmentAction;
 
-impl Action for CancelShipmentAction {
-    type Backend = DispatchAuth;
-    type Resource = Shipment;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &Account,
-        membership: Option<&Membership>,
-        grant: CredentialGrant<'_, DispatchScopes>,
-        shipment: &Shipment,
-    ) -> Decision {
-        match Action::decide(CreateShipmentAction, user, membership, grant, shipment) {
-            Decision::Allow => allowed_if(shipment.status != ShipmentStatus::Cancelled),
-            decision => decision,
-        }
-    }
-}
-
-impl DelegatedAction for CancelShipmentAction {}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ApproveRefund;
-
-impl Action for ApproveRefund {
-    type Backend = DispatchAuth;
-    type Resource = Invoice;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &Account,
-        membership: Option<&Membership>,
-        grant: CredentialGrant<'_, DispatchScopes>,
-        invoice: &Invoice,
-    ) -> Decision {
-        match RefundAccess.decide(user, membership, grant, invoice) {
-            Decision::Allow => allowed_if(invoice.status == InvoiceStatus::Paid),
-            decision => decision,
-        }
-    }
-}
-
-/// The live authority required to retrieve a refund receipt, even after the job ran.
-#[derive(Clone, Copy)]
-pub(crate) struct RefundAccess;
-
-impl Action for RefundAccess {
-    type Backend = DispatchAuth;
-    type Resource = Invoice;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &Account,
-        membership: Option<&Membership>,
-        grant: CredentialGrant<'_, DispatchScopes>,
-        invoice: &Invoice,
-    ) -> Decision {
-        let Some(membership) = membership_for(user, membership, invoice.tenant_id) else {
-            return Decision::Hide;
-        };
-        allowed_if(
-            membership.role == Role::Owner && scope_allows(grant, |scopes| scopes.billing_refund),
+impl cadre::Action for CancelShipmentAction {
+    type On = cadre::Write<Shipment, AllowJobs>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(
+            matches!(cx.member.role, Role::Owner | Role::Ops)
+                && cx.allows(|s| s.shipments_write)
+                && cx.target.status != ShipmentStatus::Cancelled,
         )
     }
 }
+#[derive(Debug, Clone, Copy)]
+pub struct ApproveRefund;
+impl cadre::Action for ApproveRefund {
+    type On = cadre::Write<Invoice, AllowJobs>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        cadre::Action::decide(RefundAccess, cx).require(cx.target.status == InvoiceStatus::Paid)
+    }
+}
 
-impl DelegatedAction for RefundAccess {}
-
-impl DelegatedAction for ApproveRefund {}
+/// The fixture worker also rechecks access during provider reconciliation.
+#[derive(Clone, Copy)]
+pub(crate) struct RefundAccess;
+impl cadre::Action for RefundAccess {
+    type On = cadre::Write<Invoice, AllowJobs>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.member.role == Role::Owner && cx.allows(|s| s.billing_refund))
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ReadAnalyticsAction;

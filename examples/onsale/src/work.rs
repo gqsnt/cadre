@@ -149,7 +149,7 @@ impl define::Job for Broadcast {
         let mut db = cx.db();
         let mut tx = db.begin().await?;
         let e = event(&mut tx, self.event_id).await?;
-        auth.authorize_action_in(&mut tx, Manage, &e).await?;
+        auth.authorize_action_in(&mut tx, ManageEvent, &e).await?;
         let key = delivery.idempotency_key();
         if sql::statement("INSERT INTO broadcasts (operation) VALUES ($1) ON CONFLICT DO NOTHING")
             .bind(key)

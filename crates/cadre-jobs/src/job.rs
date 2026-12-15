@@ -17,8 +17,8 @@ use std::{
 };
 
 use cadre_auth::{
-    ActorId, AuthBackend, CredentialGrant, Decision, DelegatedAction, DelegatedAuthBackend,
-    DelegatedAuthError, DelegatedGrant, DelegatedProof, Resource,
+    ActorId, AuthBackend, Decision, DelegatedAction, DelegatedAuthBackend, DelegatedAuthError,
+    DelegatedGrant, DelegatedProof, Resource,
 };
 use cadre_core::{Clock, RequestId, SharedClock, redact_diagnostic};
 use cadre_data::{
@@ -997,11 +997,12 @@ impl<B: AuthBackend> Delegated<B> {
             }
             None => None,
         };
-        let grant = loaded
-            .grant
-            .as_ref()
-            .map_or(CredentialGrant::Session, CredentialGrant::Bearer);
-        match action.decide(&loaded.user, membership.as_ref(), grant, resource) {
+        match action.decide_delegated(
+            &loaded.user,
+            membership.as_ref(),
+            loaded.grant.as_ref(),
+            resource,
+        ) {
             Decision::Allow => Ok(()),
             Decision::Deny => Err(JobError::dead_letter("delegated_authorization_denied").into()),
             Decision::Hide => Err(JobError::dead_letter("delegated_authorization_hidden").into()),

@@ -20,7 +20,7 @@ use crate::{
     jobs::SendNotice,
     models::{
         Condition, Loan, LoanId, Location, LocationId, Reservation, ReservationId,
-        ReservationStatus, Unit, User, UserId,
+        ReservationStatus, Unit, UnitId, User, UserId,
     },
     routes::AppRoutes,
     ui::{self, ACTION, CARD, INPUT, LABEL, Nav},
@@ -35,6 +35,10 @@ pub struct DeskQuery {
 
 #[derive(Deserialize, Validate)]
 pub struct CheckoutForm {
+    #[garde(skip)]
+    pub unit: UnitId,
+    #[garde(range(min = 1))]
+    pub version: i64,
     #[serde(default)]
     #[garde(length(min = 1, max = 20))]
     pub member_ref: String,
@@ -43,7 +47,7 @@ pub struct CheckoutForm {
     pub confirm: String,
 }
 
-flash_fields!(CheckoutForm { member_ref => MEMBER_REF } skip { confirm });
+flash_fields!(CheckoutForm { member_ref => MEMBER_REF } skip { unit, version, confirm });
 
 #[derive(Deserialize, Validate)]
 pub struct ReturnForm {
@@ -100,21 +104,21 @@ pub async fn checkout(
     (mut db, auth, notice): (Db, Auth<BorrowAuth>, Job<SendNotice>),
     form: FlashForm<CheckoutForm>,
 ) -> Result<SeeOther> {
-    let identity = auth.identity(cx)?;
-    let location = desk_location(&mut db, location_id).await?;
     let mut tx = db.begin().await?;
-    // Staff role and desk are rechecked from the live user row inside the write.
-    let proof = identity
-        .authorize_in(&mut tx, OperateDesk, &location)
-        .await?;
-    let staff = proof.user().id;
-    let pickup = Reservation::filter(Reservation::fields().id().eq(reservation_id))
-        .filter(Reservation::fields().location_id().eq(location.id))
+    let location = Location::filter(Location::fields().id().eq(location_id))
         .first()
         .exec(&mut tx)
         .await?
-        .ok_or_else(not_found)?
-        .pickup_ref;
+        .ok_or_else(not_found)?;
+    let pickup = Reservation::filter(Reservation::fields().id().eq(reservation_id))
+        .filter(Reservation::fields().location_id().eq(location.id))
+        .select(Reservation::fields().pickup_ref())
+        .first()
+        .exec(&mut tx)
+        .await?;
+    // Check desk authority before revealing whether the pickup exists.
+    let proof = auth.write(cx, &mut tx, OperateDesk.on(location)).await?;
+    let pickup = pickup.ok_or_else(not_found)?;
     let target = lookup_url(&routes, &pickup)?;
     let input = match form.validate() {
         Ok(valid) => valid.into_inner(),
@@ -133,23 +137,22 @@ pub async fn checkout(
         .await;
     }
     let outcome = domain::checkout(
-        &mut tx,
+        proof,
         &notice,
-        proof.resource(),
-        reservation_id,
-        &input.member_ref,
-        staff,
+        domain::Handover {
+            reservation: reservation_id,
+            version: input.version,
+            unit: input.unit,
+            member_ref: input.member_ref.clone(),
+        },
     )
     .await?
     .ok_or_else(not_found)?;
     let (payload, keep) = match outcome {
-        CheckoutOutcome::Collected { serial, moved_from, .. } => {
-            let mut message = format!("Checked out serial {serial} for {pickup}.");
-            if let Some(from) = moved_from {
-                message.push_str(&format!(" Serial {from} was not ready, so {serial} was assigned instead."));
-            }
-            (FlashPayload::message(message), true)
-        }
+        CheckoutOutcome::Collected { serial, .. } => (
+            FlashPayload::message(format!("Checked out serial {serial} for {pickup}.")), true),
+        CheckoutOutcome::Reconfirm => (
+            refuse("Assignment changed. No loan recorded. Check the serial again before handing over."), true),
         CheckoutOutcome::AlreadyCollected => (refuse(format!("{pickup} is already checked out.")), false),
         CheckoutOutcome::NotOpen(status) => (refuse(format!("{pickup} is {}; nothing to hand over.", status.label().to_lowercase())), false),
         CheckoutOutcome::Expired => (refuse(format!("{pickup} was not collected by 18:00 on its pickup day and has expired.")), true),
@@ -454,7 +457,7 @@ async fn desk_page(
             let tag = ui::status_tag(cx, status).await?;
             let confirm = ui::confirm_box(
                 cx,
-                format!("I checked the kit list and handed over serial {serial}."),
+                format!("I checked the kit list and verified serial {serial}."),
                 Vec::new(),
             )
             .await?;
@@ -476,8 +479,10 @@ async fn desk_page(
                     if !note.is_empty() {
                         <p class="mt-3 rounded-md bg-warn/15 p-2 text-sm">(note)</p>
                     }
-                    if can_checkout {
+                    if let Some(unit) = r.unit_id.filter(|_| can_checkout) {
                         <form (action.form_attrs()) class="mt-4 space-y-3">
+                            <input type="hidden" name="unit" value=(unit.to_string())>
+                            <input type="hidden" name="version" value=(r.version)>
                             <input type="hidden" name="_csrf" value=(csrf.as_str())>
                             <div>
                                 <label for="member_ref" class=(LABEL)>"Member reference from their card"</label>

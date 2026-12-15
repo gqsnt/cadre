@@ -73,8 +73,8 @@ fn interval(e: &Edit) -> Result<(Timestamp, Timestamp)> {
     Ok((start, end))
 }
 
-async fn apply(tx: &mut Tx<'_>, proof: TenantProof<'_, Change>, e: &Edit) -> Result<()> {
-    let w = *proof.tenant_id();
+async fn apply(proof: Proof<'_, '_, ManageSettings>, e: &Edit) -> Result<()> {
+    let (tx, w, _) = proof.into_parts();
     if let Some(t) = e.team {
         Team::filter(Team::fields().workspace().eq(w))
             .filter(Team::fields().id().eq(t))
@@ -240,10 +240,8 @@ pub async fn edit(
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     lock(&mut tx, w).await?;
-    let proof = auth
-        .authorize_tenant_in_tx(cx, &mut tx, Change::Manage)
-        .await?;
-    apply(&mut tx, proof, &e).await?;
+    let proof = auth.write(cx, &mut tx, TenantScope).await?;
+    apply(proof, &e).await?;
     tx.commit().await?;
     Flash::put_redirect(
         cx,
@@ -421,7 +419,7 @@ pub async fn replay(
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     lock(&mut tx, w).await?;
-    auth.authorize_tenant_in_tx(cx, &mut tx, Change::Manage)
+    auth.authorize_tenant_in_tx(cx, &mut tx, ManageSettings)
         .await?;
     let f = Dispatch::fields();
     let d = Dispatch::filter(f.workspace().eq(w))
@@ -455,7 +453,7 @@ pub async fn rebuild(
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     lock(&mut tx, w).await?;
-    auth.authorize_tenant_in_tx(cx, &mut tx, Change::Manage)
+    auth.authorize_tenant_in_tx(cx, &mut tx, ManageSettings)
         .await?;
     jobs.enqueue(
         &mut tx,

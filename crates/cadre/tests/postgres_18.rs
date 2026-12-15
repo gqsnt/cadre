@@ -13,8 +13,9 @@ use cadre::{
     CronSchedule, CronScheduler, Database, DatabaseConfig, Decision, Driver, Guard,
     JobEnqueueOptions, JobRegistry, MigrationFile, MigrationSet, Profile, PurgeExpiredFlash,
     ResolvedConfig, Router, Runtime, ScheduleExpr, SharedClock, TestClock, WorkerConfig,
-    WorkerPool, Write,
+    WorkerPool,
     auth::Auth as StaticAuth,
+    auth::Write,
     auth::{
         BearerHash, BearerRecord, NewSession, RotateOutcome, SessionRecord, TenantAction,
         TenantScope,
@@ -332,6 +333,7 @@ async fn multidb(main: DatabaseConfig, analytics: DatabaseConfig) -> Result<()> 
         .body(Body::empty())
         .unwrap();
     assert_body(app.router().handle(request).await, "7").await;
+    secondary_proof(main, analytics).await?;
     Ok(())
 }
 
@@ -344,11 +346,17 @@ async fn assert_body(response: Response, expected: &str) {
 }
 
 struct CasAuth;
+struct Seat(i64);
+impl MemberOf<(), i64> for Seat {
+    fn tenant_for(&self, _: &()) -> Option<&i64> {
+        Some(&self.0)
+    }
+}
 
 impl AuthBackend for CasAuth {
     type User = ();
     type TenantId = i64;
-    type Membership = ();
+    type Membership = Seat;
     type BearerGrant = ();
     type SessionMeta = ();
 
@@ -364,8 +372,8 @@ impl AuthBackend for CasAuth {
             revoked_at: None,
         }))
     }
-    async fn load_membership(&self, _: &i64, _: &()) -> Result<Option<()>> {
-        Ok(Some(()))
+    async fn load_membership(&self, tenant: &i64, _: &()) -> Result<Option<Seat>> {
+        Ok(Some(Seat(*tenant)))
     }
     async fn create_session(&self, _: NewSession<'_, ()>) -> Result<()> {
         unreachable!()
@@ -403,7 +411,11 @@ impl AuthRecheck<Tx<'_>> for CasAuth {
         _: &mut Tx<'_>,
         tenant: &i64,
         user: &(),
-    ) -> Result<Option<()>> {
+    ) -> Result<Option<Seat>> {
+        // Simulate a custom loader returning a valid membership for another tenant.
+        if *tenant == 8 {
+            return Ok(Some(Seat(7)));
+        }
         self.load_membership(tenant, user).await
     }
 }
@@ -414,7 +426,92 @@ impl TenantAction for UpdateVersion {
     type Backend = CasAuth;
     type Kind = Write;
 
-    fn decide(self, _: &(), _: &(), _: CredentialGrant<'_, ()>) -> Decision {
+    fn decide(self, _: &(), _: &Seat, _: CredentialGrant<'_, ()>) -> Decision {
+        Decision::Allow
+    }
+}
+
+impl AuthRecheck<Tx<'_, PgAnalyticsDb>> for CasAuth {
+    async fn recheck_session_in_tx(
+        &self,
+        _: &mut Tx<'_, PgAnalyticsDb>,
+        _: &TokenHash,
+    ) -> Result<Option<SessionRecord<()>>> {
+        unreachable!()
+    }
+    async fn recheck_bearer_in_tx(
+        &self,
+        tx: &mut Tx<'_, PgAnalyticsDb>,
+        hash: &BearerHash,
+    ) -> Result<Option<BearerRecord<(), (), i64>>> {
+        // This table only exists on the secondary database.
+        Visit::get_by_id(tx, 7).await?;
+        self.load_bearer(hash).await
+    }
+    async fn load_membership_in_tx(
+        &self,
+        _: &mut Tx<'_, PgAnalyticsDb>,
+        _: &i64,
+        _: &(),
+    ) -> Result<Option<Seat>> {
+        unreachable!()
+    }
+}
+impl cadre::Resource for Visit {
+    type TenantId = i64;
+    fn tenant_id(&self) -> Option<&i64> {
+        None
+    }
+}
+#[derive(Clone, Copy)]
+struct AddVisit;
+impl Action for AddVisit {
+    type On = cadre::Write<Global<CasAuth, Visit>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.target.id == 8)
+    }
+}
+async fn secondary_proof(main: RawDb, mut analytics: RawDb) -> Result<()> {
+    async fn add(cx: &Cx) -> Result<String> {
+        let auth = <Auth<CasAuth> as cadre::FromCx>::from_cx(cx)?;
+        let mut db = db_for::<PgAnalyticsDb>(cx)?;
+        let mut tx = db.begin().await?;
+        let grant: Proof<'_, '_, AddVisit, PgAnalyticsDb> = auth
+            .write(cx, &mut tx, AddVisit.on(Visit { id: 8 }))
+            .await?;
+        let (writer, row, _) = grant.into_parts();
+        Visit::create().id(row.id).exec(writer).await?;
+        tx.commit().await?;
+        Ok(row.id.to_string())
+    }
+    let endpoint = Scope::root().lit("add-visit").post();
+    let router = Router::builder()
+        .mount(Data::new(main).with_database::<PgAnalyticsDb>(analytics.clone()))
+        .mount(&StaticAuth::new(CasAuth, Profile::Test, "pg18"))
+        .mount(
+            endpoint
+                .route(add)
+                .protected(Guard::Bearer, Access::Authenticated)
+                .format(Format::Json),
+        )
+        .build();
+    let request = endpoint
+        .url_static()
+        .request("https://app.test")
+        .header("origin", "https://app.test")
+        .header("authorization", "Bearer pg18")
+        .body(Body::empty())
+        .unwrap();
+    assert_body(router.handle(request).await, "8").await;
+    assert_eq!(Visit::get_by_id(&mut analytics, 8).await?.id, 8);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ChangeVersion;
+impl Action for ChangeVersion {
+    type On = cadre::Write<Within<CasAuth>>;
+    fn decide(self, _: &Check<Self>) -> Decision {
         Decision::Allow
     }
 }
@@ -433,7 +530,50 @@ async fn cas(config: &DatabaseConfig) -> Result<()> {
         Ok(format!("{live}, {stale}"))
     }
 
-    let mut db = connect_database(Driver::Postgres, config, ModelSet::new()).await?;
+    async fn retry(cx: &Cx, _: i64) -> Result<String> {
+        let auth = <Auth<CasAuth> as cadre::FromCx>::from_cx(cx)?;
+        let mut db = db(cx)?;
+        let mut tx = db.begin().await?;
+        let grant = auth.write(cx, &mut tx, ChangeVersion).await?;
+        let key = || cadre::IdempotencyKey::new("retry-version");
+        let failed: Result<i64> = grant
+            .idempotent(key()?, &7, async |g| {
+                let (writer, tenant, _) = g.into_parts();
+                sql::statement("UPDATE versions SET version = 99 WHERE tenant_id=$1")
+                    .bind(tenant)
+                    .exec(writer)
+                    .await?;
+                Err(cadre::Error::msg("reject after update"))
+            })
+            .await;
+        assert!(
+            failed
+                .unwrap_err()
+                .to_string()
+                .contains("reject after update")
+        );
+        let grant = auth.write(cx, &mut tx, ChangeVersion).await?;
+        let result = grant
+            .idempotent(key()?, &7, async |g| {
+                let (writer, tenant, _) = g.into_parts();
+                let rows = sql::query("SELECT version FROM versions WHERE tenant_id=$1")
+                    .bind(tenant)
+                    .exec(writer)
+                    .await?;
+                assert!(matches!(&rows[..],[Value::Record(r)] if r[..]==[Value::I64(2)]));
+                Ok(2_i64)
+            })
+            .await?;
+        tx.commit().await?;
+        Ok(result.to_string())
+    }
+    let mut db = connect_database(
+        Driver::Postgres,
+        config,
+        with_framework_models(ModelSet::new())?,
+    )
+    .await?;
+    cadre::migrate_framework_migrations(&db, Driver::Postgres).await?;
     let create = sql::statement(
         "CREATE TABLE versions (tenant_id BIGINT PRIMARY KEY, version BIGINT NOT NULL)",
     );
@@ -443,6 +583,7 @@ async fn cas(config: &DatabaseConfig) -> Result<()> {
     let scope = Scope::root().lit("tenant").param::<i64>("tenant_id");
     let policy = TenantScope::new(&scope);
     let endpoint = scope.lit("cas").post();
+    let replay = scope.lit("retry").post();
     let route = endpoint
         .route(update)
         .protected(Guard::Bearer, Access::tenant(&policy));
@@ -450,6 +591,12 @@ async fn cas(config: &DatabaseConfig) -> Result<()> {
         .mount(Data::new(db.clone()))
         .mount(&StaticAuth::new(CasAuth, Profile::Test, "pg18"))
         .mount(route.format(Format::Json))
+        .mount(
+            replay
+                .route(retry)
+                .protected(Guard::Bearer, Access::tenant(&policy))
+                .format(Format::Json),
+        )
         .build();
     let request = endpoint
         .url(7)?
@@ -459,6 +606,21 @@ async fn cas(config: &DatabaseConfig) -> Result<()> {
         .body(Body::empty())
         .unwrap();
     assert_body(router.handle(request).await, "1, 0").await;
+    for id in [8, 7] {
+        let request = replay
+            .url(id)?
+            .request("https://app.test")
+            .header("origin", "https://app.test")
+            .header("authorization", "Bearer pg18")
+            .body(Body::empty())
+            .unwrap();
+        let reply = router.handle(request).await;
+        if id == 8 {
+            assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        } else {
+            assert_body(reply, "2").await;
+        }
+    }
     let versions = sql::query("SELECT version FROM versions ORDER BY tenant_id");
     let rows = versions.exec(&mut db).await?;
     assert!(matches!(&rows[..], [Value::Record(a), Value::Record(b)]

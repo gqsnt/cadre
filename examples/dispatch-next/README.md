@@ -96,6 +96,14 @@ curl -fsS http://127.0.0.1:4108/hooks/carrier -H "x-webhook-timestamp: $ts" \
 
 An accepted operation also supports `{"tenant":1,"operation":"charge-1-1"}` at `/hooks/payments`, signed with its separate payments secret. For a carrier purchase use its label operation key and the carrier endpoint. The web simulator and verified callbacks share the confirmation and observation functions in [jobs.rs](src/jobs.rs) and [domain.rs](src/domain.rs).
 
+## Refunds and recovery
+
+Every refund attempt needs live `RefundAccess`. The same key and payload can retrieve a receipt after the invoice changes. A new request also needs `ApproveRefund` and sufficient unreserved balance. [The command](src/domain.rs) reserves the amount and enqueues a delegated job in one transaction.
+
+The [worker](src/jobs.rs) rechecks the actor, membership and invoice before first acceptance. Revoking the initiating API key blocks HTTP retries. Pending work follows the actor, so a still-authorized actor can complete it. Disabling the account or removing finance access blocks a new submission. Once a receipt exists, recovery reconciles that operation without resubmitting it. The provider here is a local simulation.
+
+For an existing Dispatch database, stop old HTTP and worker processes before applying [migration 0002](migrations/main/0002_operation_state.sql) through the normal migration command. Restart them together. The old boolean becomes `pending` or `applied`. Cancelling before charge acceptance sets `suppressed` and prevents replay. A charge accepted before cancellation needs a compensating credit. This migration belongs only to Dispatch.
+
 ## Operations and verification
 
 The standalone maintenance commands use privileged database access. Rotation prints a one-time token for the selected label and preserves its current grants. A new label defaults to Shipping. Backfill projects the requested rolling window. Tracking sync records the local carrier observation in audit. Dead requeue is a service-wide maintenance operation, unlike the merchant-specific browser replay.

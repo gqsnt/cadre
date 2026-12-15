@@ -214,6 +214,13 @@ pub fn login(cx: &Cx, r: Routes) -> BoxView<'_> {
         .boxed(),
     )
 }
+// A fresh editor may start from the head. Restored data needs its own base.
+fn editor_base(cx: &Cx, head: i64) -> Option<i64> {
+    match cadre::forms::flash_payload(cx) {
+        Some(p) if !p.old.is_empty() => p.old.get(Edit::REVISION)?.parse().ok(),
+        _ => Some(head),
+    }
+}
 fn editor(
     cx: &Cx,
     auth: Auth<Backend>,
@@ -222,14 +229,19 @@ fn editor(
 ) -> BoxView<'_> {
     view! {
         let flash = cx.flash();
+        let base = v.as_ref().and_then(|head| editor_base(cx,head.number));
+        let changed = v.as_ref().is_some_and(|head| base != Some(head.number));
         let target = flash
             .old("target")
             .or_else(|| v.as_ref().map(|v| v.target.as_str()))
             .unwrap_or("production");
         <form class="stack" (action.form_attrs())>
             (auth.csrf_field(cx)?)
-            if let Some(rev) = &v {
-                <input type="hidden" name="revision" value=(rev.number)>
+            if changed {
+                <p role="alert">"The release changed. Compare your draft with the current revision before saving."</p>
+            }
+            if let Some(number) = base {
+                <input type="hidden" name="revision" value=(number)>
             }
             <div class="fields">
                 <label>
@@ -286,7 +298,9 @@ fn editor(
                 </textarea>
             </label>
             <div>
-                if v.is_some() {
+                if changed {
+                    <p>"Copy any edits you want to keep. Reload for the latest draft."</p>
+                } else if v.is_some() {
                     button("Save new revision")
                 } else {
                     button("Create draft")
@@ -331,7 +345,7 @@ pub fn projects(cx: &Cx, org: i64, r: Routes, (mut db, auth): Session) -> BoxVie
                 <p>"No repositories available. Ask a project admin to grant access."</p>
             }
             for (record, releases) in seats {
-                let proof = auth.authorize_read(cx, Browse, &record)?;
+                let proof = auth.read(cx, Browse.on(&record))?;
                 let p = &proof.resource().project;
                 let role = &record.seat.role;
                 <section class="panel">
@@ -775,7 +789,7 @@ pub fn settings(cx: &Cx, (org, id): (i64, i64), r: Routes, (mut db, auth): Sessi
             .filter(|p| p.org == org)
             .ok_or_else(not_found)?;
         let record = AccessRecord::load(&mut db, p, auth.user(cx)?.id).await?;
-        let proof = auth.authorize_read(cx, Browse, &record)?;
+        let proof = auth.read(cx, Browse.on(&record))?;
         let proof = if record.seat.role != "admin" {
             Err(forbidden())
         } else {

@@ -1,9 +1,7 @@
 //! Backroom identity lookups and authorization rules.
 
 use crate::models::{Membership, Order, OrderStatus, OrgId, Role, User, UserId};
-use cadre::{
-    Action, CredentialGrant, Decision, DelegatedAction, IdentityLoader, Resource, Result, Write,
-};
+use cadre::{Action, AllowJobs, Check, Decision, IdentityLoader, Result, ScopedResource, Write};
 use serde::{Deserialize, Serialize};
 use toasty::Executor;
 
@@ -23,6 +21,11 @@ pub struct SessionMeta {
 #[derive(Clone, Default)]
 pub struct BackroomIdentity;
 
+impl cadre::MemberOf<User, OrgId> for Membership {
+    fn tenant_for(&self, user: &User) -> Option<&OrgId> {
+        (self.user_id == user.id).then_some(&self.org_id)
+    }
+}
 impl IdentityLoader for BackroomIdentity {
     type User = User;
     type TenantId = OrgId;
@@ -50,83 +53,38 @@ impl IdentityLoader for BackroomIdentity {
     }
 }
 
-impl Resource for Order {
-    type TenantId = OrgId;
-
-    fn tenant_id(&self) -> Option<&OrgId> {
-        Some(&self.org_id)
+impl ScopedResource for Order {
+    type Backend = BackroomAuth;
+    fn tenant(&self) -> &OrgId {
+        &self.org_id
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RefundAccess;
-
 impl Action for RefundAccess {
-    type Backend = BackroomAuth;
-    type Resource = Order;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        _user: &User,
-        membership: Option<&Membership>,
-        grant: CredentialGrant<'_, BearerScopes>,
-        _order: &Order,
-    ) -> Decision {
-        if matches!(grant, CredentialGrant::Bearer(scopes) if !scopes.can_refund) {
-            return Decision::Deny;
-        }
-        match membership.map(|member| member.role) {
-            None => Decision::Hide,
-            Some(Role::Admin) => Decision::Allow,
-            Some(_) => Decision::Deny,
-        }
+    type On = Write<Order>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.member.role == Role::Admin && cx.allows(|s| s.can_refund))
     }
 }
-
 #[derive(Debug, Clone, Copy)]
 pub struct RefundOrder;
-
 impl Action for RefundOrder {
-    type Backend = BackroomAuth;
-    type Resource = Order;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &User,
-        membership: Option<&Membership>,
-        grant: CredentialGrant<'_, BearerScopes>,
-        order: &Order,
-    ) -> Decision {
-        match RefundAccess.decide(user, membership, grant, order) {
-            Decision::Allow if order.status != OrderStatus::Paid => Decision::Deny,
-            decision => decision,
-        }
+    type On = Write<Order>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        RefundAccess
+            .decide(cx)
+            .require(cx.target.status == OrderStatus::Paid)
     }
 }
-
 #[derive(Debug, Clone, Copy)]
 pub struct ArchiveOrderAction;
-
 impl Action for ArchiveOrderAction {
-    type Backend = BackroomAuth;
-    type Resource = Order;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        _user: &User,
-        membership: Option<&Membership>,
-        _grant: CredentialGrant<'_, BearerScopes>,
-        order: &Order,
-    ) -> Decision {
-        match membership.map(|member| member.role) {
-            None => Decision::Hide,
-            Some(Role::Admin) if order.status != OrderStatus::Archived => Decision::Allow,
-            Some(_) => Decision::Deny,
-        }
+    type On = Write<Order, AllowJobs>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(
+            cx.member.role == Role::Admin && cx.target.status != OrderStatus::Archived,
+        )
     }
 }
-
-impl DelegatedAction for ArchiveOrderAction {}

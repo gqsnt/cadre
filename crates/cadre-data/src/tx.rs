@@ -325,6 +325,23 @@ impl<D: Database> std::fmt::Debug for Tx<'_, D> {
 }
 
 impl<'a, D: Database> Tx<'a, D> {
+    /// Select this database's tracker only for the duration of a command check.
+    /// Keep the original request (and its primary session tracker) for the command.
+    #[doc(hidden)]
+    pub fn authorization_context(&self, cx: &Cx) -> Result<Cx> {
+        let expected = data_frame(cx)?.scope.tracker::<D>();
+        match (&self.tracker, expected, self.tx_id) {
+            (Some(actual), Some(expected), Some(id))
+                if actual.same_slot(expected) && actual.active_tx_id() == Some(id) =>
+            {
+                Ok(cx.with(actual.clone()))
+            }
+            _ => Err(Error::msg(
+                "authorization requires this request's active database transaction",
+            )),
+        }
+    }
+
     pub(crate) fn tx_id(&self) -> Option<u64> {
         self.tx_id
     }

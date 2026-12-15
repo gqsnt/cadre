@@ -1,6 +1,6 @@
 //! Single-site managed identity and pure domain authorization rules for Gazette.
 
-use cadre::{Action, CredentialGrant, Decision, IdentityLoader, Read, Resource, Result, Write};
+use cadre::{Action, Check, Decision, Global, IdentityLoader, Read, Resource, Result, Write};
 use serde::{Deserialize, Serialize};
 use toasty::Executor;
 
@@ -91,18 +91,9 @@ impl Resource for Collection {
 pub struct AccessDesk;
 
 impl Action for AccessDesk {
-    type Backend = GazetteAuth;
-    type Resource = EditorialDesk;
-    type Kind = Read;
-
-    fn decide(
-        self,
-        user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        _resource: &EditorialDesk,
-    ) -> Decision {
-        if user.role.can_access_desk() {
+    type On = Read<Global<GazetteAuth, EditorialDesk>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.user.role.can_access_desk() {
             Decision::Allow
         } else {
             Decision::Deny
@@ -115,18 +106,9 @@ impl Action for AccessDesk {
 pub struct ViewEditorialAdmin;
 
 impl Action for ViewEditorialAdmin {
-    type Backend = GazetteAuth;
-    type Resource = EditorialDesk;
-    type Kind = Read;
-
-    fn decide(
-        self,
-        user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        _resource: &EditorialDesk,
-    ) -> Decision {
-        if user.role.is_editor() {
+    type On = Read<Global<GazetteAuth, EditorialDesk>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.user.role.is_editor() {
             Decision::Allow
         } else {
             Decision::Deny
@@ -139,18 +121,9 @@ impl Action for ViewEditorialAdmin {
 pub struct CreateStory;
 
 impl Action for CreateStory {
-    type Backend = GazetteAuth;
-    type Resource = EditorialDesk;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        _resource: &EditorialDesk,
-    ) -> Decision {
-        if user.role.can_access_desk() {
+    type On = Write<Global<GazetteAuth, EditorialDesk>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.user.role.can_access_desk() {
             Decision::Allow
         } else {
             Decision::Deny
@@ -163,18 +136,9 @@ impl Action for CreateStory {
 pub struct ManageEditorial;
 
 impl Action for ManageEditorial {
-    type Backend = GazetteAuth;
-    type Resource = EditorialDesk;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        _resource: &EditorialDesk,
-    ) -> Decision {
-        if user.role.is_editor() {
+    type On = Write<Global<GazetteAuth, EditorialDesk>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.user.role.is_editor() {
             Decision::Allow
         } else {
             Decision::Deny
@@ -187,20 +151,11 @@ impl Action for ManageEditorial {
 pub struct ViewStoryDesk;
 
 impl Action for ViewStoryDesk {
-    type Backend = GazetteAuth;
-    type Resource = Story;
-    type Kind = Read;
-
-    fn decide(
-        self,
-        user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        story: &Story,
-    ) -> Decision {
-        match user.role {
+    type On = Read<Global<GazetteAuth, Story>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        match cx.user.role {
             UserRole::Editor => Decision::Allow,
-            UserRole::Writer if story.author_id == user.id => Decision::Allow,
+            UserRole::Writer if cx.target.author_id == cx.user.id => Decision::Allow,
             _ => Decision::Deny,
         }
     }
@@ -211,20 +166,11 @@ impl Action for ViewStoryDesk {
 pub struct AuthorStory;
 
 impl Action for AuthorStory {
-    type Backend = GazetteAuth;
-    type Resource = Story;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        story: &Story,
-    ) -> Decision {
-        match user.role {
+    type On = Write<Global<GazetteAuth, Story>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        match cx.user.role {
             UserRole::Editor => Decision::Allow,
-            UserRole::Writer if story.author_id == user.id => Decision::Allow,
+            UserRole::Writer if cx.target.author_id == cx.user.id => Decision::Allow,
             _ => Decision::Deny,
         }
     }
@@ -236,18 +182,9 @@ impl Action for AuthorStory {
 pub struct ReviewStory;
 
 impl Action for ReviewStory {
-    type Backend = GazetteAuth;
-    type Resource = Story;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        _story: &Story,
-    ) -> Decision {
-        if user.role.is_editor() {
+    type On = Write<Global<GazetteAuth, Story>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.user.role.is_editor() {
             Decision::Allow
         } else {
             Decision::Deny
@@ -260,20 +197,11 @@ impl Action for ReviewStory {
 pub struct RevokePreview;
 
 impl Action for RevokePreview {
-    type Backend = GazetteAuth;
-    type Resource = PreviewLink;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        preview: &PreviewLink,
-    ) -> Decision {
-        match user.role {
+    type On = Write<Global<GazetteAuth, PreviewLink>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        match cx.user.role {
             UserRole::Editor => Decision::Allow,
-            UserRole::Writer if preview.created_by == user.id => Decision::Allow,
+            UserRole::Writer if cx.target.created_by == cx.user.id => Decision::Allow,
             _ => Decision::Deny,
         }
     }
@@ -284,18 +212,9 @@ impl Action for RevokePreview {
 pub struct SaveStory;
 
 impl Action for SaveStory {
-    type Backend = GazetteAuth;
-    type Resource = Story;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        _user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        story: &Story,
-    ) -> Decision {
-        if story.live_revision_id.is_some() && story.withdrawn_at.is_none() {
+    type On = Write<Global<GazetteAuth, Story>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.target.live_revision_id.is_some() && cx.target.withdrawn_at.is_none() {
             Decision::Allow
         } else {
             Decision::Hide
@@ -308,18 +227,9 @@ impl Action for SaveStory {
 pub struct PostComment;
 
 impl Action for PostComment {
-    type Backend = GazetteAuth;
-    type Resource = Story;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        _user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        story: &Story,
-    ) -> Decision {
-        if story.live_revision_id.is_some() && story.withdrawn_at.is_none() {
+    type On = Write<Global<GazetteAuth, Story>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.target.live_revision_id.is_some() && cx.target.withdrawn_at.is_none() {
             Decision::Allow
         } else {
             Decision::Hide
@@ -332,18 +242,9 @@ impl Action for PostComment {
 pub struct RetractComment;
 
 impl Action for RetractComment {
-    type Backend = GazetteAuth;
-    type Resource = Comment;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        comment: &Comment,
-    ) -> Decision {
-        if comment.author_id == user.id {
+    type On = Write<Global<GazetteAuth, Comment>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.target.author_id == cx.user.id {
             Decision::Allow
         } else {
             Decision::Deny
@@ -356,18 +257,9 @@ impl Action for RetractComment {
 pub struct ReportComment;
 
 impl Action for ReportComment {
-    type Backend = GazetteAuth;
-    type Resource = Comment;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        _user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        comment: &Comment,
-    ) -> Decision {
-        if comment.status == CommentStatus::Visible {
+    type On = Write<Global<GazetteAuth, Comment>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.target.status == CommentStatus::Visible {
             Decision::Allow
         } else {
             Decision::Deny
@@ -380,18 +272,9 @@ impl Action for ReportComment {
 pub struct ModerateComment;
 
 impl Action for ModerateComment {
-    type Backend = GazetteAuth;
-    type Resource = Comment;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        _comment: &Comment,
-    ) -> Decision {
-        if user.role.is_editor() {
+    type On = Write<Global<GazetteAuth, Comment>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.user.role.is_editor() {
             Decision::Allow
         } else {
             Decision::Deny

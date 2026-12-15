@@ -110,6 +110,15 @@ pub trait TenantAction: Copy + Send + Sync + 'static {
     /// Whether this tenant action mutates state ([`Write`]) or is read-only ([`Read`]).
     type Kind: ActionKind;
 
+    /// Low-level backends may implement extra membership validation.
+    fn matches_tenant(
+        _user: &<Self::Backend as AuthBackend>::User,
+        _member: &<Self::Backend as AuthBackend>::Membership,
+        _tenant: &<Self::Backend as AuthBackend>::TenantId,
+    ) -> bool {
+        true
+    }
+
     /// Pure decision over already-loaded actor, tenant membership, and credential grant.
     fn decide(
         self,
@@ -190,6 +199,12 @@ impl<'r, A: Action<Kind = Read>> Proof<'r, A> {
 }
 
 impl<'r, A: Action<Kind = Write>> Proof<'r, A> {
+    /// Consume the write proof and take ownership of the reloaded actor.
+    #[must_use]
+    pub fn into_user(self) -> User<A::Backend> {
+        self.user
+    }
+
     pub(crate) fn write(
         cx: &'r Cx,
         user: User<A::Backend>,
@@ -266,6 +281,9 @@ impl<'r, A: TenantAction<Kind = Read>> TenantProof<'r, A> {
 }
 
 impl<'r, A: TenantAction<Kind = Write>> TenantProof<'r, A> {
+    pub fn into_user(self) -> User<A::Backend> {
+        self.user
+    }
     pub(crate) fn write(
         cx: &'r Cx,
         user: User<A::Backend>,

@@ -188,11 +188,11 @@ pub async fn cancel(
         )
         .await;
     }
-    let proof = identity
-        .authorize_in(&mut tx, CancelReservation, &reservation)
+    let hold = auth
+        .write(cx, &mut tx, CancelReservation.on(reservation))
         .await?;
-    let done = domain::cancel(&mut tx, &notice, &proof).await?;
-    let pickup = reservation.pickup_ref.clone();
+    let pickup = hold.resource().pickup_ref.clone();
+    let done = domain::cancel(hold, &notice).await?;
     tx.commit().await?;
     let payload = if done {
         FlashPayload::message(format!("Cancelled {pickup}. The unit is free for others."))

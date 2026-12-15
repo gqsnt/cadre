@@ -4,7 +4,7 @@
 //! `None`. Authority comes from the live user row: staff work only at their assigned desk,
 //! members act only on their own reservations.
 
-use cadre::{Action, CredentialGrant, Decision, IdentityLoader, Read, Resource, Result, Write};
+use cadre::{Action, Check, Decision, Global, IdentityLoader, Read, Resource, Result, Write};
 use toasty::Executor;
 
 use crate::models::{Location, Reservation, Role, Site, User, UserId};
@@ -68,18 +68,9 @@ fn desk_decision(user: &User, location: &Location) -> Decision {
 pub struct ViewDesk;
 
 impl Action for ViewDesk {
-    type Backend = BorrowAuth;
-    type Resource = Location;
-    type Kind = Read;
-
-    fn decide(
-        self,
-        user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        location: &Location,
-    ) -> Decision {
-        desk_decision(user, location)
+    type On = Read<Global<BorrowAuth, Location>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        desk_decision(cx.user, cx.target)
     }
 }
 
@@ -89,18 +80,9 @@ impl Action for ViewDesk {
 pub struct OperateDesk;
 
 impl Action for OperateDesk {
-    type Backend = BorrowAuth;
-    type Resource = Location;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        location: &Location,
-    ) -> Decision {
-        desk_decision(user, location)
+    type On = Write<Global<BorrowAuth, Location>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        desk_decision(cx.user, cx.target)
     }
 }
 
@@ -109,20 +91,11 @@ impl Action for OperateDesk {
 pub struct CancelReservation;
 
 impl Action for CancelReservation {
-    type Backend = BorrowAuth;
-    type Resource = Reservation;
-    type Kind = Write;
-
-    fn decide(
-        self,
-        user: &User,
-        _membership: Option<&()>,
-        _grant: CredentialGrant<'_, ()>,
-        reservation: &Reservation,
-    ) -> Decision {
-        if reservation.member_id != user.id {
+    type On = Write<Global<BorrowAuth, Reservation>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        if cx.target.member_id != cx.user.id {
             Decision::Hide
-        } else if reservation.status.is_open() {
+        } else if cx.target.status.is_open() {
             Decision::Allow
         } else {
             Decision::Deny

@@ -108,7 +108,7 @@ pub trait AuthUser: Clone + Send + Sync + 'static {
 pub trait IdentityLoader: Send + Sync + 'static + Default {
     type User: AuthUser;
     type TenantId: Display + FromStr + Clone + Eq + Hash + Send + Sync + 'static;
-    type Membership: Send + Sync + 'static;
+    type Membership: cadre_auth::rules::MemberOf<Self::User, Self::TenantId> + Send + Sync + 'static;
     type BearerGrant: Serialize + DeserializeOwned + Send + Sync + 'static;
     type SessionMeta: Serialize + DeserializeOwned + Default + Send + Sync + 'static;
 
@@ -265,6 +265,16 @@ impl<L: IdentityLoader> ManagedAuth<L> {
             .await
     }
 
+    async fn checked_membership(
+        &self,
+        exec: &mut dyn Executor,
+        tenant: &L::TenantId,
+        user: &L::User,
+    ) -> Result<Option<L::Membership>> {
+        use cadre_auth::rules::MemberOf;
+        let row = self.loader.load_membership(exec, tenant, user).await?;
+        Ok(row.filter(|m| m.tenant_for(user) == Some(tenant)))
+    }
     async fn issue_checked_key(
         &self,
         exec: &mut dyn Executor,
@@ -277,8 +287,7 @@ impl<L: IdentityLoader> ManagedAuth<L> {
         let current = self.active_account(exec, user).await?;
         if let Some(tenant) = &tenant
             && self
-                .loader
-                .load_membership(exec, tenant, &current)
+                .checked_membership(exec, tenant, &current)
                 .await?
                 .is_none()
         {
@@ -653,8 +662,7 @@ impl<L: IdentityLoader> AuthBackend for ManagedAuth<L> {
         tenant_id: &L::TenantId,
         user: &L::User,
     ) -> Result<Option<L::Membership>> {
-        self.loader
-            .load_membership(&mut self.db(), tenant_id, user)
+        self.checked_membership(&mut self.db(), tenant_id, user)
             .await
     }
 
@@ -748,7 +756,7 @@ impl<L: IdentityLoader> AuthRecheck<Tx<'_, PrimaryDb>> for ManagedAuth<L> {
         tenant_id: &L::TenantId,
         user: &L::User,
     ) -> Result<Option<L::Membership>> {
-        self.loader.load_membership(tx, tenant_id, user).await
+        self.checked_membership(tx, tenant_id, user).await
     }
 }
 

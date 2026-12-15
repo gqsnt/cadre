@@ -100,7 +100,10 @@ impl define::Job for SendNotice {
             return Err(JobError::dead_letter("reservation_not_found").into());
         };
         // A confirmation for a booking that has since moved on would mislead the member.
-        if event.kind == "booked" && reservation.status != ReservationStatus::Booked {
+        if event.kind == "booked"
+            && (reservation.status != ReservationStatus::Booked
+                || domain::is_lapsed(&reservation, tx.now_utc()))
+        {
             tx.commit().await?;
             return Ok(());
         }

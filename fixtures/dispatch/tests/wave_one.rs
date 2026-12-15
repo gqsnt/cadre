@@ -6,8 +6,9 @@ mod test_config;
 use std::path::{Path, PathBuf};
 
 use cadre::{
-    Action, ActorId, AuthBackend, AuthSessionTx, BearerLabel, ConfigDocument, CredentialGrant,
-    Decision, PrimaryDb, Result,
+    ActorId, AuthBackend, AuthSessionTx, BearerLabel, ConfigDocument, CredentialGrant, Decision,
+    PrimaryDb, Result,
+    auth::Action,
     auth::{BearerHash, NewSession, RotateOutcome, authorize_delegated, token_hash_hex},
     data::CadreSession,
     define::Service as _,

@@ -582,3 +582,212 @@ async fn change_request_staging_and_revision_race() -> Result<()> {
     assert_eq!(Notice::all().count().exec(&mut db).await?, 2);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_form_keeps_original_revision_and_cannot_overwrite_newer_edit() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (app, _, _) = fixture(&pg.url, TestClock::new(now())).await?;
+    let mut author = Browser::login(&app, "mina").await;
+    let original = "version=2.4.0&commit=1111111&target=production&notes=North+station";
+    let path = author.post(&format!("{PROJECT}/releases"), original).await;
+    let edit = format!("{PROJECT}{path}/edit");
+    author
+        .post(
+            &edit,
+            "revision=1&version=2.4.0&commit=2222222&target=production&notes=South+station",
+        )
+        .await;
+    let back = author
+        .post(
+            &edit,
+            "revision=1&version=2.4&commit=1111111&target=production&notes=North+station",
+        )
+        .await;
+    let html = author.get(&back).await;
+    let form = html
+        .split_once(&format!("action=\"{edit}\""))
+        .unwrap()
+        .1
+        .split_once("</form>")
+        .unwrap()
+        .0;
+    let rev = form
+        .split_once("name=\"revision\" value=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    assert_eq!(rev, "1");
+    assert!(form.contains("The release changed") && !form.contains("Save new revision"));
+    assert!(form.contains("value=\"1111111\"") && form.contains("North station"));
+    let res = author
+        .raw(&edit, Some(&format!("revision={rev}&{original}")))
+        .await;
+    let id = path.rsplit('/').next().unwrap().parse::<i64>().unwrap();
+    let revisions = Revision::filter(Revision::fields().release().eq(id))
+        .count()
+        .exec(&mut app.db())
+        .await?;
+    assert_eq!(revisions, 2);
+    assert_eq!(res.status(), 409);
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_edit_and_missing_base() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (app, _, _) = fixture(&pg.url, TestClock::new(now())).await?;
+    let mut author = Browser::login(&app, "mina").await;
+    let original = "version=2.4.0&commit=1111111&target=production&notes=North+station";
+    let path = author.post(&format!("{PROJECT}/releases"), original).await;
+    let edit = format!("{PROJECT}{path}/edit");
+    author.call(&edit, Some(original), 400).await;
+    author
+        .call(&edit, Some(&format!("revision=abc&{original}")), 400)
+        .await;
+    let back = author
+        .post(
+            &edit,
+            "revision=1&version=2.4.0&commit=123&target=production&notes=West+station",
+        )
+        .await;
+    let html = author.get(&back).await;
+    assert!(html.contains("West station") && html.contains("Save new revision"));
+    author
+        .post(
+            &edit,
+            "revision=1&version=2.4.0&commit=3333333&target=production&notes=West+station",
+        )
+        .await;
+    let page = author.get(&path).await;
+    assert!(page.contains("3333333") && page.contains("West station"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_author_project_and_revision() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (app, _, _) = fixture(&pg.url, TestClock::new(now())).await?;
+    let mut author = Browser::login(&app, "mina").await;
+    let url = format!("{PROJECT}/releases");
+    let a = author
+        .post(
+            &url,
+            "version=2.4.0&commit=1111111&target=production&notes=North",
+        )
+        .await;
+    let b = author
+        .post(
+            &url,
+            "version=2.4.0&commit=1111111&target=production&notes=South",
+        )
+        .await;
+    let id = |s: &str| s.rsplit('/').next().unwrap().parse::<i64>().unwrap();
+    let mut db = app.db();
+    let row_a = Release::filter_by_id(id(&a))
+        .first()
+        .exec(&mut db)
+        .await?
+        .unwrap();
+    let row_b = Release::filter_by_id(id(&b))
+        .first()
+        .exec(&mut db)
+        .await?
+        .unwrap();
+    assert_ne!(row_a.id, row_b.id);
+    assert_eq!(
+        (row_a.project, row_a.author, row_a.revision),
+        (row_b.project, row_b.author, row_b.revision)
+    );
+    author
+        .post(
+            &format!("{PROJECT}{a}/edit"),
+            "revision=1&version=2.4.1&commit=2222222&target=production&notes=North+updated",
+        )
+        .await;
+    for (path, head, notes, saves) in [(&a, 2, "North updated", 1), (&b, 1, "South", 0)] {
+        let r = Release::filter_by_id(id(path))
+            .first()
+            .exec(&mut db)
+            .await?
+            .unwrap();
+        assert_eq!(r.revision, head);
+        let revisions = Revision::filter(Revision::fields().release().eq(r.id))
+            .exec(&mut db)
+            .await?;
+        assert_eq!(revisions.len() as i64, head);
+        assert!(
+            revisions
+                .iter()
+                .any(|v| v.number == head && v.notes == notes)
+        );
+        let events = Audit::filter(Audit::fields().release().eq(r.id))
+            .exec(&mut db)
+            .await?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.event.starts_with("Saved r2"))
+                .count(),
+            saves
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn revision_insert_failure_rolls_back_earlier_head_update() -> Result<()> {
+    let Some(pg) = support::Postgres::start()? else {
+        return Ok(());
+    };
+    let (app, _, _) = fixture(&pg.url, TestClock::new(now())).await?;
+    let mut author = Browser::login(&app, "mina").await;
+    let path = author
+        .post(
+            &format!("{PROJECT}/releases"),
+            "version=2.4.0&commit=1111111&target=production&notes=North",
+        )
+        .await;
+    let id = path.rsplit('/').next().unwrap().parse::<i64>().unwrap();
+    let mut db = app.db();
+    // Deliberately preoccupy the next revision number to fail after advance().
+    Revision::create()
+        .release(id)
+        .number(2)
+        .version("2.4.1")
+        .digest("3333333")
+        .target("production")
+        .notes("collision")
+        .created_at(now())
+        .exec(&mut db)
+        .await?;
+    let response = author
+        .raw(
+            &format!("{PROJECT}{path}/edit"),
+            Some("revision=1&version=2.4.1&commit=2222222&target=production&notes=North+updated"),
+        )
+        .await;
+    let head = Release::filter_by_id(id)
+        .first()
+        .exec(&mut db)
+        .await?
+        .unwrap();
+    let events = Audit::filter(Audit::fields().release().eq(id))
+        .exec(&mut db)
+        .await?;
+    let saves = events
+        .iter()
+        .filter(|e| e.event.starts_with("Saved r2"))
+        .count();
+    assert_eq!(response.status(), 409);
+    assert_eq!(head.revision, 1);
+    assert_eq!(saves, 0);
+    Ok(())
+}
