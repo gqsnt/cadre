@@ -159,6 +159,8 @@ pub async fn revise(draft: Proof<'_, '_, EditDraft>, edit: Validated<Edit>) -> R
 }
 ```
 
+[Atelier](examples/atelier/src/auth.rs) uses the same command pattern for a single studio. Its `Write<ByKey<Global<AtelierAuth, TaughtSession>>>` actions share a class lookup. Each command receives the class checked for that operation.
+
 Use `auth.read` for a query and `auth.write` to lend an existing transaction to a command. [Beacon](examples/beacon/src/incidents.rs) narrows a customer update to Publish or Resolve. [Dispatch](examples/dispatch-next/src/handlers.rs) checks access on every refund attempt and approval only on a new reservation.
 
 See [authorization proofs and migration](docs/dependency-checks.md#authorization-proofs) for the guarantees, database requirements and lower-level checks.

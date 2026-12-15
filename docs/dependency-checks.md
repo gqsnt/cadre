@@ -160,6 +160,7 @@ Import `cadre::prelude::*`. Implement [Action](../crates/cadre-auth/src/rules.rs
 | Create before a record exists | `Write<Within<B>>` | `auth.write(cx, &mut tx, CreateShipment).await?` |
 | Check a supplied record | `Write<Incident>` | `auth.write(cx, &mut tx, action.on(incident)).await?` |
 | Require transactional lookup | `Write<ByKey<DraftTarget>>` | `auth.execute(cx, &mut db, path, revise, edit).await?` |
+| Look up a global record | `Write<ByKey<Global<AtelierAuth, TaughtSession>>>` | `auth.execute(cx, &mut db, session_id, booking::reserve, &notices).await?` |
 | Recheck in a worker | `Write<Invoice, AllowJobs>` | `auth.authorize_action_in(&mut tx, ApproveRefund, &invoice).await?` |
 | Check an owner without a tenant | `Write<Global<StarterAuth, Account>>` | [Starter Kit](../examples/starter-kit/src/auth.rs) |
 
@@ -168,6 +169,12 @@ Implement `ScopedResource` once for a tenant record. Its backend and tenant must
 #### Passing authority to a command
 
 [Forge](../examples/forge/src/auth.rs) uses one `Load<A>` implementation for commands on the same release aggregate. Its loader locks the project and finds the requested release. The command accepts `Proof<'_, '_, EditDraft>`. With `auth.execute`, Rust infers the default action from the command. Cadre starts the transaction and commits only on success. Use `auth.write(cx, &mut tx, CastReview.on(path)).await?` for an explicit action inside a larger transaction. The caller owns commit and rollback there.
+
+Use `ByKey` when the command must run its own lookup. It preserves the target's backend and scope. The loader receives the transaction and admitted user before the live authorization check. Keep it to lookup, relationship checks and locks. Perform mutations in the command after authorization.
+
+- [Atelier](../examples/atelier/src/auth.rs) shares one loader between booking, cancellation and attendance. Booking and joining the queue share `BookSeat`. [The commands](../examples/atelier/src/booking.rs) enforce capacity and order.
+- [Onsale](../examples/onsale/src/forms.rs) locks the ticket first and checks that it belongs to the event. The manager policy runs on the pair. Even a manager of both events cannot refund the ticket through the other event.
+- [Starter Kit](../examples/starter-kit/src/handlers/account.rs) already has the session row in its transaction. Its revoke command consumes the supplied target and live account and checks the current browser session separately.
 
 A write proof owns the checked target and actor. Calling `into_parts()` consumes it and returns the exclusive transaction borrow, the target (or tenant ID) and the actor. A read proof borrows its inputs and cannot yield a writer. The database defaults to `PrimaryDb`. A secondary command needs `Proof<'_, '_, A, D>`, a matching `AuthRecheck<Tx<'_, D>>` and, for keyed writes, `Load<A, D>`. Cadre checks that the transaction belongs to this request and database. Each database commits independently.
 
@@ -190,11 +197,15 @@ A command accepting `case!(CustomerUpdate::Publish)` cannot take a Resolve proof
 
 Use `proof.idempotent(key, &binding, async move |grant| { ... })` when retries require the same policy. Cadre scopes the key by method and route and lends the proof to the savepoint callback on a miss. Bind the relevant actor, tenant, target and payload explicitly. An error rolls back the callback and its receipt. [Dispatch](../examples/dispatch-next/src/handlers.rs) needs two policies. A borrowed `RefundAccess` check gates every attempt. Only a miss in `idempotent_scoped` requires a paid invoice and consumes an `ApproveRefund` proof. The command checks the remaining balance and enqueues once.
 
+Use `AllowJobs` with a supplied record. A worker reloads its own row. A borrowed check or a delegated job cannot use a `ByKey` action. To share the underlying rule, call it from separate actions with the appropriate inputs.
+
+[Gazette](../examples/gazette/src/editorial.rs) treats a schedule as a durable decision. An immediate publication requires a live editor proof. A routine instead verifies the pending schedule, approved revision and recorded decision. The scheduling editor remains the actor and `PublishedBySchedule` identifies the routine.
+
 `AllowJobs` makes a record write eligible for delegated rechecks. `cx.is_session()` identifies a browser session. `cx.is_bearer()` identifies an incoming bearer, even when a delegated grant has identical scopes. `cx.is_delegated_user()` identifies delegation without a scope restriction. `cx.allows(predicate)` applies the predicate to a bearer or restricted delegation. Check role or ownership separately. Managed jobs follow the actor ID. They reload active user and membership independently of the original bearer. If revoking a key must cancel pending work, the application needs to persist and recheck that relationship.
 
 #### Migrating older code
 
-Replace the old associated backend, resource and kind on application actions with `type On`. Replace a separate `impl DelegatedAction` with `AllowJobs` only for writes workers actually need. Use `auth.read` for queries and `auth.write` for commands. Keep `authorize_in_tx` and `authorize_tenant_in_tx` for local checks that release the transaction immediately, including multi-step handlers and [proof-bound SQL](../crates/cadre-data/src/sql.rs). These borrowed checks cannot satisfy a consuming command. The low-level contracts live under `cadre::auth::{Action, TenantAction, Proof, TenantProof}`. The [Commons helper](../examples/commons/src/auth.rs) uses a borrowed decision to report a domain refusal and then recheck the same context in place. [Borrow](../examples/borrow/src/domain.rs) passes a desk proof to checkout. The permission covers the desk, so checkout still scopes the reservation query to that desk and compares the serial assignment and version displayed to staff. The [Dispatch fixture](../fixtures/dispatch/src/auth.rs) deliberately exercises a dual-target adapter. Application examples use the public policy vocabulary.
+Replace the old associated backend, resource and kind on application actions with `type On`. Replace a separate `impl DelegatedAction` with `AllowJobs` only for writes workers actually need. Use `auth.read` for queries and `auth.write` for commands. Keep `authorize_in_tx` and `authorize_tenant_in_tx` for local checks that release the transaction immediately, including multi-step handlers and [proof-bound SQL](../crates/cadre-data/src/sql.rs). These borrowed checks cannot satisfy a consuming command. The low-level contracts live under `cadre::auth::{Action, TenantAction, Proof, TenantProof}`. The [Commons helper](../examples/commons/src/auth.rs) checks the policy once on success. On refusal the app can explain its membership rule. Joining twice is a state conflict handled by the command. [Borrow](../examples/borrow/src/domain.rs) passes a desk proof to checkout, return and reservation resolution. The permission covers the desk, so checkout still scopes the reservation query to that desk and compares the serial assignment and version displayed to staff. The [Dispatch fixture](../fixtures/dispatch/src/auth.rs) deliberately exercises a dual-target adapter. Application examples use the public policy vocabulary.
 
 ### Background work
 
