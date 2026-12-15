@@ -5,7 +5,7 @@ mod authorized;
 pub use auth::rules::{
     Action, AllowJobs, Check, Global, MemberOf, Read, ScopedResource, Within, Write,
 };
-pub use authorized::{ByKey, Load, Proof};
+pub use authorized::{ByKey, Execute, Load, Proof};
 #[doc(hidden)]
 pub use authorized::{CaseAt, CaseParts};
 pub mod blueprint;

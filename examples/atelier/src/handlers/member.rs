@@ -57,8 +57,8 @@ pub async fn reserve(
     routes: AppRoutes,
     (mut db, auth, notices): MemberDeps,
 ) -> Result<SeeOther> {
-    match auth
-        .execute(cx, &mut db, session_id, booking::reserve, &notices)
+    match cx
+        .execute(booking::reserve, auth, &mut db, session_id, &notices)
         .await
     {
         Ok(_) => {
@@ -113,7 +113,7 @@ pub async fn waitlist(
         let back = workshop_url(&mut db, &routes, session_id).await?;
         return Flash::redirect_invalid(cx, back, invalid).await;
     }
-    match auth.execute(cx, &mut db, session_id, booking::join_waitlist, ()).await {
+    match cx.execute(booking::join_waitlist, auth, &mut db, session_id, ()).await {
         Ok((_, position)) => {
             Flash::put_redirect(
                 cx,

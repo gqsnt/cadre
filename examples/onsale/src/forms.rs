@@ -541,7 +541,7 @@ pub async fn refund(
     r: Routes,
     (mut db, auth, jobs): WithWork,
 ) -> Result<SeeOther> {
-    auth.execute(cx, &mut db, (id, tid), refund_ticket, &jobs)
+    cx.execute(refund_ticket, auth, &mut db, (id, tid), &jobs)
         .await?;
     done(
         cx,

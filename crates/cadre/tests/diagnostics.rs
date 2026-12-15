@@ -1862,9 +1862,9 @@ fn send(grant:Proof<'_,'_,Update>)->Result<()> {
 fn worker<A:cadre::DelegatedAction>(){}
 fn approve(g:Proof<'_,'_,Approve>) { let _=g.into_parts(); }
 async fn revise(g:Proof<'_,'_,Edit>,_:())->Result<()> {let _=g.into_parts();Ok(())}
-async fn command(cx:&Cx,auth:&Auth<Backend>,db:&mut Db)->Result<()> {
+async fn command(cx:&Cx,auth:Auth<Backend>,db:&mut Db)->Result<()> {
     worker::<Approve>();
-    auth.execute(cx,db,7,revise,()).await
+    cx.execute(revise,auth,db,7,()).await
 }
 async fn in_tx(cx:&Cx,auth:&Auth<Backend>,db:&mut Db)->Result<()> {
     let mut tx=db.begin().await?;
@@ -1892,13 +1892,38 @@ fn archive(g:Proof<'_,'_,Archive>){
     let _: (&mut Tx<'_,OtherDb>, Slot, User) = (tx,slot,user);
 }
 async fn reserve(g:Proof<'_,'_,Reserve>,_:())->Result<()>{let _=g.into_parts();Ok(())}
-async fn global_command(cx:&Cx,auth:&Auth<Backend>,db:&mut Db)->Result<()> {
-    auth.execute(cx,db,7,reserve,()).await
+async fn global_command(cx:&Cx,auth:Auth<Backend>,db:&mut Db)->Result<()> {
+    cx.execute(reserve,auth,db,7,()).await
 }
 "#;
 
 #[test]
 fn keyed_write_diagnostics() {
+    // Infer these from the command before checking the individual arguments.
+    for (name, old, new, expected, found) in [
+        (
+            "wrong command backend",
+            "auth:Auth<Backend>",
+            "auth:Auth<ManagedAuth<Loader<1>>>",
+            "expected struct `Auth<ManagedAuth<Loader<0>>>`",
+            "found struct `Auth<ManagedAuth<Loader<1>>>`",
+        ),
+        (
+            "wrong command database",
+            "global_command(cx:&Cx,auth:Auth<Backend>,db:&mut Db)",
+            "global_command(cx:&Cx,auth:Auth<Backend>,db:&mut Db<OtherDb>)",
+            "expected mutable reference `&mut Db<PrimaryDb>`",
+            "found mutable reference `&mut Db<OtherDb>`",
+        ),
+    ] {
+        assert!(AUTH_COMMANDS.contains(old));
+        compile_fail(
+            name,
+            &AUTH_COMMANDS.replacen(old, new, 1),
+            &["error[E0308]", "cx.execute(", expected, found],
+        );
+    }
+
     // Check an action used twice and another with no handler. A failed
     // declaration must not generate extra errors at the call sites.
     for (action, target) in [
@@ -1927,21 +1952,27 @@ fn keyed_write_diagnostics() {
         ),
         (
             "wrong global key",
-            "auth.execute(cx,db,7,reserve,())",
-            "auth.execute(cx,db,Slot,reserve,())",
-            "u64",
+            "cx.execute(reserve,auth,db,7,())",
+            "cx.execute(reserve,auth,db,Slot,())",
+            "expected `u64`, found `Slot`",
+        ),
+        (
+            "missing auth",
+            "cx.execute(reserve,auth,db,7,())",
+            "cx.execute(reserve,db,7,())",
+            "argument #2 of type `cadre::Auth",
+        ),
+        (
+            "key and payload exchanged",
+            "cx.execute(reserve,auth,db,7,())",
+            "cx.execute(reserve,auth,db,(),7)",
+            "help: swap these arguments",
         ),
         (
             "wrong loader parameter",
             "_:Reserve,_:u64",
             "_:Reserve,_:String",
             "method `load` has an incompatible type",
-        ),
-        (
-            "wrong command database",
-            "global_command(cx:&Cx,auth:&Auth<Backend>,db:&mut Db)",
-            "global_command(cx:&Cx,auth:&Auth<Backend>,db:&mut Db<OtherDb>)",
-            "OtherDb",
         ),
         (
             "wrong transaction database",
@@ -1959,6 +1990,50 @@ fn keyed_write_diagnostics() {
         assert!(AUTH_COMMANDS.contains(old));
         compile_fail(name, &AUTH_COMMANDS.replacen(old, new, 1), &[expected]);
     }
+}
+
+#[test]
+fn keyed_write_corrections_appear_on_the_first_span() {
+    // rustc repeats an async bound at the call and await. Keep the remedy on
+    // the initial span, before any discussion of lower-level traits.
+    for (action, record) in [("Edit", "Incident"), ("Reserve", "Slot")] {
+        let source = format!(
+            r#"{AUTH_COMMANDS}
+async fn borrowed(cx:&Cx, auth:Auth<Backend>, tx:&mut Tx<'_>, row:&{record})->Result<()> {{
+    auth.authorize_in_tx(cx, tx, {action}, row).await?;
+    Ok(())
+}}
+"#
+        );
+        let (ok, errors) = compile(&source);
+        let first = errors.split("\nhelp:").next().unwrap();
+        assert!(
+            !ok && first.starts_with(&format!(
+                "error[E0277]: `{action}` cannot authorize a borrowed record"
+            )) && first.contains(&format!("auth.write(cx, tx, {action}.on(key)).await")),
+            "{errors}"
+        );
+    }
+}
+
+#[test]
+fn managed_auth_requires_a_supported_command_database() {
+    let source = format!(
+        r#"{AUTH_COMMANDS}
+async fn store(g:Proof<'_,'_,Archive>,_:())->Result<()>{{archive(g);Ok(())}}
+async fn invalid(cx:&Cx,auth:Auth<Backend>,db:&mut Db<OtherDb>)->Result<()> {{
+    cx.execute(store,auth,db,String::new(),()).await
+}}
+"#
+    );
+    let (ok, errors) = compile(&source);
+    assert!(
+        !ok && errors.contains("does not support transactional auth rechecks")
+            && errors.contains("OtherDb")
+            && errors.contains("select a database")
+            && !errors.contains("pass `&mut tx`"),
+        "{errors}"
+    );
 }
 
 #[test]
@@ -2009,12 +2084,6 @@ fn command_proof_contracts() {
             "not enabled for delegated jobs",
         ),
         (
-            "wrong backend",
-            "auth:&Auth<Backend>",
-            "auth:&Auth<ManagedAuth<Loader<1>>>",
-            "type mismatch resolving `<Edit as Action>::Backend",
-        ),
-        (
             "wildcard",
             "Update::Resolve => resolve(checked)",
             "_ => ()",
@@ -2055,14 +2124,6 @@ fn command_proof_contracts() {
         (
             "policy!(Collection, Write<Within<Backend>, ByKey<u64>>);",
             "Resource",
-        ),
-        (
-            "async fn borrowed(cx:&Cx,a:&Auth<Backend>,tx:&mut Tx<'_>,row:&Incident)->Result<()>{a.authorize_in_tx(cx,tx,Edit,row).await?; Ok(())}",
-            "use auth.write or auth.execute",
-        ),
-        (
-            "async fn global(cx:&Cx,a:&Auth<Backend>,tx:&mut Tx<'_>,row:&Slot)->Result<()>{a.authorize_in_tx(cx,tx,Reserve,row).await?; Ok(())}",
-            "use auth.write or auth.execute",
         ),
         ("fn read(g:Proof<Browse>){let _=g.into_parts();}", "E0599"),
         ("fn receipt(g:Proof<Access>){approve(g);}", "E0308"),

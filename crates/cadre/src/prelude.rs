@@ -106,6 +106,6 @@ pub use crate::{
 
 pub use crate::auth::unified::TenantScope;
 pub use crate::{
-    Action, AllowJobs, ByKey, Check, Decision, Global, Load, MemberOf, Read, ScopedResource,
-    Within, Write,
+    Action, AllowJobs, ByKey, Check, Decision, Execute, Global, Load, MemberOf, Read,
+    ScopedResource, Within, Write,
 };

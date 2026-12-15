@@ -141,10 +141,10 @@ By default, the hourly flash and idempotency purges use exclusive leases and in-
 
 ### Authorizing an operation
 
-An `Action` names the operation. A command takes a `Proof` of that action. In [Forge](examples/forge/src/handlers.rs), the command signature tells Cadre which policy to check and which release to load.
+An `Action` names the operation. A command takes a `Proof` of that action. In [Forge](examples/forge/src/handlers.rs), the command signature selects the policy and the path identifies the release. `cx.execute` runs the lookup, authorization and command in a single transaction.
 
 ```rust
-auth.execute(cx, &mut db, path, revise, edit).await?;
+cx.execute(revise, auth, &mut db, path, edit).await?;
 ```
 
 The [command](examples/forge/src/domain.rs) gets the transaction, checked release and live actor together.

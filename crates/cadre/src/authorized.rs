@@ -356,33 +356,6 @@ impl<B: AuthBackend> Auth<B> {
         input.check_write(self, cx, tx)
     }
 
-    /// Run a keyed command in its own transaction. Errors drop the uncommitted transaction.
-    pub async fn execute<A, T, R>(
-        &self,
-        cx: &Cx,
-        db: &mut crate::Db<DbFor<A>>,
-        key: Input<A>,
-        f: impl AsyncFnOnce(Proof<'_, '_, A, DbFor<A>>, T) -> Result<R>
-        + for<'op, 'db> Invoke<Proof<'op, 'db, A, DbFor<A>>, T, R>
-        + Send,
-        input: T,
-    ) -> Result<R>
-    where
-        A: Action<Backend = B, Kind = Write> + Default + Policy,
-        Src<A>: Storage,
-        (A, Input<A>): WriteInput<<A as Action>::Backend, A, DbFor<A>, ById>,
-        for<'db> B: AuthRecheck<Tx<'db, DbFor<A>>>,
-        R: Send,
-        T: Send,
-    {
-        let mut tx = db.begin().await?;
-        let proof = self
-            .write::<A, _, ById>(cx, &mut tx, (A::default(), key))
-            .await?;
-        let output = f.invoke(proof, input).await?;
-        tx.commit().await?;
-        Ok(output)
-    }
     async fn prove_as<'op, 'db, A, D>(
         &self,
         cx: &'op Cx,
@@ -408,6 +381,63 @@ impl<B: AuthBackend> Auth<B> {
         })
     }
 }
+
+/// Transactional commands on the request context, available through the prelude.
+pub trait Execute {
+    /// Load the target, recheck authorization, then run the command in one transaction.
+    /// The command's [`Proof`] selects its action, auth backend, database and key type.
+    /// Cadre commits only on success. Use [`Auth::write`] with an existing transaction.
+    ///
+    /// For example, `cx.execute(revise, auth, &mut db, path, edit).await?` uses the
+    /// policy declared by the first argument of `revise`.
+    fn execute<A, T, R>(
+        &self,
+        command: impl AsyncFnOnce(Proof<'_, '_, A, DbFor<A>>, T) -> Result<R>
+        + for<'op, 'db> Invoke<Proof<'op, 'db, A, DbFor<A>>, T, R>
+        + Send,
+        auth: Auth<A::Backend>,
+        db: &mut crate::Db<DbFor<A>>,
+        key: Input<A>,
+        input: T,
+    ) -> impl Future<Output = Result<R>> + Send
+    where
+        A: Action<Kind = Write> + Default + Policy,
+        Src<A>: Storage,
+        (A, Input<A>): WriteInput<A::Backend, A, DbFor<A>, ById>,
+        for<'db> A::Backend: AuthRecheck<Tx<'db, DbFor<A>>>,
+        R: Send,
+        T: Send;
+}
+
+impl Execute for Cx {
+    async fn execute<A, T, R>(
+        &self,
+        command: impl AsyncFnOnce(Proof<'_, '_, A, DbFor<A>>, T) -> Result<R>
+        + for<'op, 'db> Invoke<Proof<'op, 'db, A, DbFor<A>>, T, R>
+        + Send,
+        auth: Auth<A::Backend>,
+        db: &mut crate::Db<DbFor<A>>,
+        key: Input<A>,
+        input: T,
+    ) -> Result<R>
+    where
+        A: Action<Kind = Write> + Default + Policy,
+        Src<A>: Storage,
+        (A, Input<A>): WriteInput<A::Backend, A, DbFor<A>, ById>,
+        for<'db> A::Backend: AuthRecheck<Tx<'db, DbFor<A>>>,
+        R: Send,
+        T: Send,
+    {
+        let mut tx = db.begin().await?;
+        let proof = auth
+            .write::<A, _, ById>(self, &mut tx, (A::default(), key))
+            .await?;
+        let output = command.invoke(proof, input).await?;
+        tx.commit().await?;
+        Ok(output)
+    }
+}
+
 impl<'op, 'db, A: Action<Kind = Write>, D: Database> Proof<'op, 'db, A, D> {
     pub fn action(&self) -> A {
         self.action

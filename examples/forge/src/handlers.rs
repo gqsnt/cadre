@@ -127,7 +127,7 @@ pub async fn edit(
         )
         .await;
     }
-    auth.execute(cx, &mut db, path, revise, edit).await?;
+    cx.execute(revise, auth, &mut db, path, edit).await?;
     Ok(back.see_other())
 }
 #[derive(Validate, Deserialize)]
@@ -142,8 +142,8 @@ pub async fn request(
     (mut db, auth): Session,
     ValidatedForm(input): ValidatedForm<Pin>,
 ) -> Result<SeeOther> {
-    let id = auth
-        .execute(cx, &mut db, path, request_review, input.revision)
+    let id = cx
+        .execute(request_review, auth, &mut db, path, input.revision)
         .await?;
     Ok(routes.release.url(id)?.see_other())
 }

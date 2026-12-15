@@ -197,12 +197,12 @@ pub async fn attendance(
     (mut db, auth): (Db, Auth<AtelierAuth>),
     ValidatedForm(form): ValidatedForm<AttendanceForm>,
 ) -> Result<SeeOther> {
-    let outcome = auth
+    let outcome = cx
         .execute(
-            cx,
+            booking::record_attendance,
+            auth,
             &mut db,
             session_id,
-            booking::record_attendance,
             (booking_id, form.attended),
         )
         .await;
@@ -233,12 +233,12 @@ pub async fn cancel_class(
         Ok(valid) => valid.into_inner(),
         Err(invalid) => return Flash::redirect_invalid(cx, back, invalid).await,
     };
-    let outcome = auth
+    let outcome = cx
         .execute(
-            cx,
+            booking::cancel_class,
+            auth,
             &mut db,
             session_id,
-            booking::cancel_class,
             (&notices, form.reason.trim()),
         )
         .await;

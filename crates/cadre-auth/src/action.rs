@@ -86,7 +86,7 @@ pub enum CredentialGrant<'a, G> {
 /// (read-only — uses `authorize_read` and cannot mint write `Proof`s or `cadre_data::sql`).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot authorize a borrowed record",
-    label = "for ByKey actions, use auth.write or auth.execute with a key"
+    label = "for a keyed write, use auth.write(cx, tx, {Self}.on(key)).await"
 )]
 pub trait Action: Copy + Send + Sync + 'static {
     /// Backend whose identity and grants this rule evaluates.

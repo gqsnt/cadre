@@ -159,8 +159,8 @@ Import `cadre::prelude::*`. Implement [Action](../crates/cadre-auth/src/rules.rs
 | Read a tenant collection | `Read<Within<B>>` | `auth.read(cx, Browse)?.tenant_id()` |
 | Create before a record exists | `Write<Within<B>>` | `auth.write(cx, &mut tx, CreateShipment).await?` |
 | Check a supplied record | `Write<Incident>` | `auth.write(cx, &mut tx, action.on(incident)).await?` |
-| Require transactional lookup | `Write<DraftTarget, ByKey<Path>>` | `auth.execute(cx, &mut db, path, revise, edit).await?` |
-| Look up a global record | `Write<Class, ByKey<SessionId>>` | `auth.execute(cx, &mut db, session_id, booking::reserve, &notices).await?` |
+| Require transactional lookup | `Write<DraftTarget, ByKey<Path>>` | `cx.execute(revise, auth, &mut db, path, edit).await?` |
+| Look up a global record | `Write<Class, ByKey<SessionId>>` | `cx.execute(booking::reserve, auth, &mut db, session_id, &notices).await?` |
 | Recheck in a worker | `Write<Invoice, AllowJobs>` | `auth.authorize_action_in(&mut tx, ApproveRefund, &invoice).await?` |
 | Check an owner without a tenant | `Write<Global<StarterAuth, Account>>` | [Starter Kit](../examples/starter-kit/src/auth.rs) |
 
@@ -168,7 +168,19 @@ Implement `ScopedResource` once for a tenant record. Its backend and tenant must
 
 #### Passing authority to a command
 
-[Forge](../examples/forge/src/auth.rs) uses one `Load<A>` implementation for commands on the same release aggregate. Its loader locks the project and finds the requested release. The command accepts `Proof<'_, '_, EditDraft>`. With `auth.execute`, Rust infers the default action from the command. Cadre starts the transaction and commits only on success. Use `auth.write(cx, &mut tx, CastReview.on(path)).await?` for an explicit action inside a larger transaction. The caller owns commit and rollback there.
+[Forge](../examples/forge/src/auth.rs) uses one `Load<A>` implementation for commands on the same release aggregate. Its loader locks the project and finds the requested release. The command accepts `Proof<'_, '_, EditDraft>`. With `cx.execute`, Rust infers the action from that proof before checking the auth handle, database, key and payload. Cadre opens the transaction, loads the target, rechecks live authority and commits only on success.
+
+For existing handlers, move the call to `cx` and pass the command first. The `Execute` trait is in `cadre::prelude::*`. Handlers pass `auth` by value because `Auth<B>` is `Copy`. A helper with a borrowed handle can pass `*auth`.
+
+```rust
+cx.execute(revise, auth, &mut db, path, edit).await?;
+```
+
+If the handler already owns a transaction, use `auth.write` with the explicit action and its key. The caller owns commit and rollback. In [Forge's review handler](../examples/forge/src/handlers.rs), the loader must lock and fetch the draft inside that transaction. Passing a borrowed draft to `authorize_in_tx` would skip the lookup, so the compiler rejects it.
+
+```rust
+let proof = auth.write(cx, &mut tx, CastReview.on(path)).await?;
+```
 
 Use `ByKey<Key>` when the command must run its own lookup. Rust checks the loader at the action declaration even before the first handler uses it. To migrate, move the key type from `Load::Input` to `ByKey<Key>`, remove the associated type and use the key type in the loader signature. Import `ByKey` from the Cadre prelude.
 

@@ -250,7 +250,7 @@ pub trait AuthSessionTx<Tx: ?Sized>: AuthBackend {
 /// fails at compile time.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not support transactional auth rechecks on `{Tx}`",
-    label = "pass `&mut tx` (an open database transaction implementing `AuthRecheck<Tx>` for `{Self}`), not a raw pool or non-transaction handle"
+    label = "select a database whose transaction type this backend supports via `AuthRecheck`"
 )]
 pub trait AuthRecheck<Tx: ?Sized>: AuthBackend {
     /// Authoritatively reloads a session inside the caller's open write transaction `tx`.
