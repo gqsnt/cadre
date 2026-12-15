@@ -80,6 +80,10 @@ pub enum CredentialGrant<'a, G> {
 /// Every implementation declares `type Kind = Write;` (mutating — requires `authorize_in_tx` inside
 /// a write transaction and is blocked on safe `GET`/`HEAD`/`OPTIONS` methods) or `type Kind = Read;`
 /// (read-only — uses `authorize_read` and cannot mint write `Proof`s or `cadre_data::sql`).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot authorize a borrowed record",
+    note = "use auth.write or auth.execute with a key for ByKey actions"
+)]
 pub trait Action: Copy + Send + Sync + 'static {
     /// Backend whose identity and grants this rule evaluates.
     type Backend: AuthBackend;

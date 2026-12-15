@@ -1874,6 +1874,20 @@ async fn in_tx(cx:&Cx,auth:&Auth<Backend>,db:&mut Db)->Result<()> {
     tx.commit().await?;
     Ok(())
 }
+struct Slot;
+impl cadre::Resource for Slot {
+    type TenantId=u64;
+    fn tenant_id(&self)->Option<&u64>{None}
+}
+policy!(Reserve, Write<ByKey<Global<Backend,Slot>>>);
+impl Load<Reserve> for Slot {
+    type Input=u64;
+    async fn load(_:&mut Tx<'_>,_:&User,_:Reserve,_:u64)->Result<Self>{Ok(Slot)}
+}
+async fn reserve(g:Proof<'_,'_,Reserve>,_:())->Result<()>{let _=g.into_parts();Ok(())}
+async fn global_command(cx:&Cx,auth:&Auth<Backend>,db:&mut Db)->Result<()> {
+    auth.execute(cx,db,7,reserve,()).await
+}
 "#;
 
 #[test]
@@ -1925,6 +1939,18 @@ fn command_proof_contracts() {
         ),
         ("wrong key", "Edit.on(7)", "Edit.on(Incident)", "ByKey"),
         (
+            "wrong global key",
+            "auth.execute(cx,db,7,reserve,())",
+            "auth.execute(cx,db,Slot,reserve,())",
+            "u64",
+        ),
+        (
+            "missing global loader",
+            "impl Load<Reserve> for Slot",
+            "#[cfg(any())] impl Load<Reserve> for Slot",
+            "no loader for `Reserve` on `Slot` in `PrimaryDb`",
+        ),
+        (
             "wrong backend",
             "auth:&Auth<Backend>",
             "auth:&Auth<ManagedAuth<Loader<1>>>",
@@ -1959,11 +1985,42 @@ fn command_proof_contracts() {
         };
         let (ok, errors) = compile(source);
         assert!(!ok && errors.contains(expected), "{name}: {errors}");
+        if matches!(name, "missing lookup" | "missing global loader") {
+            assert!(
+                errors.lines().next().unwrap().contains(expected),
+                "{errors}"
+            );
+            assert!(errors.contains("implement Load<"), "{errors}");
+        }
         if name == "new operation" {
             assert_eq!(errors.matches("error[E0004]").count(), 2, "{errors}");
         }
     }
     for (source, expected) in [
+        (
+            "fn wrong_worker(){worker::<Edit>();}",
+            "not enabled for delegated jobs",
+        ),
+        (
+            "policy!(Invalid, Write<ByKey<Incident>, AllowJobs>);",
+            "AllowJobs requires a supplied record",
+        ),
+        (
+            "policy!(Nested, Write<ByKey<ByKey<Incident>>>);",
+            "Supplied",
+        ),
+        (
+            "policy!(Collection, Write<ByKey<Within<Backend>>>);",
+            "Resource",
+        ),
+        (
+            "async fn borrowed(cx:&Cx,a:&Auth<Backend>,tx:&mut Tx<'_>,row:&Incident)->Result<()>{a.authorize_in_tx(cx,tx,Edit,row).await?; Ok(())}",
+            "use auth.write or auth.execute",
+        ),
+        (
+            "async fn global(cx:&Cx,a:&Auth<Backend>,tx:&mut Tx<'_>,row:&Slot)->Result<()>{a.authorize_in_tx(cx,tx,Reserve,row).await?; Ok(())}",
+            "use auth.write or auth.execute",
+        ),
         ("fn read(g:Proof<Browse>){let _=g.into_parts();}", "E0599"),
         ("fn receipt(g:Proof<Access>){approve(g);}", "E0308"),
         ("fn tenant(g:Proof<Create>){approve(g);}", "E0308"),

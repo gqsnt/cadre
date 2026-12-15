@@ -19,7 +19,9 @@ impl<U, T> MemberOf<U, T> for () {
 pub struct Request;
 /// Opt a record write into worker rechecks. Delegation never implies a live session.
 pub struct AllowJobs;
-/// Require the action-specific loader instead of accepting a preloaded resource.
+/// Load the record in a request command. Use `ByKey<R>` for a scoped record or
+/// `ByKey<Global<B, R>>` for one without a tenant. Borrowed checks and delegated
+/// workers take supplied records and cannot use this policy.
 pub struct ByKey<R>(PhantomData<R>);
 #[doc(hidden)]
 pub struct Supplied;
@@ -62,12 +64,6 @@ impl<B: AuthBackend, R: Resource<TenantId = B::TenantId>> Bound for Global<B, R>
     type Source = Supplied;
     type Scope = Unscoped;
 }
-impl<B: AuthBackend, R: Resource<TenantId = B::TenantId>> Permission<Request> for Global<B, R> {
-    type Target = R;
-}
-impl<B: AuthBackend, R: Resource<TenantId = B::TenantId>> Permission<AllowJobs> for Global<B, R> {
-    type Target = R;
-}
 impl<R: ScopedResource> Bound for R {
     type Auth = R::Backend;
     type Scope = Scoped;
@@ -81,30 +77,34 @@ impl<B: AuthBackend> Bound for Within<B> {
     type Source = Supplied;
 }
 #[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "invalid write policy for `{Self}`",
+    note = "ByKey requires a record and a request command. AllowJobs requires a supplied record."
+)]
 pub trait Permission<P>: Bound {
     type Target;
 }
-impl<B: AuthBackend> Permission<Request> for Within<B> {
-    type Target = TenantScope;
+impl<T: Bound> Permission<Request> for T {
+    type Target = T::Item;
 }
-impl<R: ScopedResource> Permission<Request> for R {
-    type Target = R;
+// Workers currently receive records supplied by the job.
+#[diagnostic::do_not_recommend]
+impl<T: Bound<Source = Supplied, Item: Resource>> Permission<AllowJobs> for T {
+    type Target = T::Item;
 }
-impl<R: ScopedResource> Permission<AllowJobs> for R {
-    type Target = R;
-}
-impl<R: ScopedResource> Bound for ByKey<R> {
-    type Auth = R::Backend;
-    type Scope = Scoped;
-    type Item = R;
+
+// A key changes only how the record enters a command. Keep its original
+// backend and membership rules. Collections and nested keys are not records.
+impl<T: Bound<Source = Supplied>> Bound for ByKey<T>
+where
+    T::Item: Resource,
+{
+    type Auth = T::Auth;
+    type Scope = T::Scope;
+    type Item = T::Item;
     type Source = Key;
 }
-impl<R: ScopedResource> Permission<Request> for ByKey<R> {
-    type Target = R;
-}
-impl<R: ScopedResource> Permission<AllowJobs> for ByKey<R> {
-    type Target = R;
-}
+
 #[doc(hidden)]
 pub trait Readable: Bound {
     type Record;
@@ -136,7 +136,7 @@ pub(crate) mod eligible {
     use super::*;
     pub trait Sealed {}
     #[diagnostic::do_not_recommend]
-    impl<B, T, S, M, A: Action<On = Rule<B, crate::Write, T, AllowJobs, S, M>>> Sealed for A {}
+    impl<B, T, M, A: Action<On = Rule<B, crate::Write, T, AllowJobs, Supplied, M>>> Sealed for A {}
 }
 #[diagnostic::do_not_recommend]
 impl<
@@ -144,9 +144,8 @@ impl<
     T: Resource<TenantId = B::TenantId>
         + Subject<B, M>
         + for<'a> Target<B, View<'a> = (Option<&'a B::Membership>, &'a T)>,
-    S,
     M,
-    A: Action<On = Rule<B, crate::Write, T, AllowJobs, S, M>>,
+    A: Action<On = Rule<B, crate::Write, T, AllowJobs, Supplied, M>>,
 > crate::DelegatedAction for A
 where
     B::Membership: MemberOf<B::User, B::TenantId>,

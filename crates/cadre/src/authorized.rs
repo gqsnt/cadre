@@ -1,4 +1,5 @@
 //! Reads borrow the resource. Writes own their target and borrow the live transaction.
+use crate::auth::rules::{Action as Policy, Binding, Key, Supplied};
 use crate::auth::unified::{Action, Target, TenantScope};
 use crate::{
     Auth, AuthBackend, AuthRecheck, Cx, Database, IdempotencyKey, PrimaryDb, Result, Tx,
@@ -10,25 +11,29 @@ use crate::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 
-/// A checked write action selects exactly one input path.
-mod private {
-    use super::*;
-    pub trait Resolved<D> {}
-    impl<A: Action<Kind = Write, Target = R> + Source, R: Load<A, D, A::Strategy>, D: Database>
-        Resolved<D> for A
-    {
+// Only the command path can construct this adapter, after resolving its input.
+#[derive(Copy, Clone)]
+struct ResolvedRecord<A>(A);
+impl<B, R, A> crate::auth::Action for ResolvedRecord<A>
+where
+    B: AuthBackend,
+    R: Resource<TenantId = B::TenantId>,
+    A: Action<Backend = B, Kind = Write, Target = R>,
+{
+    type Backend = B;
+    type Resource = R;
+    type Kind = Write;
+    fn decide(
+        self,
+        user: &B::User,
+        member: Option<&B::Membership>,
+        grant: crate::CredentialGrant<'_, B::BearerGrant>,
+        resource: &R,
+    ) -> crate::Decision {
+        self.0.decide(user, grant, (member, resource))
     }
 }
-pub trait Resolve<D: Database = PrimaryDb>: Action<Kind = Write> + private::Resolved<D> {
-    type Input: Send;
-    fn resolve(
-        self,
-        tx: &mut Tx<'_, D>,
-        actor: &<Self::Backend as AuthBackend>::User,
-        input: Self::Input,
-    ) -> impl Future<Output = Result<Self::Target>> + Send;
-}
-use crate::auth::rules::{Action as Policy, Binding, Key, Supplied};
+
 #[doc(hidden)]
 pub trait Source {
     type Strategy;
@@ -66,19 +71,6 @@ impl<R: Resource, A: Direct<Target = R>, D: Database> Load<A, D, Supplied> for R
         row: R,
     ) -> Result<Self> {
         Ok(row)
-    }
-}
-impl<A: Action<Kind = Write, Target = R> + Source, R: Load<A, D, A::Strategy>, D: Database>
-    Resolve<D> for A
-{
-    type Input = <R as Load<A, D, A::Strategy>>::Input;
-    async fn resolve(
-        self,
-        tx: &mut Tx<'_, D>,
-        actor: &<A::Backend as AuthBackend>::User,
-        input: Self::Input,
-    ) -> Result<R> {
-        R::load(tx, actor, self, input).await
     }
 }
 type User<A> = <<A as Action>::Backend as AuthBackend>::User;
@@ -161,7 +153,7 @@ impl<
     'a,
     B: AuthBackend,
     R: Resource<TenantId = B::TenantId>,
-    A: Action<Backend = B, Kind = Read, Target = R>,
+    A: Action<Backend = B, Kind = Read, Target = R> + Policy<On: Binding<Source = Supplied>>,
 > ReadInput<'a, A, Explicit> for (A, &'a R)
 {
     fn check(self, auth: &Auth<B>, cx: &'a Cx) -> Result<Proof<'a, 'a, A>> {
@@ -177,7 +169,7 @@ impl<
     'a,
     B: AuthBackend,
     R: Resource<TenantId = B::TenantId>,
-    A: Default + Action<Backend = B, Kind = Read, Target = R>,
+    A: Default + Action<Backend = B, Kind = Read, Target = R> + Policy<On: Binding<Source = Supplied>>,
 > ReadInput<'a, A, Implied> for &'a R
 {
     fn check(self, auth: &Auth<B>, cx: &'a Cx) -> Result<Proof<'a, 'a, A>> {
@@ -289,10 +281,10 @@ impl<
 #[diagnostic::do_not_recommend]
 impl<
     B: AuthBackend,
-    R: Resource<TenantId = B::TenantId>,
-    A: Resolve<D, Backend = B, Target = R>,
+    R: Resource<TenantId = B::TenantId> + Load<A, D, A::Strategy>,
+    A: Action<Kind = Write, Backend = B, Target = R> + Source,
     D: Database,
-> WriteInput<B, A, D, ByAction> for (A, A::Input)
+> WriteInput<B, A, D, ByAction> for (A, R::Input)
 {
     async fn check_write<'a, 'b>(
         self,
@@ -319,15 +311,13 @@ impl<B: AuthBackend> Auth<B> {
     {
         input.check_write(self, cx, tx)
     }
-}
 
-impl<B: AuthBackend> Auth<B> {
     /// Run a keyed command in its own transaction. Errors drop the uncommitted transaction.
     pub async fn execute<A, D, T, R>(
         &self,
         cx: &Cx,
         db: &mut crate::Db<D>,
-        key: A::Input,
+        key: <A::Target as Load<A, D>>::Input,
         f: impl AsyncFnOnce(Proof<'_, '_, A, D>, T) -> Result<R>
         + for<'op, 'db> Invoke<Proof<'op, 'db, A, D>, T, R>
         + Send,
@@ -335,48 +325,38 @@ impl<B: AuthBackend> Auth<B> {
     ) -> Result<R>
     where
         A::Target: Resource<TenantId = B::TenantId> + Target<B, Value = A::Target>,
-        A: Resolve<D, Backend = B> + Default + Source<Strategy = Key>,
+        A: Action<Backend = B, Kind = Write> + Default + Source<Strategy = Key>,
+        A::Target: Load<A, D>,
         D: Database,
         for<'db> B: AuthRecheck<Tx<'db, D>>,
         R: Send,
         T: Send,
     {
         let mut tx = db.begin().await?;
-        let proof = self.prove(cx, &mut tx, key).await?;
+        let proof = self.prove_as(cx, &mut tx, A::default(), key).await?;
         let output = f.invoke(proof, input).await?;
         tx.commit().await?;
         Ok(output)
-    }
-    async fn prove<'op, 'db, A, D>(
-        &self,
-        cx: &'op Cx,
-        tx: &'op mut Tx<'db, D>,
-        input: A::Input,
-    ) -> Result<Proof<'op, 'db, A, D>>
-    where
-        A::Target: Resource<TenantId = B::TenantId> + Target<B, Value = A::Target>,
-        A: Resolve<D, Backend = B> + Default,
-        D: Database,
-        B: AuthRecheck<Tx<'db, D>>,
-    {
-        self.prove_as(cx, tx, A::default(), input).await
     }
     async fn prove_as<'op, 'db, A, D>(
         &self,
         cx: &'op Cx,
         tx: &'op mut Tx<'db, D>,
         action: A,
-        input: A::Input,
+        input: <A::Target as Load<A, D, A::Strategy>>::Input,
     ) -> Result<Proof<'op, 'db, A, D>>
     where
         A::Target: Resource<TenantId = B::TenantId> + Target<B, Value = A::Target>,
-        A: Resolve<D, Backend = B>,
+        A: Action<Kind = Write, Backend = B> + Source,
+        A::Target: Load<A, D, A::Strategy>,
         D: Database,
         B: AuthRecheck<Tx<'db, D>>,
     {
         let scoped = tx.authorization_context(cx)?;
-        let resource = action.resolve(tx, self.user(cx)?, input).await?;
-        let proof = self.authorize_in_tx(&scoped, tx, action, &resource).await?;
+        let resource = A::Target::load(tx, self.user(cx)?, action, input).await?;
+        let proof = self
+            .authorize_in_tx(&scoped, tx, ResolvedRecord(action), &resource)
+            .await?;
         let user = proof.into_user();
         Ok(Proof {
             state: (tx, resource, user),

@@ -50,8 +50,13 @@ where
         Action::decide(self, user, g, m)
     }
 }
-impl<B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<Backend = B, Target = R>>
-    crate::Action for A
+// Only policies that accept caller-supplied records can mint borrowed proofs.
+// A keyed policy must first go through the facade's transaction-bound loader.
+#[diagnostic::do_not_recommend]
+impl<B: AuthBackend, R: Resource<TenantId = B::TenantId>, A> crate::Action for A
+where
+    A: Action<Backend = B, Target = R>
+        + crate::rules::Action<On: crate::rules::Binding<Source = crate::rules::Supplied>>,
 {
     type Backend = A::Backend;
     type Kind = A::Kind;
@@ -63,6 +68,6 @@ impl<B: AuthBackend, R: Resource<TenantId = B::TenantId>, A: Action<Backend = B,
         g: CredentialGrant<'_, <Self::Backend as AuthBackend>::BearerGrant>,
         r: &Self::Resource,
     ) -> Decision {
-        Action::decide(self, user, g, (m, r))
+        <A as Action>::decide(self, user, g, (m, r))
     }
 }
