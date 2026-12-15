@@ -149,11 +149,12 @@ async fn insert_booking(
 
 /// Confirms a seat while one is free and nobody is queued ahead.
 pub async fn reserve(
-    tx: &mut Tx<'_>,
+    grant: cadre::Proof<'_, '_, crate::auth::BookSeat>,
     notices: &Job<SendNotice>,
-    session: &ClassSession,
-    user_id: UserId,
 ) -> Result<Booking> {
+    let (tx, taught, member) = grant.into_parts();
+    let session = &taught.session;
+    let user_id = member.id;
     let now = tx.now_utc();
     ensure_open(session, now)?;
     ensure_no_active_booking(tx, session.id, user_id).await?;
@@ -171,10 +172,12 @@ pub async fn reserve(
 
 /// Queues a member who consented to automatic promotion. Only offered when full.
 pub async fn join_waitlist(
-    tx: &mut Tx<'_>,
-    session: &ClassSession,
-    user_id: UserId,
+    grant: cadre::Proof<'_, '_, crate::auth::BookSeat>,
+    _: (),
 ) -> Result<(Booking, usize)> {
+    let (tx, taught, member) = grant.into_parts();
+    let session = &taught.session;
+    let user_id = member.id;
     let now = tx.now_utc();
     ensure_open(session, now)?;
     ensure_no_active_booking(tx, session.id, user_id).await?;
@@ -300,11 +303,11 @@ pub async fn change_capacity(
 /// Cancels the class: confirmed and waiting rows close together, nobody is promoted,
 /// and everyone affected is informed.
 pub async fn cancel_class(
-    tx: &mut Tx<'_>,
-    notices: &Job<SendNotice>,
-    session: &ClassSession,
-    reason: &str,
+    grant: cadre::Proof<'_, '_, crate::auth::CancelClass>,
+    (notices, reason): (&Job<SendNotice>, &str),
 ) -> Result<usize> {
+    let (tx, taught, _) = grant.into_parts();
+    let session = &taught.session;
     let now = tx.now_utc();
     ensure_open(session, now)?;
     let fields = ClassSession::fields();
@@ -342,11 +345,11 @@ pub async fn cancel_class(
 
 /// Records attendance for a confirmed seat, only once the class has started.
 pub async fn record_attendance(
-    tx: &mut Tx<'_>,
-    session: &ClassSession,
-    booking_id: BookingId,
-    attended: bool,
+    grant: cadre::Proof<'_, '_, crate::auth::RecordAttendance>,
+    (booking_id, attended): (BookingId, bool),
 ) -> Result<()> {
+    let (tx, taught, _) = grant.into_parts();
+    let session = &taught.session;
     let now = tx.now_utc();
     if session.status != SessionStatus::Scheduled {
         return Err(AtelierError::ClassCancelled.into());

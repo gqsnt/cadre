@@ -25,7 +25,7 @@ use crate::{
     auth::{
         AcceptInvite, CommonsAuth, CommonsError, EditPost, JoinGroup, LeaveGroup, LockThread,
         MarkThreadRead, ModerateGroup, MuteThread, ReactToPost, ReplyToThread, ReportPost,
-        RetractPost, SetPreference, StartThread, authorize,
+        RetractPost, Rule, SetPreference, StartThread, authorize,
     },
     data,
     jobs::DeliverNotifications,
@@ -248,11 +248,28 @@ pub async fn join(
     routes: AppRoutes,
     (mut db, auth): Deps,
 ) -> Result<SeeOther> {
-    let me = uid(cx, &auth)?;
+    let user = auth.user(cx)?;
     let mut tx = db.begin().await?;
-    let ctx = data::group_ctx(&mut tx, &slug, Some(me)).await?;
-    let proof = authorize(cx, &auth, &mut tx, JoinGroup, &ctx).await?;
-    let group = &proof.resource().group;
+    let ctx = data::group_ctx(&mut tx, &slug, Some(user.id)).await?;
+    let proof = auth
+        .write(cx, &mut tx, JoinGroup.on(ctx.clone()))
+        .await
+        .map_err(|error| JoinGroup.explain(user, &ctx, error))?;
+    let name = join_group(proof).await?;
+    tx.commit().await?;
+    Flash::put_redirect(
+        cx,
+        routes.group.url(slug)?,
+        FlashPayload::message(format!("You joined {name}. Say hello!")),
+    )
+    .await
+}
+
+async fn join_group(proof: Proof<'_, '_, JoinGroup>) -> Result<String> {
+    let (tx, ctx, actor) = proof.into_parts();
+    let me = actor.id;
+    ctx.ensure_new_member()?;
+    let group = ctx.group;
     let created = Member::create()
         .key(member_key(group.id, me))
         .group_id(group.id)
@@ -261,21 +278,14 @@ pub async fn join(
         .status(MemberStatus::Active)
         .notify(NotifyPref::All)
         .joined_at(tx.now_utc())
-        .exec(&mut tx)
+        .exec(tx)
         .await;
     match created {
         Ok(_) => {}
         Err(err) if err.is_unique_violation() => return Err(CommonsError::AlreadyMember.into()),
         Err(err) => return Err(err.into()),
     }
-    let name = group.name.clone();
-    tx.commit().await?;
-    Flash::put_redirect(
-        cx,
-        routes.group.url(slug)?,
-        FlashPayload::message(format!("You joined {name}. Say hello!")),
-    )
-    .await
+    Ok(group.name)
 }
 
 pub async fn leave(
@@ -814,33 +824,14 @@ pub async fn lock(
 ) -> Result<SeeOther> {
     let LockForm { lock, note } = input.into_inner();
     let note = note.trim().to_owned();
-    let me = uid(cx, &auth)?;
+    let user = auth.user(cx)?;
     let mut tx = db.begin().await?;
-    let ctx = data::thread_ctx(&mut tx, thread_id, Some(me)).await?;
-    let proof = authorize(cx, &auth, &mut tx, LockThread, &ctx).await?;
-    let ThreadCtxParts { group, thread } = ThreadCtxParts::from(proof.resource());
-    let update = Thread::filter(Thread::fields().id().eq(thread.id))
-        .filter(Thread::fields().locked().eq(!lock))
-        .update()
-        .locked(lock)
-        .lock_note((lock && !note.is_empty()).then(|| note.clone()));
-    let changed = cadre::update_one(&mut tx, update).await?;
-    if changed {
-        let reason = if note.is_empty() {
-            "no note"
-        } else {
-            note.as_str()
-        };
-        log(
-            &mut tx,
-            &group,
-            me,
-            if lock { "locked" } else { "unlocked" },
-            format!("“{}”", thread.title),
-            reason,
-        )
-        .await?;
-    }
+    let ctx = data::thread_ctx(&mut tx, thread_id, Some(user.id)).await?;
+    let proof = auth
+        .write(cx, &mut tx, LockThread.on(ctx.clone()))
+        .await
+        .map_err(|error| LockThread.explain(user, &ctx, error))?;
+    let changed = set_thread_lock(proof, lock, note).await?;
     tx.commit().await?;
     let message = match (changed, lock) {
         (true, true) => "Thread locked. Members can read it but not reply.",
@@ -856,18 +847,37 @@ pub async fn lock(
     .await
 }
 
-struct ThreadCtxParts {
-    group: Group,
-    thread: Thread,
-}
-
-impl From<&crate::auth::ThreadCtx> for ThreadCtxParts {
-    fn from(ctx: &crate::auth::ThreadCtx) -> Self {
-        Self {
-            group: ctx.group.clone(),
-            thread: ctx.thread.clone(),
-        }
+async fn set_thread_lock(
+    proof: Proof<'_, '_, LockThread>,
+    lock: bool,
+    note: String,
+) -> Result<bool> {
+    let (tx, ctx, actor) = proof.into_parts();
+    let me = actor.id;
+    let crate::auth::ThreadCtx { group, thread, .. } = ctx;
+    let update = Thread::filter(Thread::fields().id().eq(thread.id))
+        .filter(Thread::fields().locked().eq(!lock))
+        .update()
+        .locked(lock)
+        .lock_note((lock && !note.is_empty()).then(|| note.clone()));
+    let changed = cadre::update_one(tx, update).await?;
+    if changed {
+        let reason = if note.is_empty() {
+            "no note"
+        } else {
+            note.as_str()
+        };
+        log(
+            tx,
+            &group,
+            me,
+            if lock { "locked" } else { "unlocked" },
+            format!("“{}”", thread.title),
+            reason,
+        )
+        .await?;
     }
+    Ok(changed)
 }
 
 #[derive(Deserialize, Validate)]

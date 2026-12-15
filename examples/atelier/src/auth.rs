@@ -4,12 +4,14 @@
 //! because `IdentityLoader` needs a parseable tenant type; membership lookup
 //! always returns `None` and every resource is global (`tenant_id() == None`).
 //! Roles live on the account and are re-read inside every write transaction
-//! by `authorize_in`.
+//! when a policy is checked.
 
-use cadre::{Action, Check, Decision, Global, IdentityLoader, Read, Resource, Result, Write};
+use cadre::{
+    Action, ByKey, Check, Decision, Global, IdentityLoader, Load, Read, Resource, Result, Tx, Write,
+};
 use toasty::Executor;
 
-use crate::models::{Booking, ClassSession, Role, StudioId, User, UserId};
+use crate::models::{Booking, ClassSession, Role, SessionId, StudioId, User, UserId};
 
 pub type AtelierAuth = cadre::ManagedAuth<AtelierIdentity>;
 
@@ -104,23 +106,34 @@ impl Action for ViewRoster {
     }
 }
 
+type ClassWrite = Write<ByKey<Global<AtelierAuth, TaughtSession>>>;
+
+impl<A: Action<On = ClassWrite>> Load<A> for TaughtSession {
+    type Input = SessionId;
+    async fn load(tx: &mut Tx<'_>, _: &User, _: A, id: Self::Input) -> Result<Self> {
+        crate::catalog::taught_session(tx, id)
+            .await?
+            .ok_or_else(|| topcoat::router::error::not_found().into())
+    }
+}
+
 /// Marking attendance for a class the caller teaches (or any class, for a manager).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct RecordAttendance;
 
 impl Action for RecordAttendance {
-    type On = Write<Global<AtelierAuth, TaughtSession>>;
+    type On = ClassWrite;
     fn decide(self, cx: &Check<Self>) -> Decision {
         roster_rule(cx.user, cx.target)
     }
 }
 
 /// Cancelling a scheduled class and informing everyone booked or waiting.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct CancelClass;
 
 impl Action for CancelClass {
-    type On = Write<Global<AtelierAuth, TaughtSession>>;
+    type On = ClassWrite;
     fn decide(self, cx: &Check<Self>) -> Decision {
         // Whether the class can still be cancelled is state, checked in the write
         // transaction so a repeated request gets an explanation rather than a 403.
@@ -129,11 +142,11 @@ impl Action for CancelClass {
 }
 
 /// Reserving a seat or joining a queue. The instructor of the class cannot book it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct BookSeat;
 
 impl Action for BookSeat {
-    type On = Write<Global<AtelierAuth, TaughtSession>>;
+    type On = ClassWrite;
     fn decide(self, cx: &Check<Self>) -> Decision {
         if cx.target.teacher == Some(cx.user.id) {
             Decision::Deny

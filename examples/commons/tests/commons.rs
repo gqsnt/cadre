@@ -526,6 +526,13 @@ async fn neighbour_journey_join_reply_mention_invite_mute_leave() {
     assert!(after.body.contains("You joined Riverside Seed Exchange"));
     assert!(after.body.contains("You are a member"));
 
+    // A repeat join is a state conflict, even though the actor can see the group.
+    let duplicate = olu
+        .post(&format!("{garden_path}/join"), &[("_csrf", &after.csrf())])
+        .await;
+    assert_eq!(duplicate.status, StatusCode::CONFLICT);
+    assert!(duplicate.body.contains("already a member"));
+
     // Reply quoting Li's post and mentioning Li (and himself): one notification for Li, none for Olu.
     let swap = thread_titled(&mut db, "Tomato seed swap: Saturday at the community hall").await;
     let li = user(&mut db, "li_wei").await;
@@ -727,6 +734,18 @@ async fn moderation_reports_locks_and_wrong_group_authority() {
         StatusCode::FORBIDDEN
     );
     let csrf = li.get("/").await.csrf();
+    let denied_lock = li
+        .post(
+            &format!("{slugs_path}/lock"),
+            &[("_csrf", &csrf), ("lock", "true"), ("note", "")],
+        )
+        .await;
+    assert_eq!(denied_lock.status, StatusCode::FORBIDDEN);
+    assert!(
+        denied_lock
+            .body
+            .contains("Only this group&#39;s moderators")
+    );
     let refused = li
         .post(
             &resolve,

@@ -449,6 +449,7 @@ pub fn join_page(
         let () = data::ensure_visible(&ctx.group, ctx.member.as_ref())?;
         let user = v.user.clone().ok_or(CommonsError::NotFound)?;
         let () = crate::auth::JoinGroup.check(&user, &ctx)?;
+        let () = ctx.ensure_new_member()?;
         let group = ctx.group.clone();
         let members = data::active_member_count(&mut db, group.id).await?;
         shell(title: "Join", routes: routes.clone(), nav: v.nav.clone(),

@@ -704,14 +704,12 @@ pub async fn account_session_revoke(
     (mut db, auth): (Db, Auth<StarterAuth>),
 ) -> Result<SeeOther> {
     let identity = auth.identity(cx)?;
-    let account_id = identity.user().id;
     let current_hash = identity
         .session_token_hash()
         .map(token_hash_hex)
         .unwrap_or_default();
 
     let mut tx = db.begin().await?;
-    let now = tx.now_utc();
 
     let Some(session) =
         CadreSession::filter(CadreSession::fields().id().eq(session_param.entry_id()))
@@ -723,32 +721,13 @@ pub async fn account_session_revoke(
     };
 
     let owned = OwnedSession { session };
-    // Authorizes ownership inside the write transaction; foreign sessions yield 404 (`Decision::Hide`).
-    identity
-        .authorize_in(&mut tx, RevokeSessionAction, &owned)
+    let grant = auth
+        .write(cx, &mut tx, RevokeSessionAction.on(owned))
         .await?;
-
-    if constant_time_eq(&owned.session.token_hash, &current_hash) {
-        return Err(StarterError::CannotRevokeCurrentSession.into());
-    }
-
-    let now_val = timestamp_bind_value(tx.capability().native_timestamp, now);
-    let session_id_i64 = i64::try_from(owned.session.id.0)
-        .map_err(|_| Error::msg("session ID exceeds SQLite signed i64 range"))?;
-    let changed = exec_sql_with_placeholders(
-        &mut tx,
-        "UPDATE cadre_sessions SET revoked_at = {1} \
-         WHERE id = {2} AND user_id = {3} AND revoked_at IS NULL AND expires_at > {1}",
-        [
-            now_val,
-            session_id_i64.into(),
-            account_id.to_string().into(),
-        ],
-    )
-    .await?;
+    let ended = revoke_session(grant, &current_hash).await?;
     tx.commit().await?;
 
-    let message = if changed == 1 {
+    let message = if ended {
         "Session ended."
     } else {
         "That session had already ended."
@@ -759,6 +738,33 @@ pub async fn account_session_revoke(
         FlashPayload::message(message),
     )
     .await
+}
+
+async fn revoke_session(
+    grant: cadre::Proof<'_, '_, RevokeSessionAction>,
+    current_hash: &str,
+) -> Result<bool> {
+    let (tx, owned, account) = grant.into_parts();
+    let now = tx.now_utc();
+    if constant_time_eq(&owned.session.token_hash, current_hash) {
+        return Err(StarterError::CannotRevokeCurrentSession.into());
+    }
+
+    let now_val = timestamp_bind_value(tx.capability().native_timestamp, now);
+    let session_id_i64 = i64::try_from(owned.session.id.0)
+        .map_err(|_| Error::msg("session ID exceeds SQLite signed i64 range"))?;
+    let changed = exec_sql_with_placeholders(
+        tx,
+        "UPDATE cadre_sessions SET revoked_at = {1} \
+         WHERE id = {2} AND user_id = {3} AND revoked_at IS NULL AND expires_at > {1}",
+        [
+            now_val,
+            session_id_i64.into(),
+            account.id.to_string().into(),
+        ],
+    )
+    .await?;
+    Ok(changed == 1)
 }
 
 pub async fn account_delete_submit(

@@ -5,7 +5,7 @@
 //! `None`). Group membership is ordinary application data, loaded *inside the write
 //! transaction* into a context (`GroupCtx`, `ThreadCtx`, `PostCtx`, `InviteCtx`) that each
 //! `Action` decides over. `authorize_in_tx` additionally reloads the live session, so a
-//! proof always reflects the account, membership, role and thread state at commit time.
+//! proof reflects the account, membership, role and thread at the time of the check.
 
 use std::fmt;
 
@@ -286,6 +286,22 @@ global_resource!(GroupCtx, ThreadCtx, PostCtx, InviteCtx);
 pub trait Rule: Copy {
     type Ctx;
     fn check(self, user: &User, ctx: &Self::Ctx) -> Result<(), CommonsError>;
+
+    // Only explain a policy refusal. Never translate a failed credential
+    // recheck or storage error into a membership or content conflict.
+    fn explain(self, user: &User, ctx: &Self::Ctx, error: cadre::Error) -> cadre::Error {
+        use topcoat::router::error::{ForbiddenError, NotFoundError};
+        if error.is::<ForbiddenError>() || error.is::<NotFoundError>() {
+            match self.check(user, ctx) {
+                Err(CommonsError::NotFound) if error.is::<NotFoundError>() => {
+                    return CommonsError::NotFound.into();
+                }
+                Err(reason) if error.is::<ForbiddenError>() => return reason.into(),
+                _ => {}
+            }
+        }
+        error
+    }
 }
 
 macro_rules! write_actions {
@@ -316,7 +332,7 @@ macro_rules! write_actions {
 write_actions! {
     JoinGroup on GroupCtx => |_user, c| {
         match &c.member {
-            Some(m) if m.is_active() => Err(CommonsError::AlreadyMember),
+            Some(m) if m.is_active() => Ok(()),
             Some(_) => Err(if c.group.is_public() { CommonsError::Removed } else { CommonsError::NotFound }),
             None if c.group.is_public() => Ok(()),
             None => Err(CommonsError::NotFound),
@@ -378,7 +394,17 @@ write_actions! {
     };
 }
 
-/// Authorizes `action` against the live state in `tx`, explaining a refusal first.
+impl GroupCtx {
+    // An existing member can see the group, but a second join is a conflict.
+    pub fn ensure_new_member(&self) -> Result<(), CommonsError> {
+        if self.member.as_ref().is_some_and(Member::is_active) {
+            return Err(CommonsError::AlreadyMember);
+        }
+        Ok(())
+    }
+}
+
+/// Authorize once on success. Reconstruct the detailed refusal only on denial.
 pub async fn authorize<'r, A>(
     cx: &'r cadre::Cx,
     auth: &cadre::Auth<CommonsAuth>,
@@ -390,7 +416,8 @@ where
     A: cadre::auth::Action<Backend = CommonsAuth, Kind = cadre::auth::Write>
         + Rule<Ctx = A::Resource>,
 {
-    let user = auth.identity(cx)?.user().clone();
-    action.check(&user, ctx)?;
-    auth.authorize_in_tx(cx, tx, action, ctx).await
+    let user = auth.user(cx)?;
+    auth.authorize_in_tx(cx, tx, action, ctx)
+        .await
+        .map_err(|error| action.explain(user, ctx, error))
 }

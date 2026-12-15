@@ -11,7 +11,7 @@ use crate::{
     calendar::{self, Window, add_days, overlaps, parse_date},
     jobs::{OverdueReminder, SendNotice},
     models::{
-        Condition, ConditionRecord, ItemModelId, Loan, LoanId, Location, LocationId, Maintenance,
+        Condition, ConditionRecord, ItemModelId, Loan, LoanId, LocationId, Maintenance,
         MaintenanceKind, MaintenanceStatus, OverdueMark, Reservation, ReservationEvent,
         ReservationId, ReservationStatus, Unit, UnitId, User, UserId,
     },
@@ -393,7 +393,7 @@ async fn serial_of(exec: &mut dyn Executor, unit: Option<UnitId>) -> Result<Opti
 
 /// Keeps the reservation on its unit if it still fits, otherwise moves it to another
 /// eligible unit at the same desk, otherwise flags it for staff. Never deletes history.
-pub async fn reassign_or_flag(
+async fn reassign_or_flag(
     tx: &mut Tx<'_>,
     notice: &Job<SendNotice>,
     reservation: &Reservation,
@@ -811,14 +811,14 @@ pub enum ReturnOutcome {
 
 /// Records a return with its condition. A duplicate submission changes nothing.
 pub async fn return_loan(
-    tx: &mut Tx<'_>,
+    proof: cadre::Proof<'_, '_, crate::auth::OperateDesk>,
     notice: &Job<SendNotice>,
-    location: &Location,
     loan_id: LoanId,
     condition: Condition,
     note: &str,
-    staff: UserId,
 ) -> Result<Option<ReturnOutcome>> {
+    let (tx, location, actor) = proof.into_parts();
+    let staff = actor.id;
     let now = tx.now_utc();
     let Some(loan) = Loan::filter(Loan::fields().id().eq(loan_id))
         .filter(Loan::fields().location_id().eq(location.id))
@@ -979,14 +979,37 @@ pub async fn cancel(
     Ok(true)
 }
 
+pub async fn retry_assignment(
+    proof: cadre::Proof<'_, '_, crate::auth::OperateDesk>,
+    notice: &Job<SendNotice>,
+    reservation: &Reservation,
+) -> Result<Reassignment> {
+    let (tx, location, actor) = proof.into_parts();
+    if reservation.location_id != location.id {
+        return Err(topcoat::router::error::not_found().into());
+    }
+    reassign_or_flag(
+        tx,
+        notice,
+        reservation,
+        "staff retried the assignment",
+        Some(actor.id),
+    )
+    .await
+}
+
 /// Staff cancels a reservation that could not be placed. History stays.
 pub async fn staff_cancel(
-    tx: &mut Tx<'_>,
+    proof: cadre::Proof<'_, '_, crate::auth::OperateDesk>,
     notice: &Job<SendNotice>,
     reservation: &Reservation,
     note: &str,
-    staff: UserId,
 ) -> Result<bool> {
+    let (tx, location, actor) = proof.into_parts();
+    let staff = actor.id;
+    if reservation.location_id != location.id {
+        return Err(topcoat::router::error::not_found().into());
+    }
     if !reservation.status.is_open()
         || !set_reservation(
             tx,

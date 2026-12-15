@@ -495,46 +495,87 @@ pub async fn notify(
     tx.commit().await?;
     done(cx, r.office.url(org)?, "Buyer announcement queued.").await
 }
+// A refund is authorized on a ticket in its event. Only the loader builds
+// this pair and it holds the ticket lock through the payment request.
+struct RefundTarget {
+    event: Event,
+    ticket: Ticket,
+}
+
+impl ScopedResource for RefundTarget {
+    type Backend = Backend;
+    fn tenant(&self) -> &OrgId {
+        &self.event.org_id
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RefundTicket;
+
+impl Action for RefundTicket {
+    type On = Write<ByKey<RefundTarget>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        cx.check_tenant(Manage)
+    }
+}
+
+impl Load<RefundTicket> for RefundTarget {
+    type Input = (i64, i64);
+    async fn load(
+        tx: &mut Tx<'_>,
+        _: &User,
+        _: RefundTicket,
+        (event_id, ticket_id): Self::Input,
+    ) -> Result<Self> {
+        let ticket = lock_ticket(tx, ticket_id).await?;
+        let event = event(tx, event_id).await?;
+        if ticket.event_id != event.id {
+            return Err(missing());
+        }
+        Ok(Self { event, ticket })
+    }
+}
+
 pub async fn refund(
     cx: &Cx,
     (org, id, tid): (OrgId, i64, i64),
     r: Routes,
     (mut db, auth, jobs): WithWork,
 ) -> Result<SeeOther> {
-    let mut tx = db.begin().await?;
-    let t = lock_ticket(&mut tx, tid).await?;
-    let e = event(&mut tx, id).await?;
-    auth.authorize_in_tx(cx, &mut tx, ManageEvent, &e).await?;
-    if t.event_id != id {
-        return Err(missing());
-    }
-    if t.state != "valid" {
-        return Err(conflict("Only unused tickets qualify for a refund."));
-    }
-    let order = Order::filter(Order::fields().id().eq(t.order_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(missing)?;
-    let p = Payment::filter(Payment::fields().id().eq(order.payment_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(missing)?;
-    Ticket::filter(Ticket::fields().id().eq(tid))
-        .update()
-        .state("refund pending")
-        .exec(&mut tx)
+    auth.execute(cx, &mut db, (id, tid), refund_ticket, &jobs)
         .await?;
-    invalidate_invitations(&mut tx, tid).await?;
-    request_refund(&mut tx, &jobs, &p, Some(&t)).await?;
-    tx.commit().await?;
     done(
         cx,
         r.office.url(org)?,
         "Refund queued for the original payer.",
     )
     .await
+}
+
+async fn refund_ticket(grant: Proof<'_, '_, RefundTicket>, jobs: &Job<Work>) -> Result<()> {
+    let (tx, target, _) = grant.into_parts();
+    let t = target.ticket;
+    if t.state != "valid" {
+        return Err(conflict("Only unused tickets qualify for a refund."));
+    }
+    let order = Order::filter(Order::fields().id().eq(t.order_id))
+        .first()
+        .exec(tx)
+        .await?
+        .ok_or_else(missing)?;
+    let p = Payment::filter(Payment::fields().id().eq(order.payment_id))
+        .first()
+        .exec(tx)
+        .await?
+        .ok_or_else(missing)?;
+    Ticket::filter(Ticket::fields().id().eq(t.id))
+        .update()
+        .state("refund pending")
+        .exec(tx)
+        .await?;
+    invalidate_invitations(tx, t.id).await?;
+    request_refund(tx, jobs, &p, Some(&t)).await?;
+    Ok(())
 }
 
 pub async fn gate_access(db: &mut dyn toasty::Executor, user: UserId, id: i64) -> Result<Event> {

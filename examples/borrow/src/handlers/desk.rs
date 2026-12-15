@@ -83,10 +83,10 @@ fn refuse(message: impl Into<String>) -> FlashPayload {
     FlashPayload::default().with_field_error(ACTION, message)
 }
 
-async fn desk_location(db: &mut Db, location_id: LocationId) -> Result<Location> {
+async fn desk_location(tx: &mut cadre::Tx<'_>, location_id: LocationId) -> Result<Location> {
     Location::filter(Location::fields().id().eq(location_id))
         .first()
-        .exec(db)
+        .exec(tx)
         .await?
         .ok_or_else(|| not_found().into())
 }
@@ -105,11 +105,7 @@ pub async fn checkout(
     form: FlashForm<CheckoutForm>,
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
-    let location = Location::filter(Location::fields().id().eq(location_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
+    let location = desk_location(&mut tx, location_id).await?;
     let pickup = Reservation::filter(Reservation::fields().id().eq(reservation_id))
         .filter(Reservation::fields().location_id().eq(location.id))
         .select(Reservation::fields().pickup_ref())
@@ -175,14 +171,10 @@ pub async fn return_loan(
     (mut db, auth, notice): (Db, Auth<BorrowAuth>, Job<SendNotice>),
     form: FlashForm<ReturnForm>,
 ) -> Result<SeeOther> {
-    let identity = auth.identity(cx)?;
-    let location = desk_location(&mut db, location_id).await?;
     let target = routes.desk.url_static();
     let mut tx = db.begin().await?;
-    let proof = identity
-        .authorize_in(&mut tx, OperateDesk, &location)
-        .await?;
-    let staff = proof.user().id;
+    let location = desk_location(&mut tx, location_id).await?;
+    let proof = auth.write(cx, &mut tx, OperateDesk.on(location)).await?;
     let input = match form.validate() {
         Ok(valid) => valid.into_inner(),
         Err(invalid) => {
@@ -213,17 +205,9 @@ pub async fn return_loan(
         )
         .await;
     }
-    let outcome = domain::return_loan(
-        &mut tx,
-        &notice,
-        proof.resource(),
-        loan_id,
-        condition,
-        &input.note,
-        staff,
-    )
-    .await?
-    .ok_or_else(not_found)?;
+    let outcome = domain::return_loan(proof, &notice, loan_id, condition, &input.note)
+        .await?
+        .ok_or_else(not_found)?;
     let payload = match outcome {
         ReturnOutcome::Returned {
             serial,
@@ -270,20 +254,16 @@ pub async fn resolve(
     (mut db, auth, notice): (Db, Auth<BorrowAuth>, Job<SendNotice>),
     form: FlashForm<ResolveForm>,
 ) -> Result<SeeOther> {
-    let identity = auth.identity(cx)?;
-    let location = desk_location(&mut db, location_id).await?;
     let target = routes.desk.url_static();
     let mut tx = db.begin().await?;
-    let proof = identity
-        .authorize_in(&mut tx, OperateDesk, &location)
-        .await?;
-    let staff = proof.user().id;
+    let location = desk_location(&mut tx, location_id).await?;
     let reservation = Reservation::filter(Reservation::fields().id().eq(reservation_id))
         .filter(Reservation::fields().location_id().eq(location.id))
         .first()
         .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
+        .await?;
+    let proof = auth.write(cx, &mut tx, OperateDesk.on(location)).await?;
+    let reservation = reservation.ok_or_else(not_found)?;
     let input = match form.validate() {
         Ok(valid) => valid.into_inner(),
         Err(invalid) => {
@@ -314,7 +294,7 @@ pub async fn resolve(
         } else {
             input.note.trim().to_owned()
         };
-        if domain::staff_cancel(&mut tx, &notice, &reservation, &note, staff).await? {
+        if domain::staff_cancel(proof, &notice, &reservation, &note).await? {
             FlashPayload::message(format!(
                 "Cancelled {}. The member was notified.",
                 reservation.pickup_ref
@@ -323,15 +303,7 @@ pub async fn resolve(
             refuse("This reservation changed meanwhile; reload and try again.")
         }
     } else {
-        match domain::reassign_or_flag(
-            &mut tx,
-            &notice,
-            &reservation,
-            "staff retried the assignment",
-            Some(staff),
-        )
-        .await?
-        {
+        match domain::retry_assignment(proof, &notice, &reservation).await? {
             Reassignment::Moved { to, .. } => {
                 FlashPayload::message(format!("{} now holds serial {to}.", reservation.pickup_ref))
             }

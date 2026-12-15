@@ -9,7 +9,7 @@ use topcoat::{
 };
 
 use crate::{
-    auth::{AtelierAuth, CancelClass, RecordAttendance, Studio, ViewRoster, ViewTeaching},
+    auth::{AtelierAuth, Studio, ViewRoster, ViewTeaching},
     booking,
     button::{ButtonSize, ButtonVariant, button_variants},
     catalog::{self, ListingFilter},
@@ -197,33 +197,21 @@ pub async fn attendance(
     (mut db, auth): (Db, Auth<AtelierAuth>),
     ValidatedForm(form): ValidatedForm<AttendanceForm>,
 ) -> Result<SeeOther> {
-    let identity = auth.identity(cx)?;
-    let mut tx = db.begin().await?;
-    let taught = catalog::taught_session(&mut tx, session_id)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = identity
-        .authorize_in(&mut tx, RecordAttendance, &taught)
-        .await?;
-    let outcome = booking::record_attendance(
-        &mut tx,
-        &proof.resource().session,
-        booking_id,
-        form.attended,
-    )
-    .await;
+    let outcome = auth
+        .execute(
+            cx,
+            &mut db,
+            session_id,
+            booking::record_attendance,
+            (booking_id, form.attended),
+        )
+        .await;
     let message = match outcome {
-        Ok(()) => {
-            tx.commit().await?;
-            "Attendance saved.".to_owned()
-        }
-        Err(err) => {
-            drop(tx);
-            match domain_error(&err) {
-                Some(refusal) => refusal.message(),
-                None => return Err(err),
-            }
-        }
+        Ok(()) => "Attendance saved.".to_owned(),
+        Err(err) => match domain_error(&err) {
+            Some(refusal) => refusal.message(),
+            None => return Err(err),
+        },
     };
     Flash::put_redirect(
         cx,
@@ -245,31 +233,23 @@ pub async fn cancel_class(
         Ok(valid) => valid.into_inner(),
         Err(invalid) => return Flash::redirect_invalid(cx, back, invalid).await,
     };
-    let identity = auth.identity(cx)?;
-    let mut tx = db.begin().await?;
-    let taught = catalog::taught_session(&mut tx, session_id)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = identity.authorize_in(&mut tx, CancelClass, &taught).await?;
-    let outcome = booking::cancel_class(
-        &mut tx,
-        &notices,
-        &proof.resource().session,
-        form.reason.trim(),
-    )
-    .await;
+    let outcome = auth
+        .execute(
+            cx,
+            &mut db,
+            session_id,
+            booking::cancel_class,
+            (&notices, form.reason.trim()),
+        )
+        .await;
     let message = match outcome {
         Ok(informed) => {
-            tx.commit().await?;
             format!("Class cancelled. {informed} participant(s) will be informed by email.")
         }
-        Err(err) => {
-            drop(tx);
-            match domain_error(&err) {
-                Some(refusal) => refusal.message(),
-                None => return Err(err),
-            }
-        }
+        Err(err) => match domain_error(&err) {
+            Some(refusal) => refusal.message(),
+            None => return Err(err),
+        },
     };
     Flash::put_redirect(cx, back, FlashPayload::message(message)).await
 }

@@ -9,7 +9,7 @@ use topcoat::{
 };
 
 use crate::{
-    auth::{AtelierAuth, BookSeat, ChangeOwnBooking},
+    auth::{AtelierAuth, ChangeOwnBooking},
     booking,
     button::{ButtonSize, ButtonVariant, button_variants},
     catalog,
@@ -31,8 +31,13 @@ type MemberDeps = (Db, Auth<AtelierAuth>, Job<SendNotice>);
 async fn workshop_url(
     db: &mut Db,
     routes: &AppRoutes,
-    session: &ClassSession,
+    session_id: SessionId,
 ) -> Result<RouteUrl<Get>> {
+    let session = ClassSession::filter(ClassSession::fields().id().eq(session_id))
+        .first()
+        .exec(&mut *db)
+        .await?
+        .ok_or_else(not_found)?;
     let workshop = Workshop::filter(Workshop::fields().id().eq(session.workshop_id))
         .first()
         .exec(db)
@@ -52,16 +57,11 @@ pub async fn reserve(
     routes: AppRoutes,
     (mut db, auth, notices): MemberDeps,
 ) -> Result<SeeOther> {
-    let identity = auth.identity(cx)?;
-    let mut tx = db.begin().await?;
-    let taught = catalog::taught_session(&mut tx, session_id)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = identity.authorize_in(&mut tx, BookSeat, &taught).await?;
-    let outcome = booking::reserve(&mut tx, &notices, &taught.session, proof.user().id).await;
-    match outcome {
+    match auth
+        .execute(cx, &mut db, session_id, booking::reserve, &notices)
+        .await
+    {
         Ok(_) => {
-            tx.commit().await?;
             Flash::put_redirect(
                 cx,
                 routes.bookings.url_static(),
@@ -72,11 +72,10 @@ pub async fn reserve(
             .await
         }
         Err(err) => {
-            drop(tx);
             let Some(refusal) = domain_error(&err) else {
                 return Err(err);
             };
-            let back = workshop_url(&mut db, &routes, &taught.session).await?;
+            let back = workshop_url(&mut db, &routes, session_id).await?;
             Flash::put_redirect(cx, back, FlashPayload::message(refusal.message())).await
         }
     }
@@ -110,24 +109,12 @@ pub async fn waitlist(
     (mut db, auth, _notices): MemberDeps,
     form: FlashForm<WaitlistForm>,
 ) -> Result<SeeOther> {
-    let identity = auth.identity(cx)?;
-    let session = ClassSession::filter(ClassSession::fields().id().eq(session_id))
-        .first()
-        .exec(&mut db)
-        .await?
-        .ok_or_else(not_found)?;
-    let back = workshop_url(&mut db, &routes, &session).await?;
     if let Err(invalid) = form.validate() {
+        let back = workshop_url(&mut db, &routes, session_id).await?;
         return Flash::redirect_invalid(cx, back, invalid).await;
     }
-    let mut tx = db.begin().await?;
-    let taught = catalog::taught_session(&mut tx, session_id)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = identity.authorize_in(&mut tx, BookSeat, &taught).await?;
-    match booking::join_waitlist(&mut tx, &taught.session, proof.user().id).await {
+    match auth.execute(cx, &mut db, session_id, booking::join_waitlist, ()).await {
         Ok((_, position)) => {
-            tx.commit().await?;
             Flash::put_redirect(
                 cx,
                 routes.bookings.url_static(),
@@ -138,10 +125,10 @@ pub async fn waitlist(
             .await
         }
         Err(err) => {
-            drop(tx);
             let Some(refusal) = domain_error(&err) else {
                 return Err(err);
             };
+            let back = workshop_url(&mut db, &routes, session_id).await?;
             Flash::put_redirect(cx, back, FlashPayload::message(refusal.message())).await
         }
     }

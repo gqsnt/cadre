@@ -498,6 +498,18 @@ async fn signup_short_sale_and_scan_refund_race() -> Result<()> {
             .0,
         403 | 404
     ));
+    // Both events belong to the same manager. Ticket 1 belongs to event 6.
+    assert_eq!(
+        host.request(&app, "/orgs/1/events/1/tickets/1/refund", Some(""))
+            .await
+            .0,
+        404
+    );
+    assert_eq!(Refund::all().count().exec(&mut db).await?, 0);
+    assert_eq!(
+        Ticket::all().first().exec(&mut db).await?.unwrap().state,
+        "valid"
+    );
     actor.post(&app, "/ops/replay/2", "").await;
     assert_eq!(Order::all().count().exec(&mut db).await?, 1);
     let (_, attempt) = tokio::join!(
