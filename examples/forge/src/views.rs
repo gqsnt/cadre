@@ -19,7 +19,7 @@ fn time(t: Timestamp) -> String {
 fn shell<'a>(
     cx: &'a Cx,
     r: Routes,
-    session: Option<(Auth<Backend>, i64)>,
+    session: Option<(Auth<Backend>, OrgId)>,
     title: &'static str,
     content: BoxView<'a>,
 ) -> BoxView<'a> {
@@ -83,10 +83,10 @@ fn shell<'a>(
 pub fn home(cx: &Cx, r: Routes, db: Db) -> BoxView<'_> {
     public(cx, None, r, db)
 }
-pub fn changelog(cx: &Cx, id: i64, r: Routes, db: Db) -> BoxView<'_> {
+pub fn changelog(cx: &Cx, id: ProjectId, r: Routes, db: Db) -> BoxView<'_> {
     public(cx, Some(id), r, db)
 }
-fn public(cx: &Cx, id: Option<i64>, r: Routes, mut db: Db) -> BoxView<'_> {
+fn public(cx: &Cx, id: Option<ProjectId>, r: Routes, mut db: Db) -> BoxView<'_> {
     shell(cx,r.clone(),None,"Release notes",view!{
         let visible = publications(&mut db, id).await?;
         <section class="hero">
@@ -325,7 +325,7 @@ fn row(cx: &Cx, link: RouteUrl<Get>, release: Release, v: Revision) -> BoxView<'
     }
     .boxed()
 }
-pub fn projects(cx: &Cx, org: i64, r: Routes, (mut db, auth): Session) -> BoxView<'_> {
+pub fn projects(cx: &Cx, org: OrgId, r: Routes, (mut db, auth): Session) -> BoxView<'_> {
     shell(
         cx,
         r.clone(),
@@ -416,7 +416,10 @@ async fn visible(db: &mut Db, user: i64) -> Result<Vec<AccessRecord>> {
     }
     Ok(rows)
 }
-async fn publications(db: &mut Db, id: Option<i64>) -> Result<Vec<(Project, Vec<Publication>)>> {
+async fn publications(
+    db: &mut Db,
+    id: Option<ProjectId>,
+) -> Result<Vec<(Project, Vec<Publication>)>> {
     let mut rows = vec![];
     for p in Project::filter(Project::fields().public().eq(true))
         .order_by(Project::fields().name().asc())
@@ -439,7 +442,7 @@ async fn publications(db: &mut Db, id: Option<i64>) -> Result<Vec<(Project, Vec<
     Ok(rows)
 }
 type Train = (AccessRecord, Vec<(Release, Revision)>);
-async fn trains(db: &mut Db, user: i64, org: i64) -> Result<Vec<Train>> {
+async fn trains(db: &mut Db, user: i64, org: OrgId) -> Result<Vec<Train>> {
     let mut trains = vec![];
     for record in visible(db, user).await? {
         if record.project.org != org {
@@ -487,7 +490,7 @@ fn person(people: &[(Assignment, String)], id: i64) -> &str {
         .find(|(seat, _)| seat.user == id)
         .map_or("Former member", |(_, name)| name)
 }
-async fn detail(db: &mut Db, user: i64, id: i64) -> Result<(AccessRecord, Release)> {
+async fn detail(db: &mut Db, user: i64, id: ReleaseId) -> Result<(AccessRecord, Release)> {
     let r = Release::filter_by_id(id)
         .first()
         .exec(db)
@@ -505,7 +508,7 @@ async fn detail(db: &mut Db, user: i64, id: i64) -> Result<(AccessRecord, Releas
         .ok_or_else(not_found)?;
     Ok((AccessRecord::load(db, p, user).await?, r))
 }
-pub fn release(cx: &Cx, id: i64, r: Routes, (mut db, auth): Session) -> BoxView<'_> {
+pub fn release(cx: &Cx, id: ReleaseId, r: Routes, (mut db, auth): Session) -> BoxView<'_> {
     view! {
         let (record, item) = detail(&mut db, auth.user(cx)?.id, id).await?;
         (shell(
@@ -780,7 +783,12 @@ fn release_body(
     }
     .boxed()
 }
-pub fn settings(cx: &Cx, (org, id): (i64, i64), r: Routes, (mut db, auth): Session) -> BoxView<'_> {
+pub fn settings(
+    cx: &Cx,
+    (org, id): (OrgId, ProjectId),
+    r: Routes,
+    (mut db, auth): Session,
+) -> BoxView<'_> {
     shell(cx,r.clone(),Some((auth,org)),"Settings",view!{
         let p = Project::filter_by_id(id)
             .first()
@@ -921,7 +929,7 @@ async fn queue(db: &mut Db, user: i64) -> Result<Vec<(String, Release, Revision)
     }
     Ok(queue)
 }
-async fn first_org(db: &mut Db, user: i64) -> Result<i64> {
+async fn first_org(db: &mut Db, user: i64) -> Result<OrgId> {
     Ok(Membership::filter(Membership::fields().user().eq(user))
         .order_by(Membership::fields().id().asc())
         .first()
@@ -1020,7 +1028,7 @@ pub fn operations(cx: &Cx, r: Routes, (mut db, auth): Session) -> BoxView<'_> {
                                 <div class="line">
                                     <a href=(r.release.url(i.release)?)>
                                         "Release #"
-                                        (i.release)
+                                        (i.release.get())
                                     </a>
                                     <span class="badge" data-state=(&i.state)>(&i.state)</span>
                                     <time>(time(i.due))</time>

@@ -1,12 +1,14 @@
 use cadre::{MigrationFile, MigrationSet, Schema};
 use jiff::Timestamp;
 use toasty::Model;
+
+cadre::id_types!(OrgId, ProjectId, ReleaseId);
 #[derive(Clone, Model)]
 #[table = "organizations"]
 pub struct Organization {
     #[key]
     #[auto]
-    pub id: i64,
+    pub id: OrgId,
     #[unique]
     pub name: String,
 }
@@ -28,7 +30,7 @@ pub struct Membership {
     #[key]
     #[auto]
     pub id: i64,
-    pub org: i64,
+    pub org: OrgId,
     pub user: i64,
 }
 #[derive(Clone, Model)]
@@ -37,8 +39,8 @@ pub struct Membership {
 pub struct Project {
     #[key]
     #[auto]
-    pub id: i64,
-    pub org: i64,
+    pub id: ProjectId,
+    pub org: OrgId,
     pub name: String,
     pub description: String,
     pub public: bool,
@@ -52,7 +54,7 @@ pub struct Assignment {
     #[key]
     #[auto]
     pub id: i64,
-    pub project: i64,
+    pub project: ProjectId,
     pub user: i64,
     pub role: String,
     pub generation: i64,
@@ -64,7 +66,7 @@ pub struct Environment {
     #[key]
     #[auto]
     pub id: i64,
-    pub project: i64,
+    pub project: ProjectId,
     pub name: String,
     pub enabled: bool,
 }
@@ -73,8 +75,8 @@ pub struct Environment {
 pub struct Release {
     #[key]
     #[auto]
-    pub id: i64,
-    pub project: i64,
+    pub id: ReleaseId,
+    pub project: ProjectId,
     pub author: i64,
     pub revision: i64,
     pub status: String,
@@ -86,7 +88,7 @@ pub struct Revision {
     #[key]
     #[auto]
     pub id: i64,
-    pub release: i64,
+    pub release: ReleaseId,
     pub number: i64,
     pub notes: String,
     pub digest: String,
@@ -114,7 +116,7 @@ pub struct Observation {
     #[key]
     #[auto]
     pub id: i64,
-    pub project: i64,
+    pub project: ProjectId,
     pub run_id: i64,
     pub attempt: i64,
     pub sequence: i64,
@@ -128,8 +130,8 @@ pub struct Intent {
     #[key]
     #[auto]
     pub id: i64,
-    pub project: i64,
-    pub release: i64,
+    pub project: ProjectId,
+    pub release: ReleaseId,
     pub revision: i64,
     pub manager: i64,
     pub generation: i64,
@@ -145,9 +147,9 @@ pub struct Publication {
     #[key]
     #[auto]
     pub id: i64,
-    pub project: i64,
+    pub project: ProjectId,
     #[unique]
-    pub release: i64,
+    pub release: ReleaseId,
     pub revision: i64,
     pub target: String,
     pub version: String,
@@ -161,7 +163,7 @@ pub struct Notice {
     #[key]
     #[auto]
     pub id: i64,
-    pub project: i64,
+    pub project: ProjectId,
     #[unique]
     pub publication: i64,
     pub state: String,
@@ -174,7 +176,7 @@ pub struct Audit {
     #[key]
     #[auto]
     pub id: i64,
-    pub release: i64,
+    pub release: ReleaseId,
     pub actor: i64,
     pub event: String,
     pub occurred_at: Timestamp,

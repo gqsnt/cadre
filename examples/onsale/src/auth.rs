@@ -89,7 +89,6 @@ impl Action for ManageEvent {
 
 pub enum AccessTo {
     Account(UserId),
-    Email(String),
     Operator,
 }
 impl Resource for AccessTo {
@@ -108,7 +107,6 @@ impl Action for Personal {
             cx.is_session()
                 && match cx.target {
                     AccessTo::Account(id) => u.id == *id,
-                    AccessTo::Email(email) => u.email == *email,
                     AccessTo::Operator => u.operator,
                 },
         )

@@ -75,7 +75,7 @@ pub async fn logout(cx: &Cx, r: Routes, (mut db, auth): Session) -> Result<SeeOt
 
 pub async fn new(
     cx: &Cx,
-    (org, id): (i64, i64),
+    (org, id): (OrgId, ProjectId),
     routes: Routes,
     (mut db, auth): Session,
     form: FlashForm<Draft>,
@@ -96,10 +96,9 @@ pub async fn new(
     Ok(routes.release.url(release)?.see_other())
 }
 
-pub type Path = (i64, i64, i64);
 pub async fn edit(
     cx: &Cx,
-    path: Path,
+    path: crate::ReleasePath,
     routes: Routes,
     (mut db, auth): Session,
     form: FlashForm<Edit>,
@@ -137,7 +136,7 @@ pub struct Pin {
 }
 pub async fn request(
     cx: &Cx,
-    path: Path,
+    path: crate::ReleasePath,
     routes: Routes,
     (mut db, auth): Session,
     ValidatedForm(input): ValidatedForm<Pin>,
@@ -160,7 +159,7 @@ pub struct Vote {
 flash_fields!(Vote{reason=>REASON}skip{revision,verdict});
 pub async fn review(
     cx: &Cx,
-    path: Path,
+    path: crate::ReleasePath,
     routes: Routes,
     (mut db, auth): Session,
     form: FlashForm<Vote>,
@@ -242,7 +241,7 @@ pub struct Schedule {
 flash_fields!(Schedule{due=>DUE}skip{revision,action});
 pub async fn manage(
     cx: &Cx,
-    path: Path,
+    path: crate::ReleasePath,
     routes: Routes,
     (mut db, auth, notify): (Db, Auth<Backend>, Job<Notify>),
     form: FlashForm<Schedule>,
@@ -294,30 +293,37 @@ pub struct Setting {
 }
 pub async fn configure(
     cx: &Cx,
-    (org, id): (i64, i64),
+    (org, id): (OrgId, ProjectId),
     routes: Routes,
     (mut db, auth): Session,
     ValidatedForm(f): ValidatedForm<Setting>,
 ) -> Result<SeeOther> {
-    let mut tx = db.begin().await?;
-    let mut record = writer(&mut tx, org, id, auth.user(cx)?.id).await?;
-    auth.authorize_in_tx(cx, &mut tx, Administer, &record)
+    cx.execute(configure_project, auth, &mut db, (org, id), f)
         .await?;
+    Ok(routes.settings.url((org, id))?.see_other())
+}
+
+async fn configure_project(
+    proof: Proof<'_, '_, Administer>,
+    f: cadre::Validated<Setting>,
+) -> Result<()> {
+    let (tx, mut record, _) = proof.into_parts();
+    let id = record.project.id;
     match f.setting.as_str() {
         "production" | "staging" => {
             let mut env = Environment::filter_by_project_and_name(id, &f.setting)
                 .first()
-                .exec(&mut tx)
+                .exec(tx)
                 .await?
                 .ok_or_else(not_found)?;
-            env.update().enabled(f.enabled).exec(&mut tx).await?;
+            env.update().enabled(f.enabled).exec(tx).await?;
         }
         "integration" => {
             record
                 .project
                 .update()
                 .connected(f.enabled)
-                .exec(&mut tx)
+                .exec(tx)
                 .await?;
         }
         "failure" => {
@@ -325,13 +331,12 @@ pub async fn configure(
                 .project
                 .update()
                 .simulate_failure(f.enabled)
-                .exec(&mut tx)
+                .exec(tx)
                 .await?;
         }
         _ => return Err(bad_request("Unknown setting").into()),
     }
-    tx.commit().await?;
-    Ok(routes.settings.url((org, id))?.see_other())
+    Ok(())
 }
 
 #[derive(Deserialize, Validate)]
@@ -341,17 +346,23 @@ pub struct Seat {
 }
 pub async fn assign(
     cx: &Cx,
-    (org, id, user): Path,
+    (org, id, user): (OrgId, ProjectId, i64),
     routes: Routes,
     (mut db, auth): Session,
     ValidatedForm(f): ValidatedForm<Seat>,
 ) -> Result<SeeOther> {
-    let mut tx = db.begin().await?;
-    let record = writer(&mut tx, org, id, auth.user(cx)?.id).await?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, Administer, &record)
+    cx.execute(assign_role, auth, &mut db, (org, id), (user, f))
         .await?;
-    if user == proof.user().id {
+    Ok(routes.settings.url((org, id))?.see_other())
+}
+
+async fn assign_role(
+    proof: Proof<'_, '_, Administer>,
+    (user, f): (i64, cadre::Validated<Seat>),
+) -> Result<()> {
+    let (tx, record, actor) = proof.into_parts();
+    let (org, id) = (record.project.org, record.project.id);
+    if user == actor.id {
         return Err(Conflict("Ask another admin to change your own role.").into());
     }
     if !matches!(
@@ -362,12 +373,12 @@ pub async fn assign(
     }
     Membership::filter_by_org_and_user(org, user)
         .first()
-        .exec(&mut tx)
+        .exec(tx)
         .await?
         .ok_or_else(not_found)?;
     let mut seat = Assignment::filter_by_project_and_user(id, user)
         .first()
-        .exec(&mut tx)
+        .exec(tx)
         .await?
         .ok_or_else(not_found)?;
     if f.role != seat.role {
@@ -375,35 +386,46 @@ pub async fn assign(
         seat.update()
             .role(&f.role)
             .generation(generation)
-            .exec(&mut tx)
+            .exec(tx)
             .await?;
     }
-    tx.commit().await?;
-    Ok(routes.settings.url((org, id))?.see_other())
+    Ok(())
 }
+
 pub async fn retry(
     cx: &Cx,
-    (org, id, notice): Path,
+    (org, id, notice): (OrgId, ProjectId, i64),
     routes: Routes,
     (mut db, auth, notify): (Db, Auth<Backend>, Job<Notify>),
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     let record = writer(&mut tx, org, id, auth.user(cx)?.id).await?;
-    auth.authorize_in_tx(cx, &mut tx, ManageRelease, &record)
-        .await?;
+    let proof = auth.write(cx, &mut tx, ManageRelease.on(record)).await?;
+    retry_notice(proof, notice, &notify).await?;
+    tx.commit().await?;
+    Ok(routes.operations.url_static().see_other())
+}
+
+async fn retry_notice(
+    proof: Proof<'_, '_, ManageRelease>,
+    notice: i64,
+    notify: &Job<Notify>,
+) -> Result<()> {
+    let (tx, record, _) = proof.into_parts();
+    let id = record.project.id;
     let mut n = Notice::filter_by_id(notice)
         .first()
-        .exec(&mut tx)
+        .exec(tx)
         .await?
         .filter(|n| n.project == id)
         .ok_or_else(not_found)?;
     if n.state != "failed" {
         return Err(Conflict("Only failed notices can be retried.").into());
     }
-    n.update().state("queued").exec(&mut tx).await?;
+    n.update().state("queued").exec(tx).await?;
     notify
         .enqueue(
-            &mut tx,
+            tx,
             Notify {
                 notice,
                 project: id,
@@ -411,6 +433,5 @@ pub async fn retry(
             },
         )
         .await?;
-    tx.commit().await?;
-    Ok(routes.operations.url_static().see_other())
+    Ok(())
 }

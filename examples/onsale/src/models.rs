@@ -1,7 +1,7 @@
 use cadre::{MigrationFile, MigrationSet, define};
 use jiff::Timestamp;
 use toasty::Model;
-cadre::id_types!(UserId, OrgId);
+cadre::id_types!(UserId, OrgId, EventId, TicketId, TransferId);
 
 #[derive(Clone, Model)]
 #[table = "users"]
@@ -42,7 +42,7 @@ pub struct Membership {
 pub struct Event {
     #[key]
     #[auto]
-    pub id: i64,
+    pub id: EventId,
     pub org_id: OrgId,
     #[unique]
     pub slug: String,
@@ -62,7 +62,7 @@ pub struct Category {
     #[key]
     #[auto]
     pub id: i64,
-    pub event_id: i64,
+    pub event_id: EventId,
     pub name: String,
     pub amount: i64,
     pub capacity: i64,
@@ -75,7 +75,7 @@ pub struct Hold {
     #[key]
     #[auto]
     pub id: i64,
-    pub event_id: i64,
+    pub event_id: EventId,
     pub payer: UserId,
     pub until: Timestamp,
     pub state: String,
@@ -145,8 +145,8 @@ pub struct Payment {
 pub struct Ticket {
     #[key]
     #[auto]
-    pub id: i64,
-    pub event_id: i64,
+    pub id: TicketId,
+    pub event_id: EventId,
     pub order_id: i64,
     pub category_id: i64,
     pub owner: UserId,
@@ -161,8 +161,8 @@ pub struct Ticket {
 pub struct Transfer {
     #[key]
     #[auto]
-    pub id: i64,
-    pub ticket_id: i64,
+    pub id: TransferId,
+    pub ticket_id: TicketId,
     pub sender: UserId,
     pub recipient: String,
     pub state: String,
@@ -175,7 +175,7 @@ pub struct Admission {
     #[auto]
     pub id: i64,
     #[unique]
-    pub ticket_id: i64,
+    pub ticket_id: TicketId,
     pub staff: UserId,
     pub scanned: Timestamp,
 }
@@ -189,7 +189,7 @@ pub struct Refund {
     #[unique]
     pub operation: String,
     pub payment_id: i64,
-    pub ticket_id: Option<i64>,
+    pub ticket_id: Option<TicketId>,
     pub amount: i64,
     pub currency: String,
     pub confirmed: bool,
@@ -202,7 +202,7 @@ pub struct Ledger {
     #[auto]
     pub id: i64,
     pub org_id: OrgId,
-    pub event_id: i64,
+    pub event_id: EventId,
     #[unique]
     pub operation: String,
     pub amount: i64,
@@ -246,7 +246,7 @@ pub struct Assignment {
     #[key]
     #[auto]
     pub id: i64,
-    pub event_id: i64,
+    pub event_id: EventId,
     pub user_id: UserId,
 }
 
@@ -289,7 +289,7 @@ pub struct Entry {
     #[key]
     pub id: i64,
     pub org_id: OrgId,
-    pub event_id: i64,
+    pub event_id: EventId,
     #[unique]
     pub operation: String,
     pub amount: i64,

@@ -33,26 +33,26 @@ struct Routes {
     pub checkout: Endpoint<Get, (i64,)>,
     pub pay: Endpoint<Post, (i64,)>,
     pub tickets: Endpoint<Get>,
-    pub transfer: Endpoint<Post, (i64,)>,
-    pub accept: Endpoint<Post, (i64,)>,
+    pub transfer: Endpoint<Post, (TicketId,)>,
+    pub accept: Endpoint<Post, (TransferId,)>,
     pub login: Endpoint<Get>,
     pub sign_in: Endpoint<Post>,
     pub signup: Endpoint<Post>,
     pub logout: Endpoint<Post>,
     pub office: Endpoint<Get, (OrgId,)>,
     pub create: Endpoint<Post, (OrgId,)>,
-    pub publish: Endpoint<Post, (OrgId, i64)>,
-    pub close: Endpoint<Post, (OrgId, i64)>,
-    pub notify: Endpoint<Post, (OrgId, i64)>,
-    pub refund: Endpoint<Post, (OrgId, i64, i64)>,
-    pub gate: Endpoint<Get, (i64,)>,
-    pub scan: Endpoint<Post, (i64,)>,
+    pub publish: Endpoint<Post, (OrgId, EventId)>,
+    pub close: Endpoint<Post, (OrgId, EventId)>,
+    pub notify: Endpoint<Post, (OrgId, EventId)>,
+    pub refund: Endpoint<Post, (OrgId, EventId, TicketId)>,
+    pub gate: Endpoint<Get, (EventId,)>,
+    pub scan: Endpoint<Post, (EventId,)>,
     pub ops: Endpoint<Get>,
     pub sync: Endpoint<Post>,
     pub rebuild: Endpoint<Post>,
     pub replay: Endpoint<Post, (i64,)>,
-    pub availability: Endpoint<Get, (OrgId, i64)>,
-    pub allocate: Endpoint<Post, (OrgId, i64)>,
+    pub availability: Endpoint<Get, (OrgId, EventId)>,
+    pub allocate: Endpoint<Post, (OrgId, EventId)>,
     pub status: Endpoint<Get, (OrgId, i64)>,
     pub hook: Endpoint<Post>,
 }
@@ -65,8 +65,8 @@ impl Default for Routes {
         let tickets = root.lit("tickets");
         let org = root.lit("orgs").param::<OrgId>("org");
         let office = org.lit("events");
-        let show = office.param::<i64>("event");
-        let gate = root.lit("gate").param::<i64>("event");
+        let show = office.param::<EventId>("event");
+        let gate = root.lit("gate").param::<EventId>("event");
         let ops = root.lit("ops");
         let api = root.lit("api").lit("v1").lit("orgs").param::<OrgId>("org");
         Self {
@@ -81,10 +81,10 @@ impl Default for Routes {
             checkout: checkout.get(),
             pay: checkout.lit("pay").post(),
             tickets: tickets.get(),
-            transfer: tickets.param::<i64>("ticket").lit("transfer").post(),
+            transfer: tickets.param::<TicketId>("ticket").lit("transfer").post(),
             accept: root
                 .lit("transfers")
-                .param::<i64>("transfer")
+                .param::<TransferId>("transfer")
                 .lit("accept")
                 .post(),
             login: root.lit("login").get(),
@@ -98,7 +98,7 @@ impl Default for Routes {
             notify: show.lit("notify").post(),
             refund: show
                 .lit("tickets")
-                .param::<i64>("ticket")
+                .param::<TicketId>("ticket")
                 .lit("refund")
                 .post(),
             gate: gate.get(),
@@ -107,8 +107,12 @@ impl Default for Routes {
             sync: ops.lit("reconcile").post(),
             rebuild: ops.lit("rebuild").post(),
             replay: ops.lit("replay").param::<i64>("callback").post(),
-            availability: api.lit("events").param::<i64>("event").get(),
-            allocate: api.lit("events").param::<i64>("event").lit("holds").post(),
+            availability: api.lit("events").param::<EventId>("event").get(),
+            allocate: api
+                .lit("events")
+                .param::<EventId>("event")
+                .lit("holds")
+                .post(),
             status: api.lit("orders").param::<i64>("hold").get(),
             hook: root.lit("hooks").lit("payments").post(),
 

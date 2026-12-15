@@ -1,4 +1,4 @@
-use crate::{handlers::Path, models::*};
+use crate::{ReleasePath, models::*};
 use cadre::{
     AuthUser, Decision,
     prelude::*,
@@ -15,7 +15,7 @@ pub type Session = (Db, Auth<Backend>);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ScopeGrant {
-    pub project: i64,
+    pub project: ProjectId,
     pub write: bool,
 }
 
@@ -28,15 +28,15 @@ impl AuthUser for Account {
         self.password_hash.as_bytes()
     }
 }
-impl cadre::MemberOf<Account, i64> for Membership {
-    fn tenant_for(&self, user: &Account) -> Option<&i64> {
+impl cadre::MemberOf<Account, OrgId> for Membership {
+    fn tenant_for(&self, user: &Account) -> Option<&OrgId> {
         (self.user == user.id).then_some(&self.org)
     }
 }
 impl IdentityLoader for Loader {
     type User = Account;
     type Membership = Membership;
-    type TenantId = i64;
+    type TenantId = OrgId;
     type BearerGrant = ScopeGrant;
     type SessionMeta = ();
     async fn load_user(&self, exec: &mut dyn Executor, id: i64) -> Result<Option<Account>> {
@@ -45,7 +45,7 @@ impl IdentityLoader for Loader {
     async fn load_membership(
         &self,
         exec: &mut dyn Executor,
-        org: &i64,
+        org: &OrgId,
         user: &Account,
     ) -> Result<Option<Membership>> {
         Ok(Membership::filter_by_org_and_user(*org, user.id)
@@ -63,7 +63,7 @@ pub struct AccessRecord {
 }
 impl ScopedResource for AccessRecord {
     type Backend = Backend;
-    fn tenant(&self) -> &i64 {
+    fn tenant(&self) -> &OrgId {
         &self.project.org
     }
 }
@@ -120,7 +120,11 @@ pub struct DraftTarget {
     release: Release,
 }
 impl DraftTarget {
-    async fn lookup(tx: &mut Tx<'_>, actor: &Account, (org, project, id): Path) -> Result<Self> {
+    async fn lookup(
+        tx: &mut Tx<'_>,
+        actor: &Account,
+        (org, project, id): ReleasePath,
+    ) -> Result<Self> {
         let access = crate::domain::writer(tx, org, project, actor.id).await?;
         let release = Release::filter_by_id(id)
             .filter(Release::fields().project().eq(project))
@@ -135,9 +139,9 @@ impl DraftTarget {
     }
 }
 // These commands all authorize the same locked aggregate.
-type DraftWrite = Write<DraftTarget, ByKey<Path>>;
+type DraftWrite = Write<DraftTarget, ByKey<ReleasePath>>;
 impl<A: Action<On = DraftWrite>> Load<A> for DraftTarget {
-    async fn load(tx: &mut Tx<'_>, actor: &Account, _: A, path: Path) -> Result<Self> {
+    async fn load(tx: &mut Tx<'_>, actor: &Account, _: A, path: ReleasePath) -> Result<Self> {
         Self::lookup(tx, actor, path).await
     }
 }
@@ -151,7 +155,7 @@ impl DraftTarget {
 }
 impl ScopedResource for DraftTarget {
     type Backend = Backend;
-    fn tenant(&self) -> &i64 {
+    fn tenant(&self) -> &OrgId {
         self.access.tenant()
     }
 }
@@ -190,10 +194,20 @@ impl Action for CastReview {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Administer;
+impl Load<Administer> for AccessRecord {
+    async fn load(
+        tx: &mut Tx<'_>,
+        actor: &Account,
+        _: Administer,
+        (org, project): (OrgId, ProjectId),
+    ) -> Result<Self> {
+        crate::domain::writer(tx, org, project, actor.id).await
+    }
+}
 impl Action for Administer {
-    type On = Write<AccessRecord>;
+    type On = Write<AccessRecord, ByKey<(OrgId, ProjectId)>>;
 
     fn decide(self, cx: &Check<Self>) -> Decision {
         cx.target

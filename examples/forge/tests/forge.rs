@@ -497,7 +497,7 @@ async fn change_request_staging_and_revision_race() -> Result<()> {
         manager.post(&manage, "revision=3&action=publish").await;
     }
     assert_eq!(Publication::all().count().exec(&mut db).await?, 6);
-    let output = Publication::filter_by_release(6)
+    let output = Publication::filter_by_release(ReleaseId::new(6)?)
         .first()
         .exec(&mut db)
         .await?
@@ -626,7 +626,12 @@ async fn stale_form_keeps_original_revision_and_cannot_overwrite_newer_edit() ->
     let res = author
         .raw(&edit, Some(&format!("revision={rev}&{original}")))
         .await;
-    let id = path.rsplit('/').next().unwrap().parse::<i64>().unwrap();
+    let id = path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse::<ReleaseId>()
+        .unwrap();
     let revisions = Revision::filter(Revision::fields().release().eq(id))
         .count()
         .exec(&mut app.db())
@@ -689,7 +694,7 @@ async fn same_author_project_and_revision() -> Result<()> {
             "version=2.4.0&commit=1111111&target=production&notes=South",
         )
         .await;
-    let id = |s: &str| s.rsplit('/').next().unwrap().parse::<i64>().unwrap();
+    let id = |s: &str| s.rsplit('/').next().unwrap().parse::<ReleaseId>().unwrap();
     let mut db = app.db();
     let row_a = Release::filter_by_id(id(&a))
         .first()
@@ -755,7 +760,12 @@ async fn revision_insert_failure_rolls_back_earlier_head_update() -> Result<()> 
             "version=2.4.0&commit=1111111&target=production&notes=North",
         )
         .await;
-    let id = path.rsplit('/').next().unwrap().parse::<i64>().unwrap();
+    let id = path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse::<ReleaseId>()
+        .unwrap();
     let mut db = app.db();
     // Deliberately preoccupy the next revision number to fail after advance().
     Revision::create()

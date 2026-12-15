@@ -100,7 +100,7 @@ async fn refund(tx: &mut Tx<'_>, id: i64) -> Result<()> {
                 "UPDATE categories SET sold=sold-1 WHERE id=$1 AND event_id=$2 AND sold>0",
             )
             .bind(t.category_id)
-            .bind(show.id)
+            .bind(show.id.get())
             .exec(tx)
             .await?;
         }
@@ -139,7 +139,7 @@ impl define::Job for Work {
 
 #[derive(Serialize, Deserialize)]
 pub struct Broadcast {
-    pub event_id: i64,
+    pub event_id: EventId,
     pub message: String,
 }
 impl define::Job for Broadcast {
@@ -202,7 +202,7 @@ impl define::Job for Project {
         let rows = Ledger::all().exec(&mut db).await?;
         for row in &rows {
             sql::statement("INSERT INTO entries (id,org_id,event_id,operation,amount,recorded) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING")
- .bind(row.id).bind(row.org_id.get()).bind(row.event_id).bind(row.operation.clone()).bind(row.amount).bind(row.recorded).exec(&mut tx).await?;
+ .bind(row.id).bind(row.org_id.get()).bind(row.event_id.get()).bind(row.operation.clone()).bind(row.amount).bind(row.recorded).exec(&mut tx).await?;
         }
         tx.commit().await?;
         let mut tx = db.begin().await?;

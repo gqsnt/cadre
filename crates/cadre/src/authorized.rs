@@ -121,6 +121,7 @@ impl Mode for Write {
 /// Evidence for one action. Reads borrow admission state. Writes own the target
 /// and actor, borrowing the transaction exclusively until the command consumes it.
 /// The lifetimes describe the operation and the underlying database transaction.
+#[must_use = "pass the proof to a command or explicitly discard it for a check-only operation"]
 pub struct Proof<'a, 'b, A: Action, D: Database = DbFor<A>>
 where
     A::Kind: Mode,
@@ -382,6 +383,21 @@ impl<B: AuthBackend> Auth<B> {
     }
 }
 
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "cx.execute requires a keyed action",
+    label = "use auth.write with a supplied record, or declare ByKey on the action"
+)]
+pub trait CommandInput<A: Action<Kind = Write>, D: Database>:
+    WriteInput<A::Backend, A, D, ById>
+{
+}
+#[diagnostic::do_not_recommend]
+impl<A: Action<Kind = Write>, D: Database, K> CommandInput<A, D> for (A, K) where
+    (A, K): WriteInput<A::Backend, A, D, ById>
+{
+}
+
 /// Transactional commands on the request context, available through the prelude.
 pub trait Execute {
     /// Load the target, recheck authorization, then run the command in one transaction.
@@ -403,7 +419,7 @@ pub trait Execute {
     where
         A: Action<Kind = Write> + Default + Policy,
         Src<A>: Storage,
-        (A, Input<A>): WriteInput<A::Backend, A, DbFor<A>, ById>,
+        (A, Input<A>): CommandInput<A, DbFor<A>>,
         for<'db> A::Backend: AuthRecheck<Tx<'db, DbFor<A>>>,
         R: Send,
         T: Send;
@@ -423,7 +439,7 @@ impl Execute for Cx {
     where
         A: Action<Kind = Write> + Default + Policy,
         Src<A>: Storage,
-        (A, Input<A>): WriteInput<A::Backend, A, DbFor<A>, ById>,
+        (A, Input<A>): CommandInput<A, DbFor<A>>,
         for<'db> A::Backend: AuthRecheck<Tx<'db, DbFor<A>>>,
         R: Send,
         T: Send,

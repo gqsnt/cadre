@@ -676,6 +676,29 @@ async fn full_walkthrough_revision_visibility_across_clock_boundary() {
         "superseded rev #2 must not be approvable"
     );
 
+    // An editor has access to both stories. The revision still has to belong
+    // to the specific story selected by the command's key.
+    let (_, _, other) = get(
+        &app,
+        &mut editor,
+        "/desk/stories/municipal-bell-towers/edit",
+    )
+    .await;
+    let other_id = extract_hidden_value(&other, "revision_id");
+    assert_ne!(other_id, rev3_id);
+    let (status, _, _) = post_form(
+        &app,
+        &mut editor,
+        "/desk/stories/night-ferries/approve",
+        &[
+            ("_csrf", &ed_csrf),
+            ("expected_version", &v_rev3),
+            ("revision_id", &other_id),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     // Clara submits Rev #3 -> Editor Maren requests changes -> Clara saves Rev #4 and submits!
     let (status, _, _) = post_form(
         &app,

@@ -1,4 +1,7 @@
-use crate::models::*;
+use crate::{
+    auth::{ManageEvent, Personal},
+    models::*,
+};
 use cadre::prelude::*;
 use garde::Validate;
 use jiff::{SignedDuration, Timestamp};
@@ -40,7 +43,7 @@ impl Event {
         }
     }
 }
-pub async fn event(db: &mut dyn Executor, id: i64) -> Result<Event> {
+pub async fn event(db: &mut dyn Executor, id: EventId) -> Result<Event> {
     Event::filter(Event::fields().id().eq(id))
         .first()
         .exec(db)
@@ -49,20 +52,20 @@ pub async fn event(db: &mut dyn Executor, id: i64) -> Result<Event> {
 }
 // Lock the show first across all stock changes, including closing the sale.
 // One deterministic category order even for carts containing both types.
-pub async fn lock_event(tx: &mut Tx<'_>, id: i64) -> Result<Event> {
+pub async fn lock_event(tx: &mut Tx<'_>, id: EventId) -> Result<Event> {
     sql::query("SELECT id FROM events WHERE id=$1 FOR UPDATE")
-        .bind(id)
+        .bind(id.get())
         .exec(tx)
         .await?;
     sql::query("SELECT id FROM categories WHERE event_id=$1 ORDER BY id FOR UPDATE")
-        .bind(id)
+        .bind(id.get())
         .exec(tx)
         .await?;
     event(tx, id).await
 }
-pub async fn lock_ticket(tx: &mut Tx<'_>, id: i64) -> Result<Ticket> {
+pub async fn lock_ticket(tx: &mut Tx<'_>, id: TicketId) -> Result<Ticket> {
     sql::query("SELECT id FROM tickets WHERE id=$1 FOR UPDATE")
-        .bind(id)
+        .bind(id.get())
         .exec(tx)
         .await?;
     Ticket::filter(Ticket::fields().id().eq(id))
@@ -86,7 +89,7 @@ pub async fn lines(db: &mut dyn Executor, id: i64) -> Result<Vec<Line>> {
 }
 pub async fn inventory(
     db: &mut dyn Executor,
-    id: i64,
+    id: EventId,
     now: Timestamp,
 ) -> Result<Vec<(Category, i64)>> {
     let categories = Category::filter(Category::fields().event_id().eq(id))
@@ -134,7 +137,30 @@ pub struct Cart {
     pub balcony: i64,
 }
 
-pub async fn reserve(
+pub async fn reserve_for_partner(
+    proof: Proof<'_, '_, ManageEvent>,
+    caller: &str,
+    key: &str,
+    cart: &Cart,
+) -> Result<Hold> {
+    let (tx, show, partner) = proof.into_parts();
+    reserve(tx, &show, partner.id, caller, key, cart).await
+}
+
+// A buyer needs a live personal account, without an organizer membership.
+// The show is public inventory, so the account check only identifies the payer.
+pub async fn reserve_for_buyer(
+    proof: Proof<'_, '_, Personal>,
+    show: Event,
+    key: &str,
+    cart: &Cart,
+) -> Result<Hold> {
+    let (tx, _, buyer) = proof.into_parts();
+    let uid = buyer.id;
+    reserve(tx, &show, uid, &format!("buyer/{uid}"), key, cart).await
+}
+
+async fn reserve(
     tx: &mut Tx<'_>,
     show: &Event,
     payer: UserId,
@@ -216,7 +242,11 @@ pub async fn reserve(
     Ok(row)
 }
 
-pub async fn create_categories(tx: &mut Tx<'_>, id: i64, prices: [(i64, i64); 2]) -> Result<()> {
+pub async fn create_categories(
+    tx: &mut Tx<'_>,
+    id: EventId,
+    prices: [(i64, i64); 2],
+) -> Result<()> {
     for (name, (capacity, amount)) in ["Floor", "Balcony"].into_iter().zip(prices) {
         Category::create()
             .event_id(id)

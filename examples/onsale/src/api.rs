@@ -12,10 +12,10 @@ fn caller(cx: &Cx, auth: &Session) -> Result<String> {
 }
 pub async fn availability(
     cx: &Cx,
-    (org, id): (OrgId, i64),
+    (org, id): (OrgId, EventId),
     (mut db, auth): (Db, Session),
 ) -> Result<Json<Value>> {
-    auth.read(cx, Inspect)?;
+    let _ = auth.read(cx, Inspect)?;
     let e = event(&mut db, id).await?;
     if e.org_id != org || e.state == "draft" {
         return Err(missing());
@@ -32,7 +32,7 @@ pub async fn availability(
 }
 pub async fn allocate(
     cx: &Cx,
-    (org, id): (OrgId, i64),
+    (org, id): (OrgId, EventId),
     (mut db, auth): (Db, Session),
     cart: ValidatedJson<Cart>,
 ) -> Result<Json<Value>> {
@@ -41,20 +41,10 @@ pub async fn allocate(
     if show.org_id != org {
         return Err(missing());
     }
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, ManageEvent, &show)
-        .await?;
+    let proof = auth.write(cx, &mut tx, ManageEvent.on(show)).await?;
     let client = caller(cx, &auth)?;
     let key = cx.idempotency_key()?;
-    let h = reserve(
-        &mut tx,
-        proof.resource(),
-        proof.user().id,
-        &client,
-        key.as_str(),
-        &cart.into_inner(),
-    )
-    .await?;
+    let h = reserve_for_partner(proof, &client, key.as_str(), &cart.into_inner()).await?;
     tx.commit().await?;
     Ok(Json(
         json!({"hold":h.id,"until":h.until.to_string(),"amount":h.amount,"currency":"EUR"}),
@@ -65,7 +55,7 @@ pub async fn status(
     (org, id): (OrgId, i64),
     (mut db, auth): (Db, Session),
 ) -> Result<Json<Value>> {
-    auth.read(cx, Inspect)?;
+    let _ = auth.read(cx, Inspect)?;
     let h = hold(&mut db, id).await?;
     let show = event(&mut db, h.event_id).await?;
     if h.caller != caller(cx, &auth)? || show.org_id != org {

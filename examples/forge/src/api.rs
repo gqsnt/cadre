@@ -17,7 +17,11 @@ pub struct Page {
     #[garde(range(min = 1))]
     before: Option<i64>,
 }
-pub async fn list(cx: &Cx, (org, id): (i64, i64), (mut db, auth): Session) -> Result<Json<Value>> {
+pub async fn list(
+    cx: &Cx,
+    (org, id): (OrgId, ProjectId),
+    (mut db, auth): Session,
+) -> Result<Json<Value>> {
     let query = Validated::<Page>::from_query(cx)?;
     let p = Project::filter_by_id(id)
         .first()
@@ -38,7 +42,7 @@ async fn releases(
     let f = Release::fields();
     let mut releases = vec![];
     for r in Release::filter(f.project().eq(id))
-        .filter(f.id().lt(query.before.unwrap_or(i64::MAX)))
+        .filter(f.id().lt(ReleaseId::new(query.before.unwrap_or(i64::MAX))?))
         .order_by(f.id().desc())
         .limit(50)
         .exec(&mut *db)
@@ -52,7 +56,7 @@ async fn releases(
 
 pub async fn draft(
     cx: &Cx,
-    (org, id): (i64, i64),
+    (org, id): (OrgId, ProjectId),
     (mut db, auth): Session,
     ValidatedJson(input): ValidatedJson<Draft>,
 ) -> Result<(StatusCode, Json<Value>)> {
@@ -108,8 +112,8 @@ impl Repository {
 #[derive(Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
 struct Event {
-    #[garde(range(min = 1))]
-    project: i64,
+    #[garde(skip)]
+    project: ProjectId,
     #[garde(range(min = 1))]
     run_id: i64,
     #[garde(range(min = 1))]

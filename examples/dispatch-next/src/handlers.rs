@@ -252,18 +252,27 @@ pub async fn advance(
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     lock(&mut tx, t).await?;
-    let mut s = Shipment::in_tenant(t, id)
+    let s = Shipment::in_tenant(t, id)
         .first()
         .exec(&mut tx)
         .await?
         .ok_or_else(not_found)?;
-    auth.authorize_in_tx(cx, &mut tx, OperateShipment, &s)
-        .await?;
-    let stage = input.into_inner().stage;
+    let proof = auth.write(cx, &mut tx, OperateShipment.on(s)).await?;
+    advance_shipment(proof, input.into_inner().stage).await?;
+    tx.commit().await?;
+    saved(cx, r.label.url((t, id))?, "Carrier observation recorded.").await
+}
+
+async fn advance_shipment(
+    proof: Proof<'_, '_, OperateShipment>,
+    stage: ShipmentStatus,
+) -> Result<()> {
+    let (tx, mut s, _) = proof.into_parts();
+    let (t, id) = (s.tenant_id, s.id);
     if Pickup::filter(Pickup::fields().shipment_id().eq(id))
         .filter(Pickup::fields().tenant_id().eq(t))
         .first()
-        .exec(&mut tx)
+        .exec(tx)
         .await?
         .is_none()
         || stage == ShipmentStatus::Cancelled
@@ -271,10 +280,9 @@ pub async fn advance(
     {
         return Err(Conflict("Book a pickup before advancing tracking.").into());
     }
-    observe(&mut tx, &mut s, &format!("sim-{id}-{stage:?}"), stage).await?;
-    tx.commit().await?;
-    saved(cx, r.label.url((t, id))?, "Carrier observation recorded.").await
+    observe(tx, &mut s, &format!("sim-{id}-{stage:?}"), stage).await
 }
+
 pub async fn cancel(
     cx: &Cx,
     (t, id): (TenantId, ShipmentId),

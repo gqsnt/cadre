@@ -15,32 +15,35 @@ use cadre::{
     auth::{Access, TenantScope},
     prelude::*,
 };
+use models::{OrgId, ProjectId, ReleaseId};
+
+type ReleasePath = (OrgId, ProjectId, ReleaseId);
 
 #[derive(Clone)]
 struct Routes {
     root: Scope,
     health: HealthRoutes,
     home: Endpoint<Get>,
-    changelog: Endpoint<Get, (i64,)>,
+    changelog: Endpoint<Get, (ProjectId,)>,
     css: Endpoint<Get>,
     login: Endpoint<Get>,
     signin: Endpoint<Post>,
     logout: Endpoint<Post>,
-    projects: Endpoint<Get, (i64,)>,
-    release: Endpoint<Get, (i64,)>,
-    settings: Endpoint<Get, (i64, i64)>,
+    projects: Endpoint<Get, (OrgId,)>,
+    release: Endpoint<Get, (ReleaseId,)>,
+    settings: Endpoint<Get, (OrgId, ProjectId)>,
     reviews: Endpoint<Get>,
     operations: Endpoint<Get>,
-    new: Endpoint<Post, (i64, i64)>,
-    edit: Endpoint<Post, handlers::Path>,
-    request: Endpoint<Post, handlers::Path>,
-    review: Endpoint<Post, handlers::Path>,
-    manage: Endpoint<Post, handlers::Path>,
-    configure: Endpoint<Post, (i64, i64)>,
-    assign: Endpoint<Post, handlers::Path>,
-    retry: Endpoint<Post, handlers::Path>,
-    list: Endpoint<Get, (i64, i64)>,
-    draft: Endpoint<Post, (i64, i64)>,
+    new: Endpoint<Post, (OrgId, ProjectId)>,
+    edit: Endpoint<Post, ReleasePath>,
+    request: Endpoint<Post, ReleasePath>,
+    review: Endpoint<Post, ReleasePath>,
+    manage: Endpoint<Post, ReleasePath>,
+    configure: Endpoint<Post, (OrgId, ProjectId)>,
+    assign: Endpoint<Post, (OrgId, ProjectId, i64)>,
+    retry: Endpoint<Post, (OrgId, ProjectId, i64)>,
+    list: Endpoint<Get, (OrgId, ProjectId)>,
+    draft: Endpoint<Post, (OrgId, ProjectId)>,
     builds: Endpoint<Post>,
     org: TenantScope,
     api: TenantScope,
@@ -49,11 +52,14 @@ struct Routes {
 impl Default for Routes {
     fn default() -> Self {
         let root = Scope::root();
-        let org = root.lit("orgs").param::<i64>("org");
-        let project = org.lit("projects").param::<i64>("project");
-        let release = project.lit("releases").param::<i64>("id");
-        let api = root.lit("api").lit("v1").lit("orgs").param::<i64>("org");
-        let collection = api.lit("projects").param::<i64>("project").lit("releases");
+        let org = root.lit("orgs").param::<OrgId>("org");
+        let project = org.lit("projects").param::<ProjectId>("project");
+        let release = project.lit("releases").param::<ReleaseId>("id");
+        let api = root.lit("api").lit("v1").lit("orgs").param::<OrgId>("org");
+        let collection = api
+            .lit("projects")
+            .param::<ProjectId>("project")
+            .lit("releases");
         Self {
             health: HealthRoutes::under(&root),
             home: root.get(),

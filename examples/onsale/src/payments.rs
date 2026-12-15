@@ -127,7 +127,7 @@ async fn capture(tx: &mut Tx<'_>, jobs: &Job<Work>, input: &Capture) -> Result<&
             .exec(tx)
             .await?;
         for line in lines(tx, h.id).await? {
-            if sql::statement("UPDATE categories SET sold=sold+$1 WHERE id=$2 AND event_id=$3 AND sold+$1 <= capacity").bind(line.quantity).bind(line.category_id).bind(show.id).exec(tx).await?!=1{
+            if sql::statement("UPDATE categories SET sold=sold+$1 WHERE id=$2 AND event_id=$3 AND sold+$1 <= capacity").bind(line.quantity).bind(line.category_id).bind(show.id.get()).exec(tx).await?!=1{
  return Err(conflict("Inventory changed during capture."))
  }
         }

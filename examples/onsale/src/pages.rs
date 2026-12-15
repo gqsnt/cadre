@@ -113,7 +113,7 @@ pub fn events(cx: &Cx, r: Routes, (mut db, auth): Inputs) -> BoxView<'_> {
                 let status = if sold_out{"Sold out"} else {e.status(now)};
                 <article class="listing">
                     <a href=(r.detail.url(e.slug.clone())?)>
-                    <div class="poster" data-art=((e.id%4).to_string())>
+                    <div class="poster" data-art=((e.id.get()%4).to_string())>
                         <div class="insignia" aria-hidden="true"></div>
                         <span class="stamp">(e.starts.strftime("%d %b").to_string())</span>
                     <h2>(&e.title)</h2></div>
@@ -139,7 +139,7 @@ pub fn detail(cx: &Cx, slug: String, r: Routes, (mut db, auth): Inputs) -> BoxVi
         <a href=(r.events.url_static())>"← Live calendar"</a>
         <div class="columns">
             <section>
-                <div class="poster" data-art=((e.id%4).to_string())><div class="insignia" aria-hidden="true"></div><span class="stamp">(e.starts.strftime("%d %b").to_string())</span><h1>(&e.title)</h1></div>
+                <div class="poster" data-art=((e.id.get()%4).to_string())><div class="insignia" aria-hidden="true"></div><span class="stamp">(e.starts.strftime("%d %b").to_string())</span><h1>(&e.title)</h1></div>
                 <h2>(&e.venue)</h2><p>(date(e.starts))</p><p>(&e.terms)</p>
             </section>
             <section class="sheet">
@@ -279,14 +279,14 @@ pub fn tickets(cx: &Cx, r: Routes, (mut db, auth): Inputs) -> BoxView<'_> {
         }
         for (invite,e,t) in wallet.invitations {
             <form class="sheet" (r.accept.url(invite.id)?.form_attrs())>
-                (auth.csrf_field(cx)?)<h2>(&e.title)" · Ticket #"(t.id)</h2><p>(date(e.starts))</p>button("Accept transfer")
+                (auth.csrf_field(cx)?)<h2>(&e.title)" · Ticket #"(t.id.get())</h2><p>(date(e.starts))</p>button("Accept transfer")
             </form>
         }
         if wallet.owned.is_empty() {<p>"No tickets in your wallet. After payment, refresh to check issuance."</p>}
         <div class="columns">
             for (t,e,c,invite) in wallet.owned {
                 <article class="stub">
-                    <div class="bar"><b>"#"(t.id)" · "(&c.name)</b><span>(t.state.clone())</span></div>
+                    <div class="bar"><b>"#"(t.id.get())" · "(&c.name)</b><span>(t.state.clone())</span></div>
                     <h2>(&e.title)</h2><p>(&e.venue)" · "(date(e.starts))</p>
                     if t.state == "valid" {
                         <code class="token">(t.token)</code>
@@ -303,7 +303,7 @@ pub fn tickets(cx: &Cx, r: Routes, (mut db, auth): Inputs) -> BoxView<'_> {
             }
         </div>
         for sent in Transfer::filter(Transfer::fields().sender().eq(u.id)).filter(Transfer::fields().state().eq("accepted")).exec(&mut db).await? {
-            <p>"Ticket #"(sent.ticket_id)" transferred to "(sent.recipient)". Your old token is void."</p>
+            <p>"Ticket #"(sent.ticket_id.get())" transferred to "(sent.recipient)". Your old token is void."</p>
         }
         <h2>"Receipts & holds"</h2>
         if wallet.receipts.is_empty() {<p>"No reservations yet."</p>}
@@ -427,7 +427,7 @@ pub fn office(
         for s in data {
             let e = &s.show;
             <article class="sheet">
-                <div class="bar"><span class="tag">(e.status(now))" · #"(e.id)</span>
+                <div class="bar"><span class="tag">(e.status(now))" · #"(e.id.get())</span>
                     if e.state == "draft" {
                         <form (r.publish.url((org,e.id))?.form_attrs())>(auth.csrf_field(cx)?)button("Publish sale")</form>
                     } else {
@@ -458,7 +458,7 @@ pub fn office(
                     <h3>"Orders"</h3>
                     for (o,u,amount) in s.orders{<p>"#"(o.id)" · "(u.email)" · "(money(amount))" · " (if o.issued{"Issued"} else {"Issuing"})</p>}
                     for t in s.tickets {
-                        <div class="bar"><span>"Ticket #"(t.id)" / Order #"(t.order_id)" · "(&t.state)" · "(money(t.amount))</span>
+                        <div class="bar"><span>"Ticket #"(t.id.get())" / Order #"(t.order_id)" · "(&t.state)" · "(money(t.amount))</span>
                             if t.state == "valid" {
                                 <form (r.refund.url((org,e.id,t.id))?.form_attrs())>(auth.csrf_field(cx)?)button(variant: ButtonVariant::Outline, "Refund ticket")</form>
                             }
@@ -475,7 +475,7 @@ pub fn office(
     }.boxed())
 }
 
-pub fn gate(cx: &Cx, id: i64, r: Routes, (mut db, auth): Inputs) -> BoxView<'_> {
+pub fn gate(cx: &Cx, id: EventId, r: Routes, (mut db, auth): Inputs) -> BoxView<'_> {
     shell(cx, r.clone(), Some(auth), "Scanner", view! {
         let e = gate_access(&mut db,auth.user(cx)?.id,id).await?;
         <section class="gate">

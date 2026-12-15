@@ -197,15 +197,15 @@ fn same_decisions() {
     let keys = [
         None,
         Some(ScopeGrant {
-            project: 10,
+            project: ProjectId::new(10).unwrap(),
             write: false,
         }),
         Some(ScopeGrant {
-            project: 10,
+            project: ProjectId::new(10).unwrap(),
             write: true,
         }),
         Some(ScopeGrant {
-            project: 11,
+            project: ProjectId::new(11).unwrap(),
             write: true,
         }),
     ];
@@ -220,17 +220,17 @@ fn same_decisions() {
             None,
             Some(Membership {
                 id: 1,
-                org: 4,
+                org: OrgId::new(4).unwrap(),
                 user: 1,
             }),
             Some(Membership {
                 id: 1,
-                org: 5,
+                org: OrgId::new(5).unwrap(),
                 user: 1,
             }),
             Some(Membership {
                 id: 1,
-                org: 4,
+                org: OrgId::new(4).unwrap(),
                 user: 2,
             }),
         ] {
@@ -238,8 +238,8 @@ fn same_decisions() {
                 for (project, account) in [(10, 1), (11, 1), (10, 2)] {
                     let access = AccessRecord {
                         project: Project {
-                            id: 10,
-                            org: 4,
+                            id: ProjectId::new(10).unwrap(),
+                            org: OrgId::new(4).unwrap(),
                             name: String::new(),
                             description: String::new(),
                             public: false,
@@ -250,12 +250,12 @@ fn same_decisions() {
                             id: 1,
                             generation: 1,
                             role: role.to_owned(),
-                            project,
+                            project: ProjectId::new(project).unwrap(),
                             user: account,
                         },
                     };
                     if let Some(scope) = &key
-                        && m.as_ref().is_some_and(|m| m.org == 4 && m.user == 1)
+                        && m.as_ref().is_some_and(|m| m.org.get() == 4 && m.user == 1)
                     {
                         assert_eq!(
                             Evaluate::decide(BearerProbe, &user, grant(), (m.as_ref(), &access)),
@@ -276,7 +276,7 @@ fn same_decisions() {
                         && project == 10
                         && account == 1
                         && key.is_none()
-                        && m.as_ref().is_some_and(|m| m.org == 4 && m.user == 1)
+                        && m.as_ref().is_some_and(|m| m.org.get() == 4 && m.user == 1)
                     {
                         assert_eq!(
                             Evaluate::decide(SessionProbe, &user, grant(), (m.as_ref(), &access)),
@@ -327,8 +327,8 @@ fn same_decisions() {
                                 seat: access.seat.clone(),
                             },
                             release: Release {
-                                id: 1,
-                                project,
+                                id: ReleaseId::new(1).unwrap(),
+                                project: ProjectId::new(project).unwrap(),
                                 author,
                                 revision: 1,
                                 status: "draft".into(),
@@ -336,7 +336,7 @@ fn same_decisions() {
                         };
                         compare!(counts, user, grant(), (m.as_ref(), &d), EditDraft);
                         let actual = Evaluate::decide(CastReview, &user, grant(), (m.as_ref(), &d));
-                        if project == access.project.id {
+                        if project == access.project.id.get() {
                             counts.compare(
                                 Evaluate::decide(
                                     prior::CastReview(author),

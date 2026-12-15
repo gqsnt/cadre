@@ -153,23 +153,13 @@ pub async fn buy(
         .ok_or_else(missing)?;
     let mut tx = db.begin().await?;
     let show = lock_event(&mut tx, id).await?;
-    let uid = auth.user(cx)?.id;
-    auth.authorize_in_tx(cx, &mut tx, Personal, &AccessTo::Account(uid))
-        .await?;
+    let account = AccessTo::Account(auth.user(cx)?.id);
+    let buyer = auth.write(cx, &mut tx, Personal.on(account)).await?;
     let cart = Cart {
         floor: input.floor,
         balcony: input.balcony,
     };
-    let h = match reserve(
-        &mut tx,
-        &show,
-        uid,
-        &format!("buyer/{uid}"),
-        &input.key,
-        &cart,
-    )
-    .await
-    {
+    let h = match reserve_for_buyer(buyer, show, &input.key, &cart).await {
         Ok(h) => h,
         Err(e) if e.downcast_ref::<Problem>().is_some() => {
             tx.rollback().await?;
@@ -234,9 +224,30 @@ pub struct Recipient {
     recipient: String,
 }
 flash_fields!(Recipient{recipient=>RECIPIENT});
+impl cadre::Resource for Ticket {
+    type TenantId = OrgId;
+    fn tenant_id(&self) -> Option<&OrgId> {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct OfferTicket;
+impl Action for OfferTicket {
+    type On = Write<Global<Backend, Ticket>, ByKey<TicketId>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.is_session() && cx.user.id == cx.target.owner)
+    }
+}
+impl Load<OfferTicket> for Ticket {
+    async fn load(tx: &mut Tx<'_>, _: &User, _: OfferTicket, id: TicketId) -> Result<Self> {
+        lock_ticket(tx, id).await
+    }
+}
+
 pub async fn transfer(
     cx: &Cx,
-    id: i64,
+    id: TicketId,
     r: Routes,
     (mut db, auth, jobs): WithWork,
     form: FlashForm<Recipient>,
@@ -248,12 +259,8 @@ pub async fn transfer(
     };
     let email = input.recipient.to_lowercase();
     let mut tx = db.begin().await?;
-    let ticket = lock_ticket(&mut tx, id).await?;
-    let account = AccessTo::Account(ticket.owner);
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, Personal, &account)
-        .await?;
-    if ticket.state != "valid" {
+    let proof = auth.write(cx, &mut tx, OfferTicket.on(id)).await?;
+    if proof.resource().state != "valid" {
         return Err(conflict("Only unused tickets can transfer."));
     }
     if proof.user().email == email {
@@ -267,21 +274,7 @@ pub async fn transfer(
         )
         .await;
     }
-    invalidate_invitations(&mut tx, id).await?;
-    Transfer::create()
-        .ticket_id(id)
-        .sender(ticket.owner)
-        .recipient(&email)
-        .state("offered")
-        .exec(&mut tx)
-        .await?;
-    work::notify(
-        &mut tx,
-        &jobs,
-        &email,
-        "A ticket is waiting. Accept it in My tickets.",
-    )
-    .await?;
+    offer_ticket(proof, &email, &jobs).await?;
     tx.commit().await?;
     done(
         cx,
@@ -290,7 +283,31 @@ pub async fn transfer(
     )
     .await
 }
-async fn invalidate_invitations(tx: &mut Tx<'_>, id: i64) -> Result<()> {
+async fn offer_ticket(
+    proof: Proof<'_, '_, OfferTicket>,
+    email: &str,
+    jobs: &Job<Work>,
+) -> Result<()> {
+    let (tx, ticket, _) = proof.into_parts();
+    invalidate_invitations(tx, ticket.id).await?;
+    Transfer::create()
+        .ticket_id(ticket.id)
+        .sender(ticket.owner)
+        .recipient(email)
+        .state("offered")
+        .exec(tx)
+        .await?;
+    work::notify(
+        tx,
+        jobs,
+        email,
+        "A ticket is waiting. Accept it in My tickets.",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn invalidate_invitations(tx: &mut Tx<'_>, id: TicketId) -> Result<()> {
     Transfer::filter(Transfer::fields().ticket_id().eq(id))
         .filter(Transfer::fields().state().eq("offered"))
         .update()
@@ -299,44 +316,75 @@ async fn invalidate_invitations(tx: &mut Tx<'_>, id: i64) -> Result<()> {
         .await?;
     Ok(())
 }
-pub async fn accept(cx: &Cx, id: i64, r: Routes, (mut db, auth): Inputs) -> Result<SeeOther> {
-    let mut tx = db.begin().await?;
-    let tid = Transfer::filter(Transfer::fields().id().eq(id))
-        .select(Transfer::fields().ticket_id())
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(missing)?;
-    let ticket = lock_ticket(&mut tx, tid).await?;
-    let invitation = Transfer::filter(Transfer::fields().id().eq(id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(missing)?;
-    let email = AccessTo::Email(invitation.recipient);
-    let proof = auth.authorize_in_tx(cx, &mut tx, Personal, &email).await?;
-    if ticket.owner != invitation.sender || ticket.state != "valid" || invitation.state != "offered"
-    {
-        return Err(conflict("This invitation is no longer available."));
+struct TransferTarget {
+    ticket: Ticket,
+    invitation: Transfer,
+}
+impl cadre::Resource for TransferTarget {
+    type TenantId = OrgId;
+    fn tenant_id(&self) -> Option<&OrgId> {
+        None
     }
-    Ticket::filter(Ticket::fields().id().eq(tid))
-        .update()
-        .owner(proof.user().id)
-        .token(token()?)
-        .exec(&mut tx)
-        .await?;
-    Transfer::filter(Transfer::fields().id().eq(id))
-        .update()
-        .state("accepted")
-        .exec(&mut tx)
-        .await?;
-    tx.commit().await?;
+}
+#[derive(Clone, Copy, Default)]
+struct AcceptTransfer;
+impl Action for AcceptTransfer {
+    type On = Write<Global<Backend, TransferTarget>, ByKey<TransferId>>;
+    fn decide(self, cx: &Check<Self>) -> Decision {
+        Decision::allow_if(cx.is_session() && cx.user.email == cx.target.invitation.recipient)
+    }
+}
+impl Load<AcceptTransfer> for TransferTarget {
+    async fn load(tx: &mut Tx<'_>, _: &User, _: AcceptTransfer, id: TransferId) -> Result<Self> {
+        // All changes to the invitation serialize on its ticket. Re-read after locking.
+        let tid = Transfer::filter(Transfer::fields().id().eq(id))
+            .select(Transfer::fields().ticket_id())
+            .first()
+            .exec(tx)
+            .await?
+            .ok_or_else(missing)?;
+        let ticket = lock_ticket(tx, tid).await?;
+        let invitation = Transfer::filter(Transfer::fields().id().eq(id))
+            .filter(Transfer::fields().ticket_id().eq(ticket.id))
+            .first()
+            .exec(tx)
+            .await?
+            .ok_or_else(missing)?;
+        Ok(Self { ticket, invitation })
+    }
+}
+pub async fn accept(
+    cx: &Cx,
+    id: TransferId,
+    r: Routes,
+    (mut db, auth): Inputs,
+) -> Result<SeeOther> {
+    cx.execute(accept_transfer, auth, &mut db, id, ()).await?;
     done(
         cx,
         r.tickets.url_static(),
         "Transfer accepted. The previous token is void.",
     )
     .await
+}
+async fn accept_transfer(proof: Proof<'_, '_, AcceptTransfer>, (): ()) -> Result<()> {
+    let (tx, TransferTarget { ticket, invitation }, recipient) = proof.into_parts();
+    if ticket.owner != invitation.sender || ticket.state != "valid" || invitation.state != "offered"
+    {
+        return Err(conflict("This invitation is no longer available."));
+    }
+    Ticket::filter(Ticket::fields().id().eq(ticket.id))
+        .update()
+        .owner(recipient.id)
+        .token(token()?)
+        .exec(tx)
+        .await?;
+    Transfer::filter(Transfer::fields().id().eq(invitation.id))
+        .update()
+        .state("accepted")
+        .exec(tx)
+        .await?;
+    Ok(())
 }
 
 #[derive(Deserialize, Validate)]
@@ -431,15 +479,20 @@ pub async fn create(
     tx.commit().await?;
     done(cx, target, "Draft saved. Publish to list this show.").await
 }
-pub async fn publish(cx: &Cx, ids: (OrgId, i64), r: Routes, inputs: Inputs) -> Result<SeeOther> {
+pub async fn publish(
+    cx: &Cx,
+    ids: (OrgId, EventId),
+    r: Routes,
+    inputs: Inputs,
+) -> Result<SeeOther> {
     change(cx, ids, r, inputs, "draft", "published").await
 }
-pub async fn close(cx: &Cx, ids: (OrgId, i64), r: Routes, inputs: Inputs) -> Result<SeeOther> {
+pub async fn close(cx: &Cx, ids: (OrgId, EventId), r: Routes, inputs: Inputs) -> Result<SeeOther> {
     change(cx, ids, r, inputs, "published", "closed").await
 }
 async fn change(
     cx: &Cx,
-    (org, id): (OrgId, i64),
+    (org, id): (OrgId, EventId),
     r: Routes,
     (mut db, auth): Inputs,
     from: &str,
@@ -447,26 +500,31 @@ async fn change(
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     let show = lock_event(&mut tx, id).await?;
-    auth.authorize_in_tx(cx, &mut tx, ManageEvent, &show)
-        .await?;
+    let proof = auth.write(cx, &mut tx, ManageEvent.on(show)).await?;
+    change_sale(proof, from, to).await?;
+    tx.commit().await?;
+    done(cx, r.office.url(org)?, &format!("Show {to}.")).await
+}
+
+async fn change_sale(proof: Proof<'_, '_, ManageEvent>, from: &str, to: &str) -> Result<()> {
+    let (tx, show, _) = proof.into_parts();
     if show.state != from {
         return Err(conflict("Show changed. Reload the organizer page."));
     }
-    Event::filter(Event::fields().id().eq(id))
+    Event::filter(Event::fields().id().eq(show.id))
         .update()
         .state(to)
-        .exec(&mut tx)
+        .exec(tx)
         .await?;
     if to == "closed" {
-        Hold::filter(Hold::fields().event_id().eq(id))
+        Hold::filter(Hold::fields().event_id().eq(show.id))
             .filter(Hold::fields().state().eq("held"))
             .update()
             .state("expired")
-            .exec(&mut tx)
+            .exec(tx)
             .await?;
     }
-    tx.commit().await?;
-    done(cx, r.office.url(org)?, &format!("Show {to}.")).await
+    Ok(())
 }
 #[derive(Deserialize, Validate)]
 pub struct Announcement {
@@ -475,19 +533,20 @@ pub struct Announcement {
 }
 pub async fn notify(
     cx: &Cx,
-    (org, id): (OrgId, i64),
+    (org, id): (OrgId, EventId),
     r: Routes,
     (mut db, auth, jobs): (Db, Session, Job<Broadcast>),
     form: ValidatedForm<Announcement>,
 ) -> Result<SeeOther> {
     let mut tx = db.begin().await?;
     let e = event(&mut tx, id).await?;
-    let proof = auth.authorize_in_tx(cx, &mut tx, ManageEvent, &e).await?;
-    jobs.delegated(ActorId::from_display(proof.user().id))
+    let proof = auth.write(cx, &mut tx, ManageEvent.on(e)).await?;
+    let (writer, show, actor) = proof.into_parts();
+    jobs.delegated(ActorId::from_display(actor.id))
         .enqueue(
-            &mut tx,
+            writer,
             Broadcast {
-                event_id: id,
+                event_id: show.id,
                 message: form.into_inner().message,
             },
         )
@@ -513,7 +572,7 @@ impl ScopedResource for RefundTarget {
 struct RefundTicket;
 
 impl Action for RefundTicket {
-    type On = Write<RefundTarget, ByKey<(i64, i64)>>;
+    type On = Write<RefundTarget, ByKey<(EventId, TicketId)>>;
     fn decide(self, cx: &Check<Self>) -> Decision {
         cx.check_tenant(Manage)
     }
@@ -524,7 +583,7 @@ impl Load<RefundTicket> for RefundTarget {
         tx: &mut Tx<'_>,
         _: &User,
         _: RefundTicket,
-        (event_id, ticket_id): (i64, i64),
+        (event_id, ticket_id): (EventId, TicketId),
     ) -> Result<Self> {
         let ticket = lock_ticket(tx, ticket_id).await?;
         let event = event(tx, event_id).await?;
@@ -537,7 +596,7 @@ impl Load<RefundTicket> for RefundTarget {
 
 pub async fn refund(
     cx: &Cx,
-    (org, id, tid): (OrgId, i64, i64),
+    (org, id, tid): (OrgId, EventId, TicketId),
     r: Routes,
     (mut db, auth, jobs): WithWork,
 ) -> Result<SeeOther> {
@@ -577,7 +636,11 @@ async fn refund_ticket(grant: Proof<'_, '_, RefundTicket>, jobs: &Job<Work>) -> 
     Ok(())
 }
 
-pub async fn gate_access(db: &mut dyn toasty::Executor, user: UserId, id: i64) -> Result<Event> {
+pub async fn gate_access(
+    db: &mut dyn toasty::Executor,
+    user: UserId,
+    id: EventId,
+) -> Result<Event> {
     let e = event(db, id).await?;
     if e.state == "draft"
         || Assignment::filter(Assignment::fields().event_id().eq(id))
@@ -605,7 +668,7 @@ pub struct Scan {
 }
 pub async fn scan(
     cx: &Cx,
-    id: i64,
+    id: EventId,
     r: Routes,
     (mut db, auth): Inputs,
     form: ValidatedForm<Scan>,

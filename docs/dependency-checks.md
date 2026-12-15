@@ -159,12 +159,22 @@ Import `cadre::prelude::*`. Implement [Action](../crates/cadre-auth/src/rules.rs
 | Read a tenant collection | `Read<Within<B>>` | `auth.read(cx, Browse)?.tenant_id()` |
 | Create before a record exists | `Write<Within<B>>` | `auth.write(cx, &mut tx, CreateShipment).await?` |
 | Check a supplied record | `Write<Incident>` | `auth.write(cx, &mut tx, action.on(incident)).await?` |
-| Require transactional lookup | `Write<DraftTarget, ByKey<Path>>` | `cx.execute(revise, auth, &mut db, path, edit).await?` |
+| Require transactional lookup | `Write<DraftTarget, ByKey<ReleasePath>>` | `cx.execute(revise, auth, &mut db, path, edit).await?` |
 | Look up a global record | `Write<Class, ByKey<SessionId>>` | `cx.execute(booking::reserve, auth, &mut db, session_id, &notices).await?` |
 | Recheck in a worker | `Write<Invoice, AllowJobs>` | `auth.authorize_action_in(&mut tx, ApproveRefund, &invoice).await?` |
 | Check an owner without a tenant | `Write<Global<StarterAuth, Account>>` | [Starter Kit](../examples/starter-kit/src/auth.rs) |
 
 Implement `ScopedResource` once for a tenant record. Its backend and tenant must agree with the route. Implement `MemberOf` on the membership row so `tenant_for(user)` returns a tenant only for the matching user. Managed auth validates this relationship on lookup, recheck and key issuance. A scoped policy receives a checked member. A missing or mismatched membership cannot satisfy the policy. Global records implement `Resource` and return `None` from `tenant_id`. Global checks reject scoped rows and have no member. [Onsale](../examples/onsale/src/auth.rs) shares a tenant rule with its event rule through `cx.check_tenant(Manage)`.
+
+#### Local check or command?
+
+Look at the function that changes state. If it needs a specific authorization decision, give it a `Proof` of that action. The caller passes the proof with the input. The command gets the actor, target and transaction from the proof.
+
+- **The handler has a key.** Use `cx.execute` to open a transaction, load, authorize, run and commit. [Gazette](../examples/gazette/src/handlers/desk.rs) passes a slug and a validated form to [approve](../examples/gazette/src/handlers/desk/commands.rs). The loader is shared by the story actions. Approval still requires `ReviewStory` and checks that the revision belongs to that story.
+- **The handler owns the transaction.** Use `auth.write` to lend it to a command. [Onsale](../examples/onsale/src/api.rs) supplies the locked event to `ManageEvent`. The [partner reservation](../examples/onsale/src/sales.rs) gets the event and live payer from the same proof. A buyer uses a personal account and public inventory instead.
+- **The check ends here.** Use `authorize_in_tx` for local checks on a supplied record. It releases the transaction borrow immediately. A check can guard access to a receipt, establish the caller's role, or precede a different permission. It cannot provide the owned proof a command requires.
+
+Rust warns when a statement drops the result of `auth.write(...).await?` or `auth.read(...)?`. Both return the same `Proof` type. An intentional read gate can use `let _ = auth.read(cx, Inspect)?;`. Keep the `?` so a refusal still propagates. The warning catches accidental discards. Explicit drops remain possible.
 
 #### Passing authority to a command
 
@@ -197,6 +207,8 @@ impl<A: Action<On = ClassWrite>> Load<A> for TaughtSession {
 }
 ```
 
+Use distinct ID types from the route through the model. [Forge](../examples/forge/src/lib.rs) uses `type ReleasePath = (OrgId, ProjectId, ReleaseId)`. [Onsale](../examples/onsale/src/models.rs) uses `cadre::id_types!` for event, ticket and transfer IDs. Its refund key is `(EventId, TicketId)`. Reversing the arguments fails at compile time. Another ticket ID still has the right type, so the loader checks the relationship in the database. The ID parser accepts canonical positive decimal values. Keep raw integers at boundaries such as SQL parameters.
+
 A keyed write preserves the target's backend and scope. The loader receives the transaction and admitted user before the live authorization check. Keep it to lookup, relationship checks and locks. Perform mutations in the command after authorization.
 
 - [Atelier](../examples/atelier/src/auth.rs) shares one loader between booking, cancellation and attendance. Booking and joining the queue share `BookSeat`. [The commands](../examples/atelier/src/booking.rs) enforce capacity and order.
@@ -205,7 +217,7 @@ A keyed write preserves the target's backend and scope. The loader receives the 
 
 A write proof owns the checked target and actor. Calling `into_parts()` consumes it and returns the exclusive transaction borrow, the target (or tenant ID) and the actor. A read proof borrows its inputs and cannot yield a writer. The database defaults to `PrimaryDb`. A keyed action selects one database. For a secondary database, use `ByKey<Key, D>` and implement `Load<A>` with `&mut Tx<'_, D>`. The command's `Proof<'_, '_, A>` infers `D`. For a supplied target on a secondary database, specify `Proof<'_, '_, A, D>` explicitly. Both require a backend implementing `AuthRecheck<Tx<'_, D>>`. Managed auth supports this check on `PrimaryDb` only. Cadre checks that the transaction belongs to this request and database. Each database commits independently.
 
-Rust checks action, database, target type, lifetime and single consumption. A supplied row may be stale. The application still owns lookup correctness, resource privacy, conditional updates, transaction isolation and which SQL runs after unpacking a proof. Forge keeps its revision comparison and uniqueness constraint. A proof cannot validate a message body or make an external service transactionally atomic.
+Rust checks action, database, target type, lifetime and at-most-once consumption. A supplied row may be stale. The application still owns lookup correctness, resource privacy, conditional updates, transaction isolation and which SQL runs after unpacking a proof. Forge keeps its revision comparison and uniqueness constraint. A proof cannot validate a message body or make an external service transactionally atomic.
 
 #### Selecting one operation
 

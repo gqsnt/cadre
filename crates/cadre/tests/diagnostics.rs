@@ -1993,6 +1993,67 @@ fn keyed_write_diagnostics() {
 }
 
 #[test]
+fn command_keys_distinguish_id_roles() {
+    // Change only the key. Both IDs are positive integers on the wire.
+    let good = format!("cadre::id_types!(EventId, TicketId);\n{AUTH_COMMANDS}")
+        .replace("Slot>,ByKey<u64>", "Slot>,ByKey<(EventId, TicketId)>")
+        .replace("_:Reserve,_:u64", "_:Reserve,_:(EventId, TicketId)")
+        .replace("cx.execute(reserve,auth,db,7,())",
+            "let event=EventId::new(1)?; let ticket=TicketId::new(2)?;\n    cx.execute(reserve,auth,db,(event,ticket),())");
+    let (ok, errors) = compile(&good);
+    assert!(ok, "{errors}");
+    let swapped = good.replace("(event,ticket)", "(ticket,event)");
+    let (ok, errors) = compile(&swapped);
+    assert!(
+        !ok && errors.contains("expected `EventId`, found `TicketId`")
+            && errors.contains("expected `TicketId`, found `EventId`"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn discarding_a_command_proof_is_visible() {
+    let source = format!(
+        r#"{AUTH_COMMANDS}
+#[deny(unused_must_use)]
+async fn check(cx:&Cx, auth:Auth<Backend>, tx:&mut Tx<'_>)->Result<()> {{
+    auth.write(cx, tx, Edit.on(7)).await?;
+    Ok(())
+}}
+"#
+    );
+    let (ok, errors) = compile(&source);
+    assert!(
+        !ok && errors.contains("unused `cadre::Proof`")
+            && errors.contains("pass the proof to a command"),
+        "{errors}"
+    );
+    let explicit = source.replace("    auth.write(cx, tx,", "    let _ = auth.write(cx, tx,");
+    let (ok, errors) = compile(&explicit);
+    assert!(ok, "{errors}");
+}
+
+#[test]
+fn supplied_record_points_to_write() {
+    let source = format!(
+        r#"{AUTH_COMMANDS}
+async fn change(g:Proof<'_,'_,Access>,_:())->Result<()>{{let _=g.into_parts();Ok(())}}
+async fn invalid(cx:&Cx,auth:Auth<Backend>,db:&mut Db)->Result<()> {{
+    cx.execute(change,auth,db,Incident,()).await
+}}
+"#
+    );
+    let (ok, errors) = compile(&source);
+    let first = errors.split("= help:").next().unwrap();
+    assert!(
+        !ok && first.starts_with("error[E0277]: cx.execute requires a keyed action")
+            && first.contains("use auth.write")
+            && first.contains("ByKey"),
+        "{errors}"
+    );
+}
+
+#[test]
 fn keyed_write_corrections_appear_on_the_first_span() {
     // rustc repeats an async bound at the call and await. Keep the remedy on
     // the initial span, before any discussion of lower-level traits.

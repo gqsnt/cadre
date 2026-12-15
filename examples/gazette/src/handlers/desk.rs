@@ -1,10 +1,11 @@
 //! Editorial Desk handlers for writers and editors: story lifecycle, immutable revisions,
 //! optimistic conflict guards, revocable previews, collections curation, and local outbox inspection.
 
+mod commands;
+
 use std::collections::HashMap;
 
 use cadre::{FlashPayload, data::ToastyErrorExt, prelude::*};
-use jiff::SignedDuration;
 use topcoat::{
     router::error::{SeeOther, not_found},
     view::{BoxView, ViewExt, attributes, view},
@@ -12,15 +13,14 @@ use topcoat::{
 
 use crate::{
     auth::{
-        AccessDesk, AuthorStory, CreateStory, EditorialDesk, GazetteAuth, ManageEditorial,
-        ReviewStory, RevokePreview, ViewEditorialAdmin, ViewStoryDesk,
+        AccessDesk, CreateStory, EditorialDesk, GazetteAuth, ManageEditorial, ViewEditorialAdmin,
+        ViewStoryDesk,
     },
     button::{ButtonSize, ButtonVariant, button, button_variants},
     editorial::{
         COVER_MOTIFS, SUPPORTED_ZONES, attach_topics_to_revision_in_tx, estimate_reading_minutes,
         format_sections_text, format_timestamp_in_zone, generate_secret_token, hash_token,
-        is_valid_slug, load_topics_for_revision, normalize_motif, parse_schedule_instant,
-        parse_sections_text, publish_now, slugify,
+        is_valid_slug, load_topics_for_revision, normalize_motif, parse_sections_text, slugify,
     },
     error::GazetteError,
     handlers::{
@@ -1175,110 +1175,27 @@ pub async fn desk_story_edit_submit(
     slug: String,
     routes: AppRoutes,
     (mut db, auth): (Db, Auth<GazetteAuth>),
-    ValidatedForm(input): ValidatedForm<StoryEditForm>,
+    ValidatedForm(form): ValidatedForm<StoryEditForm>,
 ) -> Result<SeeOther> {
-    let form = input.into_inner();
     let sections = parse_sections_text(&form.sections_text)?;
     let reading_minutes = estimate_reading_minutes(&sections);
     let sections_json = serde_json::to_string(&sections)?;
     let motif = normalize_motif(&form.cover_motif);
 
-    let mut tx = db.begin().await?;
-    let story = Story::filter(Story::fields().slug().eq(slug.as_str()))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, AuthorStory, &story)
+    let next_num = cx
+        .execute(
+            commands::save_revision,
+            auth,
+            &mut db,
+            slug.clone(),
+            commands::DraftRevision {
+                form,
+                sections_json,
+                reading_minutes,
+                motif,
+            },
+        )
         .await?;
-    let actor_id = proof.user().id;
-    let now = tx.now_utc();
-
-    if story.version != form.expected_version {
-        return Err(GazetteError::VersionConflict.into());
-    }
-
-    let existing_revs = StoryRevision::filter(StoryRevision::fields().story_id().eq(story.id))
-        .exec(&mut tx)
-        .await?;
-    let max_num = existing_revs
-        .iter()
-        .map(|r| r.revision_number)
-        .max()
-        .unwrap_or(0);
-    let next_num = max_num
-        .checked_add(1)
-        .ok_or_else(|| cadre::Error::msg("revision number overflow"))?;
-    let next_version = story
-        .version
-        .checked_add(1)
-        .ok_or_else(|| cadre::Error::msg("story version overflow"))?;
-
-    // Create a brand new immutable Draft revision.
-    let new_rev = StoryRevision::create()
-        .story_id(story.id)
-        .revision_number(next_num)
-        .author_id(actor_id)
-        .title(form.title.trim().to_owned())
-        .summary(form.summary.trim().to_owned())
-        .sections_json(sections_json)
-        .reading_minutes(reading_minutes)
-        .status(RevisionStatus::Draft)
-        .parent_revision_id(story.latest_revision_id)
-        .created_at(now)
-        .submitted_at(None)
-        .approved_at(None)
-        .published_at(None)
-        .exec(&mut tx)
-        .await?;
-
-    // Optimistic version-guarded update of story pointer.
-    // Note: live_revision_id and scheduled_revision_id are NEVER modified here!
-    let fields = Story::fields();
-    let update = Story::filter(fields.id().eq(story.id))
-        .filter(fields.version().eq(form.expected_version))
-        .update()
-        .latest_revision_id(Some(new_rev.id))
-        .cover_motif(motif)
-        .version(next_version)
-        .updated_at(now);
-    if !cadre::update_one(&mut tx, update).await? {
-        return Err(GazetteError::VersionConflict.into());
-    }
-
-    // Edits after submission supersede an unscheduled Submitted revision so new review is required.
-    if let Some(prev_id) = story.latest_revision_id
-        && Some(prev_id) != story.scheduled_revision_id
-        && Some(prev_id) != story.live_revision_id
-        && let Some(prev_rev) = existing_revs.iter().find(|r| r.id == prev_id)
-        && prev_rev.status == RevisionStatus::Submitted
-    {
-        StoryRevision::filter(StoryRevision::fields().id().eq(prev_id))
-            .update()
-            .status(RevisionStatus::Superseded)
-            .exec(&mut tx)
-            .await?;
-    }
-
-    attach_topics_to_revision_in_tx(&mut tx, new_rev.id, &form.topics_csv).await?;
-
-    let note = if form.edit_note.trim().is_empty() {
-        format!("Saved draft revision #{next_num}")
-    } else {
-        form.edit_note.trim().to_owned()
-    };
-    ReviewEvent::create()
-        .story_id(story.id)
-        .revision_id(new_rev.id)
-        .actor_id(actor_id)
-        .action(ReviewAction::Edited)
-        .note(note)
-        .created_at(now)
-        .exec(&mut tx)
-        .await?;
-
-    tx.commit().await?;
 
     Flash::put_redirect(
         cx,
@@ -1434,91 +1351,16 @@ pub async fn desk_story_submit(
     slug: String,
     routes: AppRoutes,
     (mut db, auth): (Db, Auth<GazetteAuth>),
-    ValidatedForm(input): ValidatedForm<RevisionActionForm>,
+    ValidatedForm(form): ValidatedForm<RevisionActionForm>,
 ) -> Result<SeeOther> {
-    let form = input.into_inner();
-    let rev_id = RevisionId::try_from(form.revision_id)?;
-
-    let mut tx = db.begin().await?;
-    let story = Story::filter(Story::fields().slug().eq(slug.as_str()))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, AuthorStory, &story)
+    let number = cx
+        .execute(commands::submit, auth, &mut db, slug.clone(), form)
         .await?;
-    let actor_id = proof.user().id;
-    let now = tx.now_utc();
-
-    if story.version != form.expected_version {
-        return Err(GazetteError::VersionConflict.into());
-    }
-    let rev = StoryRevision::filter(StoryRevision::fields().id().eq(rev_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    if rev.story_id != story.id {
-        return Err(not_found().into());
-    }
-    if !matches!(
-        rev.status,
-        RevisionStatus::Draft | RevisionStatus::ChangesRequested
-    ) {
-        return Err(GazetteError::InvalidTransition(format!(
-            "Revision #{} cannot be submitted from state {}.",
-            rev.revision_number,
-            rev.status.label()
-        ))
-        .into());
-    }
-
-    let next_version = story.version + 1;
-    let fields = Story::fields();
-    let update = Story::filter(fields.id().eq(story.id))
-        .filter(fields.version().eq(form.expected_version))
-        .update()
-        .version(next_version)
-        .updated_at(now);
-    if !cadre::update_one(&mut tx, update).await? {
-        return Err(GazetteError::VersionConflict.into());
-    }
-
-    StoryRevision::filter(StoryRevision::fields().id().eq(rev.id))
-        .update()
-        .status(RevisionStatus::Submitted)
-        .submitted_at(Some(now))
-        .exec(&mut tx)
-        .await?;
-
-    let note = if form.note.trim().is_empty() {
-        format!(
-            "Submitted revision #{} for editorial review",
-            rev.revision_number
-        )
-    } else {
-        form.note.trim().to_owned()
-    };
-    ReviewEvent::create()
-        .story_id(story.id)
-        .revision_id(rev.id)
-        .actor_id(actor_id)
-        .action(ReviewAction::Submitted)
-        .note(note)
-        .created_at(now)
-        .exec(&mut tx)
-        .await?;
-
-    tx.commit().await?;
 
     Flash::put_redirect(
         cx,
         routes.desk_story_edit.url(slug)?,
-        FlashPayload::message(format!(
-            "Revision #{} submitted for review.",
-            rev.revision_number
-        )),
+        FlashPayload::message(format!("Revision #{} submitted for review.", number)),
     )
     .await
 }
@@ -1528,78 +1370,18 @@ pub async fn desk_story_request_changes(
     slug: String,
     routes: AppRoutes,
     (mut db, auth): (Db, Auth<GazetteAuth>),
-    ValidatedForm(input): ValidatedForm<RequestChangesForm>,
+    ValidatedForm(form): ValidatedForm<RequestChangesForm>,
 ) -> Result<SeeOther> {
-    let form = input.into_inner();
-    let rev_id = RevisionId::try_from(form.revision_id)?;
-
-    let mut tx = db.begin().await?;
-    let story = Story::filter(Story::fields().slug().eq(slug.as_str()))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, ReviewStory, &story)
+    let number = cx
+        .execute(commands::request_changes, auth, &mut db, slug.clone(), form)
         .await?;
-    let editor_id = proof.user().id;
-    let now = tx.now_utc();
-
-    if story.version != form.expected_version {
-        return Err(GazetteError::VersionConflict.into());
-    }
-    let rev = StoryRevision::filter(StoryRevision::fields().id().eq(rev_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    if rev.story_id != story.id {
-        return Err(not_found().into());
-    }
-    if rev.status != RevisionStatus::Submitted {
-        return Err(GazetteError::InvalidTransition(format!(
-            "Revision #{} is {}, not awaiting review.",
-            rev.revision_number,
-            rev.status.label()
-        ))
-        .into());
-    }
-
-    let next_version = story.version + 1;
-    let fields = Story::fields();
-    let update = Story::filter(fields.id().eq(story.id))
-        .filter(fields.version().eq(form.expected_version))
-        .update()
-        .version(next_version)
-        .updated_at(now);
-    if !cadre::update_one(&mut tx, update).await? {
-        return Err(GazetteError::VersionConflict.into());
-    }
-
-    StoryRevision::filter(StoryRevision::fields().id().eq(rev.id))
-        .update()
-        .status(RevisionStatus::ChangesRequested)
-        .exec(&mut tx)
-        .await?;
-
-    ReviewEvent::create()
-        .story_id(story.id)
-        .revision_id(rev.id)
-        .actor_id(editor_id)
-        .action(ReviewAction::ChangesRequested)
-        .note(form.feedback.trim().to_owned())
-        .created_at(now)
-        .exec(&mut tx)
-        .await?;
-
-    tx.commit().await?;
 
     Flash::put_redirect(
         cx,
         routes.desk_story_edit.url(slug)?,
         FlashPayload::message(format!(
             "Changes requested on revision #{}. Feedback recorded.",
-            rev.revision_number
+            number
         )),
     )
     .await
@@ -1610,84 +1392,18 @@ pub async fn desk_story_approve(
     slug: String,
     routes: AppRoutes,
     (mut db, auth): (Db, Auth<GazetteAuth>),
-    ValidatedForm(input): ValidatedForm<RevisionActionForm>,
+    ValidatedForm(form): ValidatedForm<RevisionActionForm>,
 ) -> Result<SeeOther> {
-    let form = input.into_inner();
-    let rev_id = RevisionId::try_from(form.revision_id)?;
-
-    let mut tx = db.begin().await?;
-    let story = Story::filter(Story::fields().slug().eq(slug.as_str()))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, ReviewStory, &story)
+    let number = cx
+        .execute(commands::approve, auth, &mut db, slug.clone(), form)
         .await?;
-    let editor_id = proof.user().id;
-    let now = tx.now_utc();
-
-    if story.version != form.expected_version {
-        return Err(GazetteError::VersionConflict.into());
-    }
-    let rev = StoryRevision::filter(StoryRevision::fields().id().eq(rev_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    if rev.story_id != story.id {
-        return Err(not_found().into());
-    }
-    if rev.status != RevisionStatus::Submitted {
-        return Err(GazetteError::InvalidTransition(format!(
-            "Only a Submitted revision can be approved (Rev #{} is {}).",
-            rev.revision_number,
-            rev.status.label()
-        ))
-        .into());
-    }
-
-    let next_version = story.version + 1;
-    let fields = Story::fields();
-    let update = Story::filter(fields.id().eq(story.id))
-        .filter(fields.version().eq(form.expected_version))
-        .update()
-        .version(next_version)
-        .updated_at(now);
-    if !cadre::update_one(&mut tx, update).await? {
-        return Err(GazetteError::VersionConflict.into());
-    }
-
-    StoryRevision::filter(StoryRevision::fields().id().eq(rev.id))
-        .update()
-        .status(RevisionStatus::Approved)
-        .approved_at(Some(now))
-        .exec(&mut tx)
-        .await?;
-
-    let note = if form.note.trim().is_empty() {
-        format!("Approved revision #{}", rev.revision_number)
-    } else {
-        form.note.trim().to_owned()
-    };
-    ReviewEvent::create()
-        .story_id(story.id)
-        .revision_id(rev.id)
-        .actor_id(editor_id)
-        .action(ReviewAction::Approved)
-        .note(note)
-        .created_at(now)
-        .exec(&mut tx)
-        .await?;
-
-    tx.commit().await?;
 
     Flash::put_redirect(
         cx,
         routes.desk_story_edit.url(slug)?,
         FlashPayload::message(format!(
             "Revision #{} approved. You may now schedule or publish it.",
-            rev.revision_number
+            number
         )),
     )
     .await
@@ -1698,102 +1414,18 @@ pub async fn desk_story_schedule(
     slug: String,
     routes: AppRoutes,
     (mut db, auth): (Db, Auth<GazetteAuth>),
-    ValidatedForm(input): ValidatedForm<ScheduleStoryForm>,
+    ValidatedForm(form): ValidatedForm<ScheduleStoryForm>,
 ) -> Result<SeeOther> {
-    let form = input.into_inner();
-    let rev_id = RevisionId::try_from(form.revision_id)?;
-
-    let mut tx = db.begin().await?;
-    let story = Story::filter(Story::fields().slug().eq(slug.as_str()))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, ReviewStory, &story)
+    let (number, when_label) = cx
+        .execute(commands::schedule, auth, &mut db, slug.clone(), form)
         .await?;
-    let editor_id = proof.user().id;
-    let now = tx.now_utc();
-
-    if story.version != form.expected_version {
-        return Err(GazetteError::VersionConflict.into());
-    }
-
-    let (scheduled_utc, zone) = parse_schedule_instant(&form.scheduled_local, &form.timezone, now)?;
-
-    let rev = StoryRevision::filter(StoryRevision::fields().id().eq(rev_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    if rev.story_id != story.id {
-        return Err(not_found().into());
-    }
-    if rev.status != RevisionStatus::Approved {
-        return Err(GazetteError::InvalidTransition(format!(
-            "Approve revision #{} before scheduling it (current state: {}).",
-            rev.revision_number,
-            rev.status.label()
-        ))
-        .into());
-    }
-
-    let previous_sched = story.scheduled_revision_id;
-    let next_version = story.version + 1;
-    let fields = Story::fields();
-    let update = Story::filter(fields.id().eq(story.id))
-        .filter(fields.version().eq(form.expected_version))
-        .update()
-        .scheduled_revision_id(Some(rev.id))
-        .scheduled_for(Some(scheduled_utc))
-        .scheduled_zone(Some(zone.clone()))
-        .version(next_version)
-        .updated_at(now);
-    if !cadre::update_one(&mut tx, update).await? {
-        return Err(GazetteError::VersionConflict.into());
-    }
-
-    if let Some(prev_rev_id) = previous_sched
-        && prev_rev_id != rev.id
-    {
-        ReviewEvent::create()
-            .story_id(story.id)
-            .revision_id(prev_rev_id)
-            .actor_id(editor_id)
-            .action(ReviewAction::ScheduleSuperseded)
-            .note(format!(
-                "Superseded by scheduled revision #{}",
-                rev.revision_number
-            ))
-            .created_at(now)
-            .exec(&mut tx)
-            .await?;
-    }
-
-    let when_label = format_timestamp_in_zone(scheduled_utc, Some(&zone));
-    let note = if form.note.trim().is_empty() {
-        format!("Pinned revision #{} for {when_label}", rev.revision_number)
-    } else {
-        format!("{} ({when_label})", form.note.trim())
-    };
-    ReviewEvent::create()
-        .story_id(story.id)
-        .revision_id(rev.id)
-        .actor_id(editor_id)
-        .action(ReviewAction::Scheduled)
-        .note(note)
-        .created_at(now)
-        .exec(&mut tx)
-        .await?;
-
-    tx.commit().await?;
 
     Flash::put_redirect(
         cx,
         routes.desk_story_edit.url(slug)?,
         FlashPayload::message(format!(
             "Revision #{} pinned and scheduled for {when_label}.",
-            rev.revision_number
+            number
         )),
     )
     .await
@@ -1804,60 +1436,10 @@ pub async fn desk_story_unschedule(
     slug: String,
     routes: AppRoutes,
     (mut db, auth): (Db, Auth<GazetteAuth>),
-    ValidatedForm(input): ValidatedForm<StoryVersionForm>,
+    ValidatedForm(form): ValidatedForm<StoryVersionForm>,
 ) -> Result<SeeOther> {
-    let form = input.into_inner();
-
-    let mut tx = db.begin().await?;
-    let story = Story::filter(Story::fields().slug().eq(slug.as_str()))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, ReviewStory, &story)
+    cx.execute(commands::unschedule, auth, &mut db, slug.clone(), form)
         .await?;
-    let editor_id = proof.user().id;
-    let now = tx.now_utc();
-
-    if story.version != form.expected_version {
-        return Err(GazetteError::VersionConflict.into());
-    }
-    let Some(sched_rev_id) = story.scheduled_revision_id else {
-        return Err(
-            GazetteError::InvalidTransition("Story has no scheduled revision.".into()).into(),
-        );
-    };
-
-    let next_version = story.version + 1;
-    let fields = Story::fields();
-    let update = Story::filter(fields.id().eq(story.id))
-        .filter(fields.version().eq(form.expected_version))
-        .update()
-        .scheduled_revision_id(None)
-        .scheduled_for(None)
-        .scheduled_zone(None)
-        .version(next_version)
-        .updated_at(now);
-    if !cadre::update_one(&mut tx, update).await? {
-        return Err(GazetteError::VersionConflict.into());
-    }
-
-    ReviewEvent::create()
-        .story_id(story.id)
-        .revision_id(sched_rev_id)
-        .actor_id(editor_id)
-        .action(ReviewAction::ScheduleSuperseded)
-        .note(if form.note.trim().is_empty() {
-            "Cleared scheduled publication".to_owned()
-        } else {
-            form.note.trim().to_owned()
-        })
-        .created_at(now)
-        .exec(&mut tx)
-        .await?;
-
-    tx.commit().await?;
 
     Flash::put_redirect(
         cx,
@@ -1872,27 +1454,17 @@ pub async fn desk_story_publish_now(
     slug: String,
     routes: AppRoutes,
     (mut db, auth, fanout): (Db, Auth<GazetteAuth>, Job<FanoutStoryIssue>),
-    ValidatedForm(input): ValidatedForm<RevisionActionForm>,
+    ValidatedForm(form): ValidatedForm<RevisionActionForm>,
 ) -> Result<SeeOther> {
-    let form = input.into_inner();
-    let rev_id = RevisionId::try_from(form.revision_id)?;
-
-    let mut tx = db.begin().await?;
-    let story = Story::filter(Story::fields().slug().eq(slug.as_str()))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = auth.write(cx, &mut tx, ReviewStory.on(story)).await?;
-    let (is_first, number) = publish_now(
-        proof,
-        rev_id,
-        form.expected_version,
-        form.note.trim(),
-        &fanout,
-    )
-    .await?;
-    tx.commit().await?;
+    let (is_first, number) = cx
+        .execute(
+            commands::publish,
+            auth,
+            &mut db,
+            slug.clone(),
+            (form, &fanout),
+        )
+        .await?;
 
     let msg = if is_first {
         format!(
@@ -1918,58 +1490,10 @@ pub async fn desk_story_withdraw(
     slug: String,
     routes: AppRoutes,
     (mut db, auth): (Db, Auth<GazetteAuth>),
-    ValidatedForm(input): ValidatedForm<StoryVersionForm>,
+    ValidatedForm(form): ValidatedForm<StoryVersionForm>,
 ) -> Result<SeeOther> {
-    let form = input.into_inner();
-
-    let mut tx = db.begin().await?;
-    let story = Story::filter(Story::fields().slug().eq(slug.as_str()))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, ReviewStory, &story)
+    cx.execute(commands::withdraw, auth, &mut db, slug.clone(), form)
         .await?;
-    let editor_id = proof.user().id;
-    let now = tx.now_utc();
-
-    if story.version != form.expected_version {
-        return Err(GazetteError::VersionConflict.into());
-    }
-    let Some(live_rev_id) = story.live_revision_id else {
-        return Err(GazetteError::InvalidTransition("Story is not currently live.".into()).into());
-    };
-
-    let next_version = story.version + 1;
-    let fields = Story::fields();
-    let update = Story::filter(fields.id().eq(story.id))
-        .filter(fields.version().eq(form.expected_version))
-        .update()
-        .live_revision_id(None)
-        .withdrawn_at(Some(now))
-        .is_featured(false)
-        .version(next_version)
-        .updated_at(now);
-    if !cadre::update_one(&mut tx, update).await? {
-        return Err(GazetteError::VersionConflict.into());
-    }
-
-    ReviewEvent::create()
-        .story_id(story.id)
-        .revision_id(live_rev_id)
-        .actor_id(editor_id)
-        .action(ReviewAction::Withdrawn)
-        .note(if form.note.trim().is_empty() {
-            "Withdrawn from public circulation".to_owned()
-        } else {
-            form.note.trim().to_owned()
-        })
-        .created_at(now)
-        .exec(&mut tx)
-        .await?;
-
-    tx.commit().await?;
 
     Flash::put_redirect(
         cx,
@@ -1984,71 +1508,11 @@ pub async fn desk_story_toggle_feature(
     slug: String,
     routes: AppRoutes,
     (mut db, auth): (Db, Auth<GazetteAuth>),
-    ValidatedForm(input): ValidatedForm<StoryVersionForm>,
+    ValidatedForm(form): ValidatedForm<StoryVersionForm>,
 ) -> Result<SeeOther> {
-    let form = input.into_inner();
-    let mut tx = db.begin().await?;
-    let story = Story::filter(Story::fields().slug().eq(slug.as_str()))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, ReviewStory, &story)
+    let next_featured = cx
+        .execute(commands::toggle_feature, auth, &mut db, slug.clone(), form)
         .await?;
-    let editor_id = proof.user().id;
-    let now = tx.now_utc();
-
-    if story.version != form.expected_version {
-        return Err(GazetteError::VersionConflict.into());
-    }
-    let Some(live_rev_id) = story.live_revision_id else {
-        return Err(
-            GazetteError::InvalidTransition("Only a live story can be featured.".into()).into(),
-        );
-    };
-
-    let next_featured = !story.is_featured;
-    if next_featured {
-        // Clear previous featured story so one clear cover story leads the front page.
-        Story::filter(Story::fields().is_featured().eq(true))
-            .update()
-            .is_featured(false)
-            .exec(&mut tx)
-            .await?;
-    }
-
-    let next_version = story.version + 1;
-    let fields = Story::fields();
-    let update = Story::filter(fields.id().eq(story.id))
-        .filter(fields.version().eq(form.expected_version))
-        .update()
-        .is_featured(next_featured)
-        .version(next_version)
-        .updated_at(now);
-    if !cadre::update_one(&mut tx, update).await? {
-        return Err(GazetteError::VersionConflict.into());
-    }
-
-    ReviewEvent::create()
-        .story_id(story.id)
-        .revision_id(live_rev_id)
-        .actor_id(editor_id)
-        .action(if next_featured {
-            ReviewAction::Featured
-        } else {
-            ReviewAction::Unfeatured
-        })
-        .note(if next_featured {
-            "Promoted to front-page cover story".to_owned()
-        } else {
-            "Removed from cover story slot".to_owned()
-        })
-        .created_at(now)
-        .exec(&mut tx)
-        .await?;
-
-    tx.commit().await?;
 
     Flash::put_redirect(
         cx,
@@ -2074,41 +1538,15 @@ pub async fn desk_preview_create(
     let token_hash = hash_token(&raw_token);
     let token_prefix: String = raw_token.chars().take(10).collect();
 
-    let mut tx = db.begin().await?;
-    let story = Story::filter(Story::fields().slug().eq(slug.as_str()))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, AuthorStory, &story)
+    let number = cx
+        .execute(
+            commands::create_preview,
+            auth,
+            &mut db,
+            slug.clone(),
+            (rev_id, token_hash, token_prefix),
+        )
         .await?;
-    let actor_id = proof.user().id;
-    let now = tx.now_utc();
-
-    let rev = StoryRevision::filter(StoryRevision::fields().id().eq(rev_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    if rev.story_id != story.id {
-        return Err(not_found().into());
-    }
-
-    let expires_at = now.checked_add(SignedDuration::from_hours(24))?;
-    PreviewLink::create()
-        .story_id(story.id)
-        .revision_id(rev.id)
-        .token_hash(token_hash)
-        .token_prefix(token_prefix)
-        .created_by(actor_id)
-        .expires_at(expires_at)
-        .revoked_at(None)
-        .created_at(now)
-        .exec(&mut tx)
-        .await?;
-
-    tx.commit().await?;
 
     let preview_url = routes.preview.url(raw_token)?;
     Flash::put_redirect(
@@ -2116,7 +1554,7 @@ pub async fn desk_preview_create(
         routes.desk_story_edit.url(slug)?,
         FlashPayload::message(format!(
             "Private 24h preview created for Rev #{}: {}",
-            rev.revision_number,
+            number,
             preview_url.as_str()
         )),
     )
@@ -2129,33 +1567,13 @@ pub async fn desk_preview_revoke(
     routes: AppRoutes,
     (mut db, auth): (Db, Auth<GazetteAuth>),
 ) -> Result<SeeOther> {
-    let mut tx = db.begin().await?;
-    let preview = PreviewLink::filter(PreviewLink::fields().id().eq(preview_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let _proof = auth
-        .authorize_in_tx(cx, &mut tx, RevokePreview, &preview)
+    let slug = cx
+        .execute(commands::revoke_preview, auth, &mut db, preview_id, ())
         .await?;
-    let now = tx.now_utc();
-    let story = Story::filter(Story::fields().id().eq(preview.story_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-
-    PreviewLink::filter(PreviewLink::fields().id().eq(preview.id))
-        .update()
-        .revoked_at(Some(now))
-        .exec(&mut tx)
-        .await?;
-
-    tx.commit().await?;
 
     Flash::put_redirect(
         cx,
-        routes.desk_story_edit.url(story.slug)?,
+        routes.desk_story_edit.url(slug)?,
         FlashPayload::message("Preview link revoked."),
     )
     .await

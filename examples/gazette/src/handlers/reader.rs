@@ -77,36 +77,7 @@ pub async fn story_save(
     routes: AppRoutes,
     (mut db, auth): (Db, Auth<GazetteAuth>),
 ) -> Result<SeeOther> {
-    let mut tx = db.begin().await?;
-    let story = Story::filter(Story::fields().slug().eq(slug.as_str()))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = auth.authorize_in_tx(cx, &mut tx, SaveStory, &story).await?;
-    let user_id = proof.user().id;
-    let now = tx.now_utc();
-
-    let exists = Bookmark::filter(Bookmark::fields().user_id().eq(user_id))
-        .filter(Bookmark::fields().story_id().eq(story.id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .is_some();
-    if !exists {
-        match Bookmark::create()
-            .user_id(user_id)
-            .story_id(story.id)
-            .created_at(now)
-            .exec(&mut tx)
-            .await
-        {
-            Ok(_) => {}
-            Err(err) if err.is_unique_violation() => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-    tx.commit().await?;
+    cx.execute(save, auth, &mut db, slug.clone(), ()).await?;
 
     Flash::put_redirect(
         cx,
@@ -116,27 +87,40 @@ pub async fn story_save(
     .await
 }
 
+async fn save(proof: Proof<'_, '_, SaveStory>, (): ()) -> Result<()> {
+    let (tx, story, actor) = proof.into_parts();
+    let user_id = actor.id;
+    let now = tx.now_utc();
+
+    let exists = Bookmark::filter(Bookmark::fields().user_id().eq(user_id))
+        .filter(Bookmark::fields().story_id().eq(story.id))
+        .first()
+        .exec(tx)
+        .await?
+        .is_some();
+    if !exists {
+        match Bookmark::create()
+            .user_id(user_id)
+            .story_id(story.id)
+            .created_at(now)
+            .exec(tx)
+            .await
+        {
+            Ok(_) => {}
+            Err(err) if err.is_unique_violation() => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 pub async fn story_unsave(
     cx: &Cx,
     slug: String,
     routes: AppRoutes,
     (mut db, auth): (Db, Auth<GazetteAuth>),
 ) -> Result<SeeOther> {
-    let mut tx = db.begin().await?;
-    let story = Story::filter(Story::fields().slug().eq(slug.as_str()))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = auth.authorize_in_tx(cx, &mut tx, SaveStory, &story).await?;
-    let user_id = proof.user().id;
-
-    Bookmark::filter(Bookmark::fields().user_id().eq(user_id))
-        .filter(Bookmark::fields().story_id().eq(story.id))
-        .delete()
-        .exec(&mut tx)
-        .await?;
-    tx.commit().await?;
+    cx.execute(unsave, auth, &mut db, slug.clone(), ()).await?;
 
     Flash::put_redirect(
         cx,
@@ -144,6 +128,18 @@ pub async fn story_unsave(
         FlashPayload::message("Removed from your reading list."),
     )
     .await
+}
+
+async fn unsave(proof: Proof<'_, '_, SaveStory>, (): ()) -> Result<()> {
+    let (tx, story, actor) = proof.into_parts();
+    let user_id = actor.id;
+
+    Bookmark::filter(Bookmark::fields().user_id().eq(user_id))
+        .filter(Bookmark::fields().story_id().eq(story.id))
+        .delete()
+        .exec(tx)
+        .await?;
+    Ok(())
 }
 
 pub async fn comment_create(
@@ -158,31 +154,7 @@ pub async fn comment_create(
         Err(invalid) => return Flash::redirect_invalid(cx, routes.story.url(slug)?, invalid).await,
     };
     let body = input.into_inner().body.trim().to_owned();
-    let mut tx = db.begin().await?;
-    let story = Story::filter(Story::fields().slug().eq(slug.as_str()))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, PostComment, &story)
-        .await?;
-    let now = tx.now_utc();
-
-    Comment::create()
-        .story_id(story.id)
-        .author_id(proof.user().id)
-        .body(body)
-        .status(CommentStatus::Visible)
-        .reported_count(0)
-        .last_report_reason(None)
-        .moderated_by(None)
-        .moderation_note(None)
-        .created_at(now)
-        .updated_at(now)
-        .exec(&mut tx)
-        .await?;
-    tx.commit().await?;
+    cx.execute(post, auth, &mut db, slug.clone(), body).await?;
 
     Flash::put_redirect(
         cx,
@@ -192,26 +164,48 @@ pub async fn comment_create(
     .await
 }
 
+async fn post(proof: Proof<'_, '_, PostComment>, body: String) -> Result<()> {
+    let (tx, story, actor) = proof.into_parts();
+    let now = tx.now_utc();
+
+    Comment::create()
+        .story_id(story.id)
+        .author_id(actor.id)
+        .body(body)
+        .status(CommentStatus::Visible)
+        .reported_count(0)
+        .last_report_reason(None)
+        .moderated_by(None)
+        .moderation_note(None)
+        .created_at(now)
+        .updated_at(now)
+        .exec(tx)
+        .await?;
+    Ok(())
+}
+
 pub async fn comment_retract(
     cx: &Cx,
     comment_id: CommentId,
     routes: AppRoutes,
     (mut db, auth): (Db, Auth<GazetteAuth>),
 ) -> Result<SeeOther> {
-    let mut tx = db.begin().await?;
-    let comment = Comment::filter(Comment::fields().id().eq(comment_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    // Strictly enforced: ONLY the comment author can retract (even editors get 403).
-    let _proof = auth
-        .authorize_in_tx(cx, &mut tx, RetractComment, &comment)
-        .await?;
+    let slug = cx.execute(retract, auth, &mut db, comment_id, ()).await?;
+
+    Flash::put_redirect(
+        cx,
+        routes.story.url(slug)?,
+        FlashPayload::message("Your comment was retracted."),
+    )
+    .await
+}
+
+async fn retract(proof: Proof<'_, '_, RetractComment>, (): ()) -> Result<String> {
+    let (tx, comment, _) = proof.into_parts();
     let now = tx.now_utc();
     let story = Story::filter(Story::fields().id().eq(comment.story_id))
         .first()
-        .exec(&mut tx)
+        .exec(tx)
         .await?
         .ok_or_else(not_found)?;
 
@@ -219,16 +213,9 @@ pub async fn comment_retract(
         .update()
         .status(CommentStatus::Retracted)
         .updated_at(now)
-        .exec(&mut tx)
+        .exec(tx)
         .await?;
-    tx.commit().await?;
-
-    Flash::put_redirect(
-        cx,
-        routes.story.url(story.slug)?,
-        FlashPayload::message("Your comment was retracted."),
-    )
-    .await
+    Ok(story.slug)
 }
 
 pub async fn comment_report(
@@ -239,19 +226,24 @@ pub async fn comment_report(
     ValidatedForm(input): ValidatedForm<ReportCommentForm>,
 ) -> Result<SeeOther> {
     let reason = input.into_inner().reason.trim().to_owned();
-    let mut tx = db.begin().await?;
-    let comment = Comment::filter(Comment::fields().id().eq(comment_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    let _proof = auth
-        .authorize_in_tx(cx, &mut tx, ReportComment, &comment)
+    let slug = cx
+        .execute(report, auth, &mut db, comment_id, reason)
         .await?;
+
+    Flash::put_redirect(
+        cx,
+        routes.story.url(slug)?,
+        FlashPayload::message("Comment reported for editorial review."),
+    )
+    .await
+}
+
+async fn report(proof: Proof<'_, '_, ReportComment>, reason: String) -> Result<String> {
+    let (tx, comment, _) = proof.into_parts();
     let now = tx.now_utc();
     let story = Story::filter(Story::fields().id().eq(comment.story_id))
         .first()
-        .exec(&mut tx)
+        .exec(tx)
         .await?
         .ok_or_else(not_found)?;
 
@@ -261,16 +253,9 @@ pub async fn comment_report(
         .reported_count(next_count)
         .last_report_reason(Some(reason))
         .updated_at(now)
-        .exec(&mut tx)
+        .exec(tx)
         .await?;
-    tx.commit().await?;
-
-    Flash::put_redirect(
-        cx,
-        routes.story.url(story.slug)?,
-        FlashPayload::message("Comment reported for editorial review."),
-    )
-    .await
+    Ok(story.slug)
 }
 
 pub async fn comment_moderate(
@@ -281,21 +266,33 @@ pub async fn comment_moderate(
     ValidatedForm(input): ValidatedForm<ModerateCommentForm>,
 ) -> Result<SeeOther> {
     let form = input.into_inner();
-    let mut tx = db.begin().await?;
-    let comment = Comment::filter(Comment::fields().id().eq(comment_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    // Strictly Editor-only moderation.
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, ModerateComment, &comment)
+    let Moderation { slug, msg } = cx
+        .execute(moderate, auth, &mut db, comment_id, form)
         .await?;
-    let editor_id = proof.user().id;
+
+    let dest = if let Some(slug) = slug {
+        routes.story.url(slug)?
+    } else {
+        routes.desk.url_static()
+    };
+    Flash::put_redirect(cx, dest, FlashPayload::message(msg)).await
+}
+
+struct Moderation {
+    slug: Option<String>,
+    msg: &'static str,
+}
+
+async fn moderate(
+    proof: Proof<'_, '_, ModerateComment>,
+    form: ModerateCommentForm,
+) -> Result<Moderation> {
+    let (tx, comment, actor) = proof.into_parts();
+    let editor_id = actor.id;
     let now = tx.now_utc();
     let story = Story::filter(Story::fields().id().eq(comment.story_id))
         .first()
-        .exec(&mut tx)
+        .exec(tx)
         .await?
         .ok_or_else(not_found)?;
 
@@ -313,7 +310,7 @@ pub async fn comment_moderate(
             .moderated_by(Some(editor_id))
             .moderation_note(note)
             .updated_at(now)
-            .exec(&mut tx)
+            .exec(tx)
             .await?;
         "Comment report dismissed."
     } else {
@@ -324,17 +321,13 @@ pub async fn comment_moderate(
             .moderated_by(Some(editor_id))
             .moderation_note(note.or_else(|| Some("Moderated by editor".to_owned())))
             .updated_at(now)
-            .exec(&mut tx)
+            .exec(tx)
             .await?;
         "Comment hidden by editorial moderation."
     };
-
-    tx.commit().await?;
-
-    let dest = if story.live_revision_id.is_some() && story.withdrawn_at.is_none() {
-        routes.story.url(story.slug)?
-    } else {
-        routes.desk.url_static()
-    };
-    Flash::put_redirect(cx, dest, FlashPayload::message(msg)).await
+    Ok(Moderation {
+        slug: (story.live_revision_id.is_some() && story.withdrawn_at.is_none())
+            .then_some(story.slug),
+        msg,
+    })
 }

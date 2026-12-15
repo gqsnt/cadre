@@ -236,8 +236,32 @@ async fn sale_to_settlement() -> Result<()> {
             .contains("Accept transfer")
     );
     assert_eq!(friend.request(&app, &held, None).await.0, 403);
+    // A valid session is insufficient. Neither the wrong owner nor the wrong
+    // invitee can change the pending transfer.
+    assert_eq!(
+        friend
+            .request(
+                &app,
+                "/tickets/1/transfer",
+                Some("recipient=buyer%40onsale.test")
+            )
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        buyer.request(&app, "/transfers/1/accept", Some("")).await.0,
+        403
+    );
     friend.post(&app, "/transfers/1/accept", "").await;
-    let next = Ticket::filter(Ticket::fields().id().eq(1))
+    assert_eq!(
+        friend
+            .request(&app, "/transfers/1/accept", Some(""))
+            .await
+            .0,
+        409
+    );
+    let next = Ticket::filter(Ticket::fields().id().eq(TicketId::new(1)?))
         .first()
         .exec(&mut db)
         .await?

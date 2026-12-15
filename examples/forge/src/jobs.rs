@@ -49,7 +49,7 @@ impl define::Routine for Due {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Publish {
-    project: i64,
+    project: ProjectId,
     intent: i64,
 }
 impl define::Job for Publish {
@@ -113,7 +113,7 @@ impl define::Job for Publish {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Notify {
-    pub project: i64,
+    pub project: ProjectId,
     pub notice: i64,
     pub attempt: i64,
 }

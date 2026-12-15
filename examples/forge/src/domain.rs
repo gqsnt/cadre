@@ -22,9 +22,9 @@ impl IntoProblem for Conflict {
 
 // All changes, including callbacks, take this lock first and only then
 // read grants, release heads, intents and the latest build.
-pub async fn lock(tx: &mut Tx<'_>, id: i64) -> Result<Project> {
+pub async fn lock(tx: &mut Tx<'_>, id: ProjectId) -> Result<Project> {
     toasty::sql::query("SELECT id FROM projects WHERE id=$1 FOR UPDATE")
-        .bind(id)
+        .bind(id.get())
         .exec(tx)
         .await?;
     Project::filter_by_id(id)
@@ -33,7 +33,7 @@ pub async fn lock(tx: &mut Tx<'_>, id: i64) -> Result<Project> {
         .await?
         .ok_or_else(|| not_found().into())
 }
-pub async fn writer(tx: &mut Tx<'_>, org: i64, id: i64, user: i64) -> Result<AccessRecord> {
+pub async fn writer(tx: &mut Tx<'_>, org: OrgId, id: ProjectId, user: i64) -> Result<AccessRecord> {
     let p = lock(tx, id).await?;
     if p.org != org {
         return Err(not_found().into());
@@ -49,7 +49,7 @@ pub async fn head(db: &mut dyn Executor, r: &Release) -> Result<Revision> {
 }
 pub async fn audit(
     tx: &mut Tx<'_>,
-    release: i64,
+    release: ReleaseId,
     actor: i64,
     event: impl Into<String>,
 ) -> Result<()> {
@@ -104,7 +104,7 @@ impl Draft {
         }
         None
     }
-    async fn save(&self, tx: &mut Tx<'_>, release: i64, number: i64) -> Result<()> {
+    async fn save(&self, tx: &mut Tx<'_>, release: ReleaseId, number: i64) -> Result<()> {
         // A conflict on this specific key means another revision occupies the slot.
         // Leave every other database error intact.
         let now = tx.now_utc();
@@ -114,7 +114,7 @@ impl Draft {
              VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (release, number) DO NOTHING",
         )
-        .bind(release)
+        .bind(release.get())
         .bind(number)
         .bind(self.version.as_str())
         .bind(self.notes.as_str())
@@ -129,7 +129,7 @@ impl Draft {
         Ok(())
     }
 }
-pub async fn create(proof: Proof<'_, '_, CreateDraft>, draft: &Draft) -> Result<i64> {
+pub async fn create(proof: Proof<'_, '_, CreateDraft>, draft: &Draft) -> Result<ReleaseId> {
     let (tx, record, actor) = proof.into_parts();
     let author = actor.id;
     let r = Release::create()
@@ -211,7 +211,7 @@ async fn advance(tx: &mut Tx<'_>, r: &Release, number: i64, status: &str) -> Res
     }
     Ok(())
 }
-pub async fn request_review(draft: Proof<'_, '_, EditDraft>, base: i64) -> Result<i64> {
+pub async fn request_review(draft: Proof<'_, '_, EditDraft>, base: i64) -> Result<ReleaseId> {
     let (tx, target, author) = draft.into_parts();
     let r = target.release();
     current(r, base)?;
@@ -228,7 +228,7 @@ pub async fn request_review(draft: Proof<'_, '_, EditDraft>, base: i64) -> Resul
     .await?;
     Ok(r.id)
 }
-pub async fn supersede(tx: &mut Tx<'_>, release: i64) -> Result<()> {
+pub async fn supersede(tx: &mut Tx<'_>, release: ReleaseId) -> Result<()> {
     Intent::filter(Intent::fields().release().eq(release))
         .filter(Intent::fields().state().eq("pending"))
         .update()

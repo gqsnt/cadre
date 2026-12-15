@@ -161,7 +161,16 @@ pub async fn revise(draft: Proof<'_, '_, EditDraft>, edit: Validated<Edit>) -> R
 
 [Atelier](examples/atelier/src/auth.rs) uses the same command pattern for a single studio. It names the target `type Class = Global<AtelierAuth, TaughtSession>`. Booking, attendance and cancellation share a `Write<Class, ByKey<SessionId>>` lookup. Each command receives the class checked for that operation.
 
-Use `auth.read` for a query and `auth.write` to lend an existing transaction to a command. [Beacon](examples/beacon/src/incidents.rs) narrows a customer update to Publish or Resolve. [Dispatch](examples/dispatch-next/src/handlers.rs) checks access on every refund attempt and approval only on a new reservation.
+Choose the call by what the next step needs.
+
+| Next step | Call |
+| --- | --- |
+| Query with the admitted identity | `auth.read(cx, Browse.on(&record))?` |
+| Run a command from a key in a fresh transaction | `cx.execute(revise, auth, &mut db, path, edit).await?` |
+| Run a command in the caller's transaction | `let proof = auth.write(cx, &mut tx, CastReview.on(path)).await?` |
+| Check access locally and keep using the transaction | `let access = auth.authorize_in_tx(cx, &mut tx, RefundAccess, &invoice).await?` |
+
+[Gazette](examples/gazette/src/handlers/desk/commands.rs) passes the checked story and live editor to the approval command. [Dispatch](examples/dispatch-next/src/handlers.rs) checks access on every refund attempt, including receipt replays. Only a new refund needs a proof for the mutation.
 
 See [authorization proofs and migration](docs/dependency-checks.md#authorization-proofs) for the guarantees, database requirements and lower-level checks.
 
