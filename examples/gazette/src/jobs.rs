@@ -5,7 +5,7 @@ use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    editorial::{format_editorial_date, generate_secret_token, hash_token, publish_revision_in_tx},
+    editorial::{format_editorial_date, generate_secret_token, hash_token, publish_due},
     models::{
         MailKind, OutboxMail, RevisionId, Story, StoryId, StoryRevision, Subscriber, SubscriberId,
         SubscriberStatus, UnsubscribeToken, User,
@@ -354,30 +354,7 @@ impl define::Routine for PublishScheduledStories {
                 .exec(tx)
                 .await?;
             for story in candidates {
-                let Some(sched_rev_id) = story.scheduled_revision_id else {
-                    continue;
-                };
-                if story.scheduled_for.is_none_or(|ts| ts > now) {
-                    continue;
-                }
-                let Some(revision) =
-                    StoryRevision::filter(StoryRevision::fields().id().eq(sched_rev_id))
-                        .first()
-                        .exec(tx)
-                        .await?
-                else {
-                    continue;
-                };
-                let _ = publish_revision_in_tx(
-                    tx,
-                    &story,
-                    &revision,
-                    story.author_id,
-                    true,
-                    format!("Published scheduled revision #{}", revision.revision_number),
-                    fanout,
-                )
-                .await?;
+                publish_due(tx, &story, fanout).await?;
             }
             Ok(())
         })

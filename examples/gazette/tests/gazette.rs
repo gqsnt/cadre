@@ -13,8 +13,8 @@ use cadre::{CancellationToken, PrimaryDb, Profile, Runtime, TestClock, jobs::Pro
 use gazette::{
     DeliverStoryEmail, EditorialService, SESSION_COOKIE_BASE,
     models::{
-        Comment, MailKind, OutboxMail, PreviewLink, RevisionStatus, Story, StoryRevision,
-        Subscriber, SubscriberStatus, User, UserRole,
+        Comment, MailKind, OutboxMail, PreviewLink, ReviewAction, ReviewEvent, RevisionStatus,
+        Story, StoryRevision, Subscriber, SubscriberStatus, User, UserRole,
     },
     ops::{
         DEMO_PASSWORD, DEMO_SUBSCRIBER_EMAIL, EDITOR_MAREN_EMAIL, READER_SAMIRA_EMAIL,
@@ -362,6 +362,43 @@ async fn stylesheet_http_response_and_health_endpoints() {
     assert_eq!(status, StatusCode::OK);
     assert!(home_html.contains("href=\"/assets/app.css\""));
     assert!(home_html.contains("The Quiet Infrastructure of Night Ferries"));
+}
+
+#[tokio::test]
+async fn scheduled_publication_keeps_the_decision_after_the_editor_steps_down() {
+    let clock = TestClock::new("2026-12-14T12:00:00Z".parse().unwrap());
+    let app = test_gazette(clock.clone()).open().await.unwrap();
+    seed_demo_with_db(app.db(), Profile::Test).await.unwrap();
+    let mut db = app.db();
+    let scheduled = ReviewEvent::filter(ReviewEvent::fields().action().eq(ReviewAction::Scheduled))
+        .first()
+        .exec(&mut db)
+        .await
+        .unwrap()
+        .unwrap();
+    User::filter(User::fields().id().eq(scheduled.actor_id))
+        .update()
+        .role(UserRole::Reader)
+        .exec(&mut db)
+        .await
+        .unwrap();
+
+    clock.set("2026-12-14T14:05:00Z".parse().unwrap());
+    tick_all_routines(&app).await;
+    clock.set("2026-12-14T14:10:00Z".parse().unwrap());
+    tick_all_routines(&app).await;
+    let published = ReviewEvent::filter(
+        ReviewEvent::fields()
+            .action()
+            .eq(ReviewAction::PublishedBySchedule),
+    )
+    .exec(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].actor_id, scheduled.actor_id);
+    assert_eq!(published[0].story_id, scheduled.story_id);
+    assert_eq!(published[0].revision_id, scheduled.revision_id);
 }
 
 #[tokio::test]
@@ -771,6 +808,39 @@ async fn full_walkthrough_revision_visibility_across_clock_boundary() {
     let ticks = tick_all_routines(&app).await;
     assert!(ticks >= 1);
     drain_jobs(&app).await;
+
+    // Both a seeded schedule and a correction scheduled through HTTP retain
+    // Maren's decision. Neither writer is the editor who scheduled publication.
+    {
+        let mut db = app.db();
+        let editor = User::filter(User::fields().email().eq(EDITOR_MAREN_EMAIL))
+            .first()
+            .exec(&mut db)
+            .await
+            .unwrap()
+            .unwrap();
+        let events = ReviewEvent::filter(
+            ReviewEvent::fields()
+                .action()
+                .eq(ReviewAction::PublishedBySchedule),
+        )
+        .exec(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(events.len(), 2);
+        for event in events {
+            let story = Story::filter(Story::fields().id().eq(event.story_id))
+                .first()
+                .exec(&mut db)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.actor_id, editor.id);
+            assert_ne!(event.actor_id, story.author_id);
+            assert_eq!(story.live_revision_id, Some(event.revision_id));
+            assert!(story.scheduled_revision_id.is_none());
+        }
+    }
 
     // Verify Rev #4 is now live across ALL 7 public surfaces!
     for (path, needle) in [

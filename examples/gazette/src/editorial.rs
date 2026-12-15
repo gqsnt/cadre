@@ -652,6 +652,118 @@ fn title_case_topic(raw: &str) -> String {
         .join(" ")
 }
 
+enum Publication {
+    Immediate(UserId),
+    Scheduled(UserId),
+}
+
+pub(crate) async fn publish_now(
+    proof: Proof<'_, '_, crate::auth::ReviewStory>,
+    rev_id: RevisionId,
+    expected_version: i64,
+    note: &str,
+    fanout: &Job<FanoutStoryIssue>,
+) -> Result<(bool, i64)> {
+    let (tx, story, editor) = proof.into_parts();
+    if story.version != expected_version {
+        return Err(GazetteError::VersionConflict.into());
+    }
+
+    let rev = StoryRevision::filter(StoryRevision::fields().id().eq(rev_id))
+        .first()
+        .exec(tx)
+        .await?
+        .ok_or_else(topcoat::router::error::not_found)?;
+    if rev.story_id != story.id {
+        return Err(topcoat::router::error::not_found().into());
+    }
+    if !matches!(
+        rev.status,
+        RevisionStatus::Approved | RevisionStatus::Submitted
+    ) {
+        return Err(GazetteError::InvalidTransition(format!(
+            "Revision #{} must be Submitted or Approved before publishing (current state: {}).",
+            rev.revision_number,
+            rev.status.label()
+        ))
+        .into());
+    }
+
+    let note = if note.is_empty() {
+        format!("Published revision #{} immediately", rev.revision_number)
+    } else {
+        note.to_owned()
+    };
+    let first = publish_revision_in_tx(
+        tx,
+        &story,
+        &rev,
+        Publication::Immediate(editor.id),
+        note,
+        fanout,
+    )
+    .await?;
+    Ok((first, rev.revision_number))
+}
+
+/// Scheduling is a durable editorial decision. The routine executes that decision
+/// without borrowing the author's identity or requiring a live editor session.
+pub(crate) async fn publish_due(
+    tx: &mut Tx<'_>,
+    story: &Story,
+    fanout: &Job<FanoutStoryIssue>,
+) -> Result<()> {
+    let Some(rev_id) = story.scheduled_revision_id else {
+        return Ok(());
+    };
+    if story.scheduled_for.is_none_or(|at| at > tx.now_utc()) {
+        return Ok(());
+    }
+    let revision = StoryRevision::filter(StoryRevision::fields().id().eq(rev_id))
+        .filter(StoryRevision::fields().story_id().eq(story.id))
+        .filter(
+            StoryRevision::fields()
+                .status()
+                .eq(RevisionStatus::Approved),
+        )
+        .first()
+        .exec(tx)
+        .await?
+        .ok_or_else(|| {
+            GazetteError::InvalidTransition(
+                "The scheduled revision must belong to this story and be approved.".into(),
+            )
+        })?;
+    // The same revision can be rescheduled by another editor at the same clock instant.
+    let fields = ReviewEvent::fields();
+    let schedule = ReviewEvent::filter(fields.story_id().eq(story.id))
+        .filter(fields.action().eq(ReviewAction::Scheduled))
+        .order_by(fields.id().desc())
+        .first()
+        .exec(tx)
+        .await?
+        .filter(|event| event.revision_id == rev_id)
+        .ok_or_else(|| {
+            GazetteError::InvalidTransition(
+                "No matching editorial decision for this schedule.".into(),
+            )
+        })?;
+    let note = format!(
+        "Routine published scheduled revision #{}",
+        revision.revision_number
+    );
+    publish_revision_in_tx(
+        tx,
+        story,
+        &revision,
+        Publication::Scheduled(schedule.actor_id),
+        note,
+        fanout,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Shared atomic publication transition used by BOTH immediate editor publish and the
 /// scheduled publication routine (`PublishScheduledStories`).
 ///
@@ -662,12 +774,11 @@ fn title_case_topic(raw: &str) -> String {
 /// - Records a chronological `ReviewEvent`.
 /// - Atomically enqueues `FanoutStoryIssue` ONLY on first publication (`first_published_at` was `None`);
 ///   revisions/corrections of already-published stories skip newsletter delivery.
-pub async fn publish_revision_in_tx(
+async fn publish_revision_in_tx(
     tx: &mut Tx<'_>,
     story: &Story,
     revision: &StoryRevision,
-    actor_id: UserId,
-    by_schedule: bool,
+    publication: Publication,
     note: String,
     fanout: &Job<FanoutStoryIssue>,
 ) -> Result<bool> {
@@ -724,15 +835,15 @@ pub async fn publish_revision_in_tx(
         .exec(tx)
         .await?;
 
+    let (actor_id, action) = match publication {
+        Publication::Immediate(editor) => (editor, ReviewAction::Published),
+        Publication::Scheduled(editor) => (editor, ReviewAction::PublishedBySchedule),
+    };
     ReviewEvent::create()
         .story_id(story.id)
         .revision_id(revision.id)
         .actor_id(actor_id)
-        .action(if by_schedule {
-            ReviewAction::PublishedBySchedule
-        } else {
-            ReviewAction::Published
-        })
+        .action(action)
         .note(note)
         .created_at(now)
         .exec(tx)

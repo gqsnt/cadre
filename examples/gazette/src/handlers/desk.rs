@@ -20,7 +20,7 @@ use crate::{
         COVER_MOTIFS, SUPPORTED_ZONES, attach_topics_to_revision_in_tx, estimate_reading_minutes,
         format_sections_text, format_timestamp_in_zone, generate_secret_token, hash_token,
         is_valid_slug, load_topics_for_revision, normalize_motif, parse_schedule_instant,
-        parse_sections_text, publish_revision_in_tx, slugify,
+        parse_sections_text, publish_now, slugify,
     },
     error::GazetteError,
     handlers::{
@@ -1883,54 +1883,26 @@ pub async fn desk_story_publish_now(
         .exec(&mut tx)
         .await?
         .ok_or_else(not_found)?;
-    let proof = auth
-        .authorize_in_tx(cx, &mut tx, ReviewStory, &story)
-        .await?;
-    let editor_id = proof.user().id;
-
-    if story.version != form.expected_version {
-        return Err(GazetteError::VersionConflict.into());
-    }
-
-    let rev = StoryRevision::filter(StoryRevision::fields().id().eq(rev_id))
-        .first()
-        .exec(&mut tx)
-        .await?
-        .ok_or_else(not_found)?;
-    if rev.story_id != story.id {
-        return Err(not_found().into());
-    }
-    if !matches!(
-        rev.status,
-        RevisionStatus::Approved | RevisionStatus::Submitted
-    ) {
-        return Err(GazetteError::InvalidTransition(format!(
-            "Revision #{} must be Submitted or Approved before publishing (current state: {}).",
-            rev.revision_number,
-            rev.status.label()
-        ))
-        .into());
-    }
-
-    let note = if form.note.trim().is_empty() {
-        format!("Published revision #{} immediately", rev.revision_number)
-    } else {
-        form.note.trim().to_owned()
-    };
-    let is_first =
-        publish_revision_in_tx(&mut tx, &story, &rev, editor_id, false, note, &fanout).await?;
-
+    let proof = auth.write(cx, &mut tx, ReviewStory.on(story)).await?;
+    let (is_first, number) = publish_now(
+        proof,
+        rev_id,
+        form.expected_version,
+        form.note.trim(),
+        &fanout,
+    )
+    .await?;
     tx.commit().await?;
 
     let msg = if is_first {
         format!(
             "Revision #{} published. Newsletter issue dispatch queued for confirmed subscribers.",
-            rev.revision_number
+            number
         )
     } else {
         format!(
             "Corrected edition (revision #{}) published. Newsletter delivery skipped for correction.",
-            rev.revision_number
+            number
         )
     };
     Flash::put_redirect(
