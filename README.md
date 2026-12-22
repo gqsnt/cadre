@@ -2,6 +2,16 @@
 
 Cadre is a Rust application framework built on Topcoat for HTTP and Toasty for persistence. In v2, one pure-Rust declaration defines the databases, services, routes, and background work for a `cadre::App`. The same declaration drives HTTP serving, workers, migrations, and integration tests.
 
+## Why Cadre?
+
+A web application's HTTP handlers, background workers, persistence and tests often need the same services, rules and configuration. Cadre aims to make that application structure explicit in Rust, without replacing the HTTP server and ORM it builds on.
+
+- **One application plan:** define services, persistence and scheduled work once, then use the same plan in different runtime modes.
+- **Typed boundaries:** compile-checked HTTP handlers, declared capabilities, dependency validation and explicit authorization.
+- **Concrete examples:** nine runnable applications cover accounts, reservations, publishing, moderation, tickets, incident response and operational workflows rather than just a hello-world route.
+
+[Run an example](#run-a-site) · [Application declarations](#application-declarations) · [Runtime modes](#runtime-modes) · [Design approach](docs/0-north-star.md)
+
 ## Run a site
 
 For the Linux launcher, run from the repository root with Rust 1.100.1, Python 3.11+ and a populated Cargo cache (`cargo fetch --locked` once). Start with an empty account database or explore a seeded product.
